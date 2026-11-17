@@ -21,7 +21,7 @@
  Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
  */
 
-#include "PlutoPaintDevice.h"
+#include "InterSpec_config.h"
 
 #include <cmath>
 #include <string>
@@ -41,9 +41,11 @@
 #include <Wt/WPainterPath.h>
 #include <Wt/WFontMetrics.h>
 
+#include "InterSpec/PlutoPaintDevice.h"
+
 using namespace Wt;
 
-// The TTF compiled into the executable (see embed_file.cmake).
+// The TTF compiled into the library (see cmake/Plutovg.cmake and cmake/embed_file.cmake).
 extern const unsigned char g_embedded_font_ttf[];
 extern const size_t g_embedded_font_ttf_size;
 

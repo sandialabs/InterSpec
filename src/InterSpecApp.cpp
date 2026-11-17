@@ -1265,6 +1265,17 @@ bool InterSpecApp::isPrimaryWindowInstance()
 }//bool isPrimaryWindowInstance()
 
 
+bool InterSpecApp::clientWindowClosed() const
+{
+  if( m_externalToken.empty() )
+    return false;
+
+  // 3: NoLongerAuthorized, 4: Dead; 0 (an unknown token) and the "authorized" states are live.
+  const int status = InterSpecServer::session_status( m_externalToken.c_str() );
+  return (status == 3) || (status == 4);
+}//bool clientWindowClosed() const
+
+
 InterSpecApp *InterSpecApp::instanceFromExtenalToken( const std::string &idstr )
 {
   if( idstr.empty() )

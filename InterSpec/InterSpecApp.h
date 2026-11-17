@@ -162,6 +162,13 @@ public:
   
   /** Returns true if this app instance corresponds to the primary window instance. */
   static bool isPrimaryWindowInstance();
+
+  /** Returns true if the desktop shell (Electron, wxWidgets, macOS, ...) has closed the window this
+   session was opened in - i.e., its 'externalid'/'apptoken' was marked dead or no longer authorized
+   (`InterSpecServer::session_status`) - so no browser will run JavaScript for it any more.
+   False for sessions without a token (e.g., a plain browser).
+   */
+  bool clientWindowClosed() const;
   
   /** Get a pointer to the app-instance, using the external token to identify the instance.
    

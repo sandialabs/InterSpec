@@ -518,6 +518,10 @@
 					Security,
 					"-framework",
 					CFNetwork,
+					"-framework",
+					CoreText,
+					"-framework",
+					ImageIO,
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = gov.Sandia.InterSpec;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -694,6 +698,10 @@
 					Security,
 					"-framework",
 					CFNetwork,
+					"-framework",
+					CoreText,
+					"-framework",
+					ImageIO,
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = gov.Sandia.InterSpec;
 				PRODUCT_NAME = "$(TARGET_NAME)";

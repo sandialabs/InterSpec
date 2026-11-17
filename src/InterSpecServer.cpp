@@ -72,6 +72,7 @@
 #include "InterSpec/ReactionGamma.h"
 #include "InterSpec/InterSpecServer.h"
 #include "InterSpec/ReferenceLineInfo.h"
+#include "InterSpec/SpectrumChartImage.h"
 #include "InterSpec/DecayDataBaseServer.h"
 #include "InterSpec/DataBaseVersionUpgrade.h"
 
@@ -315,6 +316,9 @@ namespace InterSpecServer
       return;
     }
 
+    // PNG/JPEG of server-drawn images, if this build can make them (else the browser rasterizes SVG).
+    SpectrumChartImage::setDefaultRasterRenderer();
+
     // Wt 4: WString is always UTF-8, setDefaultEncoding removed   
 
     //If we are in an Apple Sandbox, we cant write to /tmp (especially done when
@@ -429,6 +433,9 @@ void startWebServer( string name,
     std::cerr << "experimental_startServer: already running" << std::endl;
     return;
   }
+
+  // PNG/JPEG of server-drawn images, if this build can make them (else the browser rasterizes SVG).
+  SpectrumChartImage::setDefaultRasterRenderer();
     
   if( name.empty() )
     name = "\0";

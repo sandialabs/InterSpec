@@ -101,15 +101,16 @@ jobs:
             ${LAUNCHER_ARGS[@]+"${LAUNCHER_ARGS[@]}"}
 
       - name: Build
-        run: cmake --build "${BUILD_DIR}" --target InterSpecMcpStdio test_quickjs_sandbox
+        run: cmake --build "${BUILD_DIR}" --target InterSpecMcpStdio test_quickjs_sandbox test_chart_image_render
 
       - name: ccache statistics
         if: always()
         run: ccache --show-stats --verbose || true
 
-      # The sandbox the assistant's run_javascript runs in; a security boundary.
-      - name: Test the QuickJS sandbox
-        run: ctest --test-dir "${BUILD_DIR}" -R quickjs_sandbox --output-on-failure
+      # The sandbox the assistant's run_javascript runs in (a security boundary), and chart images
+      #  with this build's raster backend (plutovg).
+      - name: Test the QuickJS sandbox and chart images
+        run: ctest --test-dir "${BUILD_DIR}" -R "quickjs_sandbox|chart_image_render" --output-on-failure
 
       - name: Install
         run: |
@@ -253,16 +254,17 @@ jobs:
 
       - name: Build
         shell: pwsh
-        run: cmake --build "$env:RUNNER_TEMP/build_mcp_stdio" --target InterSpecMcpStdio test_quickjs_sandbox
+        run: cmake --build "$env:RUNNER_TEMP/build_mcp_stdio" --target InterSpecMcpStdio test_quickjs_sandbox test_chart_image_render
 
       - name: sccache statistics
         if: always()
         shell: pwsh
         run: if (Get-Command sccache -ErrorAction SilentlyContinue) { sccache --show-stats }
 
-      - name: Test the QuickJS sandbox
+      # (The desktop builds' Direct2D chart images are tested by test.yml, which runs on master.)
+      - name: Test the QuickJS sandbox and chart images
         shell: pwsh
-        run: ctest --test-dir "$env:RUNNER_TEMP/build_mcp_stdio" -R quickjs_sandbox --output-on-failure
+        run: ctest --test-dir "$env:RUNNER_TEMP/build_mcp_stdio" -R "quickjs_sandbox|chart_image_render" --output-on-failure
 
       - name: Install
         shell: pwsh

@@ -21,14 +21,16 @@
  Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
  */
 
-#include "CGPaintDevice.h"
+#include "InterSpec_config.h"
 
 #include <cmath>
-#include <cassert>
 #include <string>
-#include <iostream>
+#include <vector>
+#include <cassert>
+#include <stdexcept>
 
 #include <ImageIO/ImageIO.h>
+#include <CoreFoundation/CoreFoundation.h>
 
 #include <Wt/WPen.h>
 #include <Wt/WBrush.h>
@@ -41,7 +43,14 @@
 #include <Wt/WFontMetrics.h>
 #include <Wt/WAbstractDataInfo.h>
 
+#include "InterSpec/CGPaintDevice.h"
+
 using namespace Wt;
+
+namespace
+{
+  const double ns_deg_to_rad = 3.14159265358979323846 / 180.0;
+}
 
 
 CGPaintDevice::CGPaintDevice( double width, double height )
@@ -108,6 +117,69 @@ CGContextRef CGPaintDevice::cgContext() const
 {
   return m_ctx;
 }//cgContext()
+
+
+void CGPaintDevice::fill( const WColor &color )
+{
+  CGContextSaveGState( m_ctx );
+  CGContextSetRGBFillColor( m_ctx, color.red() / 255.0, color.green() / 255.0,
+                            color.blue() / 255.0, color.alpha() / 255.0 );
+  const double w = m_width.toPixels(), h = m_height.toPixels();
+  CGContextFillRect( m_ctx, CGRectMake( m_originX, m_bitmapHeight - m_originY - h, w, h ) );
+  CGContextRestoreGState( m_ctx );
+}//fill(...)
+
+
+std::string CGPaintDevice::encode( const std::string &format ) const
+{
+  const bool jpeg = ((format == "jpeg") || (format == "jpg"));
+  if( !jpeg && (format != "png") )
+    throw std::runtime_error( "CGPaintDevice: unsupported image format '" + format + "'" );
+
+  CGImageRef image = createCGImage();
+  if( !image )
+    throw std::runtime_error( "CGPaintDevice: could not create an image from the bitmap" );
+
+  CFMutableDataRef data = CFDataCreateMutable( nullptr, 0 );
+  // (UTI strings rather than the UniformTypeIdentifiers framework constants)
+  CGImageDestinationRef dest = CGImageDestinationCreateWithData( data, jpeg ? CFSTR("public.jpeg")
+                                                                           : CFSTR("public.png"),
+                                                                 1, nullptr );
+  bool ok = (dest != nullptr);
+  if( ok )
+  {
+    CFDictionaryRef props = nullptr;
+    if( jpeg )
+    {
+      const float quality = 0.9f;
+      CFNumberRef q = CFNumberCreate( nullptr, kCFNumberFloatType, &quality );
+      const void *keys[] = { kCGImageDestinationLossyCompressionQuality };
+      const void *vals[] = { q };
+      props = CFDictionaryCreate( nullptr, keys, vals, 1, &kCFTypeDictionaryKeyCallBacks,
+                                  &kCFTypeDictionaryValueCallBacks );
+      CFRelease( q );
+    }
+
+    CGImageDestinationAddImage( dest, image, props );
+    ok = CGImageDestinationFinalize( dest );
+    if( props )
+      CFRelease( props );
+    CFRelease( dest );
+  }//if( ok )
+
+  CGImageRelease( image );
+
+  std::string result;
+  if( ok )
+    result.assign( reinterpret_cast<const char *>( CFDataGetBytePtr( data ) ),
+                   static_cast<size_t>( CFDataGetLength( data ) ) );
+  CFRelease( data );
+
+  if( !ok || result.empty() )
+    throw std::runtime_error( "CGPaintDevice: encoding the " + format + " image failed" );
+
+  return result;
+}//encode(...)
 
 
 WFlags<PaintDeviceFeatureFlag> CGPaintDevice::features() const
@@ -333,6 +405,11 @@ void CGPaintDevice::drawPlainPath( const WPainterPath &path )
 
       case CubicC1:
       {
+        if( (i + 2) >= segments.size() )
+        {
+          assert( 0 );
+          return;
+        }
         const double x1 = s.x();
         const double y1 = s.y();
         const double x2 = segments[i + 1].x();
@@ -351,6 +428,11 @@ void CGPaintDevice::drawPlainPath( const WPainterPath &path )
 
       case ArcC:
       {
+        if( (i + 2) >= segments.size() )
+        {
+          assert( 0 );
+          return;
+        }
         const double cx = s.x();
         const double cy = s.y();
         const double radius = segments[i + 1].x();
@@ -364,8 +446,8 @@ void CGPaintDevice::drawPlainPath( const WPainterPath &path )
         // Wt angles: degrees, counter-clockwise from 3 o'clock
         // CG angles: radians, counter-clockwise from 3 o'clock in Y-up
         // Since we flipped Y, CG clockwise=1 gives visual counter-clockwise
-        const double startRad = startAngleDeg * M_PI / 180.0;
-        const double endRad = (startAngleDeg + spanAngleDeg) * M_PI / 180.0;
+        const double startRad = startAngleDeg * ns_deg_to_rad;
+        const double endRad = (startAngleDeg + spanAngleDeg) * ns_deg_to_rad;
 
         // In flipped coords, clockwise=1 renders as CCW visually (matching Wt)
         const int clockwise = (spanAngleDeg > 0) ? 1 : 0;
@@ -382,6 +464,11 @@ void CGPaintDevice::drawPlainPath( const WPainterPath &path )
 
       case QuadC:
       {
+        if( (i + 1) >= segments.size() )
+        {
+          assert( 0 );
+          return;
+        }
         const double cpx = s.x();
         const double cpy = s.y();
         const double endx = segments[i + 1].x();
@@ -439,8 +526,8 @@ void CGPaintDevice::drawArc( const WRectF &rect, double startAngle, double spanA
   CGContextTranslateCTM( m_ctx, rect.center().x(), rect.center().y() );
   CGContextScaleCTM( m_ctx, rect.width() / 2.0, rect.height() / 2.0 );
 
-  const double startRad = startAngle * M_PI / 180.0;
-  const double endRad = (startAngle + spanAngle) * M_PI / 180.0;
+  const double startRad = startAngle * ns_deg_to_rad;
+  const double endRad = (startAngle + spanAngle) * ns_deg_to_rad;
 
   // In flipped coords, clockwise=1 renders as CCW visually (matching Wt positive span)
   const int clockwise = (spanAngle > 0) ? 1 : 0;
@@ -511,9 +598,9 @@ void CGPaintDevice::drawImage( const WRectF &rect, const WAbstractDataInfo *imag
                                 int imgWidth, int imgHeight,
                                 const WRectF &sourceRect )
 {
-  // The QuickLook code paths only construct WPainter::Image via the file-path
-  // ctor, so the painter dispatches to the string-URI overload above; this
-  // overload exists only to satisfy the Wt 4 pure-virtual contract.
+  // Painters here only construct WPainter::Image via the file-path ctor, so the
+  // painter dispatches to the string-URI overload above; this overload exists
+  // only to satisfy the Wt 4 pure-virtual contract.
   assert( false );
 }//drawImage(WAbstractDataInfo*)
 
@@ -688,6 +775,9 @@ void CGPaintDevice::drawText( const WRectF &rect, WFlags<AlignmentFlag> flags,
 
 WTextItem CGPaintDevice::measureText( const WString &text, double maxWidth, bool wordWrap )
 {
+  if( !m_ctFont && m_painter )
+    updateFont( m_painter->font() );
+
   if( !m_ctFont )
     return WTextItem( text, 0 );
 
@@ -732,17 +822,26 @@ WTextItem CGPaintDevice::measureText( const WString &text, double maxWidth, bool
       CFRelease( restLine );
       CFRelease( restStr );
 
-      // Extract the broken text
-      const CFIndex bufSize = breakIndex * 4 + 1;  // generous UTF-8 buffer
-      char *buf = new char[bufSize];
-      CFStringGetCString( cfStr, buf, bufSize, kCFStringEncodingUTF8 );
-      // Truncate to breakIndex characters (approximate -- CFIndex is UTF-16)
-      std::string broken( buf, static_cast<size_t>( breakIndex ) );
-      delete[] buf;
+      // The text before the break; `breakIndex` counts UTF-16 units, so convert just that prefix.
+      std::string broken;
+      CFStringRef prefix = CFStringCreateWithSubstring( nullptr, cfStr, CFRangeMake( 0, breakIndex ) );
+      if( prefix )
+      {
+        const CFIndex bufSize = CFStringGetMaximumSizeForEncoding( CFStringGetLength( prefix ),
+                                                                   kCFStringEncodingUTF8 ) + 1;
+        std::vector<char> buf( static_cast<size_t>( bufSize ), '\0' );
+        if( CFStringGetCString( prefix, buf.data(), bufSize, kCFStringEncodingUTF8 ) )
+          broken = buf.data();
+        CFRelease( prefix );
+      }//if( prefix )
 
-      CFRelease( cfStr );
-      CFRelease( attrStr );
-      return WTextItem( WString::fromUTF8( broken ), w, nextW );
+      // (If the conversion failed, fall through to measuring the whole text, unbroken.)
+      if( !broken.empty() )
+      {
+        CFRelease( cfStr );
+        CFRelease( attrStr );
+        return WTextItem( WString::fromUTF8( broken ), w, nextW );
+      }
     }
   }
 

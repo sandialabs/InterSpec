@@ -152,6 +152,14 @@ add_test( NAME TSpectrumChartPeaks
 )
 
 
+add_executable( test_ChartImageRender test_ChartImageRender.cpp )
+target_link_libraries( test_ChartImageRender PRIVATE InterSpecLib )
+add_test( NAME TChartImageRender
+  COMMAND $<TARGET_FILE:test_ChartImageRender> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
+
+
 add_executable( test_DecayBatchCalc test_DecayBatchCalc.cpp )
 target_link_libraries( test_DecayBatchCalc PRIVATE InterSpecLib )
 add_test( NAME TDecayBatchCalc

@@ -56,8 +56,8 @@
 #include "InterSpec/LlmConfig.h"
 #include "InterSpec/LlmPromptTemplate.h"
 #include "InterSpec/LlmToolGui.h"
-#include "InterSpec/LlmSessionTimer.h"
 #include "InterSpec/LlmInterface.h"
+#include "InterSpec/SessionTimer.h"
 #include "InterSpec/LlmApiProtocol.h"
 #include "InterSpec/LlmToolRegistry.h"
 #include "InterSpec/LlmConversationHistory.h"
@@ -263,13 +263,13 @@ LlmInterface::LlmInterface( InterSpec* interspec, const std::shared_ptr<const Ll
   // Watchdog backstop against a hung conversation (see m_watchdogTimer / onWatchdogTimeout).  The
   //  timers run on the server, so also work with no browser attached.  Left stopped until work is
   //  outstanding.
-  m_watchdogTimer = std::make_unique<LlmSessionTimer>( std::bind( &LlmInterface::onWatchdogTimeout, this ) );
+  m_watchdogTimer = std::make_unique<SessionTimer>( std::bind( &LlmInterface::onWatchdogTimeout, this ) );
   m_watchdogTimer->setSingleShot( true );
   m_watchdogTimer->setInterval( std::chrono::milliseconds(sm_watchdog_timeout_ms) );
 
   // Repeating sweep that force-fails async tool calls past their deadline; only runs while a tool round
   // is outstanding (see updateDeferredSweepTimer()).
-  m_deferredSweepTimer = std::make_unique<LlmSessionTimer>( std::bind( &LlmInterface::onDeferredSweep, this ) );
+  m_deferredSweepTimer = std::make_unique<SessionTimer>( std::bind( &LlmInterface::onDeferredSweep, this ) );
   m_deferredSweepTimer->setInterval( std::chrono::milliseconds(sm_deferred_sweep_interval_ms) );
 }
 
@@ -6425,7 +6425,7 @@ void LlmInterface::scheduleNativeRetry( const std::string &endpoint,
                                        const int rateLimitRetry,
                                        const int delayMs )
 {
-  std::unique_ptr<LlmSessionTimer> timer = std::make_unique<LlmSessionTimer>( [this, endpoint, headers, requestStr,
+  std::unique_ptr<SessionTimer> timer = std::make_unique<SessionTimer>( [this, endpoint, headers, requestStr,
                                                                         requestId, attempt, rateLimitRetry](){
     // The entry is reaped by the next onComplete for this request id, or by cancelNativeRequests().
 

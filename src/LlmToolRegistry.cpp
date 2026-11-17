@@ -47,6 +47,7 @@
 #include "InterSpec/ColorTheme.h"
 #include "InterSpec/D3TimeChart.h"
 #include "InterSpec/D3SpectrumDisplayDiv.h"
+#include "InterSpec/ClientImageRasterizer.h"
 #include "InterSpec/LlmConfig.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/LlmPromptTemplate.h"
@@ -128,22 +129,15 @@ namespace {
   /** Deadline for the chart-image tools (SharedTool::asyncTimeoutMs).
 
    These are browser round-trips rather than computation, so a capture that has actually started resolves
-   in well under a second.  What this must cover is *queueing*: D3SpectrumDisplayDiv serializes captures,
-   so a request can wait behind up to sm_max_queued_captures others before its own capture even starts,
-   each bounded by sm_image_capture_timeout_ms.  Derived from those constants (rather than hard-coded) so
-   a capture is never falsely reported as timed out merely for having waited its turn.
+   in well under a second.  What this must cover is *queueing*: ClientImageRasterizer makes the captures
+   of both charts one at a time, so a request can wait behind up to sm_max_queued others before its own
+   capture even starts, each bounded by its timeout (plus the grace a timed-out capture gets).  Derived
+   from those constants (rather than hard-coded) so a capture is never falsely reported as timed out
+   merely for having waited its turn.  (Server-drawn charts, in builds without a browser, take no time.)
    */
-  const int sm_spectrum_image_tool_timeout_ms
-      = static_cast<int>( D3SpectrumDisplayDiv::sm_max_queued_captures + 1 )
-        * (D3SpectrumDisplayDiv::sm_image_capture_timeout_ms      // each capture's own window, plus
-           + D3SpectrumDisplayDiv::sm_image_capture_poll_ms)      //  the granularity it is polled at
+  const int sm_chart_image_tool_timeout_ms
+      = ClientImageRasterizer::sm_worst_case_latency_ms
         + 5000;  // slack for the round-trips either side of the capture itself
-
-  /** The time chart does not queue captures - a second request supersedes the first - so its bound is
-   just one capture window, not the spectrum chart's (queue depth + 1).
-   */
-  const int sm_time_chart_image_tool_timeout_ms
-      = D3TimeChart::sm_image_capture_timeout_ms + 5000;
 
   /** Deadline for assistant_submit_prompt (SharedTool::asyncTimeoutMs).
 
@@ -2913,10 +2907,9 @@ SharedTool ToolRegistry::createToolWithExecutor( const std::string &toolName )
       };
     }else if( toolName == "get_spectrum_image" )
     {
-      // A chart capture is a single browser round-trip, not computation, so it should never take long.
-      // Captures are serialized behind at most sm_max_queued_captures others, and each of those is
-      // itself bounded by the chart's own capture timer, so this covers the worst-case queued wait.
-      tool.asyncTimeoutMs = sm_spectrum_image_tool_timeout_ms;
+      // A chart capture is a single browser round-trip, not computation, so it should never take long;
+      //  this covers the worst-case queued wait (see sm_chart_image_tool_timeout_ms).
+      tool.asyncTimeoutMs = sm_chart_image_tool_timeout_ms;
       tool.requiresBrowser = !BUILD_AS_MCP_STDIO_SERVER;  // the stdio server draws charts itself
       tool.asyncExecutor = [](const json& params, InterSpec* interspec,
           shared_ptr<LlmInteraction> convo, LlmConversationHistory* history,
@@ -2940,7 +2933,7 @@ SharedTool ToolRegistry::createToolWithExecutor( const std::string &toolName )
       };
     }else if( toolName == "get_time_chart_image" )
     {
-      tool.asyncTimeoutMs = sm_time_chart_image_tool_timeout_ms;  // browser round-trip, never queued
+      tool.asyncTimeoutMs = sm_chart_image_tool_timeout_ms;
       tool.requiresBrowser = !BUILD_AS_MCP_STDIO_SERVER;  // the stdio server draws charts itself
       tool.asyncExecutor = [](const json& params, InterSpec* interspec,
           shared_ptr<LlmInteraction> convo, LlmConversationHistory* history,
@@ -5449,17 +5442,16 @@ void ToolRegistry::executeGetSpectrumImageAsync( const nlohmann::json &params, I
   const bool didBgSub = backgroundSubtract.has_value() && *backgroundSubtract;
 
   interspec->captureSpectrumImage( format, maxSize, energyRange, yAxisLog, backgroundSubtract,
-    [callback, format, descMinE, descMaxE, didBgSub]( std::string base64Data, std::string mimeType,
-                                             int widthPx, int heightPx )
+    [callback, format, descMinE, descMaxE, didBgSub]( SpectrumChartImage::ImageResult image )
     {
-      // A chart with no size (e.g., never laid out) gives an "image" with no content; so does a
-      //  capture refused because others are already queued (see D3SpectrumDisplayDiv).
-      if( base64Data.empty() || (widthPx <= 0) || (heightPx <= 0) )
+      if( !image.ok() )
       {
-        callback( string( "Error: Failed to capture spectrum image (other image captures may still"
-                          " be running; try again once they finish)." ) );
+        callback( string( "Error: Failed to capture spectrum image: " )
+                  + (image.error.empty() ? string( "no image was made." ) : image.error) );
         return;
       }
+
+      const int widthPx = image.width, heightPx = image.height;
 
       // Build description text
       ostringstream desc;
@@ -5472,8 +5464,8 @@ void ToolRegistry::executeGetSpectrumImageAsync( const nlohmann::json &params, I
       json result;
       result["description"] = desc.str();
       result["_image"] = {
-        {"base64Data", std::move( base64Data )},
-        {"mimeType", mimeType},
+        {"base64Data", std::move( image.base64 )},
+        {"mimeType", image.mime_type},
         {"widthPx", widthPx},
         {"heightPx", heightPx}
       };
@@ -5891,15 +5883,16 @@ void ToolRegistry::executeGetTimeChartImageAsync( const nlohmann::json &params, 
   }
 
   interspec->captureTimeChartImage( format, maxSize,
-    [callback, format, fgHighlightColor, bgHighlightColor]( std::string base64Data, std::string mimeType,
-                         int widthPx, int heightPx )
+    [callback, format, fgHighlightColor, bgHighlightColor]( SpectrumChartImage::ImageResult image )
     {
-      // A chart with no size (e.g., never laid out) gives an "image" with no content.
-      if( base64Data.empty() || (widthPx <= 0) || (heightPx <= 0) )
+      if( !image.ok() )
       {
-        callback( string( "Error: Failed to capture time chart image." ) );
+        callback( string( "Error: Failed to capture time chart image: " )
+                  + (image.error.empty() ? string( "no image was made." ) : image.error) );
         return;
       }
+
+      const int widthPx = image.width, heightPx = image.height;
 
       // Build description text with actual theme colors
       ostringstream desc;
@@ -5912,8 +5905,8 @@ void ToolRegistry::executeGetTimeChartImageAsync( const nlohmann::json &params, 
       json result;
       result["description"] = desc.str();
       result["_image"] = {
-        {"base64Data", std::move( base64Data )},
-        {"mimeType", mimeType},
+        {"base64Data", std::move( image.base64 )},
+        {"mimeType", image.mime_type},
         {"widthPx", widthPx},
         {"heightPx", heightPx}
       };
