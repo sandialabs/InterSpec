@@ -2543,7 +2543,7 @@ void PeakEdit::refit( const PeakEdit::RefitOption type )
       fitPrefs = detector->peakFitDetPrefs();
     assert( fitPrefs );
     const PeakFitUtils::CoarseResolutionType det_type
-      = fitPrefs ? fitPrefs->m_det_type : PeakFitUtils::coarse_det_type( data, fg_meas );
+      = PeakFitUtils::effective_det_type( fitPrefs, data, fg_meas );  //classifies if prefs say Unknown
 
     const PeakShrdVec outp = refitPeaksThatShareROI( data, detector, inpkptrs, det_type, fit_options );
     for( size_t i = 0; i < outp.size(); ++i )
@@ -2562,7 +2562,7 @@ void PeakEdit::refit( const PeakEdit::RefitOption type )
     }
     assert( refitPrefs );
     const PeakFitUtils::CoarseResolutionType refitDetType
-      = refitPrefs ? refitPrefs->m_det_type : PeakFitUtils::coarse_det_type( data, fg );
+      = PeakFitUtils::effective_det_type( refitPrefs, data, fg );  //classifies if prefs say Unknown
     outputPeak = fitPeaksInRange( lowE, upE, ncausalitysigma, stat_threshold,
                                   hypothesis_threshold, inputPeak, data, fit_options, refitDetType );
   }

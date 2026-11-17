@@ -805,8 +805,9 @@ void FitSkewParamsTool::doFit()
   shared_ptr<const PeakFitDetPrefs> prefs = meas ? meas->peakFitDetPrefs() : nullptr;
   assert( prefs || isDrfMode() );
 
-  optional<PeakFitUtils::CoarseResolutionType> resType = PeakFitUtils::CoarseResolutionType::Unknown;
-  if( prefs )
+  // Without a known type from the prefs, leave it empty so the fit classifies from the peaks being fit.
+  optional<PeakFitUtils::CoarseResolutionType> resType;
+  if( prefs && (prefs->m_det_type != PeakFitUtils::CoarseResolutionType::Unknown) )
     resType = prefs->m_det_type;
 
   // Capture data for background thread
@@ -1028,7 +1029,7 @@ void FitSkewParamsTool::acceptResults()
     for( const FitSkewSpectrumInput &input : m_drfInputs )
     {
       const PeakFitUtils::CoarseResolutionType detType
-        = skewPrefs ? skewPrefs->m_det_type : PeakFitUtils::coarse_det_type( input.spectrum, meas );
+        = PeakFitUtils::effective_det_type( skewPrefs, input.spectrum, meas );
       const vector<shared_ptr<const PeakDef>> withSkew = applySkewToPeaks( input.allPeaks );
       const vector<shared_ptr<const PeakDef>> refit
         = refit_peaks_with_fixed_skew( input.spectrum, drf, withSkew, detType );
@@ -1056,7 +1057,7 @@ void FitSkewParamsTool::acceptResults()
     UndoRedoManager::PeakModelChange peak_undo_creator;
 
     const PeakFitUtils::CoarseResolutionType skewDetType
-      = skewPrefs ? skewPrefs->m_det_type : PeakFitUtils::coarse_det_type( data, meas);
+      = PeakFitUtils::effective_det_type( skewPrefs, data, meas );
 
     // Apply fitted skew parameters to copies of the existing analysis peaks, and refit each ROI; a
     //  ROI that could not be refit keeps the new skew, as is.
@@ -1163,7 +1164,7 @@ void FitSkewParamsTool::handleRoiDrag( double new_lower, double new_upper, doubl
       dragFitPrefs = dragMeas->detector() ? dragMeas->detector()->peakFitDetPrefs() : nullptr;
     assert( dragFitPrefs);
     const PeakFitUtils::CoarseResolutionType dragDetType
-      = dragFitPrefs ? dragFitPrefs->m_det_type : PeakFitUtils::coarse_det_type( spectrum, dragMeas);
+      = PeakFitUtils::effective_det_type( dragFitPrefs, spectrum, dragMeas );
 
     const vector<shared_ptr<const PeakDef>> refitPeaks
       = refitPeaksThatShareROI_LM( spectrum, detector, roiPeaks,
@@ -1376,7 +1377,7 @@ void FitSkewParamsTool::changeContinuumTypeNearEnergy( double energy, int contin
       contFitPrefs = contMeas->detector() ? contMeas->detector()->peakFitDetPrefs() : nullptr;
     assert( contFitPrefs);
     const PeakFitUtils::CoarseResolutionType contDetType
-      = contFitPrefs ? contFitPrefs->m_det_type : PeakFitUtils::coarse_det_type( spectrum, contMeas);
+      = PeakFitUtils::effective_det_type( contFitPrefs, spectrum, contMeas );
 
     const vector<shared_ptr<const PeakDef>> refitPeaks
       = refitPeaksThatShareROI_LM( spectrum, detector, roiPeaks,

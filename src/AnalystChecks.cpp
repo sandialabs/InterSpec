@@ -3054,9 +3054,9 @@ namespace AnalystChecks
       
       const Wt::WFlags<FitPeaksForNuclides::FitSrcPeaksOptions> fit_options = options.fitSrcPeaksOptions;
       
-      const PeakFitUtils::CoarseResolutionType det_type = peak_fit_prefs
-        ? peak_fit_prefs->m_det_type
-        : PeakFitUtils::coarse_det_type( target_spectrum, meas );
+      // Resolve an Unknown type here, so the config and the fit's internals both use the classified type.
+      peak_fit_prefs = PeakFitUtils::prefs_with_effective_det_type( peak_fit_prefs, target_spectrum, meas );
+      const PeakFitUtils::CoarseResolutionType det_type = peak_fit_prefs->m_det_type;
       FitPeaksForNuclides::PeakFitForNuclideConfig fit_config = FitPeaksForNuclides::PeakFitForNuclideConfig::default_config( det_type );
 
       // The skew type comes from the peak-fit prefs (e.g., a GADRAS detector's peak shape), as in the GUI
@@ -3282,9 +3282,9 @@ namespace AnalystChecks
       const vector<shared_ptr<const PeakDef>> user_peaks = user_peaks_status.peaks;
 
       const Wt::WFlags<FitPeaksForNuclides::FitSrcPeaksOptions> fit_options = options.fitSrcPeaksOptions;
-      const PeakFitUtils::CoarseResolutionType det_type = peak_fit_prefs
-        ? peak_fit_prefs->m_det_type
-        : PeakFitUtils::coarse_det_type( target_spectrum, meas );
+      // Resolve an Unknown type here, so the config and the fit's internals both use the classified type.
+      peak_fit_prefs = PeakFitUtils::prefs_with_effective_det_type( peak_fit_prefs, target_spectrum, meas );
+      const PeakFitUtils::CoarseResolutionType det_type = peak_fit_prefs->m_det_type;
       FitPeaksForNuclides::PeakFitForNuclideConfig fit_config = FitPeaksForNuclides::PeakFitForNuclideConfig::default_config( det_type );
 
       // The skew type comes from the peak-fit prefs (e.g., a GADRAS detector's peak shape), as in the GUI
@@ -4158,7 +4158,7 @@ namespace AnalystChecks
           if( !refitPrefs && det )
             refitPrefs = det->peakFitDetPrefs();
           const PeakFitUtils::CoarseResolutionType refitDetType
-            = refitPrefs ? refitPrefs->m_det_type : PeakFitUtils::coarse_det_type( data, nullptr );
+            = PeakFitUtils::effective_det_type( refitPrefs, data, meas );  //classifies if prefs say Unknown
 
           const vector<shared_ptr<const PeakDef>> refitResult
             = refitPeaksThatShareROI( data, det, peaksToFit, refitDetType,
@@ -4546,7 +4546,7 @@ namespace AnalystChecks
           if( !refitPrefs && det )
             refitPrefs = det->peakFitDetPrefs();
           const PeakFitUtils::CoarseResolutionType refitDetType
-            = refitPrefs ? refitPrefs->m_det_type : PeakFitUtils::coarse_det_type( data, nullptr );
+            = PeakFitUtils::effective_det_type( refitPrefs, data, meas );  //classifies if prefs say Unknown
 
           const vector<shared_ptr<const PeakDef>> refitResult
             = refitPeaksThatShareROI( data, det, peaksToFit, refitDetType, fit_options );

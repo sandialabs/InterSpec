@@ -2827,7 +2827,7 @@ namespace
     if( !fitPrefs && back_meas->detector() )
       fitPrefs = back_meas->detector()->peakFitDetPrefs();
     const PeakFitUtils::CoarseResolutionType det_type
-      = fitPrefs ? fitPrefs->m_det_type : PeakFitUtils::coarse_det_type( back_hist, nullptr );
+      = PeakFitUtils::effective_det_type( fitPrefs, back_hist, back_meas );  //classifies if prefs say Unknown
 
     // Shows `msg_key` as a simple acknowledgement, then reports that nothing was added.
     const auto nothing_added = [tracker, on_done]( const char *msg_key ){

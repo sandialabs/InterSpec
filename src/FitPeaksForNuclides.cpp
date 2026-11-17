@@ -23199,9 +23199,11 @@ PeakFitResult fit_peaks_for_nuclides(
   static_cast<void>( detail::take_automatic_roi_diagnostics() );
   static_cast<void>( detail::take_roi_plan_trace() );
   clear_dev_check_failures();
-  const PeakFitUtils::CoarseResolutionType det_type = peak_fit_prefs
-    ? peak_fit_prefs->m_det_type
-    : PeakFitUtils::coarse_det_type( foreground, nullptr );
+  // Callers normally pass prefs with a resolved type (`prefs_with_effective_det_type`); if they did
+  //  not, classify from the data here rather than use the Unknown (NaI-like) settings.  The functions
+  //  `peak_fit_prefs` is passed on to resolve an Unknown type themselves, the same way.
+  const PeakFitUtils::CoarseResolutionType det_type
+                           = PeakFitUtils::effective_det_type( peak_fit_prefs, foreground, nullptr );
 
   const std::vector<std::shared_ptr<const PeakDef>> auto_search_peaks
                                     = detection_evidence_peaks( input_auto_search_peaks, foreground );

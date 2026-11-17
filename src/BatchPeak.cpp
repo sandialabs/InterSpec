@@ -1964,7 +1964,7 @@ BatchPeak::BatchPeakFitResult fit_peaks_in_file( const std::string &exemplar_fil
         fitPrefs = specfile->peakFitDetPrefs();
 
       const PeakFitUtils::CoarseResolutionType det_type
-        = fitPrefs ? fitPrefs->m_det_type : PeakFitUtils::coarse_det_type( spec, nullptr );
+        = PeakFitUtils::effective_det_type( fitPrefs, spec, specfile );  //classifies if prefs say Unknown
 
       vector<PeakDef> candidate_peaks;
       for( const auto &p : starting_peaks )

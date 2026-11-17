@@ -435,9 +435,14 @@ static const string LlmAssistantTabTitleKey(   "app-tab-llm-assistant" );
   /** Updates the spectrum's peak-fit prefs for a change of its DRF (unless the user set them in the
    GUI): the DRF's prefs are used, or if the DRF has none, prefs that came from the previous DRF are
    replaced by the defaults - so, e.g., a GADRAS detector's peak shape doesnt stay with the spectrum.
+   If the new prefs leave the detector type Unknown, the spectrum's current type is kept (unless a
+   previous DRF brought it), or else classified from the cached hint peaks of `samples` (fit to
+   `data`); with neither, it stays Unknown for the hint-peak search to classify when it finishes.
    Returns if the spectrum's prefs changed.
    */
-  bool update_peak_fit_prefs_for_drf( SpecMeas &meas, const DetectorPeakResponse *drf )
+  bool update_peak_fit_prefs_for_drf( SpecMeas &meas, const DetectorPeakResponse *drf,
+                                      const set<int> &samples,
+                                      const shared_ptr<const SpecUtils::Measurement> &data )
   {
     const shared_ptr<const PeakFitDetPrefs> meas_prefs = meas.peakFitDetPrefs();
     if( meas_prefs && (meas_prefs->m_source == PeakFitDetPrefs::LoadingSource::UserInputInGui) )
@@ -454,6 +459,35 @@ static const string LlmAssistantTabTitleKey(   "app-tab-llm-assistant" );
     {
       prefs = default_peak_fit_prefs( meas );
     }
+
+    if( prefs && (prefs->m_det_type == PeakFitUtils::CoarseResolutionType::Unknown) )
+    {
+      // Keep the spectrum's type unless a previous DRF brought it; but re-applying the same DRF prefs
+      //  (the DRF-changed signal can fire more than once) keeps the type found for them before.
+      PeakFitUtils::CoarseResolutionType det_type = PeakFitUtils::CoarseResolutionType::Unknown;
+      if( meas_prefs )
+      {
+        PeakFitDetPrefs untyped_meas_prefs = *meas_prefs;
+        untyped_meas_prefs.m_det_type = PeakFitUtils::CoarseResolutionType::Unknown;
+        if( (meas_prefs->m_source != PeakFitDetPrefs::LoadingSource::FromDetectorPeakResponse)
+           || (untyped_meas_prefs == *prefs) )
+          det_type = meas_prefs->m_det_type;
+      }//if( meas_prefs )
+
+      const shared_ptr<const SpecMeas::PeakDeque> hint_peaks = meas.automatedSearchPeaks( samples );
+      if( (det_type == PeakFitUtils::CoarseResolutionType::Unknown) && hint_peaks && !hint_peaks->empty() )
+        det_type = PeakFitUtils::coarse_resolution_from_peaks( *hint_peaks, data );
+
+      if( det_type != PeakFitUtils::CoarseResolutionType::Unknown )
+      {
+        const shared_ptr<PeakFitDetPrefs> classified = make_shared<PeakFitDetPrefs>( *prefs );
+        classified->m_det_type = det_type;
+        // Prefs from a DRF keep their source, so a later DRF without prefs still replaces them.
+        if( classified->m_source != PeakFitDetPrefs::LoadingSource::FromDetectorPeakResponse )
+          classified->m_source = PeakFitDetPrefs::LoadingSource::FromSpectralData;
+        prefs = classified;
+      }
+    }//if( new prefs leave the detector type Unknown )
 
     if( !prefs || (meas_prefs && (*meas_prefs == *prefs)) )
       return false;
@@ -12642,7 +12676,8 @@ void InterSpec::loadDetectorResponseFunction( std::shared_ptr<SpecMeas> meas,
     meas->setDetector( det );
 
     // Update PeakFitDetPrefs from DRF if the user hasnt explicitly set them
-    if( update_peak_fit_prefs_for_drf( *meas, det.get() ) )
+    if( update_peak_fit_prefs_for_drf( *meas, det.get(), viewer->m_displayedSamples,
+                                       viewer->displayedHistogram( SpecUtils::SpectrumType::Foreground ) ) )
       viewer->m_peakFitDetPrefsChanged.emit();
 
     if( !wasModified )
@@ -12873,7 +12908,9 @@ void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
 
           // A DRF the user picks brings its peak-fit prefs (e.g., a GADRAS detector's peak shape),
           //  unless the user has set the spectrum's prefs themselves.
-          if( update_peak_fit_prefs_for_drf( *measPtr, drf.get() ) )
+          const bool is_fg = (measPtr == m_dataMeasurement.get());
+          if( update_peak_fit_prefs_for_drf( *measPtr, drf.get(), is_fg ? m_displayedSamples : set<int>{},
+                          is_fg ? displayedHistogram( SpecUtils::SpectrumType::Foreground ) : nullptr ) )
             m_peakFitDetPrefsChanged.emit();
         } );
         m_detectorModifiedConnection = m_detectorModified.connect( this, [measPtr]( std::shared_ptr<DetectorPeakResponse> drf ){
@@ -14503,7 +14540,9 @@ void InterSpec::setHintPeaks( std::weak_ptr<SpecMeas> weak_spectrum,
         shared_ptr<PeakFitDetPrefs> prefs = hintFitPrefs ? make_shared<PeakFitDetPrefs>( *hintFitPrefs )
                                                          : make_shared<PeakFitDetPrefs>();
         prefs->m_det_type = peak_fwhm_type;
-        if( prefs->m_source != PeakFitDetPrefs::LoadingSource::UserInputInGui )
+        // Prefs from a DRF stay marked as such, so a later DRF without prefs still replaces them.
+        if( (prefs->m_source != PeakFitDetPrefs::LoadingSource::UserInputInGui)
+           && (prefs->m_source != PeakFitDetPrefs::LoadingSource::FromDetectorPeakResponse) )
           prefs->m_source = PeakFitDetPrefs::LoadingSource::FromSpectralData;
         m_dataMeasurement->setPeakFitDetPrefs( prefs );
         m_peakFitDetPrefsChanged.emit();
@@ -14694,7 +14733,7 @@ void InterSpec::excludePeaksFromRange( double x0, double x1, const SpecUtils::Sp
     erasePrefs = detector->peakFitDetPrefs();
   assert( erasePrefs );
   const PeakFitUtils::CoarseResolutionType eraseDetType
-    = erasePrefs ? erasePrefs->m_det_type : PeakFitUtils::coarse_det_type( data, eraseMeas );
+    = PeakFitUtils::effective_det_type( erasePrefs, data, eraseMeas );  //classifies if prefs say Unknown
 
   map<std::shared_ptr<const PeakContinuum>, PeakShrdVec >::const_iterator iter;
   for( iter = peaksinroi.begin(); iter != peaksinroi.end(); ++iter )
