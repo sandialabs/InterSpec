@@ -1619,6 +1619,11 @@ void LlmBenchmarkRunner::sendSequenceStepPrompt()
   if( m_currentSequenceStep == 0 )
   {
     prompt = "[New spectrum loaded: " + specDesc + "]\n\n";
+
+    // The problem's context goes with its first prompt; for a sequence that is this step, since the
+    //  questions after the sequence don't get it (see where questions are sent).
+    if( !problem->context.empty() )
+      prompt += problem->context + "\n\n";
   }
   else
   {
