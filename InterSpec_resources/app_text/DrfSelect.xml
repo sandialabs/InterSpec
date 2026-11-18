@@ -195,6 +195,7 @@
   <message id="dsl-chart-shows">Chart shows</message>
   <message id="dsl-chart-eff">Efficiency</message>
   <message id="dsl-chart-fwhm">FWHM</message>
+  <message id="dsl-chart-geom">Geometry</message>
   <message id="dsl-chart-no-eff">No efficiency yet. This detector only describes the crystal; InterSpec can compute an efficiency from it with a Monte-Carlo run.</message>
   <message id="dsl-chart-no-fwhm">This detector has no peak-width (FWHM) information.</message>
   <message id="dsl-legend-solid">Solid: {1}</message>

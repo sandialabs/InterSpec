@@ -1971,7 +1971,6 @@ MakeDrf::MakeDrf( InterSpec *viewer )
   m_mcTool->geometryInput()->setCompact( true );
   m_mcTool->geometryInput()->setDiagramBelow( true );  //the sidebar has no room beside the form
   m_mcTool->setAutoBuildTransfer( false );  //assembleDrf builds it from the fit
-  m_mcTool->setImportGeometryAlwaysOffered( true );  //the form starts as a guess; nothing to lose
   m_mcTool->setAnchorHidden( true );  //assembleDrf anchors the transfer itself
   m_mcTool->geometryChanged().connect( this, &MakeDrf::handleSourcesUpdates );
   m_mcTool->responseGenerated().connect( this, &MakeDrf::setGeneratedMcResponse );

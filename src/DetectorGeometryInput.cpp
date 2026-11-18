@@ -250,6 +250,7 @@ DetectorGeometryInput::DetectorGeometryInput( InterSpec *viewer )
     m_showDetails( true ),
     m_detailsLink( nullptr ),
     m_importNotes( nullptr ),
+    m_footerActions( nullptr ),
     m_diagram( nullptr ),
     m_materialSuggestion( nullptr ),
     m_restoringState( false ),
@@ -459,11 +460,17 @@ void DetectorGeometryInput::init()
 
   // Import warnings - what the source file could not express.  Sits with the
   //  form the user is being asked to correct, rather than only in a toast that
-  //  is gone by the time they look at the geometry.
-  m_importNotes = addNew<WText>( "" );
+  //  is gone by the time they look at the geometry.  An owner's links go at the
+  //  right of the first note, rather than on a line of their own.
+  WContainerWidget *notesRow = addNew<WContainerWidget>();
+  notesRow->addStyleClass( "DgiNotesRow" );
+  m_importNotes = notesRow->addNew<WText>( "" );
   m_importNotes->addStyleClass( "DgiImportNotes" );
   m_importNotes->setInline( false );
   m_importNotes->hide();
+
+  m_footerActions = notesRow->addNew<WContainerWidget>();
+  m_footerActions->addStyleClass( "DgiFooterActions" );
 
   handleShapeChange();
 }//init()
@@ -472,6 +479,12 @@ void DetectorGeometryInput::init()
 Wt::Signal<> &DetectorGeometryInput::changed()
 {
   return m_changed;
+}
+
+
+Wt::WContainerWidget *DetectorGeometryInput::footerActions()
+{
+  return m_footerActions;
 }
 
 

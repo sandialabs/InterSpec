@@ -54,6 +54,11 @@ public:
   /** The form is currently invalid: keep the last drawing but dim it (class `DgdStale`). */
   void setStale( const bool stale );
 
+  /** Draw in whichever orientation (front at the top, or at the left) shows the detector larger,
+   rather than by the shape of the space alone.  For a geometry that is only displayed: one being
+   typed in would flip orientation as its proportions change.  Off by default. */
+  void setFitOrientation( const bool fit );
+
   /** One plane of a polycone profile: at `z`, the region spans `rmin <= r <= rmax`.  Planes are
    listed in ascending z; a repeated z encodes a step. */
   struct Plane
@@ -110,6 +115,9 @@ protected:
   std::string m_geometryJson;
 
   bool m_stale;
+
+  /** See #setFitOrientation. */
+  bool m_fitOrientation;
 
   /** Whether the client-side object has been built.  A first render does not always carry the Full
    flag, and without this the object would never be created. */

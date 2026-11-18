@@ -298,6 +298,51 @@
 .DrfModifyFooterRow .DrfModifyGenerateHint { color: var(--interspec-warning-color);
   font-style: italic; }
 
-/* Bottom-left of the geometry form, while no usable geometry has been entered. */
-.McImportGeomRow { text-align: left; margin-top: 4px; }
-.McImportGeomUpload { margin-top: 8px; }
+/* Import notes, with an owner's links (e.g. "Import geometry from file...") at the right of the
+   first one - or on a line of their own, when there are no notes or the column is too narrow.
+   Clears the floated "More geometry..." link (compact mode), which would otherwise squeeze it. */
+.DetectorGeometryInput .DgiNotesRow
+{
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: 8px;
+  clear: both;
+}
+.DetectorGeometryInput .DgiImportNotes { flex: 1 1 12em; min-width: 0; }
+.DetectorGeometryInput .DgiFooterActions { flex: 0 0 auto; margin-left: auto; }
+.DetectorGeometryInput .DgiFooterActions .LinkBtn { float: none; padding: 0; }
+
+/* The import-geometry dialog's body: a drop area, and click to browse.  BatchGuiWidget.js toggles
+   DomIsDrugOver (a file drag over the app), DragedOver (over this area) and Uploading. */
+.McImportGeomDrop
+{
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 120px;
+  max-width: 420px;
+  padding: 16px;
+  box-sizing: border-box;
+  text-align: center;
+  cursor: pointer;
+  border: 2px dashed var(--interspec-outline-color);
+  border-radius: 8px;
+}
+.McImportGeomDrop .McImportGeomDropSub
+{
+  font-size: smaller;
+  color: var(--interspec-fainter-text-color);
+}
+.McImportGeomDrop.DomIsDrugOver { background-color: var(--interspec-hover-background); }
+.McImportGeomDrop.DragedOver,
+.McImportGeomDrop.Uploading { border-color: var(--interspec-success-color); background-color: transparent; }
+.McImportGeomDrop.Uploading { animation: McImportGeomBlink 1s infinite; }
+@keyframes McImportGeomBlink
+{
+  0%   { opacity: 1; }
+  50%  { opacity: 0.5; }
+  100% { opacity: 1; }
+}

@@ -32,7 +32,8 @@
    any gap between two knots thinner than `minPx` on screen is widened to `minPx` (the map from
    cm to pixels is piecewise linear through the knots), so a 0.5 mm window on a 10 cm detector is
    still a visible line.  Orientation follows the container: front at the top when it is taller
-   than wide, front at the left otherwise.
+   than wide, front at the left otherwise - or, with option `fitOrientation`, whichever orientation
+   draws the detector larger.
  */
 DetectorGeometryDiagram = function( elem, options )
 {
@@ -150,6 +151,12 @@ DetectorGeometryDiagram.prototype.setData = function( data )
   this.render();
 };
 
+DetectorGeometryDiagram.prototype.setFitOrientation = function( fit )
+{
+  this.options.fitOrientation = !!fit;
+  this.render();
+};
+
 DetectorGeometryDiagram.prototype.clear = function()
 {
   this.data = null;
@@ -228,28 +235,49 @@ DetectorGeometryDiagram.prototype.render = function()
   const minPx = this.minPx;
   const margin = 8;
   const labelBand = 14;   //room for the "front" label on the source side
-  const vertical = (h >= 0.85*w);
-  const availZ = (vertical ? h : w) - 2*margin - labelBand;
-  const availR = (vertical ? w : h) - 2*margin;
 
   const zK = d.knots.z.slice().sort( (a,b) => a - b );
   const rK = d.knots.r.slice().sort( (a,b) => a - b );
-  if( (zK.length < 2) || (rK.length < 2) || (availZ < 10) || (availR < 10) )
+  if( (zK.length < 2) || (rK.length < 2) )
     return;
 
-  // The largest common scale at which both the length and the (mirrored) width fit.
+  // The largest common scale at which both the length and the (mirrored) width fit, with the front
+  //  at the top (`vert`) or at the left; negative when there is no room to draw at all.
   const zSpan = zK[zK.length-1] - zK[0];
   const rSpan = rK[rK.length-1] - rK[0];
-  let lo = 0, hi = 2*Math.max( availZ/Math.max(zSpan,1e-9), availR/Math.max(2*rSpan,1e-9) );
-  for( let it = 0; it < 40; ++it )
+  const fitScale = function( vert ){
+    const availZ = (vert ? h : w) - 2*margin - labelBand;
+    const availR = (vert ? w : h) - 2*margin;
+    if( (availZ < 10) || (availR < 10) )
+      return -1;
+    let lo = 0, hi = 2*Math.max( availZ/Math.max(zSpan,1e-9), availR/Math.max(2*rSpan,1e-9) );
+    for( let it = 0; it < 40; ++it )
+    {
+      const mid = 0.5*(lo + hi);
+      if( (dgdInflatedExtent(zK, mid, minPx) <= availZ) && (2*dgdInflatedExtent(rK, mid, minPx) <= availR) )
+        lo = mid;
+      else
+        hi = mid;
+    }
+    return lo;
+  };
+
+  // Front at the top when the room is taller than wide, else at the left.  With `fitOrientation`
+  //  (a fixed geometry, not one being typed in, where a flip would jar), whichever draws it larger.
+  let vertical = (h >= 0.85*w);
+  let scale = fitScale( vertical );
+  if( this.options.fitOrientation )
   {
-    const mid = 0.5*(lo + hi);
-    if( (dgdInflatedExtent(zK, mid, minPx) <= availZ) && (2*dgdInflatedExtent(rK, mid, minPx) <= availR) )
-      lo = mid;
-    else
-      hi = mid;
+    const other = fitScale( !vertical );
+    if( other > 1.05*scale )
+    {
+      vertical = !vertical;
+      scale = other;
+    }
   }
-  const s = Math.max( lo, 1e-6 );
+  if( scale < 0 )
+    return;
+  const s = Math.max( scale, 1e-6 );
   const mapZ = dgdBuildMap( zK, s, minPx );
   const mapR = dgdBuildMap( rK, s, minPx );
   const zExt = dgdInflatedExtent( zK, s, minPx );

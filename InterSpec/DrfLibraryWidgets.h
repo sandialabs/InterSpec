@@ -40,6 +40,8 @@
 
 class DrfChart;
 class DetectorPeakResponse;
+class DetectorGeometryDiagram;
+namespace ceelo{ struct GeometryDescriptor; }
 
 namespace Wt
 {
@@ -77,6 +79,15 @@ namespace DrfLibraryText
   /** Markup for a detector's icon (its own, else the generic one), as a silhouette in the text colour. */
   std::string iconHtml( const DrfLibrary::Summary *summary, const double height_px, const double max_width_px );
 }//namespace DrfLibraryText
+
+
+namespace DrfSeg
+{
+  /** Adds a button to a `DrfSeg` segmented control.  The label is also put in its `data-label`, from
+   which the CSS reserves the width of the bolder pressed style, so picking a segment does not
+   shift the others. */
+  Wt::WPushButton *addButton( Wt::WContainerWidget *seg, const Wt::WString &label );
+}//namespace DrfSeg
 
 
 /** The Library list: group headers, one row per detector (customized copies nested under the
@@ -148,8 +159,9 @@ protected:
 };//class DrfLibraryList
 
 
-/** The preview of one detector: what it is, its efficiency (or FWHM) against the detector in use,
- what it includes, where it came from, and what can be done with it.
+/** The preview of one detector: what it is, its efficiency (or FWHM) against the detector in use -
+ or, for a detector with a geometry, a cross-section of it - what it includes, where it came from,
+ and what can be done with it.
  */
 class DrfPreviewPanel : public Wt::WContainerWidget
 {
@@ -208,15 +220,30 @@ public:
   Wt::Signal<> &useNoneRequested();
 
 protected:
+  /** What the chart area shows. */
+  enum class ChartView { Efficiency, Fwhm, Geometry };
+
   void updateChart();
   void updateLegendAndMessage();
-  void setChartShowsFwhm( const bool fwhm );
+
+  /** The user picked a view; kept for later detectors (see #shownView). */
+  void setChartView( const ChartView view );
+
+  /** #m_chartView - except Efficiency when that is Geometry and this detector has none to draw. */
+  ChartView shownView() const;
+
+  /** Applies #shownView: the buttons, the curve shown, and the drawing. */
+  void updateView();
+
+  /** The geometry the Geometry view draws (as the Modify dialog's geometry form shows it), while
+   one is in effect; null otherwise, or while the full detector is not loaded. */
+  std::shared_ptr<const ceelo::GeometryDescriptor> drawableGeometry() const;
 
   Context m_context;
   std::shared_ptr<const DrfLibrary::Summary> m_summary;
   Details m_details;
   std::shared_ptr<const DetectorPeakResponse> m_drf, m_reference;
-  bool m_chartShowsFwhm;
+  ChartView m_chartView;
 
   Wt::WContainerWidget *m_content, *m_empty;
   Wt::WText *m_emptyTitle, *m_emptyText;
@@ -224,12 +251,18 @@ protected:
   Wt::WContainerWidget *m_lineage;
   Wt::WPushButton *m_parentLink;
   Wt::WText *m_lineageEnd;
-  Wt::WPushButton *m_effBtn, *m_fwhmBtn;
+  Wt::WPushButton *m_effBtn, *m_fwhmBtn, *m_geomBtn;
+  /** The chart and its legend; the Geometry view covers both, so the panel keeps its height. */
+  Wt::WContainerWidget *m_plotArea;
   Wt::WContainerWidget *m_chartHolder;
   DrfChart *m_chart;
   Wt::WText *m_chartMsg;
   Wt::WContainerWidget *m_legend, *m_legendSolid, *m_legendDashed;
   Wt::WText *m_legendSolidTxt, *m_legendDashedTxt;
+  Wt::WContainerWidget *m_geomHolder;
+  DetectorGeometryDiagram *m_geomDiagram;
+  /** What #m_geomDiagram was last given, so it is only sent again for a different geometry. */
+  std::shared_ptr<const ceelo::GeometryDescriptor> m_drawnGeometry;
   Wt::WContainerWidget *m_caps;
   Wt::WText *m_where;
   Wt::WContainerWidget *m_actions;

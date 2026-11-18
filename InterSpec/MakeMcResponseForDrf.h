@@ -40,7 +40,9 @@
 
 class DrfChart;
 class InterSpec;
+class SimpleDialog;
 class DetectorPeakResponse;
+class FileDragUploadResource;
 namespace CeeLoUtils{ struct TransferAnchor; }
 
 /** Measured Monte-Carlo throughput of a geometry (defined in the .cpp). */
@@ -305,17 +307,13 @@ public:
    on a stale curve - or, for a first usable geometry, on no curve at all. */
   void setAutoBuildTransfer( const bool build );
 
-  /** Offers "Import geometry from file..." even while the form holds a usable geometry; by default
-   it is offered only while it does not.  For an owner whose form starts as a guess, so a
-   replaced geometry is nothing the user loses (Make Detector Response). */
-  void setImportGeometryAlwaysOffered( const bool always );
-
   /** Hides the transfer-anchor summary and its reference-distance input, for an owner that anchors
    the transfer itself (Make Detector Response). */
   void setAnchorHidden( const bool hidden );
 
-  /** A dialog to upload a detector file (DRF XML, ANGLE, Detector.dat) and take just its geometry;
-   emits #geometryImported when it does. */
+  /** A dialog to drop (or browse to) a detector file (DRF XML, ANGLE, Detector.dat) and take just
+   its geometry; emits #geometryImported when it does.  While it shows, a dropped file goes to it,
+   rather than being opened as a spectrum. */
   void showImportGeometryDialog();
 
   /** Emitted after a geometry is imported from a file (after the form change it makes). */
@@ -394,13 +392,16 @@ protected:
   void handleGeometryChanged();
   void handleMethodChanged();
 
-  /** Shows the import-geometry link only while there is no usable geometry (unless
-   #setImportGeometryAlwaysOffered), and not for an imported grid (whose geometry comes with it). */
+  /** Hides the import-geometry link for an imported grid, whose geometry comes with it. */
   void updateImportGeometryLink();
 
   /** Puts the geometry of an uploaded file in the form, or says why there is none; the form change
-   is a user edit (one undo step for an owner listening to #userChanged). */
-  void importGeometryFromUpload( const std::string &spool_file, const std::string &display_name );
+   is a user edit (one undo step for an owner listening to #userChanged).  Returns whether it did. */
+  bool importGeometryFromUpload( const std::string &spool_file, const std::string &display_name );
+
+  /** A file dropped on (or browsed to from) the import-geometry dialog: imports it, and closes the
+   dialog if it had a geometry. */
+  void handleImportGeometryUpload( const std::string &display_name, const std::string &spool_file );
   void handlePrecisionChanged();
 
   /** An option that only affects a future generation (profile, anchor angles, custom precision)
@@ -506,9 +507,15 @@ protected:
   Wt::WContainerWidget *m_gridGeomRow;
   Wt::WPushButton *m_revertGeomBtn;
 
-  /** "Import geometry from file..." beneath the geometry form; only offered while the form holds no
-   usable geometry - see #updateImportGeometryLink. */
-  Wt::WContainerWidget *m_importGeomRow;
+  /** "Import geometry from file...", in the geometry form's DetectorGeometryInput::footerActions;
+   see #updateImportGeometryLink. */
+  Wt::WPushButton *m_importGeomBtn;
+
+  /** The import-geometry dialog, while it is up, and where it uploads files to (made on first use).
+   The upload outlives the dialog, so the rest of a several-file drop, still uploading after one of
+   them closed the dialog, is ignored rather than refused. */
+  Wt::Core::observing_ptr<SimpleDialog> m_importGeomDialog;
+  FileDragUploadResource *m_importGeomUpload;
 
   /** Whether the imported grid has a (current) total efficiency. */
   Wt::WText *m_gridTotalInfo;
@@ -559,8 +566,6 @@ protected:
   bool m_hideGenerateButton;
   /** See #setAutoBuildTransfer. */
   bool m_autoBuildTransfer;
-  /** See #setImportGeometryAlwaysOffered. */
-  bool m_alwaysOfferImport;
   /** See #setAnchorHidden. */
   bool m_anchorHidden;
   Wt::WPushButton *m_cancelBtn;

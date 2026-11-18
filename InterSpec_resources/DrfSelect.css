@@ -734,6 +734,18 @@
   font-weight: 600;
 }
 
+/* Every segment is as wide as its label in the pressed weight above (a hidden, zero-height copy of
+   it, from `data-label` - see DrfSeg::addButton), so picking one does not shift the others. */
+.DrfSelect .DrfSeg button.Wt-btn::after
+{
+  content: attr(data-label);
+  display: block;
+  height: 0;
+  overflow: hidden;
+  visibility: hidden;
+  font-weight: 600;
+}
+
 
 /* ---- Preview */
 .DrfPreview
@@ -838,6 +850,41 @@
 {
   width: 100%;
   height: 100%;
+}
+
+/* The chart and its legend, spaced as they were directly in .DrfPvContent.  The Geometry view lays
+   the drawing over both, leaving them in place (just not visible), so the panel keeps the height it
+   has with a curve shown. */
+.DrfPvPlot
+{
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  flex: none;
+}
+
+.DrfPvPlot.Geometry > .DrfPvChart,
+.DrfPvPlot.Geometry > .DrfPvLegend
+{
+  visibility: hidden;
+}
+
+.DrfPvGeom
+{
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  display: flex;
+}
+
+/* DetectorGeometryDiagram.css hides the drawing on phones, where its form leaves no room beside it;
+   here it has the chart's room. */
+.DrfPvGeom > .DetectorGeometryDiagram:not(.DgdNoRoom)
+{
+  display: block;
 }
 
 .DrfPvChartMsg

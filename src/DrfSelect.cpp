@@ -2313,8 +2313,8 @@ DrfFormulaForm::DrfFormulaForm()
   seg->addStyleClass( "DrfSeg Small" );
   seg->setAttributeValue( "role", "group" );
   seg->setAttributeValue( "aria-label", WString::tr("dsl-f-eff-as") );
-  m_formulaBtn = seg->addNew<WPushButton>( WString::tr("dsl-f-formula") );
-  m_coefBtn = seg->addNew<WPushButton>( WString::tr("dsl-f-coefs") );
+  m_formulaBtn = DrfSeg::addButton( seg, WString::tr("dsl-f-formula") );
+  m_coefBtn = DrfSeg::addButton( seg, WString::tr("dsl-f-coefs") );
   m_formulaBtn->clicked().connect( [this](){ setCoefficientMode( false ); } );
   m_coefBtn->clicked().connect( [this](){ setCoefficientMode( true ); } );
 
@@ -3095,9 +3095,9 @@ DrfSelect::DrfSelect( std::shared_ptr<DetectorPeakResponse> currentDet,
     seg->addStyleClass( "DrfSeg Large" );
     seg->setAttributeValue( "role", "group" );
     seg->setAttributeValue( "aria-label", WString::tr("dsl-import-how") );
-    m_fileModeBtn = seg->addNew<WPushButton>( WString::tr("dsl-from-file") );
+    m_fileModeBtn = DrfSeg::addButton( seg, WString::tr("dsl-from-file") );
     m_fileModeBtn->addStyleClass( "DrfSegFile" );
-    m_formulaModeBtn = seg->addNew<WPushButton>( WString::tr("dsl-from-formula") );
+    m_formulaModeBtn = DrfSeg::addButton( seg, WString::tr("dsl-from-formula") );
     m_formulaModeBtn->addStyleClass( "DrfSegFormula" );
 
     WPushButton *make_drf = top->addNew<WPushButton>( WString::tr("dsl-make-from-cal") );
