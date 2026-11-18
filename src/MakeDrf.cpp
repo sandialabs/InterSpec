@@ -2147,6 +2147,7 @@ MakeDrf::MakeDrf( InterSpec *viewer )
   m_chart = chartOwned.get();
   m_chart->addStyleClass( "MakeDrfChart" );
   m_chart->setKeepZoomOnUpdate( true );
+  m_chart->setShowUnusedPoints( PLOT_UNUSED_EFF_POINTS );
   m_chart->setMinimumSize( WLength::Auto, WLength(160, WLength::Unit::Pixel) );
 
   auto statusOwned = std::make_unique<WContainerWidget>();
@@ -2211,7 +2212,7 @@ MakeDrf::MakeDrf( InterSpec *viewer )
     // The divider between the chart and what is below it can be dragged.  Set once: setting it
     //  again would throw away the height the user dragged to.
     const int wh = m_interspec->renderedHeight();
-    const double chart_height = (wh > 100) ? std::clamp( 0.45*(0.95*wh - 110.0), 200.0, 420.0 ) : 300.0;
+    const double chart_height = (wh > 100) ? std::clamp( 0.45*(0.95*wh - 110.0), 200.0, 300.0 ) : 300.0;
     rightLayout->setResizable( 0, true );
     // Wt 4.15's flex layout JS replaces the `initialSize` setResizable() would give an item of a
     //  vertical layout with the widgets own height, so set that instead.
@@ -2828,11 +2829,11 @@ void MakeDrf::handleSourcesUpdates()
     return item;
   };//source_item
 
-  //Go through and make MakeDrfChart::DataPoint points, and also make sure to
+  //Go through and make MakeDrfCalc::EffDataPoint points, and also make sure to
   //  indicate which peaks are being background subtracted.
   size_t num_peaks_selected = 0;
   float minenergy = 999999.0f, maxenergy = -9999999.0f;
-  vector<MakeDrfChart::DataPoint> datapoints;
+  vector<MakeDrfCalc::EffDataPoint> datapoints;
   vector<pair<string,float>> datapoint_fit_keys;  //source key and energy of a used point; parallel to `datapoints`
   for( auto w : m_files->children()  )
   {
@@ -3022,7 +3023,7 @@ void MakeDrf::handleSourcesUpdates()
         const bool sub_back = (pt.bkgLiveTime > 0.0);
         drfPeak->setBackgroundBeingSubtractedInfo( sub_back, (sub_back ? (pt.bkgArea / pt.bkgLiveTime) : 0.0) );
 
-        MakeDrfChart::DataPoint point;
+        MakeDrfCalc::EffDataPoint point;
         point.energy = static_cast<float>( pt.energy );
         point.livetime = static_cast<float>( input.liveTime );
         point.peak_area = static_cast<float>( pt.peakArea );
@@ -3038,7 +3039,7 @@ void MakeDrf::handleSourcesUpdates()
         point.source_count_rate = static_cast<float>( pt.sourceRate );
         point.source_count_rate_uncertainty = static_cast<float>( pt.sourceRate * pt.fracSourceUncert );
         point.distance = static_cast<float>( input.sources[src_index].distance );
-        point.peak_color = peak->lineColor();
+        point.peak_color = peak->lineColor().isDefault() ? std::string() : peak->lineColor().cssText( true );
         point.background_peak_area = static_cast<float>( pt.bkgArea );
         point.background_peak_live_time = static_cast<float>( pt.bkgLiveTime );
         point.use_for_fwhm_fit = pt.useForFwhm;
@@ -3189,45 +3190,30 @@ void MakeDrf::handleSourcesUpdates()
   m_dataDiameter = diameter;
   m_dataEfficiencyMultiple = geom_choice.efficiencyMultiple;
 
-  // Chart points: the intrinsic efficiency each peak gave, with the total 1-sigma as its error bar,
-  //  and the peaks FWHM.  A fit point is found by its source key and energy (converted exactly as
+  // The fit point each peak gave, found by its source key and energy (converted exactly as
   //  intrinsicFitPoints does); points sharing both keep their order through the fit.
+  m_dataFitPoints.assign( datapoints.size(), std::nullopt );
   {
     assert( datapoint_fit_keys.size() == datapoints.size() );
     map<pair<string,float>,deque<const MakeDrfFit::EffFitPoint *>> fit_points;
     for( const MakeDrfFit::EffFitPoint &fp : effpoints )
       fit_points[{fp.sourceKey, fp.energy}].push_back( &fp );
 
-    vector<DrfChartPoint> chart_pts;
     for( size_t index = 0; index < datapoints.size(); ++index )
     {
-      const MakeDrfChart::DataPoint &d = datapoints[index];
-      DrfChartPoint cp;
-      cp.energy = d.energy;
-      cp.fwhm = d.use_for_fwhm_fit ? d.peak_fwhm : 0.0f;  //only the widths the FWHM fit uses
-      cp.fwhmUncert = d.use_for_fwhm_fit ? d.peak_fwhm_uncertainty : 0.0f;
-      cp.label = d.source_information;
-      cp.color = d.peak_color.isDefault() ? string() : d.peak_color.cssText();
-
       const pair<string,float> &key = datapoint_fit_keys[index];
       const auto pos = key.first.empty() ? end(fit_points)
                          : fit_points.find( {key.first, inMeV ? (key.second / 1000.0f) : key.second} );
       if( (pos != end(fit_points)) && !pos->second.empty() )
       {
-        // The fit points are one element's, the chart's curve the whole detector's (as the DRF
-        //  reports it), so the points get the multiple back.
-        const MakeDrfFit::EffFitPoint &fp = *pos->second.front();
+        m_dataFitPoints[index] = *pos->second.front();
         pos->second.pop_front();
-        cp.efficiency = static_cast<float>( geom_choice.efficiencyMultiple * fp.efficiency );
-        cp.efficiencyUncert = cp.efficiency * sqrt( fp.fracStatUncert*fp.fracStatUncert
-                                                    + fp.fracCertUncert*fp.fracCertUncert
-                                                    + fp.fracDistUncert*fp.fracDistUncert );
       }
-      chart_pts.push_back( std::move(cp) );
     }//for( size_t index = 0; index < datapoints.size(); ++index )
-
-    m_chart->setDataPoints( chart_pts );
   }
+
+  // fitEffEqn() starts a fit (whose residuals follow) when there are points and terms to fit
+  updateChartPoints( !effpoints.empty() && (m_effEqnOrder->currentIndex() >= 0) );
   
   // The fit options stay where they are; only the choices that need data wait for it
   m_effEqnOrder->setDisabled( datapoints.empty() );
@@ -3831,6 +3817,10 @@ void MakeDrf::fitEffEqn( std::vector<MakeDrfFit::EffFitPoint> data )
   m_intrinsicEffAnswer->hide();
   m_fitProblems.clear();
 
+  // Residuals against the old curve mean nothing for the new one; updateEffEqn() sets new ones
+  for( MakeDrfCalc::EffDataPoint &d : m_dataPoints )
+    d.residual = MakeDrfCalc::EffResidual();
+
   // With nothing to fit, the data range is gone too (else the chart keeps shading the old one)
   if( data.empty() )
   {
@@ -3903,6 +3893,38 @@ void MakeDrf::updateEffEqn( MakeDrfFit::EffFitResult result,
   m_effEqnCov = errmsg.empty() ? result.covRowMajor : vector<float>{};
   m_effBirgeScale = result.birgeScale;
   m_intrinsicEfficiencyIsValid.emit( !m_effEqnCoefs.empty() );
+
+  // How each point compares with the new curve - computed once, here, so the chart and the reference
+  //  sheet show the same numbers
+  {
+    if( !errmsg.empty() )
+      result.coefs.clear();
+
+    vector<MakeDrfFit::EffFitPoint> fit_points;
+    vector<size_t> point_index;
+    for( size_t i = 0; i < m_dataFitPoints.size(); ++i )
+    {
+      if( m_dataFitPoints[i] )
+      {
+        fit_points.push_back( *m_dataFitPoints[i] );
+        point_index.push_back( i );
+      }
+    }//for( size_t i = 0; i < m_dataFitPoints.size(); ++i )
+
+    vector<bool> used( fit_points.size() );
+    for( size_t i = 0; i < point_index.size(); ++i )
+      used[i] = m_dataPoints[point_index[i]].used_in_fit;
+
+    const vector<MakeDrfCalc::EffResidual> residuals
+                                = MakeDrfCalc::efficiencyResiduals( fit_points, result, used );
+    assert( residuals.size() == point_index.size() );
+    for( MakeDrfCalc::EffDataPoint &d : m_dataPoints )
+      d.residual = MakeDrfCalc::EffResidual();
+    for( size_t i = 0; i < point_index.size(); ++i )
+      m_dataPoints[point_index[i]].residual = residuals[i];
+
+    updateChartPoints( false );
+  }
   
   // Fit problems go below the source/geometry ones handleSourcesUpdates() found
   m_fitProblems.clear();
@@ -3958,6 +3980,49 @@ void MakeDrf::updateEffEqn( MakeDrfFit::EffFitResult result,
 }//void updateEffEqn(...)
 
 
+void MakeDrf::updateChartPoints( const bool fitPending )
+{
+  assert( m_dataFitPoints.size() == m_dataPoints.size() );
+
+  // The intrinsic efficiency each peak gave, with the total 1-sigma as its error bar, and the peak's
+  //  FWHM; and, once there is a curve, how the point compares with it.
+  vector<DrfChartPoint> chart_pts;
+  for( size_t index = 0; index < m_dataPoints.size(); ++index )
+  {
+    const MakeDrfCalc::EffDataPoint &d = m_dataPoints[index];
+    DrfChartPoint cp;
+    cp.energy = d.energy;
+    cp.fwhm = d.use_for_fwhm_fit ? d.peak_fwhm : 0.0f;  //only the widths the FWHM fit uses
+    cp.fwhmUncert = d.use_for_fwhm_fit ? d.peak_fwhm_uncertainty : 0.0f;
+    cp.label = d.source_information;
+    cp.color = d.peak_color;
+    cp.usedInFit = d.used_in_fit;
+
+    if( (index < m_dataFitPoints.size()) && m_dataFitPoints[index] )
+    {
+      // The fit points are one element's, the chart's curve the whole detector's (as the DRF
+      //  reports it), so the points get the multiple back.
+      const MakeDrfFit::EffFitPoint &fp = *m_dataFitPoints[index];
+      cp.efficiency = static_cast<float>( m_dataEfficiencyMultiple * fp.efficiency );
+      cp.efficiencyUncert = cp.efficiency * sqrt( fp.fracStatUncert*fp.fracStatUncert
+                                                  + fp.fracCertUncert*fp.fracCertUncert
+                                                  + fp.fracDistUncert*fp.fracDistUncert );
+    }//if( the peak gave a fit point )
+
+    if( d.residual.valid() )
+    {
+      cp.residual = d.residual.relative;
+      cp.residualUncert = d.residual.relativeUncert;
+      cp.pull = d.residual.pull;
+    }
+
+    chart_pts.push_back( std::move(cp) );
+  }//for( size_t index = 0; index < m_dataPoints.size(); ++index )
+
+  m_chart->setDataPoints( chart_pts, fitPending );
+}//void updateChartPoints()
+
+
 void MakeDrf::updateChartDetector()
 {
   shared_ptr<DetectorPeakResponse> preview;
@@ -3993,6 +4058,7 @@ MakeDrfCalc::FitResults MakeDrf::currentFitResults() const
   fit.eff.uncerts = m_effEqnCoefUncerts;
   fit.eff.covRowMajor = m_effEqnCov;
   fit.eff.chi2 = m_effEqnChi2;
+  fit.eff.dof = m_effEqnDof;
   fit.eff.birgeScale = m_effBirgeScale;
   fit.effInMeV = isEffEqnInMeV();
   fit.lowerEnergy = m_effLowerEnergy;
@@ -4276,11 +4342,11 @@ void MakeDrf::writeCsvSummary( std::ostream &out,
     effEqnCoefs[0] += static_cast<float>( std::log( m_dataEfficiencyMultiple ) );
   const vector<float> effEqnCoefsUncerts = m_effEqnCoefUncerts;
   
-  const vector<MakeDrfChart::DataPoint> data = m_dataPoints;
+  const vector<MakeDrfCalc::EffDataPoint> data = m_dataPoints;
   
   const int effDof = m_effEqnDof;
   const int numFwhmPoints = static_cast<int>( std::count_if( begin(data), end(data),
-                                      []( const MakeDrfChart::DataPoint &d ){ return d.use_for_fwhm_fit; } ) );
+                                      []( const MakeDrfCalc::EffDataPoint &d ){ return d.use_for_fwhm_fit; } ) );
   const int fwhmDof = numFwhmPoints - static_cast<int>(fwhmCoefs.size());
   
   const bool effInMeV = isEffEqnInMeV();
@@ -4601,7 +4667,7 @@ void MakeDrf::writeCsvSummary( std::ostream &out,
          ",DetectionEfficiency,DetectionEfficiencyUncert,FlatDiskGeometryFactor"
          ",DistanceUncert (cm),SourceKey,StatUncert (frac),CertUncert (frac),File,Samples" << endline;
   const vector<MeasuredEffPoint> &meas_pts = m_measuredPoints.points();
-  for( MakeDrfChart::DataPoint d: data )
+  for( MakeDrfCalc::EffDataPoint d: data )
   {
     SpecUtils::ireplace_all( d.source_information, ",", " ");
     
@@ -4646,7 +4712,7 @@ void MakeDrf::writeCsvSummary( std::ostream &out,
     if( raw )
       output_csv_field( out, raw->sampleNumbers );  //e.g. "1-3,5"
     out << endline;
-  }//for( MakeDrfChart::DataPoint d: data )
+  }//for( MakeDrfCalc::EffDataPoint d: data )
   
   out << endline << endline;
 
@@ -5039,81 +5105,23 @@ void MakeDrf::writeRefSheet( std::ostream &output, std::string drfname, std::str
   Wt::WSvgImage eff_chart( chart_width, chart_height, false );
 
   {// begin make DRF chart
-    MakeDrfChart chart;
-    chart.resize( chart_width, chart_height );
-    std::vector<MakeDrfChart::DataPoint> data = m_dataPoints;
-
-    // With a full geometry, the curve was fit to points divided by the geometry kernel's factor
-    //  (MakeDrfCalc::intrinsicFitPoints), not the flat disk; draw them the same way, or near-field
-    //  points sit off the curve they were fit to.
+    MakeDrfChart::FitImageInput input;
+    input.fit = currentFitResults();
     try
     {
-      const MakeDrfCalc::GeometryChoice choice = geometryChoice();
-      if( !choice.fixedGeometry && choice.geometry )
-      {
-        CeeLoUtils::GeometryKernel kernel( *choice.geometry, 2048, choice.diameter / PhysicalUnits::cm );
-        for( MakeDrfChart::DataPoint &d : data )
-        {
-          if( (d.distance >= 0.0f) && (d.energy > 0.0f) )
-            d.geometric_factor = kernel.intrinsicFactor( d.energy, d.distance / PhysicalUnits::cm );
-        }
-      }//if( a full geometry )
+      input.geometry = geometryChoice();
     }catch( std::exception & )
     {
-      //Fall back to the flat disk for any point not done
+      //An unusable geometry: the points are drawn on the flat disk
     }
+    input.geometry.diameter = m_dataDiameter;
+    input.geometry.setback = setback;
+    input.geometry.efficiencyMultiple = m_dataEfficiencyMultiple;
+    input.points = m_dataPoints;
+    input.showUnusedPoints = PLOT_UNUSED_EFF_POINTS;
+    input.theme = nullptr;  //A printable page: the default (light) colors, whatever the app's theme
 
-    const float detDiam = ((geom_type != DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic)
-                           && (geom_type != DetectorPeakResponse::EffGeometryType::FarFieldAbsolute))
-                          ? -1.0f : static_cast<float>( m_dataDiameter );
-    const float chartLower = 10.0f * std::round( 0.1f*(m_effLowerEnergy - 6.0f) );
-    const float chartUpper = 10.0f * std::round( 0.1f*(m_effUpperEnergy + 6.0f) );
-    
-    chart.setDataPoints( data, detDiam, static_cast<float>( setback ), chartLower, chartUpper );
-    
-    const auto units = effInMeV ? MakeDrfChart::EqnEnergyUnits::MeV
-                                : MakeDrfChart::EqnEnergyUnits::keV;
-    
-    MakeDrfChart::FwhmCoefType fwhmEqnType = MakeDrfChart::FwhmCoefType::Gadras;
-    
-    switch( DetectorPeakResponse::ResolutionFnctForm(m_fwhmEqnType->currentIndex()) )
-    {
-      case DetectorPeakResponse::kGadrasResolutionFcn:
-        fwhmEqnType = MakeDrfChart::FwhmCoefType::Gadras;
-        break;
-        
-      case DetectorPeakResponse::kSqrtEnergyPlusInverse:
-        fwhmEqnType = MakeDrfChart::FwhmCoefType::SqrtEnergyPlusInverse;
-        break;
-      
-      case DetectorPeakResponse::kConstantPlusSqrtEnergy:
-        fwhmEqnType = MakeDrfChart::FwhmCoefType::ConstantPlusSqrtEnergy;
-        break;
-        
-      case DetectorPeakResponse::kSqrtPolynomial:
-        fwhmEqnType = MakeDrfChart::FwhmCoefType::SqrtEqn;
-        break;
-      
-      case DetectorPeakResponse::kNumResolutionFnctForm:
-        assert( 0 );
-        break;
-    }//switch( m_fwhmEqnType->currentIndex() )
-    
-    chart.setFwhmCoefficients( m_fwhmCoefs, m_fwhmCoefUncerts, fwhmEqnType, units );
-
-    // The equation is one element's; drawn for the whole detector, like the points above, by
-    //  folding the multiple into the constant term of exp( sum c_i ln(E)^i ) - which leaves the
-    //  coefficient covariance as it is.
-    vector<float> eqn_coefs = m_effEqnCoefs;
-    if( !eqn_coefs.empty() && (m_dataEfficiencyMultiple != 1.0) )
-      eqn_coefs[0] += static_cast<float>( std::log( m_dataEfficiencyMultiple ) );
-    chart.setEfficiencyCoefficients( eqn_coefs, m_effEqnCoefUncerts, m_effEqnCov, units );
-    
-    chart.update();
-    
-    WPainter p( &eff_chart );
-    chart.paint( p );
-    p.end();
+    MakeDrfChart::paintFitImage( eff_chart, input );
   }// end make DRF chart
   
   stringstream eff_chart_svg;

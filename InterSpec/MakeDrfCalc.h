@@ -25,6 +25,8 @@
 
 #include "InterSpec_config.h"
 
+#include <cmath>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -271,6 +273,136 @@ namespace MakeDrfCalc
   std::vector<MakeDrfFit::EffFitPoint> intrinsicFitPoints( const MeasuredDrfPoints &points,
                                                            const GeometryChoice &geom,
                                                            const bool inMeV );
+
+
+  /** How one measured efficiency point compares with the fitted curve.  Computed once, by
+   #efficiencyResiduals, so the charts, the reference sheet, and any tool all show the same numbers.
+   Fields are NaN when not computed (e.g., before there is a fitted curve).
+   */
+  struct EffResidual
+  {
+    /** The point's efficiency and the curve's, on the footing the curve was fit on (see
+     #intrinsicFitPoints): per element, and intrinsic for a far-field DRF. */
+    double measured = std::numeric_limits<double>::quiet_NaN();
+    double fit = std::numeric_limits<double>::quiet_NaN();
+
+    /** The point's total fractional 1-sigma: statistical, certificate, and distance combined. */
+    double measFracUncert = std::numeric_limits<double>::quiet_NaN();
+
+    /** The curve's fractional 1-sigma at the point's energy, from the coefficient covariance as
+     stored (Birge scaled, as the chart's band is); NaN when there is no usable covariance. */
+    double fitFracUncert = std::numeric_limits<double>::quiet_NaN();
+
+    /** measured/fit - 1: what the residual strip plots (as a percent). */
+    double relative = std::numeric_limits<double>::quiet_NaN();
+
+    /** The error bar of #relative, from the measurement alone: (measured/fit)*measFracUncert. */
+    double relativeUncert = std::numeric_limits<double>::quiet_NaN();
+
+    /** (measured - fit) in units of its own 1-sigma; see #efficiencyResiduals. */
+    double pull = std::numeric_limits<double>::quiet_NaN();
+
+    /** Whether the point was one the curve was fit to. */
+    bool usedInFit = true;
+
+    bool valid() const { return std::isfinite( relative ); }
+  };//struct EffResidual
+
+
+  /** The fractional 1-sigma of the fitted curve at `energy` (in the fit's energy units), linearly
+   propagated from the coefficient covariance as stored (so Birge scaled); negative when there is no
+   usable covariance, or no curve.
+   */
+  double efficiencyFracUncert( const double energy, const MakeDrfFit::EffFitResult &fit );
+
+
+  /** How each of `points` (as given to the fit: the fit's energy units, see #intrinsicFitPoints)
+   compares with `fit`'s curve; one entry per point, in order.  `usedInFit`, if not empty, is
+   parallel to `points` and says which the curve was fit to (all, if empty).
+
+   The pull of a point the curve was fit to is (m - f)/sqrt(sigma_m^2 - sigma_f^2): the curve was
+   pulled toward the point, so their difference varies less than the point does (for a linear
+   least-squares fit with the data covariance V, Var(y - yhat) = V - X (X'V^-1 X)^-1 X', exactly).
+   sigma_f here is from the covariance without the Birge scale, so a pull is in units of the stated
+   uncertainties - scatter beyond them shows as large pulls, rather than being scaled away.  When
+   that difference is not positive (rounding, or a curve with as many terms as points), it falls
+   back to the form for a point not fit to: (m - f)/sqrt(sigma_m^2 + sigma_f^2), with the stored
+   (Birge-scaled) sigma_f, as the band shows.
+   */
+  std::vector<EffResidual> efficiencyResiduals( const std::vector<MakeDrfFit::EffFitPoint> &points,
+                                                const MakeDrfFit::EffFitResult &fit,
+                                                const std::vector<bool> &usedInFit = {} );
+
+
+  /** A peak's efficiency point as the efficiency charts (and their images) draw it: what the point
+   was computed from, and how it compares with the curve.  Free of Wt, so tools can build chart
+   input without a GUI.
+   */
+  struct EffDataPoint
+  {
+    /** Energy, in keV, of peak. */
+    float energy = 0.0f;
+
+    /** Live time, in seconds, of spectrum peak belongs to. */
+    float livetime = 0.0f;
+
+    /** Fit counts in the peak; does not include continuum area. */
+    float peak_area = 0.0f;
+
+    /** Uncertainty in peak counts; e.g. usually ~sqrt(counts_in_peak).
+        If you background subtracted, make sure to include background error to.
+     */
+    float peak_area_uncertainty = 0.0f;
+
+    /** Full width at half maximum (eg 2.35*gaus_sigma), in keV, of the peak. */
+    float peak_fwhm = 0.0f;
+
+    /** Uncertainty, in keV, of FWHM.  Zero or less means dont use. */
+    float peak_fwhm_uncertainty = 0.0f;
+
+    /** The gammas emmitted into 4pi by the source at the energy (or at least
+        that contribute to the peak).
+     */
+    float source_count_rate = 0.0f;
+
+    /** Source assay uncert, in CPS. Zero or less means dont use. */
+    float source_count_rate_uncertainty = 0.0f;
+
+    /** Distance from source to detector face. */
+    float distance = 0.0f;
+
+    /** Tooltip for data point about the source, ex. "22 uCi Cs137 @ 1.2m" */
+    std::string source_information;
+
+    /** CSS color of the peak for this data point; empty for the default. */
+    std::string peak_color;
+
+    /** If zero or negative, then background subtraction was not done.
+       Otherwise the background peak area is indicated here.
+     */
+    float background_peak_area = 0.0f;
+
+    /** Must be >0 for background peak subtraction to be done. */
+    float background_peak_live_time = 0.0f;
+
+    /** What divides this point's absolute efficiency to give the intrinsic efficiency the curve
+     describes; zero or negative for the flat-disk solid angle of the chart's detector diameter and
+     setback.  A full-geometry fit divides by CeeLoUtils::GeometryKernel::intrinsicFactor instead
+     (see MakeDrfCalc::intrinsicFitPoints), and its points belong under the curve on that footing.
+     */
+    double geometric_factor = -1.0;
+
+    /** Whether the FWHM fit uses this point's peak: false for a data-defined peak, which has no
+     width, and for 511 keV annihilation photons, which are Doppler broadened. */
+    bool use_for_fwhm_fit = true;
+
+    /** Whether the efficiency curve was fit to this point; points that were not are drawn hollow,
+     for comparison only. */
+    bool used_in_fit = true;
+
+    /** How the point compares with the curve; not valid until there is one. */
+    EffResidual residual;
+  };//struct EffDataPoint
 
   /** Everything #assembleDrf needs besides the points and geometry. */
   struct FitResults

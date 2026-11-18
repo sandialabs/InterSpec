@@ -174,3 +174,80 @@ div.DrfChartTooltip {
   fill-opacity: 0.08;
   pointer-events: none;
 }
+
+/* A measured point the curve was not fit to: hollow (its stroke takes the point's color, inline) */
+.DrfChart .drf-eff-marker.unused {
+  fill: var(--d3spec-chart-area-color, var(--d3spec-background-color, var(--interspec-background-color, #fff)));
+  stroke: var(--d3spec-fore-line-color, #B02B2C);
+  stroke-width: 1.5px;
+}
+
+/* Residual strip under the efficiency plot: (data/fit - 1), with the fit's band around zero */
+.DrfChart .drf-pull-zero {
+  stroke: var(--d3spec-axis-color, black);
+  stroke-width: 1px;
+  stroke-dasharray: 3 3;
+  shape-rendering: crispEdges;
+}
+
+.DrfChart .drf-pull-baseline {
+  stroke: var(--d3spec-axis-color, black);
+  stroke-width: 1px;
+  shape-rendering: crispEdges;
+}
+
+.DrfChart .drf-pull-axis text {
+  font-size: 10px;
+}
+
+.DrfChart .axis-label.drf-pull-label {
+  font-size: 11px;
+}
+
+/* Points off the scale: a triangle at the panel's edge, pointing out, with the value beside it */
+.DrfChart .drf-offscale-marker {
+  fill: var(--d3spec-fore-line-color, #B02B2C);
+  stroke: var(--d3spec-fore-line-color, #B02B2C);
+  stroke-width: 1.5px;
+}
+
+.DrfChart .drf-offscale-marker.unused {
+  fill: var(--d3spec-chart-area-color, var(--d3spec-background-color, var(--interspec-background-color, #fff)));
+}
+
+.DrfChart .drf-offscale-label,
+.DrfChart .drf-marker-key-text {
+  font-size: 10px;
+  font-family: sans-serif;
+  fill: var(--d3spec-text-color, black);
+}
+
+/* The axis break where an off-scale lane starts */
+.DrfChart .drf-axis-break rect {
+  fill: var(--d3spec-chart-area-color, var(--d3spec-background-color, var(--interspec-background-color, #fff)));
+  stroke: none;
+}
+
+.DrfChart .drf-axis-break line {
+  stroke: var(--d3spec-axis-color, black);
+  stroke-width: 1px;
+}
+
+/* The key to the point markers (shown only with hollow or off-scale markers) */
+.DrfChart .drf-marker-key-bg {
+  fill: var(--d3spec-chart-area-color, var(--d3spec-background-color, var(--interspec-background-color, #fff)));
+  fill-opacity: 0.85;
+  stroke: var(--d3spec-axis-color, black);
+  stroke-opacity: 0.3;
+}
+
+.DrfChart .drf-key-marker {
+  fill: var(--d3spec-axis-color, black);
+  stroke: var(--d3spec-axis-color, black);
+}
+
+.DrfChart .drf-key-marker.unused,
+.DrfChart .drf-marker-key .drf-offscale-marker.unused {
+  fill: var(--d3spec-chart-area-color, var(--d3spec-background-color, var(--interspec-background-color, #fff)));
+  stroke: var(--d3spec-axis-color, black);
+}

@@ -31,6 +31,36 @@ function drfChartEfficiencyDomain(extent) {
   return [Math.max(0, lo - pad), hi + pad];
 }
 
+// A fraction as a signed percent for the residual strip: "+5%", "-12.5%", "0".
+function drfChartPercent(f) {
+  const pct = 100 * f;
+  if (Math.abs(pct) < 1e-9) return "0";
+  const sign = pct > 0 ? "+" : "\u2212";
+  const a = Math.abs(pct);
+  const txt = (a >= 10 || Math.abs(a - Math.round(a)) < 1e-6) ? a.toFixed(0) : a.toFixed(1);
+  return sign + txt + "%";
+}
+
+// The smallest of 1, 2, 5 x 10^n that is at least v (> 0).
+function drfChartNiceCeil(v) {
+  const decade = Math.pow(10, Math.floor(Math.log10(v)));
+  const ms = [1, 2, 5, 10];
+  for (let i = 0; i < ms.length; ++i)
+    if (ms[i] * decade >= v * (1 - 1e-9)) return ms[i] * decade;
+  return 10 * decade;
+}
+
+// Whether a point has a residual (computed by the server; the chart never computes one).
+function drfChartHasResidual(p) {
+  return (typeof p.res === "number") && isFinite(p.res);
+}
+
+// SVG path of a triangle with its tip at (x,y), pointing up (or down).
+function drfChartTriangle(x, y, up, size) {
+  const dy = up ? size : -size;
+  return `M${x},${y}L${x - 0.6*size},${y + dy}L${x + 0.6*size},${y + dy}Z`;
+}
+
 DrfChart = function (elem, options) {
   const self = this;
   
@@ -53,6 +83,14 @@ DrfChart = function (elem, options) {
   // first adjustLeftMargin() call.
   if (typeof this.options.margins.computedLeft !== "number")
     this.options.margins.computedLeft = 60;  // replaced by adjustLeftMargin() after first render
+
+  // The residual strip under the efficiency plot: shown when any measured point has a residual.
+  //  `chartAreaHeight` is the efficiency plot's height; the strip adds `pullGap + pullHeight` below it.
+  this.pullGap = 0;
+  this.pullHeight = 0;
+  this.pullPending = false;     // a new fit (and so residuals) is on its way: keep the strip's room
+  this.pullLabelWidth = 0;      // widest strip tick label, for the left margin
+  this.mainOffScale = false;    // an unused point is off the efficiency axis (drawn at its edge)
 
   // Initialize chart dimensions
   this.updateDimensions();
@@ -120,7 +158,7 @@ DrfChart = function (elem, options) {
   // Add axes to chart
   this.xAxisGroup = this.chartArea.append("g")
     .attr("class", "x-axis")
-    .attr("transform", `translate(0, ${this.chartAreaHeight})`)
+    .attr("transform", `translate(0, ${this.xAxisY()})`)
     .call(this.xAxis);
 
   this.leftYAxisGroup = this.chartArea.append("g")
@@ -228,7 +266,50 @@ DrfChart = function (elem, options) {
     .attr("class", "drf-eff-points");
   this.fwhmPointsGroup = this.plotGroup.append("g")
     .attr("class", "drf-fwhm-points");
-  this.dataPoints = null;       // [{e,eff,effSig,fwhm,fwhmSig,label,color}] or null
+  this.dataPoints = null;       // the points drawn: allDataPoints, less those not fit to unless showUnused
+  this.allDataPoints = null;    // [{e,eff,effSig,fwhm,fwhmSig,label,color,fit,res,resSig,pull}] or null
+  this.showUnused = true;       // draw the points the curve was not fit to (fit:0)
+
+  // Off-scale markers (points not used in the fit that lie off the efficiency axis), drawn at the
+  //  plot's edge, unclipped.
+  this.mainOffScaleGroup = this.chartArea.append("g")
+    .attr("class", "drf-offscale");
+
+  // The residual strip: (data/fit - 1) of each point, with the fit's own band around zero.
+  this.pullGroup = this.chartArea.append("g")
+    .attr("class", "drf-pull-strip")
+    .style("display", "none");
+  this.pullBg = this.pullGroup.append("rect")
+    .attr("class", "chart-area");
+  this.pullGroup.append("defs")
+    .append("clipPath")
+    .attr("id", "drfchart-pull-clip-" + this.chart.id)
+    .append("rect")
+    .attr("x", 0)
+    .attr("y", 0);
+  this.pullPlot = this.pullGroup.append("g")
+    .attr("clip-path", "url(#drfchart-pull-clip-" + this.chart.id + ")");
+  this.pullShadeGroup = this.pullPlot.append("g");
+  this.pullBandPath = this.pullPlot.append("path")
+    .attr("class", "drf-eff-uncert-band");
+  this.pullZeroLine = this.pullPlot.append("line")
+    .attr("class", "drf-pull-zero");
+  this.pullPointsGroup = this.pullPlot.append("g")
+    .attr("class", "drf-pull-points");
+  this.pullAxisGroup = this.pullGroup.append("g")
+    .attr("class", "y-axis left drf-pull-axis");
+  this.pullBaseline = this.pullGroup.append("line")
+    .attr("class", "drf-pull-baseline");
+  this.pullOffScaleGroup = this.pullGroup.append("g")
+    .attr("class", "drf-offscale");
+  this.keyGroup = this.chartArea.append("g")
+    .attr("class", "drf-marker-key");
+  this.pullAxisLabel = this.svg.append("text")
+    .attr("class", "axis-label drf-pull-label")
+    .attr("text-anchor", "middle")
+    .attr("transform", "rotate(-90)")
+    .style("display", "none")
+    .text("Residual");
   this.showEffPoints = true;
   this.showFwhmPts = true;
   this.dataRange = null;        // [low,high] keV or null
@@ -270,7 +351,13 @@ DrfChart.prototype.updateDimensions = function() {
   const oneQuantity = (this.showFwhm === false) || (this.showEff === false);
   const right = oneQuantity ? Math.min(12, this.options.margins.right) : this.options.margins.right;
   this.chartAreaWidth = Math.max(0, parentWidth - this.options.margins.computedLeft - right);
-  this.chartAreaHeight = Math.max(0, parentHeight - this.options.margins.top - this.options.margins.bottom);
+  const total = Math.max(0, parentHeight - this.options.margins.top - this.options.margins.bottom);
+
+  // The residual strip takes about a quarter of the height, when there is room for it to say anything
+  const strip = this.wantPullStrip() && (total >= 150);
+  this.pullGap = strip ? 8 : 0;
+  this.pullHeight = strip ? Math.round(0.25 * (total - this.pullGap)) : 0;
+  this.chartAreaHeight = total - this.pullGap - this.pullHeight;
 
   // Fewer ticks when the chart is small, so their labels dont run into each other.  (The axes do
   // not exist yet on the first call, from the constructor.)
@@ -296,7 +383,7 @@ DrfChart.prototype.setupMouseInteractions = function() {
   this.chartArea.append("rect")
     .attr("class", "mouse-capture")
     .attr("width", this.chartAreaWidth)
-    .attr("height", this.chartAreaHeight)
+    .attr("height", this.xAxisY())
     .style("fill", "none")
     .style("pointer-events", "all")
     .on("mousedown", function() {
@@ -478,7 +565,7 @@ DrfChart.prototype.updateYAxisRanges = function() {
   if (!this.responseSeries) {
     const efficiencyExtent = d3.extent(visibleData, d => d.efficiency);
     if (efficiencyExtent[0] !== undefined && efficiencyExtent[1] !== undefined) {
-      this.efficiencyScale.domain( drfChartEfficiencyDomain(efficiencyExtent) );
+      this.setEfficiencyDomain( drfChartEfficiencyDomain(efficiencyExtent) );
       this.leftYAxisGroup.call(this.leftYAxis);
       this.adjustLeftMargin();
     }
@@ -596,7 +683,7 @@ DrfChart.prototype.updateMainEfficiencyLine = function(refPoints) {
     if (refPoints.length)
       ptExt = d3.extent((ptExt || []).concat(refPoints.map(d => d.efficiency)));
     // With nothing at all to show, go back to a plain default rather than keep a stale range
-    this.efficiencyScale.domain( ptExt ? drfChartEfficiencyDomain(ptExt) : [0, 1] );
+    this.setEfficiencyDomain( ptExt ? drfChartEfficiencyDomain(ptExt) : [0, 1] );
     this.leftYAxisGroup.call(this.leftYAxis);
     this.adjustLeftMargin();
     return;
@@ -675,7 +762,7 @@ DrfChart.prototype.updateMainEfficiencyLine = function(refPoints) {
     effValues = effValues.concat(band.map(d => capped(d.upper)));
     const efficiencyExtent = d3.extent(effValues);
     if (efficiencyExtent[0] !== undefined && efficiencyExtent[1] !== undefined) {
-      this.efficiencyScale.domain( drfChartEfficiencyDomain(efficiencyExtent) );
+      this.setEfficiencyDomain( drfChartEfficiencyDomain(efficiencyExtent) );
       this.leftYAxisGroup.call(this.leftYAxis);
       this.adjustLeftMargin();
     }
@@ -938,6 +1025,14 @@ DrfChart.prototype.updateTooltip = function(mouse) {
       const sigStr = (near.fwhmSig > 0) ? ` &plusmn; ${near.fwhmSig.toFixed(2)}` : "";
       html += `<div>FWHM: ${near.fwhm.toFixed(2)}${sigStr} keV</div>`;
     }
+    if (drfChartHasResidual(near)) {
+      const sigStr = (near.resSig > 0) ? ` &plusmn; ${(100*near.resSig).toFixed(1)}%` : "";
+      html += `<div>Data/fit &minus; 1: ${drfChartPercent(near.res)}${sigStr}</div>`;
+      if ((typeof near.pull === "number") && isFinite(near.pull))
+        html += `<div>Pull: ${near.pull.toFixed(1)}&sigma;</div>`;
+    }
+    if (near.fit === 0)
+      html += `<div><i>Not used in the fit</i></div>`;
     this.tooltip.html(html)
       .style("left", (d3.event.pageX + 10) + "px")
       .style("top", (d3.event.pageY - 10) + "px")
@@ -1020,10 +1115,8 @@ DrfChart.prototype.hideTooltip = function() {
 DrfChart.prototype.handleResize = function() {
   this.updateDimensions();
   
-  // Update scales range
+  // Update scales range (the y scales, with any off-scale lane, in applyMainLanes below)
   this.xScale.range([0, this.chartAreaWidth]);
-  this.efficiencyScale.range([this.chartAreaHeight, 0]);
-  this.fwhmScale.range([this.chartAreaHeight, 0]);
   
   // Update chart area transform
   this.chartArea.attr("transform", `translate(${this.options.margins.computedLeft}, ${this.options.margins.top})`);
@@ -1035,19 +1128,20 @@ DrfChart.prototype.handleResize = function() {
       .attr("height", this.chartAreaHeight);
   }
   
-  // Update clipping path
+  // Update clipping path, and the y scales
   this.chartArea.select("#drfchart-clip-" + this.chart.id + " rect")
     .attr("width", this.chartAreaWidth)
     .attr("height", this.chartAreaHeight);
+  this.applyMainLanes();
     
   // Update mouse capture rect
   this.chartArea.select(".mouse-capture")
     .attr("width", this.chartAreaWidth)
-    .attr("height", this.chartAreaHeight);
+    .attr("height", this.xAxisY());
   
   // Update axes
   this.xAxisGroup
-    .attr("transform", `translate(0, ${this.chartAreaHeight})`)
+    .attr("transform", `translate(0, ${this.xAxisY()})`)
     .call(this.xAxis);
     
   this.rightYAxisGroup
@@ -1120,7 +1214,7 @@ DrfChart.prototype.reformatLeftYAxisLabels = function() {
 DrfChart.prototype.adjustLeftMargin = function() {
   // Reformat labels with the minimum sig figs needed to keep them distinct,
   // and get back the widest rendered label width.
-  const maxLabelWidth = this.reformatLeftYAxisLabels();
+  const maxLabelWidth = Math.max(this.reformatLeftYAxisLabels(), (this.pullHeight > 0) ? this.pullLabelWidth : 0);
 
   // Measure the rendered height of the rotated "Efficiency" title; for a
   // rotated text element getBBox().height gives the font cap-height in px.
@@ -1149,8 +1243,6 @@ DrfChart.prototype.adjustLeftMargin = function() {
 
   // Update scales and dependent elements.
   this.xScale.range([0, this.chartAreaWidth]);
-  this.efficiencyScale.range([this.chartAreaHeight, 0]);
-  this.fwhmScale.range([this.chartAreaHeight, 0]);
 
   this.chartAreaBg
     .attr("width", this.chartAreaWidth)
@@ -1159,13 +1251,14 @@ DrfChart.prototype.adjustLeftMargin = function() {
   this.chartArea.select("#drfchart-clip-" + this.chart.id + " rect")
     .attr("width", this.chartAreaWidth)
     .attr("height", this.chartAreaHeight);
+  this.applyMainLanes();
 
   this.chartArea.select(".mouse-capture")
     .attr("width", this.chartAreaWidth)
-    .attr("height", this.chartAreaHeight);
+    .attr("height", this.xAxisY());
 
   this.xAxisGroup
-    .attr("transform", `translate(0, ${this.chartAreaHeight})`)
+    .attr("transform", `translate(0, ${this.xAxisY()})`)
     .call(this.xAxis);
 
   this.rightYAxisGroup
@@ -1229,17 +1322,36 @@ DrfChart.prototype.getXRange = function() {
 
 // --- measured data points ----------------------------------------------------
 
-// Points: [{e, eff, effSig, fwhm, fwhmSig, label, color}], or null/[] to clear.
-DrfChart.prototype.setDataPoints = function(points) {
-  this.dataPoints = (points && points.length) ? points : null;
+// Points: [{e, eff, effSig, fwhm, fwhmSig, label, color, fit, res, resSig, pull}], or null/[] to
+//  clear.  `fit` is 0 for a point the curve was not fit to (drawn hollow); `res` (data/fit - 1),
+//  `resSig` and `pull` are computed by the server.  `residualsPending`: a fit is under way, so a
+//  shown residual strip keeps its room until the new residuals arrive, rather than collapsing.
+DrfChart.prototype.setDataPoints = function(points, residualsPending) {
+  const hadStrip = this.pullHeight > 0;
+  this.allDataPoints = (points && points.length) ? points : null;
+  const shown = (this.allDataPoints && !this.showUnused) ? this.allDataPoints.filter(p => p.fit !== 0)
+                                                         : this.allDataPoints;
+  this.dataPoints = (shown && shown.length) ? shown : null;
+  this.pullPending = !!residualsPending;
+  if (this.pullStripFits() !== hadStrip)
+    this.handleResize();  //the efficiency plot's height changes
   this.updateYAxisRanges();
   this.updateEfficiencyLine();
   this.updateFwhmLine();
   this.updateDataPoints();
 };
 
+// Whether the points the curve was not fit to (fit:0) are drawn.
+DrfChart.prototype.setShowUnusedPoints = function(show) {
+  if (this.showUnused === !!show) return;
+  this.showUnused = !!show;
+  this.setDataPoints(this.allDataPoints, this.pullPending);
+};
+
 DrfChart.prototype.setShowEffPoints = function(show) {
   this.showEffPoints = !!show;
+  if (this.pullStripFits() !== (this.pullHeight > 0))
+    this.handleResize();  //the residual strip comes or goes with the points
   this.updateEfficiencyLine();
   this.updateDataPoints();
 };
@@ -1311,6 +1423,7 @@ DrfChart.prototype.pointValueExtent = function(which) {
     if (p.e < xDomain[0] || p.e > xDomain[1]) continue;
     const v = p[which], s = p[sigKey] > 0 ? p[sigKey] : 0;
     if (!(v > 0)) continue;
+    if ((which === "eff") && (p.fit === 0)) continue;  // a point not fit to never stretches the axis
     lo = Math.min(lo, v - s);
     hi = Math.max(hi, v + Math.min(s, 2 * v));  // a huge error bar shouldnt set the scale
   }
@@ -1322,11 +1435,18 @@ DrfChart.prototype.nearestDataPoint = function(mouse, maxPx) {
   if (!this.dataPoints) return null;
   let best = null, bestD2 = maxPx * maxPx;
   const fwhmVisible = (this.showFwhm !== false) && this.showFwhmPts;
+  const effDomain = this.efficiencyScale.domain();
   for (const p of this.dataPoints) {
     const x = this.xScale(p.e);
     const cands = [];
-    if (this.showEffPoints && p.eff > 0) cands.push(this.efficiencyScale(p.eff));
+    if (this.showEffPoints && p.eff > 0) {
+      // An off-scale point is drawn at the edge of the plot
+      const v = Math.max(effDomain[0], Math.min(effDomain[1], p.eff));
+      cands.push(this.efficiencyScale(v) + ((p.eff > effDomain[1]) ? 6 : ((p.eff < effDomain[0]) ? -6 : 0)));
+    }
     if (fwhmVisible && p.fwhm > 0) cands.push(this.fwhmScale(p.fwhm));
+    if ((this.pullHeight > 0) && this.pullScale && drfChartHasResidual(p))
+      cands.push(this.chartAreaHeight + this.pullGap + this.pullY(p.res));
     for (const y of cands) {
       const d2 = (x - mouse[0]) * (x - mouse[0]) + (y - mouse[1]) * (y - mouse[1]);
       if (d2 < bestD2) { bestD2 = d2; best = p; }
@@ -1343,7 +1463,10 @@ DrfChart.prototype.updateDataPoints = function() {
 
   // Efficiency markers + error bars
   const effPts = (this.showEffPoints && this.showEff !== false) ? pts.filter(p => inRange(p) && p.eff > 0) : [];
-  const effSel = this.effPointsGroup.selectAll("g.drf-eff-point").data(effPts, (p, i) => i);
+  // A point the curve was not fit to never sets the axis; off it, it goes at the plot's edge
+  const effDomain = this.efficiencyScale.domain();
+  const offScale = p => (p.fit === 0) && ((p.eff > effDomain[1]) || (p.eff < effDomain[0]));
+  const effSel = this.effPointsGroup.selectAll("g.drf-eff-point").data(effPts.filter(p => !offScale(p)), (p, i) => i);
   const effEnter = effSel.enter().append("g").attr("class", "drf-eff-point");
   effEnter.append("line").attr("class", "drf-eff-errbar");
   effEnter.append("circle").attr("class", "drf-eff-marker").attr("r", 4);
@@ -1360,9 +1483,16 @@ DrfChart.prototype.updateDataPoints = function() {
       .attr("y2", self.efficiencyScale(Math.max(0, p.eff - sig)))
       .style("display", sig > 0 ? null : "none");
     g.select("circle.drf-eff-marker")
+      .classed("unused", p.fit === 0)
       .attr("cx", x).attr("cy", y)
-      .style("fill", p.color ? p.color : null);
+      .style("fill", (p.color && p.fit !== 0) ? p.color : null)
+      .style("stroke", (p.color && p.fit === 0) ? p.color : null);
   });
+
+  const offPts = effPts.filter(offScale);
+  this.mainOffScale = (offPts.length > 0);
+  this.drawOffScale(this.mainOffScaleGroup, offPts, 0, this.chartAreaHeight,
+                    p => (p.eff > effDomain[1]), p => drfChartFormatSigFigs(p.eff, 3));
 
   // FWHM markers: an "x" on the right axis scale
   const fwhmVisible = (this.showFwhm !== false) && this.showFwhmPts;
@@ -1374,6 +1504,312 @@ DrfChart.prototype.updateDataPoints = function() {
     const x = self.xScale(p.e), y = self.fwhmScale(p.fwhm), r = 3.5;
     return `M${x - r},${y - r}L${x + r},${y + r}M${x - r},${y + r}L${x + r},${y - r}`;
   }).style("stroke", p => p.color ? p.color : null);
+
+  this.updatePullStrip();
+};
+
+
+// The visible efficiency points the curve was not fit to.
+DrfChart.prototype.unusedEffPoints = function() {
+  if (!this.dataPoints || !this.showEffPoints || (this.showEff === false))
+    return [];
+  const x = this.xScale.domain();
+  return this.dataPoints.filter(p => (p.fit === 0) && (p.eff > 0) && (p.e >= x[0]) && (p.e <= x[1]));
+};
+
+
+// Sets the efficiency axis' domain, which the curve and the points it was fit to decide.  A point
+//  the curve was not fit to never stretches it: below it, the axis just goes down to zero (an
+//  efficiency is never negative); above it, the point goes in a lane over the plot (applyMainLanes).
+DrfChart.prototype.setEfficiencyDomain = function(domain) {
+  const below = this.unusedEffPoints().some(p => p.eff < domain[0]);
+  this.efficiencyScale.domain(below ? [0, domain[1]] : domain);
+  this.applyMainLanes();
+};
+
+
+// When a point the curve was not fit to is above the efficiency axis, the plot's scales (and the
+//  clip of its curves) end a lane short of the top: the lane, and the axis break at its edge, then
+//  really are off the scale.
+DrfChart.prototype.applyMainLanes = function() {
+  const d = this.efficiencyScale.domain();
+  this.mainLaneTop = this.unusedEffPoints().some(p => p.eff > d[1]) ? 11 : 0;
+  this.efficiencyScale.range([this.chartAreaHeight, this.mainLaneTop]);
+  this.fwhmScale.range([this.chartAreaHeight, this.mainLaneTop]);
+  this.chartArea.select("#drfchart-clip-" + this.chart.id + " rect")
+    .attr("y", this.mainLaneTop)
+    .attr("height", Math.max(0, this.chartAreaHeight - this.mainLaneTop));
+};
+
+
+// Whether the residual strip is wanted, and there is room for it.
+DrfChart.prototype.pullStripFits = function() {
+  const total = this.chart.clientHeight - this.options.margins.top - this.options.margins.bottom;
+  return this.wantPullStrip() && (total >= 150);
+};
+
+
+// The y of the bottom of the residual strip (where the energy axis is), in chart-area coordinates.
+DrfChart.prototype.xAxisY = function() {
+  return this.chartAreaHeight + this.pullGap + this.pullHeight;
+};
+
+
+// Whether the residual strip is wanted: some point has a residual - or one is on its way, while
+//  the strip is already shown.
+DrfChart.prototype.wantPullStrip = function() {
+  if (!this.dataPoints || (this.showEff === false) || !this.showEffPoints || this.responseSeries)
+    return false;
+  if (this.dataPoints.some(drfChartHasResidual))
+    return true;
+  return !!(this.pullPending && (this.pullHeight > 0));
+};
+
+
+// The strip's y (strip coordinates) of a residual, clamped to the scale.
+DrfChart.prototype.pullY = function(res) {
+  const d = this.pullScale.domain();
+  return this.pullScale(Math.max(d[0], Math.min(d[1], res)));
+};
+
+
+// Draws off-scale points into `g`: a triangle pointing out of the panel [top, bottom] (chart-area
+//  y), at the edge, with the value beside it; and the axis-break marks.
+DrfChart.prototype.drawOffScale = function(g, pts, top, bottom, isAbove, labelFcn) {
+  g.selectAll("*").remove();
+  if (!pts.length) return;
+
+  const self = this;
+  let anyAbove = false, anyBelow = false;
+  pts.forEach(function(p) {
+    const above = isAbove(p);
+    anyAbove = anyAbove || above;
+    anyBelow = anyBelow || !above;
+    const x = self.xScale(p.e);
+    const tipY = above ? (top + 1) : (bottom - 1);
+    g.append("path")
+      .attr("class", "drf-offscale-marker" + ((p.fit === 0) ? " unused" : ""))
+      .attr("d", drfChartTriangle(x, tipY, above, 8))
+      .style("stroke", p.color ? p.color : null)
+      .style("fill", (p.color && p.fit !== 0) ? p.color : null);
+    g.append("text")
+      .attr("class", "drf-offscale-label")
+      .attr("x", x + 6)
+      .attr("y", above ? (top + 9) : (bottom - 2))
+      .text(labelFcn(p));
+  });
+
+  // The axis break: two short slanted strokes across the left axis, where the lane starts
+  const lane = 11;
+  const addBreak = function(y) {
+    const b = g.append("g").attr("class", "drf-axis-break").attr("transform", `translate(0,${y})`);
+    b.append("rect").attr("x", -4).attr("y", -2).attr("width", 8).attr("height", 4);
+    b.append("line").attr("x1", -4).attr("y1", 1).attr("x2", 4).attr("y2", -3);
+    b.append("line").attr("x1", -4).attr("y1", 3).attr("x2", 4).attr("y2", -1);
+  };
+  if (anyAbove) addBreak(top + lane);
+  if (anyBelow) addBreak(bottom - lane);
+};
+
+
+// (Re)draws the residual strip under the efficiency plot, and the key to the markers.
+DrfChart.prototype.updatePullStrip = function() {
+  if (this.inPullUpdate) return;  // adjustLeftMargin (below) redraws the points, which come back here
+  this.inPullUpdate = true;
+  const left = this.options.margins.computedLeft;
+  try {
+    // Again while the strip's tick labels move the left margin (which moves everything)
+    for (let pass = 0; (pass < 3) && this.drawPullStrip(); ++pass) {}
+  } finally {
+    this.inPullUpdate = false;
+  }
+
+  // The curves were drawn before the strip, on the x scale the margin has since moved
+  if (left !== this.options.margins.computedLeft) {
+    this.updateEfficiencyLine();
+    this.updateFwhmLine();
+    this.updateAngleSeries();
+  }
+};
+
+
+// Returns true if it moved the left margin, so needs drawing again (it is drawn in full either way).
+DrfChart.prototype.drawPullStrip = function() {
+  const g = this.pullGroup;
+  const w = this.chartAreaWidth, h = this.pullHeight;
+  const pts = this.dataPoints || [];
+  const anyUnused = (this.showEffPoints && (this.showEff !== false)) && pts.some(p => (p.fit === 0) && (p.eff > 0 || drfChartHasResidual(p)));
+  let stripOffScale = false;
+
+  if (!(h > 0)) {
+    g.style("display", "none");
+    this.pullAxisLabel.style("display", "none");
+    this.pullScale = null;
+    this.drawMarkerKey(anyUnused, this.mainOffScale, this.mainLaneTop || 0, null);  // top right of the plot
+    return false;
+  }
+
+  g.style("display", null).attr("transform", `translate(0, ${this.chartAreaHeight + this.pullGap})`);
+  this.pullBg.attr("x", 0).attr("y", 0).attr("width", w).attr("height", h);
+  g.select("#drfchart-pull-clip-" + this.chart.id + " rect").attr("width", w).attr("height", h);
+  this.pullBaseline.attr("x1", 0).attr("x2", w).attr("y1", -this.pullGap).attr("y2", -this.pullGap);
+
+  const xDomain = this.xScale.domain();
+  const inX = p => (p.e >= xDomain[0]) && (p.e <= xDomain[1]);
+  const resPts = pts.filter(p => drfChartHasResidual(p) && inX(p));
+
+  // The fit's own band (the same numbers as the band around the curve above), over the view
+  const band = [];
+  if (this.detector && this.detector.hasEffUncert()) {
+    const n = Math.max(50, Math.min(300, Math.floor(w / 3)));
+    for (let i = 0; i < n; i++) {
+      const energy = xDomain[0] + (i / (n - 1)) * (xDomain[1] - xDomain[0]);
+      const f = this.detector.dataFracUncert(energy);
+      if (f !== null && isFinite(f) && f > 0)
+        band.push({ energy: energy, f: f });
+    }
+  }
+
+  // The scale: symmetric about zero, set by the points the curve was fit to and by the band over
+  //  the measured energies; a point not fit to never stretches it - it goes in a lane instead.
+  //  An error bar adds at most the point's own distance from zero: a weak peak's huge bar would
+  //  otherwise flatten everything else (longer bars run off the edge).
+  let span = 0;
+  resPts.forEach(function(p) {
+    if (p.fit !== 0)
+      span = Math.max(span, Math.abs(p.res) + Math.min((p.resSig > 0) ? p.resSig : 0, Math.abs(p.res)));
+  });
+  const range = this.dataRange;
+  band.forEach(function(b) {
+    if (range && (b.energy >= range[0]) && (b.energy <= range[1]))
+      span = Math.max(span, b.f);
+  });
+  span = (span > 0) ? Math.max(0.02, drfChartNiceCeil(1.05 * span)) : 0.02;
+  const low = -Math.min(span, 1.0);  // data/fit - 1 is never below -100%
+
+  const lane = 11;
+  const laneTop = resPts.some(p => p.res > span);
+  const laneBottom = resPts.some(p => p.res < low);
+  this.pullScale = d3.scale.linear()
+    .domain([low, span])
+    .range([h - (laneBottom ? lane : 0), laneTop ? lane : 0]);
+
+  // Shading of the energies outside those measured, continuing the plot's above
+  const shade = this.pullShadeGroup;
+  shade.selectAll("rect").remove();
+  if (range) {
+    const addRect = (a, b) => {
+      const x0 = this.xScale(Math.max(a, xDomain[0]));
+      const x1 = this.xScale(Math.min(b, xDomain[1]));
+      if (x1 > x0)
+        shade.append("rect").attr("class", "drf-data-range-shade")
+          .attr("x", x0).attr("y", 0).attr("width", x1 - x0).attr("height", h);
+    };
+    if (range[0] > xDomain[0]) addRect(xDomain[0], range[0]);
+    if (range[1] < xDomain[1]) addRect(range[1], xDomain[1]);
+  }
+
+  const self = this;
+  if (band.length > 1) {
+    const area = d3.svg.area()
+      .x(d => self.xScale(d.energy))
+      .y0(d => self.pullY(-d.f))
+      .y1(d => self.pullY(d.f));
+    this.pullBandPath.datum(band).attr("d", area).style("display", null);
+  } else {
+    this.pullBandPath.style("display", "none");
+  }
+
+  this.pullZeroLine.attr("x1", 0).attr("x2", w).attr("y1", this.pullScale(0)).attr("y2", this.pullScale(0));
+
+  // Points on the scale: error bars and markers (hollow when not fit to)
+  const onPts = resPts.filter(p => (p.res <= span) && (p.res >= low));
+  const sel = this.pullPointsGroup.selectAll("g.drf-pull-point").data(onPts, (p, i) => i);
+  const enter = sel.enter().append("g").attr("class", "drf-pull-point");
+  enter.append("line").attr("class", "drf-eff-errbar");
+  enter.append("circle").attr("class", "drf-eff-marker").attr("r", 3.5);
+  sel.exit().remove();
+  sel.each(function(p) {
+    const pg = d3.select(this);
+    const x = self.xScale(p.e);
+    const sig = (p.resSig > 0) ? p.resSig : 0;
+    pg.select("line.drf-eff-errbar")
+      .attr("x1", x).attr("x2", x)
+      .attr("y1", self.pullY(p.res + sig))
+      .attr("y2", self.pullY(p.res - sig))
+      .style("display", sig > 0 ? null : "none");
+    pg.select("circle.drf-eff-marker")
+      .classed("unused", p.fit === 0)
+      .attr("cx", x).attr("cy", self.pullScale(p.res))
+      .style("fill", (p.color && p.fit !== 0) ? p.color : null)
+      .style("stroke", (p.color && p.fit === 0) ? p.color : null);
+  });
+
+  // Points off the scale: in the lanes, with their value
+  const offPts = resPts.filter(p => (p.res > span) || (p.res < low));
+  stripOffScale = (offPts.length > 0);
+  this.drawOffScale(this.pullOffScaleGroup, offPts, 0, h, p => (p.res > span), p => drfChartPercent(p.res));
+
+  // The strip's own axis: three ticks, in percent
+  const axis = d3.svg.axis()
+    .scale(this.pullScale)
+    .orient("left")
+    .tickValues([low, 0, span])
+    .tickFormat(drfChartPercent);
+  this.pullAxisGroup.call(axis);
+
+  let labelWidth = 0;
+  this.pullAxisGroup.selectAll("text").each(function() {
+    labelWidth = Math.max(labelWidth, this.getBBox().width);
+  });
+  let moved = false;
+  if (Math.ceil(labelWidth) !== Math.ceil(this.pullLabelWidth)) {
+    this.pullLabelWidth = labelWidth;
+    const left = this.options.margins.computedLeft;
+    this.adjustLeftMargin();
+    moved = (left !== this.options.margins.computedLeft);
+  }
+
+  this.pullAxisLabel
+    .style("display", null)
+    .attr("x", -(this.options.margins.top + this.chartAreaHeight + this.pullGap + h / 2))
+    .attr("y", this.leftYAxisLabel.attr("y"));
+
+  this.drawMarkerKey(anyUnused, this.mainOffScale || stripOffScale, this.chartAreaHeight + this.pullGap, null);
+  return moved;
+};
+
+
+// Draws the key to the point markers - "used in fit", "not used in fit", "not used, off scale" - at the top
+//  right of the strip (`top`, chart-area y), or above `bottom` without one; only when there are
+//  hollow or off-scale markers to explain.
+DrfChart.prototype.drawMarkerKey = function(anyUnused, anyOffScale, top, bottom) {
+  const g = this.keyGroup;
+  g.selectAll("*").remove();
+  if (!anyUnused && !anyOffScale) return;
+
+  const entries = [{ kind: "used", text: "used in fit" }];
+  if (anyUnused) entries.push({ kind: "unused", text: "not used in fit" });
+  if (anyOffScale) entries.push({ kind: "offscale", text: "not used, off scale (value shown)" });
+
+  const box = g.append("rect").attr("class", "drf-marker-key-bg");
+  const row = g.append("g");
+  let x = 4;
+  entries.forEach(function(e) {
+    if (e.kind === "offscale")
+      row.append("path").attr("class", "drf-offscale-marker unused").attr("d", drfChartTriangle(x + 5, 3, true, 8));
+    else
+      row.append("circle").attr("class", "drf-eff-marker drf-key-marker" + ((e.kind === "unused") ? " unused" : ""))
+        .attr("cx", x + 5).attr("cy", 7).attr("r", 3.5);
+    const t = row.append("text").attr("class", "drf-marker-key-text").attr("x", x + 13).attr("y", 11).text(e.text);
+    x += 13 + t.node().getBBox().width + 10;
+  });
+
+  const kw = x - 6, kh = 15;
+  const kx = Math.max(0, this.chartAreaWidth - kw - 3);
+  const ky = (bottom !== null) ? (bottom - kh) : (top + 2);
+  box.attr("x", 0).attr("y", 0).attr("width", kw).attr("height", kh);
+  g.attr("transform", `translate(${kx},${ky})`);
 };
 
 // Shades the energy regions outside [low, high]; high <= low clears it.
@@ -1385,7 +1821,10 @@ DrfChart.prototype.setDataRange = function(low, high) {
 DrfChart.prototype.updateDataRangeShading = function() {
   const g = this.dataRangeGroup;
   g.selectAll("rect").remove();
-  if (!this.dataRange) return;
+  if (!this.dataRange) {
+    this.updatePullStrip();
+    return;
+  }
   const xDomain = this.xScale.domain();
   const h = this.chartAreaHeight;
   const addRect = (a, b) => {
@@ -1397,4 +1836,5 @@ DrfChart.prototype.updateDataRangeShading = function() {
   };
   if (this.dataRange[0] > xDomain[0]) addRect(xDomain[0], this.dataRange[0]);
   if (this.dataRange[1] < xDomain[1]) addRect(this.dataRange[1], xDomain[1]);
+  this.updatePullStrip();
 };

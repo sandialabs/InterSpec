@@ -159,6 +159,15 @@ add_test( NAME TChartImageRender
   WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
 )
 
+# The painter-based DRF images: the efficiency chart with its residual strip, and the detector
+#  geometry cross-section.  Needs Wt::Test for the in-session case (translated text).
+add_executable( test_DrfImages test_DrfImages.cpp )
+target_link_libraries( test_DrfImages PRIVATE InterSpecLib ${Wt_TEST_LIBRARY} )
+add_test( NAME TDrfImages
+  COMMAND $<TARGET_FILE:test_DrfImages> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
+
 
 add_executable( test_DecayBatchCalc test_DecayBatchCalc.cpp )
 target_link_libraries( test_DecayBatchCalc PRIVATE InterSpecLib )

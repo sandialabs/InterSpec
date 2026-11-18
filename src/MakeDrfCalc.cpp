@@ -746,4 +746,79 @@ int defaultEquationTerms( const int npoints, const int maxTerms )
   return std::min( maxTerms, std::max( std::min(npoints, 2), npoints - 2 ) );
 }//defaultEquationTerms(...)
 
+
+double efficiencyFracUncert( const double energy, const MakeDrfFit::EffFitResult &fit )
+{
+  if( fit.coefs.empty() || !(energy > 0.0) || !std::isfinite(energy) )
+    return -1.0;
+
+  const float x = static_cast<float>( energy );
+  const double eff = DetectorPeakResponse::expOfLogPowerSeriesEfficiency( x, fit.coefs );
+  const double sigma = DetectorPeakResponse::expOfLogPowerSeriesEfficiencyUncert( x, fit.coefs,
+                                                                                   fit.covRowMajor );
+  if( !(eff > 0.0) || !std::isfinite(eff) || !(sigma >= 0.0) || !std::isfinite(sigma) )
+    return -1.0;
+
+  return sigma / eff;
+}//efficiencyFracUncert(...)
+
+
+vector<EffResidual> efficiencyResiduals( const vector<MakeDrfFit::EffFitPoint> &points,
+                                         const MakeDrfFit::EffFitResult &fit,
+                                         const vector<bool> &usedInFit )
+{
+  assert( usedInFit.empty() || (usedInFit.size() == points.size()) );
+
+  vector<EffResidual> answer( points.size() );
+  for( size_t i = 0; i < points.size(); ++i )
+    answer[i].usedInFit = (usedInFit.size() != points.size()) || usedInFit[i];
+
+  if( fit.coefs.empty() )
+    return answer;
+
+  // The stored covariance is inflated by the Birge scale; the fit itself weighted the points by
+  //  their stated uncertainties, which is what a fitted point's residual variance follows.
+  const double birge = (std::isfinite(fit.birgeScale) && (fit.birgeScale > 1.0)) ? fit.birgeScale : 1.0;
+
+  for( size_t i = 0; i < points.size(); ++i )
+  {
+    const MakeDrfFit::EffFitPoint &p = points[i];
+    EffResidual &r = answer[i];
+
+    const double m = p.efficiency;
+    const double f = DetectorPeakResponse::expOfLogPowerSeriesEfficiency( p.energy, fit.coefs );
+    if( !(p.energy > 0.0f) || !(m > 0.0) || !std::isfinite(m) || !(f > 0.0) || !std::isfinite(f) )
+      continue;
+
+    const double fm = std::sqrt( double(p.fracStatUncert)*p.fracStatUncert
+                                 + double(p.fracCertUncert)*p.fracCertUncert
+                                 + double(p.fracDistUncert)*p.fracDistUncert );
+    const double ff = efficiencyFracUncert( p.energy, fit );
+
+    r.measured = m;
+    r.fit = f;
+    r.measFracUncert = fm;
+    r.fitFracUncert = (ff >= 0.0) ? ff : std::numeric_limits<double>::quiet_NaN();
+    r.relative = m/f - 1.0;
+    r.relativeUncert = (m/f) * fm;
+
+    const double meas_var = (m*fm) * (m*fm);
+    const double fit_var = (ff >= 0.0) ? (f*ff) * (f*ff) : 0.0;
+    double var = meas_var + fit_var;
+    if( r.usedInFit )
+    {
+      // The small floor keeps float rounding of a covariance that (nearly) uses up a point's
+      //  variance - a curve with about as many terms as points - from giving a huge pull.
+      const double reduced = meas_var - fit_var/birge;
+      if( reduced > 1.0E-4*meas_var )
+        var = reduced;
+    }//if( r.usedInFit )
+
+    if( (var > 0.0) && std::isfinite(var) )
+      r.pull = (m - f) / std::sqrt( var );
+  }//for( size_t i = 0; i < points.size(); ++i )
+
+  return answer;
+}//efficiencyResiduals(...)
+
 }//namespace MakeDrfCalc

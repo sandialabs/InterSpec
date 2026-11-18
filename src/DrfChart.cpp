@@ -24,6 +24,7 @@
 #include "InterSpec_config.h"
 
 
+#include <cmath>
 #include <atomic>
 #include <memory>
 #include <string>
@@ -86,6 +87,7 @@ DrfChart::DrfChart()
   m_showEffPoints( true ),
   m_showFwhmPoints( true ),
   m_keepZoom( false ),
+  m_showUnusedPoints( true ),
   m_dataRangeLow( 0.0 ),
   m_dataRangeHigh( 0.0 )
 {
@@ -304,7 +306,7 @@ void DrfChart::setIntrinsicEfficiency( const bool intrinsic )
 }//DrfChart::setIntrinsicEfficiency(...)
 
 
-void DrfChart::setDataPoints( const std::vector<DrfChartPoint> &points )
+void DrfChart::setDataPoints( const std::vector<DrfChartPoint> &points, const bool residualsPending )
 {
   WStringStream js;
   js << "[";
@@ -315,9 +317,24 @@ void DrfChart::setDataPoints( const std::vector<DrfChartPoint> &points )
        << ",eff:" << p.efficiency << ",effSig:" << p.efficiencyUncert
        << ",fwhm:" << p.fwhm << ",fwhmSig:" << p.fwhmUncert
        << ",label:" << WWebWidget::jsStringLiteral(p.label)
-       << ",color:" << WWebWidget::jsStringLiteral(p.color) << "}";
+       << ",color:" << WWebWidget::jsStringLiteral(p.color)
+       << ",fit:" << (p.usedInFit ? 1 : 0);
+    // A non-finite number would print as "nan"/"inf", which is not valid JS
+    if( std::isfinite(p.residual) )
+    {
+      js << ",res:" << p.residual
+         << ",resSig:" << (std::isfinite(p.residualUncert) ? p.residualUncert : 0.0)
+         << ",pull:";
+      if( std::isfinite(p.pull) )
+        js << p.pull;
+      else
+        js << "null";
+    }//if( the point has a residual )
+    js << "}";
   }
   js << "]";
+
+  js << (residualsPending ? ",true" : ",false");
 
   m_dataPointsJs = js.str();
   doChartJs( "setDataPoints(" + m_dataPointsJs + ")" );
@@ -344,6 +361,13 @@ void DrfChart::setDataRange( const double lowKeV, const double highKeV )
   m_dataRangeHigh = highKeV;
   doChartJs( "setDataRange(" + std::to_string(lowKeV) + "," + std::to_string(highKeV) + ")" );
 }//setDataRange(...)
+
+
+void DrfChart::setShowUnusedPoints( const bool show )
+{
+  m_showUnusedPoints = show;
+  doChartJs( "setShowUnusedPoints(" + string(show ? "true" : "false") + ")" );
+}//setShowUnusedPoints(...)
 
 
 void DrfChart::setKeepZoomOnUpdate( const bool keep )
@@ -422,6 +446,7 @@ void DrfChart::defineJavaScript()
   doChartJs( "setShowEffPoints(" + string(m_showEffPoints ? "true" : "false") + ")" );
   doChartJs( "setShowFwhmPoints(" + string(m_showFwhmPoints ? "true" : "false") + ")" );
   doChartJs( "setKeepZoom(" + string(m_keepZoom ? "true" : "false") + ")" );
+  doChartJs( "setShowUnusedPoints(" + string(m_showUnusedPoints ? "true" : "false") + ")" );
   if( m_dataRangeHigh > m_dataRangeLow )
     doChartJs( "setDataRange(" + std::to_string(m_dataRangeLow) + ","
                                + std::to_string(m_dataRangeHigh) + ")" );

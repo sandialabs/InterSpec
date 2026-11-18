@@ -50,6 +50,35 @@ using namespace Wt;
 namespace
 {
   const double ns_deg_to_rad = 3.14159265358979323846 / 180.0;
+
+  /** Adds Wt's arc (degrees, counter-clockwise from 3 o'clock, as drawn) to `path` (or, if null,
+   to the context's path), through `transform` (may be null).  A whole circle goes in as two halves:
+   CoreGraphics draws nothing for an arc from a to a + 2pi when the path already has a current point
+   (as Wt's paths do - `WPainterPath::addEllipse` starts with a move-to), in the direction this
+   flipped-y context uses for Wt's counter-clockwise. */
+  void add_arc( CGContextRef ctx, CGMutablePathRef path, const CGAffineTransform *transform,
+                const double cx, const double cy, const double radius,
+                const double startAngleDeg, double spanAngleDeg )
+  {
+    static const double EPSILON = 1e-4;
+    const bool whole = (std::fabs( spanAngleDeg ) >= (360.0 - EPSILON));
+    if( whole )
+      spanAngleDeg = (spanAngleDeg > 0.0) ? 360.0 : -360.0;
+
+    // In flipped coords, clockwise=1 renders as CCW visually (matching Wt positive span)
+    const int clockwise = (spanAngleDeg > 0) ? 1 : 0;
+    const int npieces = whole ? 2 : 1;
+    const double piece = spanAngleDeg / npieces;
+    for( int i = 0; i < npieces; ++i )
+    {
+      const double startRad = (startAngleDeg + i*piece) * ns_deg_to_rad;
+      const double endRad = (startAngleDeg + (i + 1)*piece) * ns_deg_to_rad;
+      if( path )
+        CGPathAddArc( path, transform, cx, cy, radius, startRad, endRad, clockwise );
+      else
+        CGContextAddArc( ctx, cx, cy, radius, startRad, endRad, clockwise );
+    }
+  }//add_arc(...)
 }
 
 
@@ -437,21 +466,11 @@ void CGPaintDevice::drawPlainPath( const WPainterPath &path )
         const double cy = s.y();
         const double radius = segments[i + 1].x();
         const double startAngleDeg = segments[i + 2].x();
-        double spanAngleDeg = segments[i + 2].y();
-
-        static const double EPSILON = 1e-4;
-        if( std::fabs( spanAngleDeg ) >= (360.0 - EPSILON) )
-          spanAngleDeg = 360.0;
+        const double spanAngleDeg = segments[i + 2].y();
 
         // Wt angles: degrees, counter-clockwise from 3 o'clock
         // CG angles: radians, counter-clockwise from 3 o'clock in Y-up
-        // Since we flipped Y, CG clockwise=1 gives visual counter-clockwise
-        const double startRad = startAngleDeg * ns_deg_to_rad;
-        const double endRad = (startAngleDeg + spanAngleDeg) * ns_deg_to_rad;
-
-        // In flipped coords, clockwise=1 renders as CCW visually (matching Wt)
-        const int clockwise = (spanAngleDeg > 0) ? 1 : 0;
-        CGContextAddArc( m_ctx, cx, cy, radius, startRad, endRad, clockwise );
+        add_arc( m_ctx, nullptr, nullptr, cx, cy, radius, startAngleDeg, spanAngleDeg );
 
         i += 2;
         break;
@@ -520,24 +539,17 @@ void CGPaintDevice::drawRect( const WRectF &rectangle )
 
 void CGPaintDevice::drawArc( const WRectF &rect, double startAngle, double spanAngle )
 {
-  CGContextSaveGState( m_ctx );
-
-  // Transform to unit circle centered at the ellipse center
-  CGContextTranslateCTM( m_ctx, rect.center().x(), rect.center().y() );
-  CGContextScaleCTM( m_ctx, rect.width() / 2.0, rect.height() / 2.0 );
-
-  const double startRad = startAngle * ns_deg_to_rad;
-  const double endRad = (startAngle + spanAngle) * ns_deg_to_rad;
-
-  // In flipped coords, clockwise=1 renders as CCW visually (matching Wt positive span)
-  const int clockwise = (spanAngle > 0) ? 1 : 0;
+  // A unit circle, scaled to the ellipse in the path itself: scaling the context instead would
+  //  scale the pen's width with it.
+  const CGAffineTransform to_ellipse = CGAffineTransformMake( rect.width() / 2.0, 0.0, 0.0, rect.height() / 2.0,
+                                                              rect.center().x(), rect.center().y() );
+  CGMutablePathRef path = CGPathCreateMutable();
+  add_arc( m_ctx, path, &to_ellipse, 0.0, 0.0, 1.0, startAngle, spanAngle );
 
   CGContextBeginPath( m_ctx );
-  CGContextAddArc( m_ctx, 0, 0, 1.0, startRad, endRad, clockwise );
-
-  // Stroke/fill while the ellipse scaling CTM is still active
+  CGContextAddPath( m_ctx, path );
+  CGPathRelease( path );
   strokeAndFillPath();
-  CGContextRestoreGState( m_ctx );
 }//drawArc(...)
 
 

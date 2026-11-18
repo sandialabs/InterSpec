@@ -114,6 +114,9 @@
   <message id="md-chart-intrinsic-eff-plus-label">Intrinsic Eff. +2σ</message>
   <message id="md-chart-intrinsic-eff-minus-label">Fit Intrinsic Eff. -2σ</message>
   <message id="md-chart-fit-fwhm-label">Fit FWHM</message>
+  <message id="md-chart-key-used">used in fit</message>
+  <message id="md-chart-key-unused">not used in fit</message>
+  <message id="md-chart-key-offscale">not used, off scale (value shown)</message>
 
   <!-- msd- is short for MakeDrfSrcDef -->
   <message id="msd-distance">Distance</message>

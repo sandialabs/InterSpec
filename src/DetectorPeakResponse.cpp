@@ -7724,6 +7724,12 @@ std::string DetectorPeakResponse::toJSON(float minEnergy, float maxEnergy) const
   {
     json << "null";
   }
+
+  // The stored curve is one element's (see #efficiencyMultiple); the sampled formula above already
+  //  has the multiple in it (via farFieldIntrinsicEfficiency), the stored forms need it applied.
+  const double eff_multiple = efficiencyMultiple();
+  if( !sample_intrinsic && (eff_multiple != 1.0) && (eff_multiple > 0.0) && std::isfinite(eff_multiple) )
+    json << ",\"efficiencyMultiple\":" << eff_multiple;
   
   // Add FWHM data if available
   json << ",\"fwhm\":";

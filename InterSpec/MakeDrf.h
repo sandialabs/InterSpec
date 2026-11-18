@@ -29,6 +29,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include <optional>
 
 #include <Wt/WContainerWidget.h>
 #include <Wt/Core/observing_ptr.hpp>
@@ -37,7 +38,6 @@
 #include "InterSpec/GroupBox.h"
 #include "InterSpec/MakeDrfFit.h"
 #include "InterSpec/MakeDrfCalc.h"
-#include "InterSpec/MakeDrfChart.h"
 #include "InterSpec/PeakFitUtils.h"
 #include "InterSpec/DetectorEfficiency.h"
 
@@ -260,6 +260,10 @@ protected:
    embedded geometry/MC tool with it. */
   void updateChartDetector();
 
+  /** Sends #m_dataPoints (with their residuals, once there is a curve) to the chart;
+   `fitPending` when a fit, and so new residuals, will follow. */
+  void updateChartPoints( const bool fitPending );
+
   /** The DRF the current fit describes, WITHOUT a CeeLo response or geometry attached - the
    chart preview and the MC tool's seed.  Throws when there is no valid fit. */
   std::shared_ptr<DetectorPeakResponse> assembleLegacyDrf() const;
@@ -405,8 +409,12 @@ protected:
 
   /** The per-peak data behind the chart, CSV summary and reference sheet, and the (flat-disk)
    diameter it was computed with. */
-  std::vector<MakeDrfChart::DataPoint> m_dataPoints;
+  std::vector<MakeDrfCalc::EffDataPoint> m_dataPoints;
   double m_dataDiameter;
+
+  /** Parallel to #m_dataPoints: the point each gave the efficiency fit (intrinsic, per element, in the
+   equation's energy units), if it gave one - what the curve, and the residuals, are computed on. */
+  std::vector<std::optional<MakeDrfFit::EffFitPoint>> m_dataFitPoints;
 
   /** The efficiency multiple (MakeDrfCalc::GeometryChoice::efficiencyMultiple) #m_dataPoints were fit
    with: the fitted equation is one element's, so everything shown for the detector is this times it. */
