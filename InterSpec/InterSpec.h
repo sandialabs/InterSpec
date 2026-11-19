@@ -783,6 +783,12 @@ public:
    */
   ShieldingSourceDisplay *shieldingSourceFit( const bool create_window = true );
   void closeShieldingSourceFit();
+
+  /** If the Activity/Shielding Fit tool is open and the user has changed its model since it was
+   last saved or loaded, saves the model to the foreground SpecMeas, keyed by the displayed
+   foreground sample numbers.  Tool states are only saved for sample numbers the user actually
+   did something for; other sample numbers inherit the most recently used state.
+   */
   void saveShieldingSourceModelToForegroundSpecMeas();
 
   /** Copies into the foreground SpecMeas the state that open tools keep outside of it - the
@@ -790,6 +796,22 @@ public:
    conversation - so a save or export of the foreground includes all of the user's work.
    */
   void syncAllToolStateToForegroundSpecMeas();
+
+  /** Same as #syncAllToolStateToForegroundSpecMeas, but only the analysis tools (Activity/Shielding,
+   Isotopics by nuclides and from peaks) - not the LLM conversation.
+   Only tools the user changed something in are saved; see #saveShieldingSourceModelToForegroundSpecMeas.
+   */
+  void syncToolStatesToForegroundSpecMeas();
+
+  /** For after the displayed foreground (file or sample numbers) changed: loads into each open
+   analysis tool the state saved for the displayed foreground sample numbers.  If there isnt one,
+   the tool keeps what it is showing, which the new samples inherit (and it will only be saved for
+   them if the user then changes something) - unless `new_file`, in which case the new files most
+   recently used state is loaded, if it has one.
+
+   Call #syncToolStatesToForegroundSpecMeas before the displayed foreground changes.
+   */
+  void reloadToolStatesForDisplayedForeground( const bool new_file );
   
   /** Shows the help window; if a preselect (ex., "energy-calibration", or "getting-started"), then that topic will be set to be selected.
    */
@@ -941,9 +963,24 @@ public:
   RelActManualGui *relActManualWidget( const bool createIfNotOpen = false );
   void handleRelActManualClose();
   
+  /** See #saveShieldingSourceModelToForegroundSpecMeas. */
   void saveRelActManualStateToForegroundSpecMeas();
   void saveRelActAutoStateToForegroundSpecMeas();
 #endif
+
+protected:
+  /** Loads into the open tool the state saved for the displayed foreground sample numbers, or if
+   there isnt one, the most recently used state of the foreground file (if `use_most_recent`).
+   Either way, the tool is then marked as not needing to be saved.
+   No undo/redo steps are added.  Returns if a state was loaded.
+   */
+  bool loadShieldingSourceModelFromForegroundSpecMeas( const bool use_most_recent );
+#if( USE_REL_ACT_TOOL )
+  bool loadRelActManualStateFromForegroundSpecMeas( const bool use_most_recent );
+  bool loadRelActAutoStateFromForegroundSpecMeas( const bool use_most_recent );
+#endif
+
+public:
   
 #if( USE_TERMINAL_WIDGET || USE_REL_ACT_TOOL )
   void handleToolTabClosed( const int tabnum );

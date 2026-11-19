@@ -330,7 +330,7 @@ BOOST_AUTO_TEST_CASE( AnalysisN42RoundTrip )
     unique_ptr<rapidxml::xml_document<char>> model = make_unique<rapidxml::xml_document<char>>();
     rapidxml::xml_node<char> *node = model->allocate_node( rapidxml::node_element, "ShieldingSourceFit", "test-model" );
     model->append_node( node );
-    meas.setShieldingSourceModel( std::move(model) );
+    meas.setToolState( SpecMeas::ToolState::ShieldingSourceFit, meas.sample_numbers(), std::move(model) );
   }
 
   LlmToolCall::ImageContent image;

@@ -905,7 +905,7 @@ BOOST_AUTO_TEST_CASE( FitResultsToXmlRoundTrip )
 
     unique_ptr<rapidxml::xml_document<char>> model_xml( new rapidxml::xml_document<char>() );
     BOOST_REQUIRE_NO_THROW( state.serialize( model_xml.get() ) );
-    specmeas.setShieldingSourceModel( std::move(model_xml) );
+    specmeas.setToolState( SpecMeas::ToolState::ShieldingSourceFit, specmeas.sample_numbers(), std::move(model_xml) );
   }
 
   std::stringstream n42_strm;
@@ -914,7 +914,7 @@ BOOST_AUTO_TEST_CASE( FitResultsToXmlRoundTrip )
   SpecMeas reloaded;
   BOOST_REQUIRE_MESSAGE( reloaded.load_from_N42( n42_strm ), "Failed to read back written N42" );
 
-  const rapidxml::xml_document<char> * const model_xml = reloaded.shieldingSourceModel();
+  const std::shared_ptr<const rapidxml::xml_document<char>> model_xml = reloaded.shieldingSourceModel();
   BOOST_REQUIRE_MESSAGE( model_xml && model_xml->first_node(),
                         "N42 written from fit results has no ShieldingSourceFit model in it" );
 
@@ -2152,9 +2152,9 @@ BOOST_AUTO_TEST_CASE( FitAnalystTraceSource )
   shared_ptr<const DetectorPeakResponse> detector = specfile.detector();
   BOOST_REQUIRE( detector && detector->isValid() );
   
-  rapidxml::xml_document<char> *model_xml = specfile.shieldingSourceModel();
+  const std::shared_ptr<const rapidxml::xml_document<char>> model_xml = specfile.shieldingSourceModel();
   BOOST_REQUIRE( model_xml );
-  rapidxml::xml_node<char> *base_node = model_xml->first_node();
+  const rapidxml::xml_node<char> *base_node = model_xml->first_node();
   BOOST_REQUIRE( base_node );
   
   //string xml;
@@ -2343,7 +2343,7 @@ bool load_simple_analyst_n42( const string &n42_path,
   if( !detector || !detector->isValid() )
     return false;
 
-  rapidxml::xml_document<char> *model_xml = specfile->shieldingSourceModel();
+  const std::shared_ptr<const rapidxml::xml_document<char>> model_xml = specfile->shieldingSourceModel();
   if( !model_xml || !model_xml->first_node() )
     return false;
 
@@ -4852,7 +4852,7 @@ BOOST_AUTO_TEST_CASE( SelfAttenUraniumFarStartStuck )
   shared_ptr<const DetectorPeakResponse> det = specfile.detector();
   BOOST_REQUIRE( det && det->isValid() );
 
-  rapidxml::xml_document<char> *model_xml = specfile.shieldingSourceModel();
+  const std::shared_ptr<const rapidxml::xml_document<char>> model_xml = specfile.shieldingSourceModel();
   BOOST_REQUIRE( model_xml && model_xml->first_node() );
   GammaInteractionCalc::ShieldSourceConfig config;
   BOOST_REQUIRE_NO_THROW( config.deSerialize( model_xml->first_node() ) );
@@ -4959,12 +4959,12 @@ BOOST_AUTO_TEST_CASE( FitAnalystShieldingSourcecases )
     if( !loaded )
       continue;
     
-    rapidxml::xml_document<char> *model_xml = specfile.shieldingSourceModel();
+    const std::shared_ptr<const rapidxml::xml_document<char>> model_xml = specfile.shieldingSourceModel();
     BOOST_CHECK_MESSAGE( model_xml, "Analyst file '" << n42_filename << "' doesnt have a ShieldingSourceModel - skipping test." );
     if( !model_xml )
       continue;
     
-    rapidxml::xml_node<char> *base_node = model_xml->first_node();
+    const rapidxml::xml_node<char> *base_node = model_xml->first_node();
     BOOST_CHECK_MESSAGE( base_node, "Analyst file '" << n42_filename << "' has invalid ShieldingSourceModel - skipping test." );
     if( !base_node )
       continue;
@@ -5427,12 +5427,12 @@ BOOST_AUTO_TEST_CASE( ShieldingSourceDisplayGuiRoundTrip )
     if( !loaded )
       continue;
     
-    rapidxml::xml_document<char> *model_xml = specfile.shieldingSourceModel();
+    const std::shared_ptr<const rapidxml::xml_document<char>> model_xml = specfile.shieldingSourceModel();
     BOOST_CHECK_MESSAGE( model_xml, "Analyst file '" << n42_filename << "' doesnt have a ShieldingSourceModel - skipping test." );
     if( !model_xml )
       continue;
     
-    rapidxml::xml_node<char> *base_node = model_xml->first_node();
+    const rapidxml::xml_node<char> *base_node = model_xml->first_node();
     BOOST_CHECK_MESSAGE( base_node, "Analyst file '" << n42_filename << "' has invalid ShieldingSourceModel - skipping test." );
     if( !base_node )
       continue;
@@ -5460,7 +5460,7 @@ BOOST_AUTO_TEST_CASE( ShieldingSourceDisplayGuiRoundTrip )
       continue;
     
     // Verify the measurement has the shielding source model
-    rapidxml::xml_document<char> *loaded_model_xml = meas->shieldingSourceModel();
+    const std::shared_ptr<const rapidxml::xml_document<char>> loaded_model_xml = meas->shieldingSourceModel();
     BOOST_CHECK_MESSAGE( loaded_model_xml && loaded_model_xml->first_node(),
                         "Analyst file '" << n42_filename << "' measurement doesn't have shielding source model after loading - skipping test." );
     if( !loaded_model_xml || !loaded_model_xml->first_node() )

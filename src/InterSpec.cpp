@@ -4437,7 +4437,7 @@ void InterSpec::loadStateFromDb( Wt::Dbo::ptr<UserState> entry )
     //  20250303: for a long time (10 years?) we've just stored the ShieldingSourceModel as part of
     //            `SpecMeas`, and we arent doing a great job of actually loading the associated
     //            model, so lets just not.  I guess we could/should set `fitmodel->xmlData` to
-    //            `foreground->setShieldingSourceModel(...)`, but this would require testing I dont
+    //            `foreground->setToolState(...)`, but this would require testing I dont
     //            think I can do easily, so we'll just ignore this.
     //Dbo::ptr<ShieldingSourceModel> fitmodel;
     //if( entry->shieldSourceModelId >= 0 )
@@ -8566,7 +8566,19 @@ void InterSpec::finishHardBackgroundSub( std::shared_ptr<bool> truncate_neg, std
              << e.what() << endl;
       }//try / catch to fit peaks
     }//if( we need to refit peaks )
-    
+
+    // Carry over the analysis tool states the displayed foreground samples use (saving any changes
+    //  first), as the background subtracted spectrum continues the same analysis.
+    syncToolStatesToForegroundSpecMeas();
+    const set<int> &fore_samples = displayedSamples( SpecUtils::SpectrumType::Foreground );
+    for( int i = 0; i < static_cast<int>(SpecMeas::ToolState::NumToolStates); ++i )
+    {
+      const SpecMeas::ToolState type = static_cast<SpecMeas::ToolState>( i );
+      const shared_ptr<const rapidxml::xml_document<char>> state = m_dataMeasurement->toolState( type, fore_samples );
+      if( state && state->first_node() )
+        newmeas->setToolState( type, {newspec->sample_number()}, SampleKeyedToolStates::cloneToDoc( state->first_node() ) );
+    }//for( loop over tool types )
+
     // Get rid of the previously displayed background if there was one
     setSpectrum( nullptr, {}, SpecUtils::SpectrumType::Background, {} );
     
@@ -11030,27 +11042,8 @@ RelActAutoGui *InterSpec::relActAutoWindow( const bool createIfNotOpen )
   
   m_relActAutoWindow->finished().connect( this, [this](){ handleRelActAutoClose(); } );
   
-  try
-  {
-    std::unique_ptr<RelActCalcAuto::RelActAutoGuiState> relActState = m_dataMeasurement
-    ? m_dataMeasurement->getRelActAutoGuiState()
-    : nullptr;
-    if( relActState )
-    {
-      m_relActAutoGui->deSerialize( *relActState );
-      m_relActAutoGui->checkIfInUserConfigOrCreateOne( true );
-    }
-  }catch( std::exception &e )
-  {
-    passMessage( "Error setting &quot;Isotopics from nuclides&quot; state to previously used state: "
-                + std::string(e.what()), WarningWidget::WarningMsgHigh );
-    
-#if( PERFORM_DEVELOPER_CHECKS )
-    log_developer_error( __func__, ("Error deserializing Rel. Act. GUI state: " + string(e.what())).c_str() );
-#endif
-    
-    //assert( 0 );
-  }//try / catch
+  // The state saved for the displayed samples, or else the one most recently used for this file.
+  loadRelActAutoStateFromForegroundSpecMeas( true );
   
   if( m_undo && m_undo->canAddUndoRedoNow() )
   {
@@ -11144,24 +11137,8 @@ RelActManualGui *InterSpec::createRelActManualWidget()
   assert( m_relActManualMenuItem );
   m_relActManualMenuItem->disable();
   
-  try
-  {
-    rapidxml::xml_document<char> *relActSate = m_dataMeasurement
-                                                 ? m_dataMeasurement->relActManualGuiState()
-                                                 : nullptr;
-    if( relActSate && relActSate->first_node() )
-      m_relActManualGui->deSerialize( relActSate->first_node() );
-  }catch( std::exception &e )
-  {
-    passMessage( "Error setting &quot;Isotopics from peaks&quot; state to previously used state: "
-                 + std::string(e.what()), WarningWidget::WarningMsgHigh );
-    
-#if( PERFORM_DEVELOPER_CHECKS )
-    log_developer_error( __func__, ("Error deserializing Rel. Act. GUI state: " + string(e.what())).c_str() );
-#endif
-    
-    assert( 0 );
-  }//try / catch
+  // The state saved for the displayed samples, or else the one most recently used for this file.
+  loadRelActManualStateFromForegroundSpecMeas( true );
   
   if( m_undo && m_undo->canAddUndoRedoNow() )
   {
@@ -11226,21 +11203,24 @@ void InterSpec::handleRelActManualClose()
 
 void InterSpec::saveRelActManualStateToForegroundSpecMeas()
 {
-  if( !m_relActManualGui || !m_dataMeasurement )
+  // Only save what the user changed, so other samples keep inheriting the most recently used state.
+  if( !m_relActManualGui || !m_dataMeasurement || !m_relActManualGui->stateNeedsSaving() )
     return;
   
-  string xml_data;
   std::unique_ptr<rapidxml::xml_document<char>> doc( new rapidxml::xml_document<char>() );
   
   m_relActManualGui->serialize( doc.get() );
   
-  m_dataMeasurement->setRelActManualGuiState( std::move(doc) );
+  m_dataMeasurement->setToolState( SpecMeas::ToolState::RelActManual,
+                                   displayedSamples(SpecUtils::SpectrumType::Foreground), std::move(doc) );
+  m_relActManualGui->markStateSaved();
 }//void saveRelActManualStateToForegroundSpecMeas()
 
 
 void InterSpec::saveRelActAutoStateToForegroundSpecMeas()
 {
-  if( !m_relActAutoGui || !m_dataMeasurement )
+  // Only save what the user changed, so other samples keep inheriting the most recently used state.
+  if( !m_relActAutoGui || !m_dataMeasurement || !m_relActAutoGui->stateNeedsSaving() )
     return;
 
   RelActCalcAuto::RelActAutoGuiState state;
@@ -11248,12 +11228,93 @@ void InterSpec::saveRelActAutoStateToForegroundSpecMeas()
   try
   {
     m_relActAutoGui->serialize( state );
-    m_dataMeasurement->setRelActAutoGuiState( &state );
+    m_dataMeasurement->setRelActAutoGuiState( displayedSamples(SpecUtils::SpectrumType::Foreground), &state );
+    m_relActAutoGui->markStateSaved();
   }catch( std::exception &e )
   {
     passMessage( "Error saving Rel. Act. Auto state: " + string(e.what()), WarningWidget::WarningMsgHigh );
   }
 }//void saveRelActAutoStateToForegroundSpecMeas()
+
+
+bool InterSpec::loadRelActManualStateFromForegroundSpecMeas( const bool use_most_recent )
+{
+  if( !m_relActManualGui )
+    return false;
+
+  bool loaded = false;
+  if( m_dataMeasurement )
+  {
+    const set<int> &samples = displayedSamples( SpecUtils::SpectrumType::Foreground );
+    bool is_exact = false;
+    const shared_ptr<const rapidxml::xml_document<char>> doc
+              = m_dataMeasurement->toolState( SpecMeas::ToolState::RelActManual, samples, &is_exact );
+
+    if( doc && doc->first_node() && (is_exact || use_most_recent) )
+    {
+      try
+      {
+        UndoRedoManager::BlockUndoRedoInserts undo_blocker;
+        m_relActManualGui->deSerialize( doc->first_node() );
+        loaded = true;
+
+        if( is_exact )
+          m_dataMeasurement->markToolStateUsed( SpecMeas::ToolState::RelActManual, samples );
+      }catch( std::exception &e )
+      {
+        passMessage( "Error setting &quot;Isotopics from peaks&quot; state to previously used state: "
+                     + std::string(e.what()), WarningWidget::WarningMsgHigh );
+#if( PERFORM_DEVELOPER_CHECKS )
+        log_developer_error( __func__, ("Error deserializing Rel. Act. GUI state: " + string(e.what())).c_str() );
+#endif
+      }//try / catch
+    }//if( we have a state to use )
+  }//if( m_dataMeasurement )
+
+  m_relActManualGui->markStateSaved();
+
+  return loaded;
+}//bool loadRelActManualStateFromForegroundSpecMeas( const bool use_most_recent )
+
+
+bool InterSpec::loadRelActAutoStateFromForegroundSpecMeas( const bool use_most_recent )
+{
+  if( !m_relActAutoGui )
+    return false;
+
+  bool loaded = false;
+  if( m_dataMeasurement )
+  {
+    try
+    {
+      const set<int> &samples = displayedSamples( SpecUtils::SpectrumType::Foreground );
+      bool is_exact = false;
+      const unique_ptr<RelActCalcAuto::RelActAutoGuiState> state
+                                   = m_dataMeasurement->getRelActAutoGuiState( samples, &is_exact );
+      if( state && (is_exact || use_most_recent) )
+      {
+        UndoRedoManager::BlockUndoRedoInserts undo_blocker;
+        m_relActAutoGui->deSerialize( *state );
+        m_relActAutoGui->showLoadedStateAsCustom();
+        loaded = true;
+
+        if( is_exact )
+          m_dataMeasurement->markToolStateUsed( SpecMeas::ToolState::RelActAuto, samples );
+      }//if( we have a state to use )
+    }catch( std::exception &e )
+    {
+      passMessage( "Error setting &quot;Isotopics from nuclides&quot; state to previously used state: "
+                  + std::string(e.what()), WarningWidget::WarningMsgHigh );
+#if( PERFORM_DEVELOPER_CHECKS )
+      log_developer_error( __func__, ("Error deserializing Rel. Act. GUI state: " + string(e.what())).c_str() );
+#endif
+    }//try / catch
+  }//if( m_dataMeasurement )
+
+  m_relActAutoGui->markStateSaved();
+
+  return loaded;
+}//bool loadRelActAutoStateFromForegroundSpecMeas( const bool use_most_recent )
 
 #endif //#if( USE_REL_ACT_TOOL )
 
@@ -11827,29 +11888,92 @@ ShieldingSourceDisplay *InterSpec::shieldingSourceFit( const bool create_window 
 
 void InterSpec::saveShieldingSourceModelToForegroundSpecMeas()
 {
-  if( !m_shieldingSourceFitWindow || !m_shieldingSourceFit || !m_dataMeasurement )
+  // Only save what the user changed, so other samples keep inheriting the most recently used model.
+  if( !m_shieldingSourceFitWindow || !m_shieldingSourceFit || !m_dataMeasurement
+     || !m_shieldingSourceFit->stateNeedsSaving() )
     return;
   
-  string xml_data;
   std::unique_ptr<rapidxml::xml_document<char>> doc( new rapidxml::xml_document<char>() );
   
   m_shieldingSourceFit->serialize( doc.get() );
   
-  m_dataMeasurement->setShieldingSourceModel( std::move(doc) );
+  m_dataMeasurement->setToolState( SpecMeas::ToolState::ShieldingSourceFit,
+                                   displayedSamples(SpecUtils::SpectrumType::Foreground), std::move(doc) );
+  m_shieldingSourceFit->markStateSaved();
 }//void saveShieldingSourceModelToForegroundSpecMeas()
 
 
+bool InterSpec::loadShieldingSourceModelFromForegroundSpecMeas( const bool use_most_recent )
+{
+  if( !m_shieldingSourceFit )
+    return false;
+
+  // A fit of the previously displayed samples must not land on these ones.
+  m_shieldingSourceFit->cancelModelFitWithNoUpdate();
+
+  bool loaded = false;
+  if( m_dataMeasurement )
+  {
+    const set<int> &samples = displayedSamples( SpecUtils::SpectrumType::Foreground );
+    bool is_exact = false;
+    const shared_ptr<const rapidxml::xml_document<char>> doc
+                                  = m_dataMeasurement->shieldingSourceModel( samples, &is_exact );
+
+    if( doc && doc->first_node() && (is_exact || use_most_recent) )
+    {
+      try
+      {
+        UndoRedoManager::BlockUndoRedoInserts undo_blocker;
+        m_shieldingSourceFit->deSerialize( doc->first_node(),
+                                           Wt::WFlags<ShieldingSourceDisplay::DeserializeOptions>{} );
+        loaded = true;
+
+        if( is_exact )
+          m_dataMeasurement->markToolStateUsed( SpecMeas::ToolState::ShieldingSourceFit, samples );
+      }catch( std::exception &e )
+      {
+        passMessage( "There was an error loading the previous shielding/source model for these samples"
+                     " - model state is suspect: " + string(e.what()), WarningWidget::WarningMsgHigh );
+#if( PERFORM_DEVELOPER_CHECKS )
+        log_developer_error( __func__, ("Error deserializing Shielding/Source model: " + string(e.what())).c_str() );
+#endif
+      }//try / catch
+    }//if( we have a state to use )
+  }//if( m_dataMeasurement )
+
+  m_shieldingSourceFit->markStateSaved();
+
+  return loaded;
+}//bool loadShieldingSourceModelFromForegroundSpecMeas( const bool use_most_recent )
+
+
 void InterSpec::syncAllToolStateToForegroundSpecMeas()
+{
+  syncToolStatesToForegroundSpecMeas();
+#if( USE_LLM_INTERFACE )
+  syncLlmHistoryToSpecMeas();
+#endif
+}//void syncAllToolStateToForegroundSpecMeas()
+
+
+void InterSpec::syncToolStatesToForegroundSpecMeas()
 {
   saveShieldingSourceModelToForegroundSpecMeas();
 #if( USE_REL_ACT_TOOL )
   saveRelActManualStateToForegroundSpecMeas();
   saveRelActAutoStateToForegroundSpecMeas();
 #endif
-#if( USE_LLM_INTERFACE )
-  syncLlmHistoryToSpecMeas();
+}//void syncToolStatesToForegroundSpecMeas()
+
+
+void InterSpec::reloadToolStatesForDisplayedForeground( const bool new_file )
+{
+  loadShieldingSourceModelFromForegroundSpecMeas( new_file );
+#if( USE_REL_ACT_TOOL )
+  loadRelActAutoStateFromForegroundSpecMeas( new_file );
+  loadRelActManualStateFromForegroundSpecMeas( new_file );
 #endif
-}//void syncAllToolStateToForegroundSpecMeas()
+}//void reloadToolStatesForDisplayedForeground( const bool new_file )
 
 
 
@@ -12252,6 +12376,10 @@ void InterSpec::changeDisplayedSampleNums( const std::set<int> &samples,
   if( (*sampleset) == samples )
     return;
   
+  // Save tool states the user changed under the samples they were made for, before those change.
+  if( type == SpecUtils::SpectrumType::Foreground )
+    syncToolStatesToForegroundSpecMeas();
+  
   (*sampleset) = samples;
   
   
@@ -12273,6 +12401,10 @@ void InterSpec::changeDisplayedSampleNums( const std::set<int> &samples,
   const auto dets = detectorsToDisplay(type);
   m_displayedSpectrumChangedSignal.emit( type, meas, (*sampleset), dets );
   
+  // Show in the open analysis tools the states saved for the new samples (or keep what they are
+  //  showing, which the new samples then inherit).
+  if( type == SpecUtils::SpectrumType::Foreground )
+    reloadToolStatesForDisplayedForeground( false );
   
   switch( type )
   {
@@ -12735,6 +12867,10 @@ void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
     saveStateAtForegroundChange( true ); //This function will check "AutoSaveSpectraToDb" pref
 #endif //#if( USE_DB_TO_STORE_SPECTRA && !BUILD_AS_UNIT_TEST_SUITE )
     
+    // Save tool states the user changed to the file (and samples) they were made for.  The
+    //  "Isotopics from peaks" tool stays open, and gets the new files state at the end of this function.
+    syncToolStatesToForegroundSpecMeas();
+    
     // Close Shielding/Source fit Window
     if( m_shieldingSourceFitWindow )
     {
@@ -12763,6 +12899,11 @@ void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
   if( (spec_type == SpecUtils::SpectrumType::Foreground) && meas && (previous == meas) )
     syncLlmHistoryToSpecMeas();
 #endif
+  
+  // The same file again (e.g., other samples of it): save tool states the user changed for the samples
+  //  they were made for; the states for the new samples are loaded at the end of this function.
+  if( (spec_type == SpecUtils::SpectrumType::Foreground) && meas && (previous == meas) )
+    syncToolStatesToForegroundSpecMeas();
   
   if( !!meas && isMobile() && !toolTabsVisible()
       /* && options.test(SetSpectrumOptions::CheckToPreservePreviousEnergyCal) */
@@ -13455,6 +13596,13 @@ void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
     }//if( showToolTips )
   }//if( passthrough foreground )
    */
+   
+  // Show in the open analysis tools the states saved for the new foreground samples.
+  if( (spec_type == SpecUtils::SpectrumType::Foreground)
+     && (!sameSpecFile || (prevsamples != displayedSamples(spec_type))) )
+  {
+    reloadToolStatesForDisplayedForeground( !sameSpecFile );
+  }
    
 #if( USE_LLM_INTERFACE )
   // Load LLM conversation history from the new foreground SpecMeas.

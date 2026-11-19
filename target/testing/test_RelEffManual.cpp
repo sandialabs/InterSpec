@@ -170,7 +170,7 @@ BOOST_AUTO_TEST_CASE( FitRelActManualToKnown )
   const shared_ptr<const SpecUtils::Measurement> meas = infile.measurement( 1, infile.detector_names()[0] );
   BOOST_REQUIRE( meas );
   
-  const rapidxml::xml_document<char> * const guiStateXml = infile.relActManualGuiState();
+  const std::shared_ptr<const rapidxml::xml_document<char>> guiStateXml = infile.toolState( SpecMeas::ToolState::RelActManual );
   BOOST_REQUIRE( guiStateXml );
   
   
@@ -264,7 +264,7 @@ BOOST_AUTO_TEST_CASE( FitRelActManualFixedMassFractionConstraint )
   const shared_ptr<const SpecUtils::Measurement> meas = infile.measurement( 1, infile.detector_names()[0] );
   BOOST_REQUIRE( meas );
 
-  const rapidxml::xml_document<char> * const guiStateXml = infile.relActManualGuiState();
+  const std::shared_ptr<const rapidxml::xml_document<char>> guiStateXml = infile.toolState( SpecMeas::ToolState::RelActManual );
   BOOST_REQUIRE( guiStateXml );
 
   RelActManualGui::RelActCalcRawInput calc_raw_input;
@@ -373,7 +373,7 @@ namespace
     const shared_ptr<const SpecUtils::Measurement> meas = s_infile->measurement( 1, s_infile->detector_names()[0] );
     BOOST_REQUIRE( meas );
 
-    const rapidxml::xml_document<char> * const guiStateXml = s_infile->relActManualGuiState();
+    const std::shared_ptr<const rapidxml::xml_document<char>> guiStateXml = s_infile->toolState( SpecMeas::ToolState::RelActManual );
     BOOST_REQUIRE( guiStateXml );
 
     auto guiState = make_shared<RelActManualGui::GuiState>();

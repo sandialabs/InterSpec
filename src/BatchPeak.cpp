@@ -1840,7 +1840,11 @@ BatchPeak::BatchPeakFitResult fit_peaks_in_file( const std::string &exemplar_fil
         
         spec = newspec;
         
-        results.measurement->removeAllPeaks();
+        // Nothing keyed by the original sample numbers (peaks, tool states, etc) applies to the
+        //  background subtracted spectrum - and would be mis-attributed to its sample number.
+        results.measurement->transformSampleKeyedInfo( []( const set<int> & ) -> std::optional<set<int>> {
+          return std::nullopt;
+        } );
         results.measurement->remove_measurements( results.measurement->measurements() );
         results.measurement->add_measurement( spec, true );
       }catch( std::exception &e )

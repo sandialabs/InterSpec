@@ -27,16 +27,21 @@
 
 #include <set>
 #include <map>
+#include <array>
 #include <deque>
 #include <mutex>
 #include <future>
 #include <atomic>
 #include <memory>
+#include <optional>
+#include <functional>
 
 #include <Wt/WSignal.h>
 
 #include "SpecUtils/SpecFile.h"
 #include "SpecUtils/EnergyCalibration.h"
+
+#include "InterSpec/SampleKeyedToolStates.h"
 
 
 
@@ -239,9 +244,9 @@ public:
   virtual void cleanup_after_load( const unsigned int flags
                                          = SpecFile::StandardCleanup );
   
-  /** Removes peaks, displayed sample numbers, and similar if any of the sample
-   numbers or detectors referencing the information are no longer present in the
-   SpecMeas object.
+  /** Removes peaks, LLM history, tool states, displayed sample numbers, and similar if any of the
+   sample numbers or detectors referencing the information are no longer present in the SpecMeas
+   object.  Information keyed by the empty set of sample numbers is kept.
    
    This function is primarily useful if you remove some sample numbers.
    */
@@ -251,6 +256,22 @@ public:
    specific stuff up for any chnages, by calling `SpecMeas::change_sample_numbers_spec_meas_stuff(...)`.
    */
   virtual void change_sample_numbers( const std::vector<std::pair<int,int>> &from_to_sample_nums );
+
+  /** Re-keys all the information this SpecMeas keys by sample numbers - user and automated-search
+   peaks, LLM conversation history, tool states, and the displayed sample numbers - using `new_key`,
+   which returns the new sample numbers for a key, or std::nullopt to drop that information.
+
+   If two keys map to the same new key, the information already under the new key is kept (for tool
+   states, the more recently used is kept).  Does not change the sample numbers of the
+   `SpecUtils::Measurement`s, and does not mark this file as modified.
+   */
+  void transformSampleKeyedInfo( const std::function<std::optional<std::set<int>>(const std::set<int> &)> &new_key );
+
+  /** For when the measurements of `summed` are being replaced by their sum, with sample number
+   `new_sample`: information keyed by exactly `summed` is moved to `{new_sample}`, information keyed
+   by sample numbers that only partly overlap `summed` is dropped, and everything else is left alone.
+   */
+  void rekeySampleKeyedInfoForSum( const std::set<int> &summed, const int new_sample );
 
   /** CAUTION: returns the live deque stored in the peak map - it is the same deque
    `setPeaks(...)` clears in-place, and the same deque PeakModel mutates as the user
@@ -434,32 +455,84 @@ public:
 #endif
   
   
-  /** Returns the shielding source model associated with this SpecMeas
-      Be careful, as you should take a lock on this SpecMeas mutex to
-      make sure another thread doesn't change the model on you.
+  /** The analysis tools whose GUI state is saved with the spectrum file. */
+  enum class ToolState : int
+  {
+    /** The "Activity/Shielding Fit" tool (`ShieldingSourceDisplay`); root node <ShieldingSourceFit>. */
+    ShieldingSourceFit,
+
+    /** The "Isotopics from peaks" tool (`RelActManualGui`); root node <RelActManualGui>. */
+    RelActManual,
+
+    /** The "Isotopics by nuclides" tool (`RelActAutoGui`); root node <RelActCalcAuto>. */
+    RelActAuto,
+
+    NumToolStates
+  };//enum class ToolState
+
+  /** The name of the root XML node of a tool's state. */
+  static const char *toolStateXmlName( const ToolState type );
+
+  /** Returns the tool state to use for the given foreground sample numbers: the one saved for exactly
+   these sample numbers, else the most recently used one (which these samples inherit), else nullptr.
+
+   Tool states are keyed by the foreground sample numbers displayed when they were saved; see
+   `SampleKeyedToolStates`.
+
+   \param is_exact If non-null, set to whether the returned state was saved for exactly `samples`.
    */
-  rapidxml::xml_document<char> *shieldingSourceModel();
-  const rapidxml::xml_document<char> *shieldingSourceModel() const;
-  
-  /** Sets the shielding source model that was serialized by the gui. */
-  void setShieldingSourceModel( std::unique_ptr<rapidxml::xml_document<char>> &&model );
-  
+  std::shared_ptr<const rapidxml::xml_document<char>> toolState( const ToolState type,
+                                                                const std::set<int> &samples,
+                                                                bool *is_exact = nullptr ) const;
+
+  /** Returns the most recently used state of the tool, or nullptr.  For uses where there are no
+   displayed sample numbers to key by (e.g., batch exemplars, tests).
+   */
+  std::shared_ptr<const rapidxml::xml_document<char>> toolState( const ToolState type ) const;
+
+  /** Saves a tool state for the given foreground sample numbers, making it the most recently used.
+   Passing a nullptr `doc` removes the state for exactly these sample numbers.
+   Marks this file as modified, if the content changed.
+   */
+  void setToolState( const ToolState type, const std::set<int> &samples,
+                     std::unique_ptr<rapidxml::xml_document<char>> &&doc );
+
+  /** Makes the state saved for exactly these sample numbers the most recently used one, if there is
+   one.  Does not mark this file as modified.
+   */
+  void markToolStateUsed( const ToolState type, const std::set<int> &samples );
+
+  /** All of a tool's saved states.  Be careful about holding the reference while other threads may
+   modify this SpecMeas.
+   */
+  const SampleKeyedToolStates &toolStates( const ToolState type ) const;
+
+  /** Replaces all of a tool's saved states; marks this file as modified. */
+  void setToolStates( const ToolState type, const SampleKeyedToolStates &states );
+
+  /** Removes all of a tool's saved states; marks this file as modified if there were any. */
+  void clearToolStates( const ToolState type );
+
+  /** Shorthand for `toolState( ToolState::ShieldingSourceFit, ... )`. */
+  std::shared_ptr<const rapidxml::xml_document<char>> shieldingSourceModel( const std::set<int> &samples,
+                                                                           bool *is_exact = nullptr ) const;
+  /** Shorthand for `toolState( ToolState::ShieldingSourceFit )`, the most recently used state. */
+  std::shared_ptr<const rapidxml::xml_document<char>> shieldingSourceModel() const;
+
 #if( USE_REL_ACT_TOOL )
-  rapidxml::xml_document<char> *relActManualGuiState();
-  
-  /** Sets the XML for the GUI state of the maual Rel. Act. widget. */
-  void setRelActManualGuiState( std::unique_ptr<rapidxml::xml_document<char>> &&model );
-  
-  rapidxml::xml_document<char> *relActAutoGuiState();
+  /** Gets the RelActAuto state to use for the given foreground sample numbers (see #toolState) as a
+   struct.  Returns nullptr if there is no state, or it could not be parsed.
+   */
+  std::unique_ptr<RelActCalcAuto::RelActAutoGuiState> getRelActAutoGuiState( const std::set<int> &samples,
+                                                                              bool *is_exact = nullptr ) const;
 
-  /** Sets the XML for the GUI state of the auto Rel. Act. widget. */
-  void setRelActAutoGuiState( std::unique_ptr<rapidxml::xml_document<char>> &&model );
-
-  /** Gets the RelActAuto state as a struct. Returns nullptr if no state is set. */
+  /** Gets the most recently used RelActAuto state as a struct, or nullptr. */
   std::unique_ptr<RelActCalcAuto::RelActAutoGuiState> getRelActAutoGuiState() const;
 
-  /** Sets the RelActAuto state from a struct. Pass nullptr to clear the state. */
-  void setRelActAutoGuiState( const RelActCalcAuto::RelActAutoGuiState *state );
+  /** Saves the RelActAuto state for the given foreground sample numbers.  Pass nullptr to remove the
+   state for exactly these sample numbers (they will then inherit the most recently used state).
+   */
+  void setRelActAutoGuiState( const std::set<int> &samples, const RelActCalcAuto::RelActAutoGuiState *state );
 #endif //#if( USE_REL_ACT_TOOL )
 
 #if( USE_LLM_INTERFACE )
@@ -481,7 +554,7 @@ public:
 
 protected:
   /** Changes all instances of the first sample number, to the second sample number in `m_peaks`, `m_autoSearchPeaks`,
-   `m_displayedSampleNumbers`, and `m_llmConversationHistory`.  DOES NOT change the
+   `m_displayedSampleNumbers`, `m_llmConversationHistory`, and `m_toolStates`.  DOES NOT change the
    sample numbers of `SpecUtils::Measurement` - see `change_sample_numbers` for that.
    */
   void change_sample_numbers_spec_meas_stuff( const std::vector<std::pair<int,int>> &from_to_sample_nums );
@@ -550,12 +623,10 @@ protected:
   /** Guards `m_autoSearchInFlight` and `m_bgRecoveredForForeground`. */
   mutable std::mutex m_autoSearchMutex;
   
-  std::unique_ptr<rapidxml::xml_document<char>> m_shieldingSourceModel;
-  
-#if( USE_REL_ACT_TOOL )
-  std::unique_ptr<rapidxml::xml_document<char>> m_relActManualGuiState;
-  std::unique_ptr<rapidxml::xml_document<char>> m_relActAutoGuiState;
-#endif
+  /** The GUI states of the analysis tools, indexed by `ToolState`, each keyed by foreground sample
+   numbers.  Kept even if the tool isnt compiled in, so they arent lost when the file is re-saved.
+   */
+  std::array<SampleKeyedToolStates,static_cast<size_t>(ToolState::NumToolStates)> m_toolStates;
 
 #if( USE_LLM_INTERFACE )
   SampleNumsToLlmHistoryMap m_llmConversationHistory;
@@ -593,6 +664,9 @@ protected:
    - 20260302, version 2: added <PeakFitDetPrefs>.
    - 20261021, version 3: added <AllSampleNumbers>, so the sample numbers InterSpec keys its
      information by can be restored if the N42 is read back with different sample numbers.
+   - 20261119, version 4: tool states (<ShieldingSourceFit>, <RelActManualGui>, <RelActCalcAuto>)
+     may each appear multiple times, keyed by a `samples` attribute, most recently used first; see
+     `SampleKeyedToolStates::toXml`.  Files with a single sample number are written as before.
    */
   static const int sm_specMeasSerializationVersion;
   
