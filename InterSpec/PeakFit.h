@@ -310,6 +310,27 @@ std::vector< std::shared_ptr<const PeakDef> >
                             const Wt::WFlags<PeakFitLM::PeakFitLMOptions> fit_options );
 
 
+/** The chi2 of `peaks` - their Gaussians and skew, and their continua - against the data, per channel,
+ over the channels from `startx` to `endx` (keV).
+ */
+double evaluate_chi2dof_for_range( const std::vector<PeakDef> &peaks,
+                                   const std::shared_ptr<const SpecUtils::Measurement> &dataH,
+                                   const double startx,
+                                   const double endx );
+
+
+/** Refits each ROI of `peaks` with the skew held at its current values, so only the amplitudes, means,
+ widths, and continua adjust (by a small refinement) - e.g., after a skew fit across many peaks has been
+ applied to them.  Returns, for each input peak (in the same order), its refit peak - or nullptr where
+ its ROI could not be refit.
+ */
+std::vector<std::shared_ptr<const PeakDef>>
+    refitPeaksWithFixedSkew( const std::shared_ptr<const SpecUtils::Measurement> &data,
+                             const DetctorPtr &detector,
+                             const std::vector<std::shared_ptr<const PeakDef>> &peaks,
+                             const PeakFitUtils::CoarseResolutionType det_type );
+
+
 enum MultiPeakInitialGuessMethod
 {
   UniformInitialGuess,    //With a rough prefit performed

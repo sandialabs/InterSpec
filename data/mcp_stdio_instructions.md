@@ -13,6 +13,10 @@ no session argument.
    shielding), currie_mda_calc (detection limits), or the isotopics tools (U enrichment, Pu
    composition: list_isotopics_presets, load_isotopics_preset, perform_isotopics_calculation).
 5. get_spectrum_image returns a PNG of the spectrum, to look at the fits.
+6. To make a detector efficiency function from calibration-source spectra: drf_set_detector_geometry,
+   then for each spectrum load_spectrum_file and drf_add_foreground (sources as on their certificates),
+   then drf_fit, drf_chart_image, and drf_save.  Never guess detector internals: ask, or give only the
+   diameter.
 
 Peaks, calibration, and fit setups persist in the session, so later tools build on earlier ones;
 create_peak_checkpoint / restore_peaks_to_checkpoint undo experiments.  Long fits (isotopics, activity

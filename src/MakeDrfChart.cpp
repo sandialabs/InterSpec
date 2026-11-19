@@ -1345,8 +1345,15 @@ void MakeDrfChart::paintMarkerKey( Wt::WPainter &painter, const Wt::WRectF &area
 
 void MakeDrfChart::paintFitImage( Wt::WPaintDevice &device, const FitImageInput &input )
 {
-  const double width = device.width().toPixels();
-  const double height = device.height().toPixels();
+  const double device_width = device.width().toPixels();
+  const double device_height = device.height().toPixels();
+
+  // The chart is drawn inside the margin, if there is room for one
+  const bool use_margin = (input.margin > 0.0) && (device_width > 4.0*input.margin)
+                          && (device_height > 4.0*input.margin);
+  const double margin = use_margin ? input.margin : 0.0;
+  const double width = device_width - 2.0*margin;
+  const double height = device_height - 2.0*margin;
 
   const MakeDrfCalc::FitResults &fit = input.fit;
   const MakeDrfCalc::GeometryChoice &geom = input.geometry;
@@ -1432,6 +1439,8 @@ void MakeDrfChart::paintFitImage( Wt::WPaintDevice &device, const FitImageInput 
   chart.prepareLayout( width, height );
 
   WPainter p( &device );
+  if( margin > 0.0 )
+    p.translate( margin, margin );
   chart.paint( p, WRectF(0.0, 0.0, width, height) );
   p.end();
 }//void paintFitImage(...)

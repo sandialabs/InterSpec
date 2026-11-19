@@ -423,15 +423,19 @@ public:
     /// curve rather than raw peak fits (lower quality; flagged in the block);
     /// it also selects the knot scheme, since such points carry no statistical
     /// scatter to smooth: one knot per distinct energy (exact interpolation)
-    /// for curve-derived points, versus <=6 quantile-placed knots for raw
-    /// measured points, where over-fitting scatter would cost more than the
-    /// extra flexibility gains.
+    /// for curve-derived points, versus <=6 knots spread evenly in ln-E (each on
+    /// a measured energy) for raw measured points, where over-fitting scatter
+    /// would cost more than the extra flexibility gains.
     /// The points are the WHOLE detector's efficiency, and the model includes
     /// response.efficiency_scale, so set the scale before grounding: k(E) is
     /// then the physics correction to the one modeled element.
+    /// `options` sets how the points are weighted (ignored for curve-derived points); the tau used
+    /// is response.grounding.line_frac_sigma, and points that did not count toward an estimated
+    /// tau are flagged `scatter_outlier`.
     static void ground_to_points(DetectorResponse& response,
                                  std::vector<GroundingPoint> points,
-                                 bool curve_derived);
+                                 bool curve_derived,
+                                 const GroundingOptions& options = GroundingOptions());
 
     /// Fresh quasi-random MC validation bank (never used in any fit; Halton
     /// offset start_index picks a disjoint set -- never split by parity).

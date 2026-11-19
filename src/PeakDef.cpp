@@ -24,7 +24,9 @@
 #include "InterSpec_config.h"
 
 #include <map>
+#include <set>
 #include <regex>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <iostream>
@@ -1927,6 +1929,31 @@ bool PeakDef::skew_parameter_fit_by_default( const SkewType skew_type, const Coe
   const size_t par_num = static_cast<size_t>(coef) - static_cast<size_t>(CoefficientType::SkewPar0);
   return ((coef >= CoefficientType::SkewPar0) && (coef <= CoefficientType::SkewPar5)
           && (par_num < num_skew_parameters(skew_type)));
+}//bool skew_parameter_fit_by_default(...)
+
+
+bool PeakDef::skew_parameter_fit_by_default( const SkewType skew_type, const CoefficientType coef,
+                                             const std::vector<std::shared_ptr<const PeakDef>> &peaks )
+{
+  if( skew_parameter_fit_by_default( skew_type, coef ) )
+    return true;
+
+  const bool is_gadras = (skew_type == SkewType::GadrasGeneric) || (skew_type == SkewType::GadrasCZT);
+  if( !is_gadras || ((coef != CoefficientType::SkewPar2) && (coef != CoefficientType::SkewPar3)) )
+    return false;
+
+  std::set<std::shared_ptr<const PeakContinuum>> rois;
+  double min_energy = std::numeric_limits<double>::max(), max_energy = -std::numeric_limits<double>::max();
+  for( const std::shared_ptr<const PeakDef> &peak : peaks )
+  {
+    if( !peak )
+      continue;
+    rois.insert( peak->continuum() );
+    min_energy = std::min( min_energy, peak->mean() );
+    max_energy = std::max( max_energy, peak->mean() );
+  }
+
+  return (rois.size() > 1) && ((max_energy - min_energy) >= 100.0);
 }//bool skew_parameter_fit_by_default(...)
 
 

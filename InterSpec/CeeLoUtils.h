@@ -37,6 +37,7 @@ struct GadrasDetectorDat;
 struct AngleMaterial;
 struct AngleOutxContents;
 class DetectorPeakResponse;
+struct MeasuredEffPoint;
 
 namespace SandiaDecay{ class SandiaDecayDataBase; }
 namespace PeakFitUtils{ enum class CoarseResolutionType : int; }
@@ -325,7 +326,20 @@ namespace CeeLoUtils
    */
   void groundResponseToFacePoints( ceelo::DetectorResponse &response,
                                    std::vector<ceelo::GroundingPoint> points,
-                                   const bool curve_derived );
+                                   const bool curve_derived,
+                                   const ceelo::GroundingOptions &options = ceelo::GroundingOptions() );
+
+  /** How InterSpec grounds a response to measured (peak-fit) efficiencies: the points' scatter beyond
+   their counting and certificate uncertainties is estimated from the points themselves (REML, see
+   ceelo::GroundingOptions), and kept within 0.25% - for a calibration with too few lines to show
+   it, about what emission probabilities and peak areas carry for strong lines - and 2.5%, so a set
+   still holding outliers is not weighted flat.
+   */
+  ceelo::GroundingOptions measuredPointGroundingOptions();
+
+  /** The points of a detector characterization (Make Detector Response) as grounding points: those
+   with a distance and an efficiency, each from the detector face, on its axis. */
+  std::vector<ceelo::GroundingPoint> groundingPoints( const std::vector<MeasuredEffPoint> &points );
 
   /** THE far-field on-axis query InterSpec's intrinsic (solid-angle-free) views of a response use:
    DetectorPeakResponse::intrinsicEfficiencyEval, its no-geometry efficiencyFracCovariance, and

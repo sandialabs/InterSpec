@@ -1925,6 +1925,30 @@ void PeakModel::setPeakFitFor( const Wt::WModelIndex index,
 }//setPeakFitFor(...)
 
 
+PeakModel::PeakShrdPtr PeakModel::setPeakUseForDrfIntrinsicEff( const PeakShrdPtr &peak, const bool use )
+{
+  const Wt::WModelIndex index = indexOfPeak( peak );
+  if( !m_peaks || !peak || !index.isValid() )
+    throw std::runtime_error( "PeakModel::setPeakUseForDrfIntrinsicEff(...): not a peak of the model" );
+
+  if( peak->useForDrfIntrinsicEffFit() == use )
+    return peak;
+
+  const std::deque<PeakShrdPtr>::iterator energy_pos = find( m_peaks->begin(), m_peaks->end(), peak );
+  if( energy_pos == m_peaks->end() )
+    throw runtime_error( "Serious logic error in setPeakUseForDrfIntrinsicEff(...)" );
+
+  const std::shared_ptr<PeakDef> changed = std::make_shared<PeakDef>( *peak );
+  changed->setUseForDrfIntrinsicEffFit( use );
+  m_sortedPeaks[index.row()] = changed;
+  *energy_pos = changed;
+
+  notifySpecMeasOfPeakChange();
+
+  return changed;
+}//setPeakUseForDrfIntrinsicEff(...)
+
+
 void PeakModel::setContinuumPolynomialFitFor( const Wt::WModelIndex index,
                                               size_t polyCoefNum,
                                               const bool fitfor )

@@ -73,10 +73,11 @@
     automatically be loaded and used.
   </message>
   <message id="md-tt-export-n42">
-    Export a N42 file containing all spectra and peaks used to create this DRF.
-    Source and shielding information is also usually stored into the file as well to,
-    in principal, except for detector diameter and equation orders,
-    provide all the input information used to create the DRF.
+    Export a N42 file that is the complete record of this characterization: every spectrum and
+    peak used, each source as it was entered (activity and its uncertainty, assay date, distance,
+    and shielding), and the detector response.
+    Opening the file in InterSpec, and then this tool, restores the sources, the detector
+    description, and the fit options - so the work can be checked, or carried on.
   </message>
   <message id="md-export-drf-xml">Export detector efficiency XML.</message>
   <message id="md-tt-export-drf-xml">

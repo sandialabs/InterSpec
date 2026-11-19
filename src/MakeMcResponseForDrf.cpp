@@ -270,21 +270,7 @@ vector<ceelo::GroundingPoint> MakeMcResponseForDrf::groundingPointsForDrf(
     const shared_ptr<const MeasuredDrfPoints> raw = drf->measuredPoints();
     if( raw && !raw->empty() )
     {
-      for( const MeasuredEffPoint &p : raw->points() )
-      {
-        if( (p.distance < 0.0f) || (p.efficiency <= 0.0f) )
-          continue;  //fixed-geometry / invalid points cant anchor a geometry model
-
-        ceelo::GroundingPoint gp;
-        gp.energy_keV = p.energy;
-        gp.measured_eff = p.efficiency;
-        gp.frac_stat_sigma = p.fracStatUncert;
-        gp.frac_cert_sigma = p.fracCertUncert;
-        gp.source_key = p.sourceKey;
-        gp.distance_cm = p.distance / PhysicalUnits::cm;
-        gp.cos_theta = 1.0;  //Make Detector Response sources are on-axis
-        answer.push_back( std::move(gp) );
-      }//for( const MeasuredEffPoint &p : raw->points() )
+      answer = CeeLoUtils::groundingPoints( raw->points() );
 
       if( !answer.empty() )
         return answer;
@@ -1041,38 +1027,7 @@ void MakeMcResponseForDrf::importGeometryFromUpload( const std::string &spool_fi
 
   try
   {
-    const shared_ptr<const string> data = DrfImport::readFile( spool_file );
-    const shared_ptr<const DrfImport::ParsedFile> parsed = DrfImport::parseFile( display_name, data, false );
-    parse_notes = parsed->notes;
-
-    // A DRF that states its shape (a saved geometry, or an attached response's own descriptor).
-    for( const shared_ptr<const DetectorPeakResponse> &drf : parsed->drfs )
-    {
-      geom = drf ? drf->monteCarloGeometry() : nullptr;
-      if( geom )
-      {
-        from_name = drf->name();
-        break;
-      }
-    }//for( const auto &drf : parsed->drfs )
-
-    // A geometry-only file (ANGLE .detx/.outx, GADRAS Detector.dat) has its shape on the seed the
-    //  import would characterize.
-    if( !geom )
-    {
-      //  No companion file is passed, so this can never take the slow .par-grid build (which needs
-      //  its DETECTOR.txt) - hence no DrfImport::isSlow() check or worker thread.
-      const DrfImport::Source src = DrfImport::makeSource( parsed, nullptr, 0 );
-      for( const shared_ptr<const DetectorPeakResponse> &drf : { src.base, src.generic } )
-      {
-        geom = drf ? drf->monteCarloGeometry() : nullptr;
-        if( geom )
-        {
-          from_name = drf->name();
-          break;
-        }
-      }//for( base, generic )
-    }//if( !geom )
+    geom = DrfImport::geometryFromFile( spool_file, display_name, from_name, parse_notes );
   }catch( std::exception &e )
   {
     passMessage( WString::tr("mmr-import-geom-error").arg( Wt::Utils::htmlEncode(display_name) )
@@ -2089,7 +2044,8 @@ bool MakeMcResponseForDrf::startGeneration()
       //  imported grid, k only feeds the consistency figure logged below: attachTotalEfficiency
       //  takes the Monte Carlo's total/FEP ratio, ignoring any grounding.)
       if( response && !ground_pts.empty() )
-        CeeLoUtils::groundResponseToFacePoints( *response, ground_pts, curve_derived );
+        CeeLoUtils::groundResponseToFacePoints( *response, ground_pts, curve_derived,
+                                                CeeLoUtils::measuredPointGroundingOptions() );
 
       // Keep only its total, re-expressed onto the grid, whose FEP stays the file's.
       if( response && grid )
@@ -2561,6 +2517,17 @@ void MakeMcResponseForDrf::handleGenerationFinished(
                     * PhysicalUnits::cm );
     m_status->setText( WString::tr("mmr-status-transfer-done")
                         .arg( min_dist ) );
+  }else if( grounded && !result->grounding.curve_derived && (result->grounding.line_frac_sigma > 0.0) )
+  {
+    // How far the measured lines scatter beyond their own uncertainties, as the grounding found
+    size_t num_aside = 0;
+    for( const ceelo::GroundingPoint &p : result->grounding.points )
+      num_aside += p.scatter_outlier;
+    m_status->setText( WString::tr( num_aside ? "mmr-status-done-grounded-scatter-aside"
+                                              : "mmr-status-done-grounded-scatter" )
+                        .arg( SpecUtils::printCompact( 100.0*result->grounding.line_frac_sigma, 2 ) )
+                        .arg( static_cast<int>(num_aside) )
+                        .arg( static_cast<int>(result->grounding.points.size()) ) );
   }else
   {
     m_status->setText( WString::tr( grounded ? "mmr-status-done-grounded"

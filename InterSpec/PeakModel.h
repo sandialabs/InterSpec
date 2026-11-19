@@ -290,6 +290,14 @@ public:
                       const PeakDef::CoefficientType coef,
                       const bool fitfor );
   
+  /** As #setPeakFitFor, for whether `peak` is used for a detector efficiency
+   (PeakDef::useForDrfIntrinsicEffFit), which nothing displayed shows: the peak is replaced in place,
+   with no rows removed or added, so an editor open on it and what follows the peaks are undisturbed.
+   Returns the peak that replaced it (or `peak`, if it already had that value); throws if `peak` is
+   not one of this model's.
+   */
+  PeakShrdPtr setPeakUseForDrfIntrinsicEff( const PeakShrdPtr &peak, const bool use );
+
   //setContinuumPolynomialFitFor(...): analagous to setPeakFitFor(...), but for
   //  the continuum polynomial coefficients.
   void setContinuumPolynomialFitFor( const Wt::WModelIndex index,

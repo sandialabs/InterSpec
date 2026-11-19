@@ -850,9 +850,44 @@ Eigen::Vector3d sourcePositionFromFace( const ceelo::GeometryDescriptor &gd,
 }//sourcePositionFromFace(...)
 
 
+ceelo::GroundingOptions measuredPointGroundingOptions()
+{
+  ceelo::GroundingOptions options;
+  options.estimate_line_scatter = true;
+  options.min_line_frac_sigma = 0.0025;
+  options.max_line_frac_sigma = 0.025;
+  options.outlier_z = 3.0;
+  return options;
+}//measuredPointGroundingOptions()
+
+
+std::vector<ceelo::GroundingPoint> groundingPoints( const std::vector<MeasuredEffPoint> &points )
+{
+  std::vector<ceelo::GroundingPoint> answer;
+  for( const MeasuredEffPoint &p : points )
+  {
+    if( (p.distance < 0.0f) || (p.efficiency <= 0.0f) )
+      continue;  //fixed-geometry or invalid points can not ground a geometry model
+
+    ceelo::GroundingPoint gp;
+    gp.energy_keV = p.energy;
+    gp.measured_eff = p.efficiency;
+    gp.frac_stat_sigma = p.fracStatUncert;
+    gp.frac_cert_sigma = p.fracCertUncert;
+    gp.source_key = p.sourceKey;
+    gp.distance_cm = p.distance / PhysicalUnits::cm;  //from the face; see groundResponseToFacePoints
+    gp.cos_theta = 1.0;  //Make Detector Response sources are on-axis
+    answer.push_back( std::move(gp) );
+  }//for( const MeasuredEffPoint &p : points )
+
+  return answer;
+}//groundingPoints(...)
+
+
 void groundResponseToFacePoints( ceelo::DetectorResponse &response,
                                  std::vector<ceelo::GroundingPoint> points,
-                                 const bool curve_derived )
+                                 const bool curve_derived,
+                                 const ceelo::GroundingOptions &options )
 {
   response.grounding = ceelo::GroundingBlock();
 
@@ -875,7 +910,7 @@ void groundResponseToFacePoints( ceelo::DetectorResponse &response,
     throw std::runtime_error( "the Monte-Carlo geometry passes no photons to its crystal at any"
                               " energy it would be grounded at." );
 
-  ceelo::ResponseGenerator::ground_to_points( response, std::move(usable), curve_derived );
+  ceelo::ResponseGenerator::ground_to_points( response, std::move(usable), curve_derived, options );
 }//groundResponseToFacePoints(...)
 
 

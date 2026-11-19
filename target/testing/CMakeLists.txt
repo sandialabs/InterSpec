@@ -560,6 +560,15 @@ add_test( NAME TCeeLoDrfIntegration
 # Several cases run real MC cross-validation; minutes in Release, far longer in a Debug build.
 set_tests_properties( TCeeLoDrfIntegration PROPERTIES TIMEOUT 5400 )
 
+# A detector geometry entered as text to a ceelo::GeometryDescriptor and back, and which input is
+# at fault when it can not be (DetectorGeometryState); the last case checks the form against it.
+add_executable( test_DetectorGeometryState test_DetectorGeometryState.cpp )
+target_link_libraries( test_DetectorGeometryState PRIVATE InterSpecLib ${Wt_TEST_LIBRARY} )
+add_test( NAME TDetectorGeometryState
+  COMMAND $<TARGET_FILE:test_DetectorGeometryState> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
+
 # The detector-geometry cross-section drawing's model (regions, volumes, masses, JSON): pure C++,
 # no Wt session needed.
 add_executable( test_DetectorGeometryDiagram test_DetectorGeometryDiagram.cpp )
@@ -823,6 +832,25 @@ add_test( NAME TMakeDrfFit
   WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
 )
 
+# Create-DRF: what records a characterization - sample times, source decay and remarks, the
+#  characterization spectrum file, and the CSV summary (MakeDrfCalc); no Wt session needed.
+add_executable( test_MakeDrfExport test_MakeDrfExport.cpp )
+target_link_libraries( test_MakeDrfExport PRIVATE InterSpecLib )
+add_test( NAME TMakeDrfExport
+  COMMAND $<TARGET_FILE:test_MakeDrfExport> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
+
+# Create-DRF, one calibration spectrum at a time (MakeDrfWorkspace): a source from its certificate
+#  to the measurement, entries and backgrounds, the fit with points left out of it, and the fit of
+#  background peaks at the source peaks' energies; no Wt session needed.
+add_executable( test_MakeDrfWorkspace test_MakeDrfWorkspace.cpp )
+target_link_libraries( test_MakeDrfWorkspace PRIVATE InterSpecLib )
+add_test( NAME TMakeDrfWorkspace
+  COMMAND $<TARGET_FILE:test_MakeDrfWorkspace> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
+
 # Create-DRF: each source peak to an absolute-efficiency point (line clustering, decay during the
 #  measurement, shielding/air, background subtraction, unusable-source guard).
 add_executable( test_MakeDrfSamplePoints test_MakeDrfSamplePoints.cpp )
@@ -913,6 +941,38 @@ if( USE_LLM_INTERFACE )
     COMMAND $<TARGET_FILE:test_LlmIsotopicsTool> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
     WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
   )
+
+  # The tools that build a detector efficiency function from calibration-source spectra: the DRF
+  #  workspace of a session, driven through the tool registry (drf_set_detector_geometry, ...).
+  add_executable( test_LlmDrfTool test_LlmDrfTool.cpp )
+  target_link_libraries( test_LlmDrfTool PRIVATE InterSpecLib ${Wt_TEST_LIBRARY} )
+  add_test( NAME TLlmDrfTool
+    COMMAND $<TARGET_FILE:test_LlmDrfTool> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
+    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+  )
+
+  # The DRF tools on a real detector: the JRC open-data point-source spectra of a coaxial HPGe at
+  #  three distances.  Always built (so it stays compile-checked), but only a ctest when the option
+  #  is on and INTERSPEC_JRC_POINT_SOURCE_DIR is the directory of the (uncommitted) spectra, their
+  #  certificates, and the sources.json that gives the test the geometry and certificate values.
+  #  Mirrors INTERSPEC_ENABLE_G2K_PAR_TEST.
+  add_executable( test_DrfJrcPointSources test_DrfJrcPointSources.cpp )
+  target_link_libraries( test_DrfJrcPointSources PRIVATE InterSpecLib ${Wt_TEST_LIBRARY} )
+  option( INTERSPEC_ENABLE_JRC_POINT_SOURCE_TEST
+          "Register the JRC point-source detector characterization (uncommitted data) as a ctest" OFF )
+  set( INTERSPEC_JRC_POINT_SOURCE_DIR "" CACHE STRING
+       "Directory of the (uncommitted) JRC point-source spectra, with its sources.json" )
+  if( INTERSPEC_ENABLE_JRC_POINT_SOURCE_TEST )
+    # Without the directory the test passes having done nothing
+    if( NOT INTERSPEC_JRC_POINT_SOURCE_DIR )
+      message( FATAL_ERROR "INTERSPEC_ENABLE_JRC_POINT_SOURCE_TEST is on, but INTERSPEC_JRC_POINT_SOURCE_DIR is not set." )
+    endif()
+    add_test( NAME TDrfJrcPointSources
+      COMMAND $<TARGET_FILE:test_DrfJrcPointSources> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS} "--jrcdir=${INTERSPEC_JRC_POINT_SOURCE_DIR}"
+      WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+    )
+    set_tests_properties( TDrfJrcPointSources PROPERTIES TIMEOUT 1800 )
+  endif()
 
   add_executable( test_LlmActivityFitTool test_LlmActivityFitTool.cpp )
   target_link_libraries( test_LlmActivityFitTool PRIVATE InterSpecLib ${Wt_TEST_LIBRARY} )

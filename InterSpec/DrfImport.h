@@ -35,6 +35,7 @@
 struct AngleOutxContents;
 class DetectorPeakResponse;
 class DetectorEfficiencyUncert;
+namespace ceelo{ struct GeometryDescriptor; }
 
 /** Identifies and imports detector-efficiency (DRF) files, independent of any GUI.
 
@@ -245,6 +246,23 @@ namespace DrfImport
    */
   std::vector<FoundDetector> groupFiles( const std::vector<InputFile> &files,
                                          std::vector<std::string> *skipped = nullptr );
+
+
+  /** The detector geometry the file at `path` describes: that of the first DRF in it that states
+   its shape (a saved geometry, or an attached response's own descriptor), else what a geometry-only
+   file (an ANGLE .detx/.outx, a GADRAS Detector.dat) gives the detector it would be imported as.
+
+   `displayName` is the name to parse the file under (`path` may be an upload's spool file).
+   `fromName` gets the name of the detector the geometry is of, and `notes` what the parser had to
+   say - e.g., why a file that parsed has no geometry.
+
+   Returns nullptr when the file has no geometry; throws std::exception when it can not be read as
+   a detector file.
+   */
+  std::shared_ptr<const ceelo::GeometryDescriptor> geometryFromFile( const std::string &path,
+                                                                     const std::string &displayName,
+                                                                     std::string &fromName,
+                                                                     std::vector<std::string> &notes );
 }//namespace DrfImport
 
 #endif //DrfImport_h

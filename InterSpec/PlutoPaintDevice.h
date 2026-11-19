@@ -64,6 +64,11 @@ public:
    */
   std::string encode( const std::string &format ) const;
 
+  /** The color of the pixel at column `x`, row `y` (from the top left); for checking what was drawn.
+   @throws std::out_of_range outside the image.
+   */
+  Wt::WColor pixel( const int x, const int y ) const;
+
   // WPaintDevice interface
   Wt::WFlags<Wt::PaintDeviceFeatureFlag> features() const override;
   Wt::WLength width() const override;

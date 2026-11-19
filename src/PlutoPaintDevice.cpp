@@ -27,6 +27,8 @@
 #include <string>
 #include <vector>
 #include <cassert>
+#include <cstdint>
+#include <cstring>
 #include <algorithm>
 #include <stdexcept>
 
@@ -64,12 +66,14 @@ namespace
     return face;
   }
 
-  /** Adds an elliptic arc to the canvas path, continuing from its current point.  Angles are in
-   degrees, counter-clockwise, with y down (as WSvgImage maps them); drawn as short line segments,
-   which handles ellipses and either direction.
+  /** Adds an elliptic arc to the canvas path: continuing from its current point (a line joins them)
+   or, with `new_subpath`, starting at the arc's own start.  Angles are in degrees,
+   counter-clockwise, with y down (as WSvgImage maps them); drawn as short line segments, which
+   handles ellipses and either direction.
    */
   void add_elliptic_arc( plutovg_canvas_t *canvas, const double cx, const double cy,
-                         const double rx, const double ry, const double start_deg, const double sweep_deg )
+                         const double rx, const double ry, const double start_deg, const double sweep_deg,
+                         const bool new_subpath )
   {
     const double start = -start_deg * ns_pi / 180.0;
     double sweep = -sweep_deg * ns_pi / 180.0;
@@ -81,9 +85,15 @@ namespace
     for( int step = 0; step <= nsteps; ++step )
     {
       const double angle = start + sweep * step / nsteps;
-      // (A line_to with no current point is a move_to.)
-      plutovg_canvas_line_to( canvas, static_cast<float>( cx + rx * std::cos( angle ) ),
-                              static_cast<float>( cy + ry * std::sin( angle ) ) );
+      const float x = static_cast<float>( cx + rx * std::cos( angle ) );
+      const float y = static_cast<float>( cy + ry * std::sin( angle ) );
+
+      // (plutovg starts a path that begins with a line_to at the origin, so an arc that is the
+      //  whole path - WPainter::drawEllipse(...) - has to be moved to.)
+      if( new_subpath && (step == 0) )
+        plutovg_canvas_move_to( canvas, x, y );
+      else
+        plutovg_canvas_line_to( canvas, x, y );
     }
   }//add_elliptic_arc(...)
 
@@ -146,6 +156,27 @@ std::string PlutoPaintDevice::encode( const std::string &format ) const
 
   return data;
 }//encode(...)
+
+
+Wt::WColor PlutoPaintDevice::pixel( const int x, const int y ) const
+{
+  if( (x < 0) || (y < 0) || (x >= m_width) || (y >= m_height) )
+    throw std::out_of_range( "PlutoPaintDevice::pixel: outside the image" );
+
+  // Rows of premultiplied ARGB, each pixel a native-endian 32 bit integer
+  const unsigned char * const data = plutovg_surface_get_data( m_surface );
+  const int stride = plutovg_surface_get_stride( m_surface );
+  uint32_t argb = 0;
+  std::memcpy( &argb, data + static_cast<size_t>(y)*static_cast<size_t>(stride) + 4u*static_cast<size_t>(x), sizeof(argb) );
+
+  const int alpha = static_cast<int>( (argb >> 24) & 0xFF );
+  const auto channel = [alpha]( const uint32_t premultiplied ) -> int {
+    const int value = static_cast<int>( premultiplied & 0xFF );
+    return (alpha > 0) ? std::min( 255, (value * 255) / alpha ) : 0;
+  };
+
+  return Wt::WColor( channel( argb >> 16 ), channel( argb >> 8 ), channel( argb ), alpha );
+}//pixel(...)
 
 
 WFlags<PaintDeviceFeatureFlag> PlutoPaintDevice::features() const
@@ -323,7 +354,7 @@ void PlutoPaintDevice::addPath( const WPainterPath &path )
       case Wt::ArcC:
         assert( (i + 2) < segments.size() );
         add_elliptic_arc( m_canvas, s.x(), s.y(), segments[i+1].x(), segments[i+1].y(),
-                          segments[i+2].x(), segments[i+2].y() );
+                          segments[i+2].x(), segments[i+2].y(), false );
         i += 2;
         break;
 
@@ -393,7 +424,7 @@ void PlutoPaintDevice::drawArc( const WRectF &rect, double startAngle, double sp
 {
   plutovg_canvas_new_path( m_canvas );
   add_elliptic_arc( m_canvas, rect.center().x(), rect.center().y(), rect.width() / 2.0, rect.height() / 2.0,
-                    startAngle, spanAngle );
+                    startAngle, spanAngle, true );
   fillAndStroke();
 }
 

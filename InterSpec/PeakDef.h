@@ -928,6 +928,14 @@ public:
    */
   static bool skew_parameter_fit_by_default( const SkewType skew_type, const CoefficientType coefficient );
 
+  /** As above, for a fit of one shape to `peaks` (of one or more spectra) together: the GADRAS powers
+   (SkewPar2, SkewPar3) are then fit by default too when the peaks can pin down how the tails change
+   with energy - more than one ROI, spanning at least the 100 keV PeakFitLM needs for an energy
+   dependence.  As Make Detector Response's skew tool, and its tools for the LLM, fit.
+   */
+  static bool skew_parameter_fit_by_default( const SkewType skew_type, const CoefficientType coefficient,
+                                             const std::vector<std::shared_ptr<const PeakDef>> &peaks );
+
   /** Moves a fit's skew starting values off a point the fit could never leave.
 
    For the GADRAS types, when both tail amplitudes (SkewPar0/1) are zero the shape is an exact

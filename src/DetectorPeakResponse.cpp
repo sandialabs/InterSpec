@@ -33,6 +33,7 @@
 #include <regex>
 #include <memory>
 #include <cctype>
+#include <limits>
 #include <string>
 #include <vector>
 #include <istream>
@@ -5711,9 +5712,15 @@ void DetectorPeakResponse::toXml( ::rapidxml::xml_node<char> *parent,
   base_node->append_node( node );
 
 
+  // Nine significant digits are what it takes for a float to be read back as it was: with the
+  //  stream's default six, the efficiency of a saved equation differed from the one that was fit
+  //  by up to a few hundredths of a percent (its terms largely cancel, most of all in keV).
+  const int float_digits = std::numeric_limits<float>::max_digits10;
+
   if( m_resolutionCoeffs.size() )
   {
     stringstream valstrm;
+    valstrm << std::setprecision( float_digits );
     for( size_t i = 0; i < m_resolutionCoeffs.size(); ++i )
       valstrm << (i?" ":"") << m_resolutionCoeffs[i];
     val = doc->allocate_string( valstrm.str().c_str() );
@@ -5735,6 +5742,7 @@ void DetectorPeakResponse::toXml( ::rapidxml::xml_node<char> *parent,
   {
     const vector<EnergyEfficiencyPair> &eep = eff.energyEfficiencies();
     stringstream valstrm;
+    valstrm << std::setprecision( float_digits );
     for( size_t i = 0; i < eep.size(); ++i )
       valstrm << (i?" ":"") << eep[i].energy << " " << eep[i].efficiency;
     val = doc->allocate_string( valstrm.str().c_str() );
@@ -5753,6 +5761,7 @@ void DetectorPeakResponse::toXml( ::rapidxml::xml_node<char> *parent,
   {
     const vector<float> &coefs = eff.expOfLogPowerSeriesCoeffs();
     stringstream valstrm;
+    valstrm << std::setprecision( float_digits );
     for( size_t i = 0; i < coefs.size(); ++i )
       valstrm << (i?" ":"") << coefs[i];
     val = doc->allocate_string( valstrm.str().c_str() );

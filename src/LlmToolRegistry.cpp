@@ -92,6 +92,7 @@
 #include "InterSpec/RelActCalc.h"
 #include "InterSpec/RelActCalcAuto.h"
 #include "InterSpec/ReferenceLineInfo.h"
+#include "InterSpec/LlmDrfTool.h"
 #include "InterSpec/LlmIsotopicsTool.h"
 #include "InterSpec/LlmActivityFitTool.h"
 #include "InterSpec/LlmRelActManualTool.h"
@@ -2362,6 +2363,10 @@ SharedTool ToolRegistry::createToolWithExecutor( const std::string &toolName )
   SharedTool tool;
   tool.name = toolName;
 
+  // The detector-response-building tools have their own file
+  if( DrfTool::bindExecutor( toolName, tool ) )
+    return tool;
+
   // Assign executor based on tool name
 #if( CONSOLIDATED_PEAK_READOUT_TOOLS )
   if( toolName == "get_peaks" )
@@ -2910,6 +2915,7 @@ SharedTool ToolRegistry::createToolWithExecutor( const std::string &toolName )
       // A chart capture is a single browser round-trip, not computation, so it should never take long;
       //  this covers the worst-case queued wait (see sm_chart_image_tool_timeout_ms).
       tool.asyncTimeoutMs = sm_chart_image_tool_timeout_ms;
+      tool.returnsImage = true;
       tool.requiresBrowser = !BUILD_AS_MCP_STDIO_SERVER;  // the stdio server draws charts itself
       tool.asyncExecutor = [](const json& params, InterSpec* interspec,
           shared_ptr<LlmInteraction> convo, LlmConversationHistory* history,
@@ -2934,6 +2940,7 @@ SharedTool ToolRegistry::createToolWithExecutor( const std::string &toolName )
     }else if( toolName == "get_time_chart_image" )
     {
       tool.asyncTimeoutMs = sm_chart_image_tool_timeout_ms;
+      tool.returnsImage = true;
       tool.requiresBrowser = !BUILD_AS_MCP_STDIO_SERVER;  // the stdio server draws charts itself
       tool.asyncExecutor = [](const json& params, InterSpec* interspec,
           shared_ptr<LlmInteraction> convo, LlmConversationHistory* history,
@@ -3390,6 +3397,7 @@ void ToolRegistry::registerDefaultTools( const LlmConfig &config )
     "get_time_chart_image",
     "run_javascript"
   };
+  expectedTools.insert( end(expectedTools), begin(DrfTool::toolNames()), end(DrfTool::toolNames()) );
 
   if( have_rag_endpoint )
     expectedTools.push_back( "query_rag_endpoint" );
@@ -3472,13 +3480,12 @@ void ToolRegistry::registerDefaultTools( const LlmConfig &config )
       const AgentStateMachine::StateDefinition &state = state_entry.second;
       for( const std::string &tool_name : state.suggested_tools )
       {
-        // get_spectrum_image / get_time_chart_image are config-available to all agents, but are
-        // gated out of getToolsForAgent() when the active model lacks image support; accept them
-        // as long as they exist in the registry so this check does not depend on the model.
-        const bool image_tool = (tool_name == "get_spectrum_image")
-                                 || (tool_name == "get_time_chart_image");
-        const bool available = (agentTools.find(tool_name) != end(agentTools))
-                               || (image_tool && (m_tools.find(tool_name) != end(m_tools)));
+        // Image tools (e.g. get_spectrum_image) may be config-available to an agent, but are gated
+        // out of getToolsForAgent() when the active model lacks image support; accept them as long
+        // as they exist in the registry so this check does not depend on the model.
+        const auto tool_pos = m_tools.find( tool_name );
+        const bool image_tool = (tool_pos != end(m_tools)) && tool_pos->second.returnsImage;
+        const bool available = (agentTools.find(tool_name) != end(agentTools)) || image_tool;
         if( !available )
         {
           cerr << "Error: agent '" << agentTypeToString(agent.type) << "' state '" << state.name
@@ -3509,7 +3516,7 @@ std::map<std::string, const SharedTool*> ToolRegistry::getToolsForAgent( AgentTy
   for( const auto &[toolName, tool] : m_tools )
   {
     // Hide image-producing tools from agents when the LLM doesnt support images
-    if( !m_supportsImages && ((toolName == "get_spectrum_image") || (toolName == "get_time_chart_image")) )
+    if( !m_supportsImages && tool.returnsImage )
       continue;
 
     if( (agentType == AgentType::KnowledgeBase) && (toolName.find("invoke_") == 0) )

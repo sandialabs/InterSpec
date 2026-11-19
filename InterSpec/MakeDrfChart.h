@@ -76,6 +76,10 @@ public:
 
     /** Colors; InterSpec's default (light) colors when null. */
     std::shared_ptr<const ColorTheme> theme;
+
+    /** Pixels left clear around the chart, for an image that stands on its own: the outermost
+     axis labels reach a little past the chart's own rectangle. */
+    double margin = 0.0;
   };//struct FitImageInput
 
   /** Paints the efficiency chart of a fit (curve, points, residual strip, and the FWHM if asked

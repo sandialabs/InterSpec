@@ -136,6 +136,101 @@ class Checker:
         return ok
 
 
+def drf_checks(client, c, spectrum, nuclide):
+    """The DRF tools, and the Monte Carlo run that goes on after the call that started it returns:
+    waited on, stopped, and stopped by the detector being described anew."""
+    def mc(arguments, notifications=None, token=None):
+        return tool_result(client.call('drf_generate_mc_response', arguments, progress_token=token,
+                                       notifications=notifications, timeout=120))
+
+    def wait_until_ended(limit_s=300, notifications=None, token=None):
+        start, result = time.time(), mc({'wait_seconds': 5}, notifications, token)
+        while result.get('status') in ('running', 'cancelling') and (time.time() - start) < limit_s:
+            result = mc({'wait_seconds': 5}, notifications, token)
+        return result
+
+    def start_run(arguments, tries=6):
+        """Starts a run; one that was just stopped may still have the process's one place for a moment."""
+        for attempt in range(tries):
+            reply = client.call('drf_generate_mc_response', arguments, timeout=120)
+            if not reply.get('result', {}).get('isError'):
+                return tool_result(reply)
+            time.sleep(2)
+        return tool_result(reply)   # raises, with the error
+
+    geometry = {'crystal_material': 'NaI', 'shape': 'cylinder', 'diameter': '7.62 cm', 'length': '7.62 cm',
+                'layers': [{'material': 'Al', 'front': '0.5 mm', 'side': '0.5 mm'}]}
+    tool_result(client.call('load_spectrum_file', {'path': spectrum, 'specType': 'Foreground'}))
+    result = tool_result(client.call('drf_set_detector_geometry', geometry))
+    c.check('drf_set_detector_geometry', result.get('applied') is True, json.dumps(result)[:160])
+    result = tool_result(client.call('drf_add_foreground', {'sources': [
+        {'nuclide': nuclide, 'activity': '10 uCi', 'activity_uncertainty': '3 %', 'coverage_factor': 2,
+         'reference_date': '2009-01-01', 'distance': '25 cm'}]}, timeout=600))
+    c.check('drf_add_foreground', result.get('efficiency_points', 0) > 2, '%s points' % result.get('efficiency_points'))
+    fit = tool_result(client.call('drf_fit', {'efficiency_terms': 3}))
+    c.check('drf_fit', fit.get('efficiency', {}).get('points_fit', 0) > 2 and 'instant' in fit['efficiency'].get('drf_response', ''),
+            fit.get('efficiency', {}).get('drf_response', '')[:80])
+
+    # Started, and not waited for: the run goes on (a long one, so it is still going for the checks
+    #  of that), and is stopped by a call
+    result = mc({'method': 'full', 'wait_seconds': 0})
+    c.check('Monte Carlo run starts, and the call returns', result.get('status') == 'running', json.dumps(result)[:200])
+    reply = client.call('drf_generate_mc_response', {'method': 'quick'})
+    c.check('a second run is refused while one is going', reply.get('result', {}).get('isError') is True, json.dumps(reply)[:200])
+    listed = tool_result(client.call('drf_list', {}))
+    c.check('drf_list says a run is going', 'running' in listed.get('monte_carlo_run', ''), str(listed.get('monte_carlo_run'))[:120])
+    notifications = []
+    result = mc({'wait_seconds': 8}, notifications, 'mc-progress')
+    progress = [n for n in notifications if n.get('method') == 'notifications/progress']
+    c.check('a waiting call is told how the run goes, then that it still does',
+            result.get('status') == 'running' and len(progress) > 0, '%d progress notifications; %s' % (len(progress), json.dumps(result)[:120]))
+    start = time.time()
+    result = mc({'cancel': True})
+    if result.get('status') == 'cancelling':
+        result = wait_until_ended()
+    c.check('cancel stops the run', result.get('status') == 'cancelled', '%.1f s; %s' % (time.time() - start, json.dumps(result)[:160]))
+
+    # A quick one, waited for to its end
+    result = start_run({'method': 'quick', 'precision': 'fast', 'wait_seconds': 0})
+    if result.get('status') == 'running':
+        result = wait_until_ended()
+    c.check('a run ends, and a waiting call is told', result.get('status') == 'done' and result.get('corrected_to_measured') is True
+            and 'measured_over_uncorrected_model' in result, json.dumps(result)[:200])
+    result = mc({})
+    c.check('asked again, the last run is told of again', result.get('status') == 'done' and result.get('last_run', {}).get('status') == 'done',
+            json.dumps(result)[:200])
+    fit = tool_result(client.call('drf_fit', {'efficiency_terms': 3}))
+    c.check('the DRF uses the Monte Carlo response', 'Monte Carlo' in fit['efficiency'].get('drf_response', ''),
+            fit['efficiency'].get('drf_response', '')[:80])
+
+    # Stopped by the detector being described anew: a response is of the geometry it was made for
+    result = start_run({'method': 'full', 'wait_seconds': 0})
+    c.check('another run starts', result.get('status') == 'running', json.dumps(result)[:200])
+    result = tool_result(client.call('drf_set_detector_geometry', dict(geometry, length='5 cm')))
+    c.check('changing the geometry says the run was stopped', 'monte_carlo_run' in result, json.dumps(result)[-300:])
+    result = wait_until_ended()
+    c.check('the run of the old geometry is stopped', result.get('status') == 'cancelled' and 'geometry' in result.get('note', ''),
+            json.dumps(result)[:200])
+    result = mc({})
+    c.check('and no response is left', result.get('status') == 'none', json.dumps(result)[:160])
+
+    # A run that ends with no call waiting, for a geometry that is then changed: the next call is
+    #  told of the run, and not that its response is the DRF's
+    tool_result(client.call('drf_set_detector_geometry', geometry))
+    result = start_run({'method': 'quick', 'precision': 'fast', 'off_axis_angles': False, 'correct_to_measured': False, 'wait_seconds': 0})
+    limit = time.time() + 300
+    while 'running' in tool_result(client.call('drf_list', {})).get('monte_carlo_run', '') and time.time() < limit:
+        time.sleep(1)
+    listed = tool_result(client.call('drf_list', {}))
+    c.check('a run that ended unwatched is listed as ended', 'ended (done)' in listed.get('monte_carlo_run', ''), str(listed.get('monte_carlo_run'))[:120])
+    tool_result(client.call('drf_set_detector_geometry', dict(geometry, length='5 cm')))
+    result = mc({})
+    c.check('its response, dropped with the geometry, is not said to be in use', result.get('status') == 'dropped', json.dumps(result)[:200])
+    result = mc({})
+    c.check('and then there is none', result.get('status') == 'none' and 'last_run' not in result, json.dumps(result)[:160])
+    tool_result(client.call('drf_remove', {'all': True}))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--exe', required=True)
@@ -150,6 +245,9 @@ def main():
     parser.add_argument('--background', help='A background spectrum file, for the image checks.')
     parser.add_argument('--time-spectrum', help='A search-mode/passthrough file, for the time-chart image.')
     parser.add_argument('--save-images', help='Write the images rendered to this directory.')
+    parser.add_argument('--drf-nuclide', help='The nuclide of --spectrum, one with several gamma lines (e.g. Ba133):'
+                        ' also runs the DRF tools on it, with a Monte Carlo response generated (tens of seconds'
+                        ' of all cores).')
     args = parser.parse_args()
 
     user_data_dir = args.userdatadir
@@ -264,6 +362,9 @@ def main():
             data, mime, desc = image_of(client.call('get_spectrum_image', {}))
             save('time_spectrum.png', data)
             tool_result(client.call('load_spectrum_file', {'path': spectrum, 'specType': 'Foreground'}))
+
+        if args.drf_nuclide:
+            drf_checks(client, c, spectrum, args.drf_nuclide)
 
         reply = client.call('no_such_tool', {})
         c.check('unknown tool is an error', reply.get('error', {}).get('code') == -32602)

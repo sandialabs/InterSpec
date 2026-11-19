@@ -1069,4 +1069,46 @@ vector<FoundDetector> groupFiles( const vector<InputFile> &files, vector<string>
   return answer;
 }//groupFiles(...)
 
+std::shared_ptr<const ceelo::GeometryDescriptor> geometryFromFile( const std::string &path,
+                                                                   const std::string &displayName,
+                                                                   std::string &fromName,
+                                                                   std::vector<std::string> &notes )
+{
+  fromName.clear();
+  notes.clear();
+
+  const shared_ptr<const string> data = readFile( path );
+  const shared_ptr<const ParsedFile> parsed = parseFile( displayName, data, false );
+  notes = parsed->notes;
+
+  // A DRF that states its shape (a saved geometry, or an attached response's own descriptor).
+  for( const shared_ptr<const DetectorPeakResponse> &drf : parsed->drfs )
+  {
+    const shared_ptr<const ceelo::GeometryDescriptor> geom = drf ? drf->monteCarloGeometry() : nullptr;
+    if( geom )
+    {
+      fromName = drf->name();
+      return geom;
+    }
+  }//for( loop over the DRFs in the file )
+
+  // A geometry-only file (ANGLE .detx/.outx, GADRAS Detector.dat) has its shape on the seed the
+  //  import would characterize.
+  //  No companion file is passed, so this can never take the slow .par-grid build (which needs
+  //  its DETECTOR.txt) - hence no isSlow() check, and it is fine to call on the session thread.
+  const Source src = makeSource( parsed, nullptr, 0 );
+  for( const shared_ptr<const DetectorPeakResponse> &drf : { src.base, src.generic } )
+  {
+    const shared_ptr<const ceelo::GeometryDescriptor> geom = drf ? drf->monteCarloGeometry() : nullptr;
+    if( geom )
+    {
+      fromName = drf->name();
+      return geom;
+    }
+  }//for( base, generic )
+
+  return nullptr;
+}//geometryFromFile(...)
+
+
 }//namespace DrfImport

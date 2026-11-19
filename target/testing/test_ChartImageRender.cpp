@@ -31,6 +31,7 @@
 #define BOOST_TEST_MODULE test_ChartImageRender
 #include <boost/test/included/unit_test.hpp>
 
+#include <Wt/WPen.h>
 #include <Wt/WFont.h>
 #include <Wt/WBrush.h>
 #include <Wt/WColor.h>
@@ -217,6 +218,43 @@ BOOST_AUTO_TEST_CASE( TextWidth )
   }
 #endif
 }//BOOST_AUTO_TEST_CASE( TextWidth )
+
+
+#if( INTERSPEC_RASTER_PLUTOVG )
+// An ellipse drawn on its own is just the ellipse.  plutovg starts a path that begins with a line
+//  at the origin, which drew a line from the image's corner to every marker of a chart.
+BOOST_AUTO_TEST_CASE( PlutoEllipseHasNoStrayLine )
+{
+  PlutoPaintDevice device( 200, 200 );
+  {
+    Wt::WPainter painter( &device );
+    Wt::WPen pen( Wt::WColor( 0, 0, 0 ) );
+    pen.setWidth( 3 );
+    painter.setPen( pen );
+    painter.setBrush( Wt::WBrush( Wt::WColor( 255, 0, 0 ) ) );
+    painter.drawEllipse( Wt::WRectF( 120.0, 120.0, 40.0, 40.0 ) );
+  }
+
+  // Filled...
+  const Wt::WColor inside = device.pixel( 140, 140 );
+  BOOST_CHECK_GT( inside.red(), 200 );
+  BOOST_CHECK_LT( inside.green(), 60 );
+
+  // ...outlined...
+  const Wt::WColor edge = device.pixel( 160, 140 );
+  BOOST_CHECK_LT( edge.red() + edge.green() + edge.blue(), 200 );
+
+  // ...and nothing between the corner and where the outline starts, (160,140)
+  for( const double frac : { 0.1, 0.3, 0.5, 0.7 } )
+  {
+    const Wt::WColor c = device.pixel( static_cast<int>( 160*frac ), static_cast<int>( 140*frac ) );
+    BOOST_CHECK_MESSAGE( (c.red() > 250) && (c.green() > 250) && (c.blue() > 250),
+                         "A stray line at " << frac << " of the way from the corner to the ellipse" );
+  }
+
+  BOOST_CHECK_THROW( device.pixel( 200, 0 ), std::exception );
+}//BOOST_AUTO_TEST_CASE( PlutoEllipseHasNoStrayLine )
+#endif //INTERSPEC_RASTER_PLUTOVG
 
 
 #if( defined(__APPLE__) )
