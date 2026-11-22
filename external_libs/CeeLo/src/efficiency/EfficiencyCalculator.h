@@ -348,7 +348,10 @@ struct PeakCascadeResult {
     bool   found = false;               ///< a matching gamma member was located in `cascades`
     double eff_no_summing = 0.0;        ///< single-gamma FEP efficiency ε_FEP(E) (no coincidences)
     double eff_no_summing_unc = 0.0;
-    double eff_with_summing = 0.0;      ///< FEP efficiency WITH coincidence summing
+    /// FEP efficiency WITH coincidence summing.  FullRealization counts a history in the window
+    /// only when each of its photons was fully absorbed or not detected at all - the (sum-)peak
+    /// area a fit measures, without the continuum other lines leave under the peak.
+    double eff_with_summing = 0.0;
     double eff_with_summing_unc = 0.0;
     /// Summing factor = eff_with_summing / eff_no_summing. < 1 => net summing-out
     /// (peak loses counts); > 1 => net summing-in (peak gains). The literature

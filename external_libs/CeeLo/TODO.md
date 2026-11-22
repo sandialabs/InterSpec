@@ -864,10 +864,18 @@ Found by review on 2026-11-03 and measured there with direct Monte Carlo; not ye
   Am-241, Eu-152, Co-60; |z| ≤ 0.97 at 2 cm). Known residuals:
   - **Escape-peak recovery** (`Π(1−p·ε_tot)` treats the peak as a delta): misses events where
     the primary's escape peak plus a coincident x-ray sum back into the window — I-125 35.49
-    @2 cm −4%, Ba-133 81 @2 cm −6%, Eu-152 121.78 −1.5%; ~0 by 20 cm. Not fixable from
-    ε_FEP/ε_tot alone; these rows are report-only in the gate.
-  - **W(θ)** uses the collinear limit `g = W(0)` for correlated summing-in pairs (recovers
-    Co-57 122+14 → 136 to ~0.2%); slight over-correction possible at very close geometry.
+    in NaI @2 cm −7% (z 2.1); ~0 by 20 cm. Not fixable from ε_FEP/ε_tot alone; report-only in
+    the gate. (Until 2026-11-20 FullRealization's per-peak tally also counted the continuum other
+    lines leave in the window, which made weak lines look summed-in; with it excluded - only
+    line-like events, escape recoveries kept - Ba-133 81 keV in NaI @2 cm is −1.4% (z 1.0, was
+    −2.4%), and on HPGe the engine matches FullRealization to ≤0.1% given the MC's own ε.)
+  - **W(θ)** is averaged over the detector's finite solid angle when the provider states
+    direction moments (`EfficiencyProviderT::direction_moments`, `cascade/AngularCorrelation.h`):
+    `g = 1 + Σ a_k <P_k(u·v)>`, i.e. `1 + Σ a_k Q_k Q_k` on axis, for summing-in (FEP×FEP),
+    summing-out (FEP primary × any-deposit partner) and triples (pair terms added). A provider
+    without geometry (e.g. `CachedEfficiencyProvider`) still gets the collinear limit
+    `W(0)`, which over-states the correlation close in. Only adjacent-transition pairs carry
+    a2/a4 in the data; non-adjacent pairs (deorientation coefficients U_k) are isotropic.
   - **Triple-fed summing-in** is enumerated only for gamma lines on distinct transitions;
     x-ray / EC / annihilation triples, 4+-member sums and topology-free residual gammas are
     omitted (ε³-small, and a perf necessity).

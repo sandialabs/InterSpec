@@ -75,17 +75,6 @@ inline double scalar_part(const T& v) {
 inline constexpr double kLOcc[3] = {0.25, 0.25, 0.5};
 inline constexpr double kAnnih511 = 510.998950;  // annihilation photon energy (keV)
 
-/// Angular-correlation g-factor for a coincident SUMMING-IN pair. Both photons
-/// must be FEP-detected, i.e. both must point into the detector, so their mutual
-/// angle theta_ab is small and W(theta_ab) ~ W(0) = 1 + a2 + a4 — the collinear
-/// limit, independent of geometry. (A uniform-cap average under-weights the small
-/// angles that coincident FEP detection actually favors: the FEP acceptance is
-/// on-axis-peaked, so the two directions cluster near the axis; measured on Co-57
-/// 122+14->136 the effect tracks W(0), not the cap average.) Used only for γ-γ
-/// sum-in pairs; summing-OUT (coincident needs only ANY deposit, ε_tot, far less
-/// on-axis-weighted) and x-ray partners (isotropic) get g = 1.
-inline double angular_g_w0(double a2, double a4) { return 1.0 + a2 + a4; }
-
 /// Memoized efficiency lookups for one compute_cascade_analytic call.
 /// Providers are pure in the energy, so a repeated query returns exactly what
 /// the provider would.  A miss (has()==false) returns 0 and is appended to
@@ -109,10 +98,29 @@ struct EffCache {
     };
     std::unordered_map<double, Entry> memo;
 
+    /// Direction moments by energy, [0] any-deposit and [1] FEP; collinear where the
+    /// provider knows no geometry.  Separate from `memo`: they are asked for only
+    /// for correlated pairs, and never count as an efficiency miss.
+    struct MomentsEntry {
+        bool have[2] = {false, false};
+        DirectionMoments m[2];
+    };
+    std::unordered_map<double, MomentsEntry> moments_memo;
+
     Entry& entry(double E) {
         Entry& e = memo[E];
         if (e.has < 0) e.has = p.has(E) ? 1 : 0;
         return e;
+    }
+    const DirectionMoments& moments(double E, bool fep_moments) {
+        MomentsEntry& e = moments_memo[E];
+        const int i = fep_moments ? 1 : 0;
+        if (!e.have[i]) {
+            if (!p.direction_moments(E, fep_moments, e.m[i]))
+                e.m[i] = DirectionMoments::collinear();
+            e.have[i] = true;
+        }
+        return e.m[i];
     }
     T tot(double E) {
         Entry& e = entry(E);
@@ -546,6 +554,18 @@ std::vector<AnalyticPeakResultT<T>> compute_cascade_analytic(
         return r;
     };
 
+    // The finite-solid-angle angular-correlation factor of members ma (energy ea) and mb (eb)
+    // of branch b, each photon's direction weighted by FEP detection (fep_x true) or by any
+    // deposit; 1 for an uncorrelated pair or with the option off.  See AngularCorrelation.h.
+    auto pair_angular_g = [&](int b, int ma, double ea, bool fep_a,
+                              int mb, double eb, bool fep_b) -> double {
+        if (!angular || ma < 0 || mb < 0) return 1.0;
+        const std::pair<double, double> a = link_a2a4(b, ma, mb);
+        if (a.first == 0.0 && a.second == 0.0) return 1.0;
+        return angular_correlation_factor(a.first, a.second, eff.moments(ea, fep_a),
+                                          eff.moments(eb, fep_b));
+    };
+
     // Memoized weak_subset_probability for branch b: a lock-free memo for this call, backed by
     //  the model's own (shared, cross-evaluation) memo.
     auto wsp = [&](int b, std::initializer_list<int> subset,
@@ -590,10 +610,10 @@ std::vector<AnalyticPeakResultT<T>> compute_cascade_analytic(
             const bool has_photon = tr.gamma_member >= 0
                 && static_cast<std::size_t>(tr.gamma_member)
                        < dc.members.size();
-            // Summing-OUT: the coincident gamma only needs ANY deposit
-            // (eps_tot, not on-axis-weighted), so its mutual angle with the
-            // FEP primary is loosely constrained and the W(theta) average is
-            // near 1 (measured negligible on Co-60). g = 1 here.
+            // Summing-OUT: the coincident gamma only needs ANY deposit.  Its
+            // angular correlation with the primary depends on the primary, so
+            // these factors are isotropic and compute_cout scales the
+            // correlated partners' gamma deposits per primary.
             T dep = has_photon
                 ? tr.p_gamma * eff.tot(dc.members[tr.gamma_member].energy_keV)
                 : T(0.0);
@@ -659,9 +679,34 @@ std::vector<AnalyticPeakResultT<T>> compute_cascade_analytic(
         T c(1.0);
         if (dag.valid) {
             cout_state(b);
-            const std::vector<T>& f_t = be.f_t;
+
+            // A coincident gamma angularly correlated with this primary removes it with
+            // probability eps_tot * g, g over (primary FEP, partner any-deposit) directions.
+            // The branch's isotropic factors are shared by every primary, so a primary with
+            // correlated partners gets its own copies of f_t and the DPs built on them.
+            std::vector<T> f_t_corr, Dw_corr, Uw_corr;
+            bool corr = false;
+            if (angular && t >= 0) {
+                const double e_prim = dc.members[static_cast<std::size_t>(m)].energy_keV;
+                for (int i = 0; i < static_cast<int>(dag.ts.size()); ++i) {
+                    const LevelDag::Tr& tr = dag.ts[static_cast<std::size_t>(i)];
+                    if (i == t || tr.gamma_member < 0
+                        || static_cast<std::size_t>(tr.gamma_member) >= dc.members.size()
+                        || !(tr.p_gamma > 0.0))
+                        continue;
+                    const double e_part = dc.members[static_cast<std::size_t>(tr.gamma_member)].energy_keV;
+                    const double g = pair_angular_g(b, m, e_prim, true, tr.gamma_member, e_part, false);
+                    if (g == 1.0) continue;
+                    if (!corr) { f_t_corr = be.f_t; corr = true; }
+                    T& f = f_t_corr[static_cast<std::size_t>(i)];
+                    f = f - tr.p_gamma * eff.tot(e_part) * (g - 1.0);
+                    if (f < 0.0) f = T(0.0);
+                }
+                if (corr) Dw_corr = dag.survival_down(f_t_corr);
+            }
+            const std::vector<T>& f_t = corr ? f_t_corr : be.f_t;
             const std::vector<T>& f_EC = be.f_EC;
-            const std::vector<T>& Dw = be.Dw;
+            const std::vector<T>& Dw = corr ? Dw_corr : be.Dw;
             const T& depK = be.depK;
             const T& depLmix = be.depLmix;
             if (t >= 0) {
@@ -706,6 +751,9 @@ std::vector<AnalyticPeakResultT<T>> compute_cascade_analytic(
                         }
                     }
                     c *= (den > 0.0) ? T(num / den) : T(1.0);
+                } else if (corr) {
+                    Uw_corr = dag.survival_up(f_t, f_EC);
+                    c *= dag.survival_out(t, Dw, Uw_corr);
                 } else {
                     if (!be.uw_ready) {
                         be.Uw = dag.survival_up(f_t, f_EC);
@@ -817,7 +865,9 @@ std::vector<AnalyticPeakResultT<T>> compute_cascade_analytic(
                 double pmate = dc.members[mm].intensity;
                 for (const CoincidenceLink& lk : dc.members[m].coincident)
                     if (lk.partner == mm) { pmate = lk.prob; break; }
-                c *= (1.0 - pmate * eff.tot(dc.members[mm].energy_keV));
+                const double e_mm = dc.members[mm].energy_keV;
+                const double g = pair_angular_g(b, m, dc.members[m].energy_keV, true, mm, e_mm, false);
+                c *= (1.0 - pmate * eff.tot(e_mm) * g);
             }
             // A second photon of the primary's own line (two K vacancies both
             // filled by it): 2 * P(a,a) / I_a of them per emitted photon.
@@ -1275,6 +1325,45 @@ std::vector<AnalyticPeakResultT<T>> compute_cascade_analytic(
                 res.summing_model_complete = false;
         }
 
+        // kappa of gamma member m on transition t of branch b: its tabulated intensity over
+        //  the level scheme's rate (see anchor_pure_sums_to_line_intensities); 1 when not
+        //  anchoring this window.
+        const bool anchor = pure_sum && options.anchor_pure_sums_to_line_intensities;
+        auto member_kappa = [&](int b, int m, int t) -> double {
+            if (!anchor || m < 0 || t < 0) return 1.0;
+            const DecayCascade& dc = *branches[b].dc;
+            const double scheme = wsp(b, {t}) * branches[b].dag.ts[static_cast<std::size_t>(t)].p_gamma;
+            if (!(scheme > 0.0)) return 1.0;
+            const double k = dc.members[static_cast<std::size_t>(m)].intensity / scheme;
+            return (k >= 0.5 && k <= 2.0) ? k : 1.0;
+        };
+        // kappa of the first-emitted gamma of a pair: the transition from the higher level,
+        //  else the one gamma of a gamma + x-ray/EC/annihilation pair.
+        auto pair_kappa = [&](int b, const Occ& x, const Occ& y) -> double {
+            if (!anchor) return 1.0;
+            const bool xg = (x.trans >= 0 && x.member >= 0), yg = (y.trans >= 0 && y.member >= 0);
+            if (xg && yg) {
+                const LevelDag& dag = branches[b].dag;
+                const Occ& u = (dag.ts[static_cast<std::size_t>(x.trans)].from
+                                >= dag.ts[static_cast<std::size_t>(y.trans)].from) ? x : y;
+                return member_kappa(b, u.member, u.trans);
+            }
+            if (xg) return member_kappa(b, x.member, x.trans);
+            if (yg) return member_kappa(b, y.member, y.trans);
+            return 1.0;
+        };
+        // ... and of a triple of gammas (all on transitions): its highest transition's.
+        auto triple_kappa = [&](int b, const Occ& x, const Occ& y, const Occ& z) -> double {
+            if (!anchor) return 1.0;
+            const LevelDag& dag = branches[b].dag;
+            const Occ* u = &x;
+            for (const Occ* o : {&y, &z})
+                if (dag.ts[static_cast<std::size_t>(o->trans)].from
+                    > dag.ts[static_cast<std::size_t>(u->trans)].from)
+                    u = o;
+            return member_kappa(b, u->member, u->trans);
+        };
+
         // ---------------- Summing-IN (C_in) ----------------
         // Absolute per-decay summing-in rate into the window
         //   R_in = Σ_pairs branch_weight_B · P_B(a ∧ b) · eps_FEP(a)·eps_FEP(b)·surv
@@ -1401,13 +1490,12 @@ std::vector<AnalyticPeakResultT<T>> compute_cascade_analytic(
                         if (is_peak_line(y)) continue;
                         const double J = joint(x, y);
                         if (J <= 0.0) continue;
-                        double g = 1.0;
-                        if (angular && x.member >= 0 && y.member >= 0 &&
-                            !x.is_annih && !y.is_annih) {
-                            auto a = link_a2a4(b, x.member, y.member);
-                            if (a.first != 0.0 || a.second != 0.0)
-                                g = detail::angular_g_w0(a.first, a.second);
-                        }
+                        // Both photons full-energy detected: FEP direction moments.  The
+                        //  pure-sum anchoring (1 unless asked for) rides on the same factor.
+                        const double g = ((x.is_annih || y.is_annih) ? 1.0
+                            : pair_angular_g(b, x.member, x.energy, true,
+                                             y.member, y.energy, true))
+                            * pair_kappa(b, x, y);
                         const T surv = pair_coincident_survival(b, x, y);
                         // One expression: the compiler may fuse its last
                         // multiply-add, and existing results depend on that.
@@ -1463,13 +1551,22 @@ std::vector<AnalyticPeakResultT<T>> compute_cascade_analytic(
                                     {X.trans, Y.trans, Z2.trans}) *
                                     X.factor * Y.factor * Z2.factor;
                                 if (J <= 0.0) continue;
+                                // Angular correlation to first order in the a_k: the
+                                // three pair terms add (the genuine three-photon terms
+                                // are products of them, and the data have adjacent
+                                // pairs only).
+                                const double g3 = std::max(0.0, 1.0
+                                    + (pair_angular_g(b, X.member, X.energy, true, Y.member, Y.energy, true) - 1.0)
+                                    + (pair_angular_g(b, X.member, X.energy, true, Z2.member, Z2.energy, true) - 1.0)
+                                    + (pair_angular_g(b, Y.member, Y.energy, true, Z2.member, Z2.energy, true) - 1.0))
+                                    * triple_kappa(b, X, Y, Z2);
                                 gain += dc.branch_weight * J *
                                         eff.fep(X.energy) *
-                                        eff.fep(Y.energy) * eff.fep(Z2.energy);
+                                        eff.fep(Y.energy) * eff.fep(Z2.energy) * g3;
                                 if (e_num) {
                                     const double w = detail::scalar_part(
                                         dc.branch_weight * J * eff.fep(X.energy) *
-                                        eff.fep(Y.energy) * eff.fep(Z2.energy));
+                                        eff.fep(Y.energy) * eff.fep(Z2.energy) * g3);
                                     *e_num += w * s;
                                     *e_den += w;
                                 }

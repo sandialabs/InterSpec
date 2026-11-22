@@ -2841,6 +2841,99 @@ void ResponseGenerator::certify(DetectorResponse& resp,
     resp.certificate = std::move(cert);
 }
 
+int ResponseGenerator::near_field_total_node_count(const DetectorResponse& response) {
+    if (response.near_field.empty() || !response.tot_eff.characterized()
+        || !response.tot_eff.near_field.empty())
+        return 0;
+    const NearFieldModel& nf = response.near_field;
+    if (nf.dists_cm.size() < 2)
+        return 0;
+    return static_cast<int>(nf.energies_keV.size() * nf.cos_thetas.size()
+                            * (nf.dists_cm.size() - 1));  // the anchor row has no MC
+}
+
+bool ResponseGenerator::add_near_field_total(DetectorResponse& response,
+                                             const GenerationOptions& options_in) {
+    const int nodes_total = near_field_total_node_count(response);
+    if (nodes_total <= 0)
+        return false;
+
+    // The same graded precision generate() would use (an explicit node_precision wins).
+    GenerationOptions options = options_in;
+    if (!options.node_precision && options.precision_profile == PrecisionProfile::RelaxMild)
+        options.node_precision = relax_mild_precision_map(options.node_fep_precision);
+
+    // The far-field model generate() divides by: no table yet, no grounding, unit scale.
+    std::shared_ptr<DetectorResponse> far = DetectorResponse::from_xml_string(response.to_xml_string());
+    if (!far)
+        throw std::runtime_error("add_near_field_total: could not copy the response");
+    far->grounding = GroundingBlock{};
+    far->efficiency_scale = 1.0;
+    far->tot_eff.near_field = NearFieldModel{};
+    far->tot_eff.back_near_field = NearFieldModel{};
+    far->finalize();
+
+    NearFieldModel tn = response.near_field;   // axes + breakpoints; values replaced below
+    const size_t nnc = tn.cos_thetas.size();
+    const size_t nnd = tn.dists_cm.size();
+    int node = 0;
+    for (size_t ie = 0; ie < tn.energies_keV.size(); ++ie) {
+        const double E = tn.energies_keV[ie];
+        for (size_t ic = 0; ic < nnc; ++ic) {
+            for (size_t id = 0; id + 1 < nnd; ++id) {  // the anchor row stays ln N = 0
+                if (options.cancel && options.cancel->load())
+                    throw GenerationCancelled();
+
+                const Eigen::Vector3d src = source_position(tn.dists_cm[id], tn.cos_thetas[ic]);
+                EfficiencyCalculator calc;
+                std::vector<std::unique_ptr<Material>> owned;
+                configure_calculator(calc, response.descriptor, owned);
+                calc.set_point_source(src);
+                SimulationConfig cfg;
+                cfg.energy_keV = E;
+                // generate()'s near-field node budget, its precision target on the total.
+                apply_node_budget(cfg, options, resolve_node_precision(options, /*stage=*/3, E));
+                cfg.termination.target_total_rel_precision = cfg.termination.target_fep_rel_precision;
+                cfg.termination.target_fep_rel_precision = 0.0;
+                cfg.seed = node_seed(options.base_seed, /*stage=*/3, static_cast<uint32_t>(node));
+                const EfficiencyResult r = calc.compute(cfg);
+                ++node;
+
+                const double mc = r.total_efficiency;
+                const double model = far->eps_total_at(E, src, far->make_quadrature(src)).value;
+                const size_t idx = tn.index(ie, ic, id);
+                if (mc > 0.0 && model > 0.0) {
+                    tn.ln_n[idx] = std::log(mc / model);
+                    tn.frac_sigma[idx] = r.total_uncertainty / mc;
+                } else {
+                    // As generate(): hold the smaller-d value rather than kink the PCHIP, with an
+                    // honestly inflated sigma.
+                    tn.ln_n[idx] = (id > 0) ? tn.ln_n[tn.index(ie, ic, id - 1)] : 0.0;
+                    tn.frac_sigma[idx] = 0.75;
+                }
+
+                if (options.node_progress) {
+                    NodeProgress p;
+                    p.nodes_done = node;
+                    p.nodes_total = nodes_total;
+                    p.stage = 3;
+                    p.energy_keV = E;
+                    p.events = r.num_events_simulated;
+                    p.cpu_s = r.cpu_time_seconds;
+                    p.wall_s = r.wall_time_seconds;
+                    options.node_progress(p);
+                }
+                if (options.progress)
+                    options.progress(double(node) / nodes_total, "Near-field total");
+            }
+        }
+    }
+
+    response.tot_eff.near_field = std::move(tn);
+    response.tot_eff.finalize();
+    return true;
+}
+
 void ResponseGenerator::configure_calculator(
     EfficiencyCalculator& calc, const GeometryDescriptor& gd,
     std::vector<std::unique_ptr<Material>>& owned_materials) {

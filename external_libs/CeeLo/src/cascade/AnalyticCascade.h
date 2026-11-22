@@ -60,6 +60,7 @@
 
 #include "cascade/LevelDag.h"
 #include "cascade/CascadeTypes.h"
+#include "cascade/AngularCorrelation.h"
 #include "efficiency/EfficiencyCalculator.h"   // EfficiencyResult (for the cache provider)
 
 #include <map>
@@ -93,6 +94,16 @@ struct EfficiencyProviderT {
     /// tolerance. A false return is reported through AnalyticPeakResult::
     /// unmatched_energies rather than silently treated as zero efficiency.
     virtual bool has(double /*energy_keV*/) const { return true; }
+    /// The acceptance-weighted direction moments of photons of energy E from the
+    /// source (see AngularCorrelation.h): `fep` selects full-energy detection,
+    /// else any deposit.  They set the finite-solid-angle gamma-gamma angular-
+    /// correlation factor.  Return false when the geometry is unknown; that
+    /// photon is then taken as collinear with the detector axis (Q_k = 1), which
+    /// for both photons of a pair is the W(0) = 1 + a2 + a4 limit - exact only
+    /// for a distant detector, and an over-statement of the correlation close
+    /// in.  Plain doubles: the moments carry no fit-parameter derivatives.
+    virtual bool direction_moments(double /*energy_keV*/, bool /*fep*/,
+                                   DirectionMoments& /*out*/) const { return false; }
 };
 
 /// The plain-double provider interface (the pre-templating API).
@@ -136,16 +147,21 @@ struct AnalyticCascadeOptions {
     // Ba-133 (Cs Kalpha->L) already agrees to <1% without it.
     /// +/- half-width of the summing energy window (keV).
     double window_tol_keV = 1.5;
-    /// Apply the gamma-gamma angular correlation W(theta) to correlated SUMMING-IN
-    /// pairs, using the collinear limit g = W(0) = 1 + a2 + a4 (a2/a4 from the
-    /// cascade links). This is geometry-independent and correct for coincidence
-    /// FEP detection: both photons must point into the detector to both full-
-    /// deposit, so their mutual angle is small and W(theta_ab) ~ W(0) (the FEP
-    /// acceptance is on-axis-peaked; a uniform-cap average under-weights the small
-    /// angles). Measured to recover Co-57 122+14->136 to ~0.2% (vs ~1.9% with
-    /// g=1). Summing-OUT partners get g=1 (they need only ANY deposit, so the
-    /// mutual angle is loosely constrained and the effect is negligible — Co-60
-    /// summing-out agrees to <0.5% with g=1). No detector geometry is required.
+    /// Apply the gamma-gamma angular correlation W(theta) (a2/a4 of the cascade
+    /// links) over the detector's finite solid angle: a coincident pair is both
+    /// recorded with probability proportional to
+    ///     g = 1 + a2 <P2(u.v)> + a4 <P4(u.v)>
+    /// averaged over each photon's acceptance-weighted direction - for an on-axis
+    /// source and an axially symmetric detector g = 1 + sum_k a_k Q_k(E1) Q_k(E2)
+    /// (AngularCorrelation.h).  Summing-in pairs use both photons' FEP moments;
+    /// summing-out uses the primary's FEP and the partner's any-deposit moments
+    /// (the partner removes the event by depositing anything); a triple gets
+    /// 1 + sum over its three pairs of (g_pair - 1), first order in the a_k.
+    /// A provider that knows no geometry (EfficiencyProviderT::direction_moments)
+    /// gets the collinear limit W(0) = 1 + a2 + a4, which is right far away but
+    /// over-states the correlation close in (Co-60 at contact: ~1.11 vs ~1.03).
+    /// Pairs whose link carries no a2/a4 (non-adjacent transitions, x-rays,
+    /// annihilation photons) are isotropic, g = 1.
     bool apply_angular_correlation = true;
     /// Also report pure coincidence-sum peaks. A window containing no emitted
     /// line normally comes back found == false with nothing computed; with this
@@ -155,6 +171,20 @@ struct AnalyticCascadeOptions {
     /// weighted mean energy of those sums. Off by default; windows with a line
     /// are unaffected either way.
     bool report_pure_sums = false;
+    /// Put each pure coincidence sum (`pure_sum_rate`) on the scale of the decay data's
+    /// tabulated line intensities: every pair or triple is scaled by
+    ///     kappa = I_tab / P_scheme
+    /// of its first-emitted (upper) gamma - the member's tabulated intensity over the rate
+    /// the level scheme gives it - so the joint is I_tab(upper) x P(rest | upper).  Data whose
+    /// feedings and line intensities disagree make the scheme's absolute rates differ from the
+    /// tabulated ones (SandiaDecay's Ba-133: EC feedings sum to 1.033 while the line balance
+    /// into the ground state is 1.020, so its 356 keV line is emitted at 0.6018 against the
+    /// tabulated 0.6205 and kappa = 1.031); a host normalizing its lines - and so its fitted
+    /// activity - by the tabulated intensities wants the sums on that same footing.  Line
+    /// windows (c_out, c_in) are unaffected: their summing-in is already relative to the
+    /// line's own rate.  kappa outside [0.5, 2] is taken as 1 (data too inconsistent to pick).
+    /// Off by default: the level scheme alone is the FullRealization MC's normalization.
+    bool anchor_pure_sums_to_line_intensities = false;
 };
 
 /// Per-peak analytic summing result. Mirrors PeakCascadeResult where they
