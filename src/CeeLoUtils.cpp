@@ -2331,6 +2331,128 @@ std::shared_ptr<const ceelo::DetectorResponse> withoutGrounding( const ceelo::De
 }//withoutGrounding(...)
 
 
+bool needsNearFieldTotal( const ceelo::DetectorResponse &resp )
+{
+  return (ceelo::ResponseGenerator::near_field_total_node_count( resp ) > 0);
+}//needsNearFieldTotal(...)
+
+
+std::shared_ptr<ceelo::DetectorResponse> withNearFieldTotal( const ceelo::DetectorResponse &resp,
+                                                             const ceelo::GenerationOptions &options )
+{
+  if( !needsNearFieldTotal( resp ) )
+    throw runtime_error( "withNearFieldTotal: the response has no near-field total to add." );
+
+  const shared_ptr<ceelo::DetectorResponse> copy
+                               = ceelo::DetectorResponse::from_xml_string( resp.to_xml_string() );
+  if( !copy )
+    throw runtime_error( "withNearFieldTotal: could not copy the response." );
+
+  if( !ceelo::ResponseGenerator::add_near_field_total( *copy, options ) )
+    throw runtime_error( "withNearFieldTotal: no near-field total was added." );
+
+  return copy;
+}//withNearFieldTotal(...)
+
+
+void McUseNeeds::merge( const McUseNeeds &other )
+{
+  total_efficiency = (total_efficiency || other.total_efficiency);
+  beside_or_behind = (beside_or_behind || other.beside_or_behind);
+  if( (other.nearest_distance >= 0.0)
+      && ((nearest_distance < 0.0) || (other.nearest_distance < nearest_distance)) )
+    nearest_distance = other.nearest_distance;
+}//McUseNeeds::merge(...)
+
+
+McAssessment assessMcForUse( const DetectorPeakResponse &drf, const McUseNeeds &use )
+{
+  McAssessment answer;
+
+  // A geometry CeeLo models: an attached response's, or a stated one Flat Disk has not switched off.
+  const shared_ptr<const ceelo::GeometryDescriptor> geom = drf.geometry();
+  if( !drf.isValid() || drf.isFixedGeometry() || !geom )
+    return answer;
+
+  const shared_ptr<const ceelo::DetectorResponse> resp = drf.ceeloResponse();
+  const bool total_elsewhere = drf.hasTotalEfficiency();   //an explicit total-efficiency curve
+
+  // Distances in units of the detector's transverse half-extent (~ the crystal radius).
+  const double a = geom->transverse_half_extent() * PhysicalUnits::cm;
+  const bool known = (use.nearest_distance >= 0.0) && (a > 0.0);
+  const bool close = known && (use.nearest_distance < 2.0*a);
+  const bool close_total = use.total_efficiency && known && (use.nearest_distance < a);
+  answer.contact_profile = known && (use.nearest_distance < 0.25*a);
+  answer.back_coverage = use.beside_or_behind;
+
+  if( !resp )
+  {
+    if( close || use.beside_or_behind || (use.total_efficiency && !total_elsewhere) )
+      answer.shortfall = McShortfall::NoResponse;
+    return answer;
+  }//if( no response )
+
+  const bool no_total = use.total_efficiency && !resp->tot_eff.characterized() && !total_elsewhere;
+
+  // The detector's measured characterization: only a total is generated for it, never a new FEP.
+  if( drf.hasImportedGrid() )
+  {
+    if( no_total )
+      answer.shortfall = McShortfall::NoTotal;
+    return answer;
+  }
+
+  const bool has_back = !resp->eta_fep.cos_thetas.empty() && (resp->eta_fep.cos_thetas.front() < 0.0);
+  if( use.beside_or_behind && !has_back )
+    answer.shortfall = McShortfall::NoBackCoverage;
+  else if( no_total )
+    answer.shortfall = McShortfall::NoTotal;
+  else if( close && resp->near_field.empty() )
+    answer.shortfall = McShortfall::NoNearField;
+  else if( close_total && needsNearFieldTotal( *resp ) )
+    answer.shortfall = McShortfall::NoNearFieldTotal;
+
+  // A full characterization keeps what the response already covers.
+  answer.back_coverage = (answer.back_coverage || has_back);
+  answer.contact_profile = (answer.contact_profile
+                            || (resp->provenance.profile == ceelo::ResponseProfile::Contact));
+
+  return answer;
+}//assessMcForUse(...)
+
+
+std::string mcShortfallDescription( const McShortfall shortfall )
+{
+  switch( shortfall )
+  {
+    case McShortfall::None:
+      return "";
+    case McShortfall::NoBackCoverage:
+      return "The detector's response has no side & back coverage, but a source reaches beside or"
+             " behind the detector; a Monte-Carlo characterization with side & back coverage"
+             " (Detector Response -> Modify) would model it.";
+    case McShortfall::NoTotal:
+      return "The detector's response has no total efficiency, which cascade summing needs;"
+             " generating one (Detector Response -> Modify) would provide it.";
+    case McShortfall::NoNearField:
+      return "The detector's response has no near-field Monte Carlo, but a source is within about"
+             " two crystal radii of the detector, where near-field effects are of order percents; a"
+             " full Monte-Carlo characterization (Detector Response -> Modify) would model them.";
+    case McShortfall::NoResponse:
+      return "The detector has a modeled geometry but no Monte-Carlo characterization, which"
+             " this use needs (a close or off-axis source, or cascade summing's total efficiency);"
+             " one can be generated in Detector Response -> Modify.";
+    case McShortfall::NoNearFieldTotal:
+      return "The detector's Monte-Carlo characterization predates near-field total efficiency, so"
+             " close to the detector its total efficiency is low by up to a few percent and"
+             " cascade-summing corrections under-state summing-out; Detector Response -> Modify can"
+             " add it (a few minutes).";
+  }//switch( shortfall )
+
+  return "";
+}//mcShortfallDescription(...)
+
+
 std::string genericAttenuatorName( const double atomic_number,
                                    const double areal_density_g_cm2 )
 {

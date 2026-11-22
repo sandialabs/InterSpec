@@ -45,6 +45,7 @@ namespace rapidxml
 
 class MaterialDB;
 class DetectorPeakResponse;
+namespace ceelo{ struct DirectionMoments; }
 
 namespace ReferenceLinePredef
 {
@@ -125,6 +126,13 @@ struct RefLineInput
   bool m_showBetas;
   bool m_showCascades;
   bool m_showEscapes;
+
+  /** Show the random (pile-up) sums of a nuclide's lines that its decays never emit together, so
+   that only pile-up can make them (e.g., Eu-152's 121.8 + 344.3 keV, from its EC and beta- branches).
+   These are the sum peaks the Activity/Shielding fit can fit the pile-up resolving time from.
+   Only for single-nuclide sources.
+   */
+  bool m_showRandomSums;
 
   /** The default #m_cascade_distance: a near contact geometry, where summing is
    large enough to be worth showing.
@@ -221,6 +229,14 @@ struct RefLineInput
    */
   std::function<double( double )> m_summing_total_eff;
 
+  /** The acceptance-weighted direction moments of a photon of the given energy at the same
+   detector and distance (`fep`: full-energy detection, else any deposit), for the gamma-gamma
+   angular correlation over the detector's finite solid angle
+   (GammaInteractionCalc::CascadeSummingCalc::detectorDirectionMoments).  Null, or a false return,
+   means the geometry is unknown and the correlation takes its collinear limit W(0).  NOT serialized.
+   */
+  std::function<bool( double energy, bool fep, ceelo::DirectionMoments &moments )> m_summing_direction_moments;
+
   /** Whether cascade (true-coincidence) summing should be computed.  This is the
    resolved capability: the user checkbox (#m_showCascades) is ON and a usable
    efficiency was found for #m_summing_fep_eff.  Set by whoever fills in the
@@ -288,6 +304,13 @@ struct ReferenceLineInfo
    to determine success status of the call.
    */
   static std::shared_ptr<ReferenceLineInfo> generateRefLineInfo( RefLineInput input );
+
+  /** The shipped example HPGe response (a CeeLo full Monte Carlo response, with total efficiency)
+   used where a calculation needs a detector and none is loaded: cascade summing, and the relative
+   heights of the "Random Sums" lines.  Loaded once; nullptr if the data file can not be read.
+   Thread safe.
+   */
+  static std::shared_ptr<const DetectorPeakResponse> exampleDetector();
   
   /** The additional nuclide mixtures and one-off sources defined in `data/add_ref_line.xml` */
   static std::vector<std::string> additional_ref_line_sources();
@@ -440,6 +463,12 @@ struct ReferenceLineInfo
     Will be reaction peak is assigned to, if non-null. 
     */
     const ReactionGamma::Reaction *m_reaction;
+
+    /** For a sum line (#RefGammaType::CoincidenceSumPeak or #RefGammaType::SumGammaPeak) of two
+     photons: their energies (keV), so a peak can be marked as their sum (PeakDef::setSumPeak).
+     Both zero otherwise, including for a sum of three photons.
+     */
+    float m_sum_energies[2] = { 0.0f, 0.0f };
   };//struct RefLine
 
   /** Enum to provide status of the validity of the #RefLineInput in generating reference lines */

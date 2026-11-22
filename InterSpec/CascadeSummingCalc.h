@@ -40,6 +40,7 @@
 class DetectorPeakResponse;
 class GadrasShieldScatter;
 namespace SandiaDecay{ struct Nuclide; }
+namespace ceelo{ class DetectorResponse; struct ApertureQuadrature; }
 
 namespace GammaInteractionCalc
 {
@@ -303,6 +304,34 @@ public:
                                    const double energy, const double theta,
                                    const double phi, const double distance );
 
+  /** The acceptance-weighted direction moments of photons of `energy` from the source: `fep`
+   selects full-energy detection, else any deposit.  They set the finite-solid-angle gamma-gamma
+   angular correlation of the summing corrections (ceelo::EfficiencyProviderT::direction_moments);
+   false means the geometry is unknown, and the correlation then takes its collinear limit W(0).
+   */
+  typedef std::function<bool(double energy, bool fep, ceelo::DirectionMoments &moments)> DirectionMomentsFcn;
+
+  /** Direction moments over a CeeLo response's aperture rays at one source position, each ray
+   weighted by its FEP (`fep`) or any-deposit interaction probability - the kernel the response's
+   efficiencies are built on (the position-only prefactors do not change the direction shape).  A
+   response with no characterized total gives its FEP moments for any-deposit: far closer than the
+   collinear fallback.  False if no ray carries weight.
+   */
+  static bool responseDirectionMoments( const ceelo::DetectorResponse &response,
+                                        const ceelo::ApertureQuadrature &quadrature,
+                                        const double energy, const bool fep,
+                                        ceelo::DirectionMoments &moments );
+
+  /** #DirectionMomentsFcn for a point source at (`theta`, `phi`, `distance` from the face) seen by
+   `drf`, matching #detectorFepEffAbs: its CeeLo response's rays when it has one (traced here once),
+   else the uniform cone of its stated diameter at `distance` + setback (the flat-disk model).  An
+   empty function for a fixed-geometry or invalid DRF, whose geometry is unknown.  Memoises per
+   energy; thread-safe.
+   */
+  static DirectionMomentsFcn detectorDirectionMoments( const std::shared_ptr<const DetectorPeakResponse> &drf,
+                                                       const double theta, const double phi,
+                                                       const double distance );
+
   /** Wraps an absolute-efficiency function in a cached, log-spaced interpolation
    table, for callers that need an efficiency at many energies.
 
@@ -329,6 +358,14 @@ public:
   std::shared_ptr<const std::vector<ceelo::DecayCascade>> cascades(
                     const SandiaDecay::Nuclide *nuc, const double age ) const;
 
+  /** The age (PhysicalUnits) the cascades #cascades gives for (`nuc`, `age`) were enumerated at -
+   the first age asked for in its age bucket.  A cascade's branch weight is its emitter's activity at
+   this age, for a parent of unit activity at age zero; so a per-decay rate the engine gives (e.g.
+   `ceelo::AnalyticPeakResultT::pure_sum_rate`) is per decay of the parent at this age divided by
+   the parent's surviving fraction, exp(-lambda * age).
+   */
+  double enumerationAge( const SandiaDecay::Nuclide *nuc, const double age ) const;
+
   /** The prepared engine model of #cascades (level-scheme DAGs, occurrence lists, ...), cached
    alongside them, so evaluations do not re-prepare it.
    */
@@ -337,7 +374,9 @@ public:
 
   /** Per-window summing results for one nuclide, given the absolute
    efficiencies at the fit geometry.  T = double, or ceres::Jet on the Ceres
-   path (the functors then carry the parameter derivatives).
+   path (the functors then carry the parameter derivatives).  `moments` gives
+   the direction moments at that geometry for the angular correlation; empty
+   (or false for an energy) means the collinear limit W(0).
 
    Windows with no emitted line of this nuclide come back `found == false`
    (c_net == 1) - skip those.  Throws if the engine reports unmatched
@@ -348,9 +387,10 @@ public:
                       const SandiaDecay::Nuclide *nuc,
                       const double age,
                       const std::function<T(double)> &eps_fep_abs,
-                      const std::function<T(double)> &eps_tot_abs ) const
+                      const std::function<T(double)> &eps_tot_abs,
+                      const DirectionMomentsFcn &moments = {} ) const
   {
-    return evaluateWindows( nuc, age, m_windows, eps_fep_abs, eps_tot_abs );
+    return evaluateWindows( nuc, age, m_windows, eps_fep_abs, eps_tot_abs, false, moments );
   }
 
   /** Same as #evaluate, but for an explicit window subset - e.g. the volume
@@ -366,15 +406,21 @@ public:
                       const std::vector<ceelo::PeakWindow> &windows,
                       const std::function<T(double)> &eps_fep_abs,
                       const std::function<T(double)> &eps_tot_abs,
-                      const bool report_pure_sums = false ) const
+                      const bool report_pure_sums = false,
+                      const DirectionMomentsFcn &moments = {} ) const
   {
     struct FunctorProv final : public ceelo::EfficiencyProviderT<T>
     {
       const std::function<T(double)> *fep_f = nullptr;
       const std::function<T(double)> *tot_f = nullptr;
+      const DirectionMomentsFcn *moments_f = nullptr;
       T fep( double e ) const override { return (*fep_f)( e ); }
       T total( double e ) const override { return (*tot_f)( e ); }
       bool has( double ) const override { return true; }
+      bool direction_moments( double e, bool fep, ceelo::DirectionMoments &out ) const override
+      {
+        return moments_f && (*moments_f) && (*moments_f)( e, fep, out );
+      }
     };
 
     const std::shared_ptr<const ceelo::AnalyticCascadeModel> model = cascadeModel( nuc, age );
@@ -382,9 +428,13 @@ public:
     FunctorProv prov;
     prov.fep_f = &eps_fep_abs;
     prov.tot_f = &eps_tot_abs;
+    prov.moments_f = &moments;
 
-    ceelo::AnalyticCascadeOptions opts;  //defaults: triples + W(0) angular on
+    ceelo::AnalyticCascadeOptions opts;  //defaults: triples + finite-solid-angle angular correlation on
     opts.report_pure_sums = report_pure_sums;
+    // A pure sum is an absolute rate, compared against lines whose expected counts (and so the
+    //  fitted activity) use SandiaDecay's tabulated intensities - put it on that same scale.
+    opts.anchor_pure_sums_to_line_intensities = true;
 
     std::vector<ceelo::AnalyticPeakResultT<T>> results
               = ceelo::compute_cascade_analytic( *model, windows, prov, opts );
@@ -415,6 +465,7 @@ private:
   {
     std::shared_ptr<const std::vector<ceelo::DecayCascade>> cascades;
     std::shared_ptr<const ceelo::AnalyticCascadeModel> model;  //owns a reference to `cascades`
+    double age = 0.0;  //the age (PhysicalUnits) they were enumerated at
   };
 
   /** The cache entry for (nuc, bucket of age), enumerating and preparing it on first use. */

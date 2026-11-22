@@ -612,6 +612,8 @@ namespace {
           return "D.E.";
         case PeakDef::XrayGamma:
           return "x-ray";
+        case PeakDef::SumPeak:
+          return "sum";
       }//
       assert( 0 );
       return nullptr;
@@ -652,6 +654,17 @@ namespace {
       const char * const gamma_type = source_type_str( peak->sourceGammaType() );
       if( gamma_type )
         peak_json["source"]["photonType"] = gamma_type;
+    }else if( peak->isSumPeak() )
+    {
+      // A cascade and/or random sum of two photons; "label" is where both came from, if one source.
+      const std::array<float,2> energies = peak->sumPeakEnergies();
+      auto &src = peak_json["source"];
+      src["photonType"] = "sum";
+      src["sumOfEnergies"] = nlohmann::json::array( { round_to_decimal_places( energies[0], 2 ),
+                                                      round_to_decimal_places( energies[1], 2 ) } );
+      src["energy"] = round_to_decimal_places( energies[0] + energies[1], 2 );
+      if( !peak->sourceName().empty() )
+        src["label"] = peak->sourceName();
     }
 
     // Add boolean flags for peak usage - use raw user preferences, not computed values
@@ -10711,7 +10724,12 @@ json ToolRegistry::executeFitEnergyCalibration( const json& params, InterSpec* i
 
     // Get the photopeak energy from the source assignment
     double photopeak_energy = target_energy; // fallback
-    if( best_peak->hasSourceGammaAssigned() )
+    if( best_peak->isSumPeak() )
+    {
+      throw runtime_error( "Analysis peak at " + to_string( best_peak->mean() )
+        + " keV is a sum peak; a random sum may be shifted from the sum of its energies, so it can"
+          " not be used for energy calibration." );
+    }else if( best_peak->hasSourceGammaAssigned() )
     {
       photopeak_energy = best_peak->gammaParticleEnergy();
     }else

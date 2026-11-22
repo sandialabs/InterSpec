@@ -558,6 +558,7 @@ set(sources
     src/SimpleActivityCalc.cpp
     src/RefLineDynamic.cpp
     src/AnalystChecks.cpp
+    src/SumPeakUtils.cpp
     src/BatchPeak.cpp
     src/BatchActivity.cpp
     src/BatchInfoLog.cpp
@@ -730,6 +731,7 @@ set(headers
     InterSpec/SimpleActivityCalc.h
     InterSpec/RefLineDynamic.h
     InterSpec/AnalystChecks.h
+    InterSpec/SumPeakUtils.h
     InterSpec/BatchPeak.h
     InterSpec/BatchActivity.h
     InterSpec/BatchInfoLog.h

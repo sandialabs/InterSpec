@@ -909,11 +909,38 @@ BOOST_AUTO_TEST_CASE( test_executeGetShieldingSourceConfig )
   setup_params["fit_thickness"] = false;
   BOOST_REQUIRE_NO_THROW( registry->executeTool( "modify_shielding_source_config", setup_params, interspec ) );
 
+  // The summing options: random summing with an entered resolving time, and cascade summing,
+  //  which needs a detector response with total efficiency (there is none here).
+  setup_params = json{};
+  setup_params["operation"] = "set_fit_options";
+  setup_params["correct_for_random_summing"] = true;
+  setup_params["fit_random_sum_time"] = false;
+  setup_params["random_sum_time_us"] = 0.6;
+  BOOST_REQUIRE_NO_THROW( registry->executeTool( "modify_shielding_source_config", setup_params, interspec ) );
+
+  setup_params = json{};
+  setup_params["operation"] = "set_fit_options";
+  setup_params["correct_for_cascade_summing"] = true;
+  BOOST_CHECK_THROW( registry->executeTool( "modify_shielding_source_config", setup_params, interspec ), std::exception );
+
+  setup_params = json{};
+  setup_params["operation"] = "set_fit_options";
+  setup_params["random_sum_time_us"] = -1.0;
+  BOOST_CHECK_THROW( registry->executeTool( "modify_shielding_source_config", setup_params, interspec ), std::exception );
+
   // Now get the configuration
   json get_params;  // Empty parameters
 
   json result;
   BOOST_REQUIRE_NO_THROW( result = registry->executeTool( "get_shielding_source_config", get_params, interspec ) );
+
+  {
+    const json &opts = result["config"]["options"];
+    BOOST_CHECK( opts["correct_for_random_summing"].get<bool>() );
+    BOOST_CHECK( !opts["fit_random_sum_time"].get<bool>() );
+    BOOST_CHECK_CLOSE( opts["random_sum_time_us"].get<double>(), 0.6, 1.0E-6 );
+    BOOST_CHECK( !opts["correct_for_cascade_summing"].get<bool>() );
+  }
 
   // Verify the result structure
   BOOST_CHECK( result.contains("config") );

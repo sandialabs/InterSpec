@@ -532,9 +532,13 @@ inline void shell_path_toward_imp( const DistributedSrcCalcT<T> &calc, const T p
 }//shell_path_toward_imp(...)
 
 
-/** Response-based cascade partner legs everywhere a response is attached, not only beside/behind
- the detector (TEST HOOK: the A/B against the front truth scenes decides whether to adopt them). */
-inline bool sm_cascade_response_legs_front = false;
+/** Response-based cascade partner legs in front of the detector too, not only beside/behind it
+ (build_cascade_fields).  On: against the FullRealization truth scenes (test_CascadeSummingFit,
+ 2026-11-20, with the finite-solid-angle angular correlation) the Co-60 extended scenes went from
+ 0.8-4.0% off to 0.1-0.4% and the Ba-133 ones stayed within 0.75-1.8%, for ~1.5-2x the
+ correction's cost; the flat-disk legs at the stated diameter and setback had only matched by
+ cancelling the missing summing-out correlation.  A test hook: false restores the flat-disk legs. */
+inline bool sm_cascade_response_legs_front = true;
 
 
 /** The same walk for a calculator's own geometry: from the emission point `point` (assembly frame)
@@ -851,10 +855,15 @@ std::vector<CascadeFieldT<T>> build_cascade_fields( const std::vector<Distribute
   frame.shape( n, periodic1 );
   const size_t num_nodes = static_cast<size_t>( n[0]*n[1]*n[2] );
 
-  // Beside or behind the detector the flat-disk, face-on legs are undefined: the partner legs take
-  //  the response's own absolute efficiencies at each node instead, walked toward the crystal.
+  // The partner legs take the response's own absolute efficiencies at each node, walked toward the
+  //  crystal: beside or behind the detector the flat-disk, face-on legs are undefined, and in front
+  //  of it they are the better model (see sm_cascade_response_legs_front).  In front, a response
+  //  with no characterized total keeps the flat-disk legs, which fall back to the DRF's legacy
+  //  total curve; the response legs would have no total, and so no summing-out, at all.
   const bool response_legs = lead.m_effResponse && lead.m_cascade && lead.m_lineCache
-                             && (lead.m_lineCache->extended || sm_cascade_response_legs_front);
+                             && (lead.m_lineCache->extended
+                                 || (sm_cascade_response_legs_front
+                                     && lead.m_effResponse->tot_eff.characterized()));
   const auto &lc = lead.m_lineCache;   //(the cache type is completed further down this file)
   T crystal_a[3] = { T(0.0), T(0.0), T(0.0) };
   if( response_legs )
@@ -934,6 +943,13 @@ std::vector<CascadeFieldT<T>> build_cascade_fields( const std::vector<Distribute
           lg.fep[j] = std::max( 0.0, resp.eps_fep_at( partners[j], pc, q ).value );
           lg.tot[j] = have_tot ? std::max( 0.0, resp.eps_total_at( partners[j], pc, q ).value ) : 0.0;
         }
+        ceelo::DirectionMomentAccumulator dir_acc;
+        for( const ceelo::KernelRay &ray : q.rays )
+        {
+          if( ray.active_len > 0.0f )
+            dir_acc.add( ray.omega_w, ray.dir.x(), ray.dir.y(), ray.dir.z() );
+        }
+        lg.moments = dir_acc.result();
         const T dx = p[0] - crystal_a[0], dy = p[1] - crystal_a[1], dz = p[2] - crystal_a[2];
         lg.carrier = T(s_end*s_end) / (dx*dx + dy*dy + dz*dz);
       }

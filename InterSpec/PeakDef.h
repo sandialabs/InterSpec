@@ -26,6 +26,7 @@
 #include "InterSpec_config.h"
 
 #include <map>
+#include <array>
 #include <cmath>
 #include <memory>
 #include <vector>
@@ -844,7 +845,13 @@ public:
     AnnihilationGamma,
     SingleEscapeGamma,
     DoubleEscapeGamma,
-    XrayGamma
+    XrayGamma,
+
+    /** Two photons deposited together: a cascade (true-coincidence) sum, a random (pile-up) sum,
+     or both.  The peak records the two summing energies (see #setSumPeak), and optionally one
+     source label; #parentNuclide, #xrayElement, and #reaction return null for these peaks.
+     */
+    SumPeak
   };//enum SourceGammaType
   
   //gammaTypeFromUserInput: guesses SourceGammaType from txt string.
@@ -852,7 +859,19 @@ public:
   //  strings recognized as something other than DecayGamma, are:
   //  'se ', 's.e.', 'de', 'de ', 'single escape', 'double escape'
   static void gammaTypeFromUserInput( std::string &txt, SourceGammaType &type );
-  
+
+  /** Recognizes a sum-peak specification - two energies joined by a "+", like
+   "Co60 1173.23+1332.49 keV", "cascade sum 356.01 + 80.99", "Sum 0.662 + 0.662 MeV", or
+   "Pb xray 74.97+74.97 keV".  Units are keV unless "kev" or "mev" follow a number (a unit after
+   the second number applies to both).
+
+   On success returns true, sets the two energies (keV, ascending), and removes the energies and
+   any of the words "sum", "cascade", "random", "coincidence", "pile-up", "pileup", and "peak" from
+   \p txt, leaving just the source label (possibly empty).  On failure returns false and leaves
+   \p txt unchanged.
+   */
+  static bool sumPeakFromUserInput( std::string &txt, float &energy_a, float &energy_b );
+
   /** Function to extract energy from a peaks source string, such as "U238 185.7 keV".
    On success, returns energy extracted, as well as modifies the input string to remove the portion of the string that specified the energy.
    On failure, returns -1.0 and does not modify input string.
@@ -1129,12 +1148,45 @@ public:
   
   const ReactionGamma::Reaction *reaction() const;
   float reactionEnergy() const;
-  
+
+  /** Marks this peak as a sum peak of two photons of energies \p energy_a and \p energy_b (keV), with
+   at most one optional label for where both came from (e.g., "Co60" for 1173+1332 keV, or "Pb"
+   for two Pb x-rays); a random sum of photons from different sources should have no label.
+
+   Clears any nuclide, x-ray, or reaction assignment; afterwards #sourceGammaType is SumPeak, and
+   #parentNuclide, #xrayElement, and #reaction return null, so code that treats a peak's source
+   as something to fit, calibrate, or decay does not mistake the label for the peak's source.
+
+   Throws std::invalid_argument if either energy is not positive, or more than one label is given.
+   */
+  void setSumPeak( const float energy_a, const float energy_b,
+                   const SandiaDecay::Nuclide *nuclide_label = nullptr,
+                   const SandiaDecay::Element *element_label = nullptr,
+                   const ReactionGamma::Reaction *reaction_label = nullptr );
+
+  /** If this peak is a sum peak (i.e., #setSumPeak was called, and no other source set since). */
+  bool isSumPeak() const;
+
+  /** The two summing energies (keV, ascending) of a sum peak; both zero if not a sum peak. */
+  std::array<float,2> sumPeakEnergies() const;
+
+  /** The optional source label of a sum peak; at most one of these is non-null. */
+  const SandiaDecay::Nuclide *sumPeakNuclide() const;
+  const SandiaDecay::Element *sumPeakElement() const;
+  const ReactionGamma::Reaction *sumPeakReaction() const;
+
+  /** If this sum peak should be used as an observation in the Activity/Shielding fit, when it
+   corrects for random summing.  Kept separate from #useForShieldingSourceFit, which is always
+   false for a sum peak, as the fit takes its nuclides from the peaks that function accepts.
+   */
+  bool useForShieldingSourceFitAsSumPeak() const;
+
   //gammaParticleEnergy(): returns the energy of the gamma/xray responsible for
   //  this peak, despite if it is a normal nuclear transition, an annihilation,
   //  an xray, or a reaction gamma.  For single and double excape peaks, the 511
   //  or 1022 keV is subtracted off of the SandiaDecay::RadParticle::energy
-  //  or reactionEnergy() that gave rise to this escape peak.
+  //  or reactionEnergy() that gave rise to this escape peak.  For a sum peak,
+  //  returns the sum of the two energies.
   //Throws an exception if there is no gamma associated with this peak.
   float gammaParticleEnergy() const;
 
@@ -1420,7 +1472,15 @@ public:
   float m_xrayEnergy;
   const ReactionGamma::Reaction *m_reaction;
   float m_reactionEnergy;
-  
+
+  /** For a sum peak (m_sourceGammaType == SumPeak): the two energies (ascending), and at most one
+   optional source label.  Kept apart from m_parentNuclide etc., which are null for a sum peak.
+   */
+  std::array<float,2> m_sumEnergies;
+  const SandiaDecay::Nuclide *m_sumNuclide;
+  const SandiaDecay::Element *m_sumElement;
+  const ReactionGamma::Reaction *m_sumReaction;
+
   bool m_useForEnergyCal;
   bool m_useForShieldingSourceFit;
   bool m_useForManualRelEff;
@@ -1625,7 +1685,9 @@ bool PeakDef::useForEnergyCalibration() const
 {
   // We wont use this peak for fitting for energy calibration if the mean
   //  has been fixed
+  // Sum peaks are not used: a random sum may be shifted from the sum of the two energies.
   return ( m_useForEnergyCal && m_fitFor[PeakDef::Mean]
+          && (m_sourceGammaType != PeakDef::SumPeak)
           && ( (m_radparticleIndex>=0 && m_transition && m_parentNuclide)
                || (m_parentNuclide && (m_sourceGammaType==PeakDef::AnnihilationGamma))
                || (m_xrayElement && m_xrayEnergy>0.0)
@@ -1655,9 +1717,10 @@ bool PeakDef::useForShieldingSourceFit() const
       return (m_parentNuclide && (m_sourceGammaType==PeakDef::AnnihilationGamma));
     case PeakDef::SingleEscapeGamma:
     case PeakDef::DoubleEscapeGamma:
+    case PeakDef::SumPeak:   //See useForShieldingSourceFitAsSumPeak()
       break;
   }//switch( srcType )
-  
+
   return false;
 }//bool useForShieldingSourceFit() const
 
@@ -1686,9 +1749,10 @@ bool PeakDef::useForManualRelEff() const
 
     case PeakDef::SingleEscapeGamma:
     case PeakDef::DoubleEscapeGamma:
+    case PeakDef::SumPeak:
       break;
   }//switch( srcType )
-  
+
   return false;
 }//bool useForManualRelEff() const
 

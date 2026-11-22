@@ -1602,6 +1602,8 @@ bool SpecMeas::write_iaea_spe( std::ostream &output,
           label += " " + peak.xrayElement()->symbol + " xray";
         if( peak.reaction() )
           label += " " + peak.reaction()->name();
+        if( peak.isSumPeak() && !peak.sourceName().empty() )
+          label += " " + peak.sourceName();
         
         switch( peak.sourceGammaType() )
         {
@@ -1610,6 +1612,7 @@ bool SpecMeas::write_iaea_spe( std::ostream &output,
           case PeakDef::SingleEscapeGamma: label += " s.e.";   break;
           case PeakDef::DoubleEscapeGamma: label += " d.e.";   break;
           case PeakDef::XrayGamma:         label += " xray";   break;
+          case PeakDef::SumPeak:           label += " sum";    break;
         }//switch( peak.sourceGammaType() )
         
         SpecUtils::ireplace_all( label, "\r\n", " " );

@@ -1517,6 +1517,7 @@ void PeakEdit::setNuclideFields( const SandiaDecay::Nuclide *nuclide,
       case PeakDef::SingleEscapeGamma: extraEnergy = 510.99891; break;
       case PeakDef::DoubleEscapeGamma: extraEnergy = 2.0*510.99891; break;
       case PeakDef::XrayGamma: break;
+      case PeakDef::SumPeak: break;
     }//switch( sourceGammaType )
     
     const bool xrayOnly = (sourceGammaType == PeakDef::XrayGamma);
@@ -1540,6 +1541,8 @@ void PeakEdit::setNuclideFields( const SandiaDecay::Nuclide *nuclide,
     break;
     case PeakDef::AnnihilationGamma:
       bestEnergy = 510.99891*SandiaDecay::keV;
+    break;
+    case PeakDef::SumPeak:
     break;
   }//switch( sourceGammaType )
   
@@ -1586,6 +1589,9 @@ void PeakEdit::setNuclideFields( const SandiaDecay::Nuclide *nuclide,
       case PeakDef::XrayGamma:
         snprintf( text, sizeof(text), "%.4f keV xray I=%.1e", energy, intensity );
       break;
+
+      case PeakDef::SumPeak:   //equilibriumGammasByNearestEnergy(...) does not return this
+        continue;
     }//switch( info.gamma_type )
     
     m_photoPeakEnergy->addItem( text );
@@ -3044,6 +3050,9 @@ void PeakEdit::apply()
         case PeakDef::SingleEscapeGamma: case PeakDef::DoubleEscapeGamma:
           srcType = photopeakSourceType;
           break;
+
+        case PeakDef::SumPeak:   //gammaTypeFromUserInput(...) does not return this
+          break;
       }//switch( photopeakSourceType )
       
       stringstream dblstrm( currentTrans );
@@ -3079,6 +3088,9 @@ void PeakEdit::apply()
           case PeakDef::SingleEscapeGamma:
           case PeakDef::DoubleEscapeGamma:
             nearestGammaType = srcType;
+            break;
+
+          case PeakDef::SumPeak:
             break;
         }//switch( srcType )
         

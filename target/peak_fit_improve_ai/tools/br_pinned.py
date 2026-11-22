@@ -11,11 +11,14 @@ for r in csv.DictReader( open( os.path.join( run, 'per_peak.tsv' ) ), delimiter=
     truth[r['id']].append( ( float(r['energy']), float(r['fwhm']), float(r['truth_z'] or 0), r['verdict'] ) )
 tot = collections.Counter()
 for r in csv.DictReader( open( os.path.join( run, 'per_problem.tsv' ) ), delimiter='\t' ):
-  w = ' '.join( v for v in r.values() if v and 'pinned' in v )
+  w = ' '.join( v for v in r.values() if v )
+  # Current wording: one "Branching-ratio uncertainty allowance near NN keV ended at the lower limit ..."
+  #  message per pinned nuisance; older runs listed them after "pinned at a bound ...:".
+  pars = [ 'dBr' + e for e in re.findall( r'ranching-ratio uncertainty allowance near ([0-9.]+) keV ended at the lower limit', w ) ]
   m = re.search( r'pinned at a bound[^:]*: ([^.]*)\.', w )
-  if not m:
-    continue
-  for par in [x.strip() for x in m.group(1).split(',') if x.strip().startswith('dBr')]:
+  if m:
+    pars += [x.strip() for x in m.group(1).split(',') if x.strip().startswith('dBr')]
+  for par in pars:
     e = float( par[3:] )
     hits = [t for t in truth[r['id']] if abs( t[0] - e ) <= 0.6*t[1] and t[2] >= 5]
     for t in hits:

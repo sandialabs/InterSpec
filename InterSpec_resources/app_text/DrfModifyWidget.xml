@@ -335,6 +335,17 @@
   <!-- {1} = DetectorPeakResponse::efficiencyMultiple, shown only when it is not 1 -->
   <message id="dmw-info-multiple-value">×{1} - the efficiency is this many times that of the one detector element described (identical elements combined into one spectrum)</message>
 
+  <!-- General tab: the detector's Monte-Carlo characterization falls short of what the session is using it for -->
+  <message id="dmw-mc-upgrade-back">A source in the current analysis is beside or behind the detector, but this detector&apos;s response only covers sources in front of it.  A Monte-Carlo characterization with side &amp; back coverage would model them.</message>
+  <message id="dmw-mc-upgrade-total">Cascade summing is in use, which needs the detector&apos;s total efficiency, but this detector&apos;s response has none.</message>
+  <message id="dmw-mc-upgrade-near-field">A source in the current analysis is within about two crystal radii of the detector, where near-field effects change the efficiency by up to several percent, but this detector&apos;s response has no near-field Monte Carlo to model them.</message>
+  <message id="dmw-mc-upgrade-none">This detector&apos;s geometry is known, but it has no Monte-Carlo characterization, which the current analysis needs (a source close to or beside the detector, or cascade summing&apos;s total efficiency).</message>
+  <message id="dmw-mc-upgrade-nf-total">This detector&apos;s Monte-Carlo characterization was made before it recorded the total efficiency close to the detector, so for a source within about a crystal radius, cascade-summing corrections are under-stated by up to a few percent.  Adding it takes a few minutes and changes nothing else.</message>
+  <message id="dmw-mc-upgrade-btn-full">Run characterization</message>
+  <message id="dmw-mc-upgrade-btn-generate">Generate characterization</message>
+  <message id="dmw-mc-upgrade-btn-total">Generate total efficiency</message>
+  <message id="dmw-mc-upgrade-btn-nf-total">Add near-field total efficiency</message>
+
   <message id="dmw-export-note">Tip: after choosing &quot;Use&quot;, your copy is listed in the
     Detector Efficiency dialog under the detector it was made from (and under &quot;Made by
     you&quot;), where you can also download it as an XML file or show it as a QR code.  Only the

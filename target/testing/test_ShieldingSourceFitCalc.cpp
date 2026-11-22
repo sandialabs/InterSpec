@@ -6391,8 +6391,10 @@ BOOST_AUTO_TEST_CASE( CascadeSummingRequiresTotalEff )
 
 /** Hand-checkable cascade-correction arithmetic through CascadeSummingCalc:
  Co-60 with flat absolute efficiencies (eps_fep = 0.02, eps_tot = 0.10):
-   C_out(1173) = 1 - p(1332 emitted | 1173 emitted) * eps_tot ~= 1 - 0.9998*0.10
- (and symmetrically for 1332), to well within the x-ray/annihilation noise.
+   C_out(1173) = 1 - p(1332 emitted | 1173 emitted) * eps_tot * g ~= 1 - 0.9998*0.10*g
+ (and symmetrically for 1332), to well within the x-ray/annihilation noise.  g is the 1173-1332
+ angular correlation averaged over the detector: 1 when every direction is equally likely
+ (<P_k> = 0), and its collinear limit W(0) = 1 + a2 + a4 (~1.11) when no geometry is given.
  */
 BOOST_AUTO_TEST_CASE( CascadeCorrectionHandCheck )
 {
@@ -6428,20 +6430,50 @@ BOOST_AUTO_TEST_CASE( CascadeCorrectionHandCheck )
   const std::function<double(double)> fep_f = [flat_fep]( double ){ return flat_fep; };
   const std::function<double(double)> tot_f = [flat_tot]( double ){ return flat_tot; };
 
-  const vector<ceelo::AnalyticPeakResult> results
-              = calc.evaluate<double>( co60, 1.0*PhysicalUnits::year, fep_f, tot_f );
-  BOOST_REQUIRE_EQUAL( results.size(), 2 );
-
-  for( const ceelo::AnalyticPeakResult &r : results )
+  // The 1173-1332 keV correlation coefficients the cascades carry.
+  double a2 = 0.0, a4 = 0.0;
+  for( const ceelo::DecayCascade &dc : *calc.cascades( co60, 1.0*PhysicalUnits::year ) )
   {
-    BOOST_REQUIRE( r.found );
-    // Expected: 1 - ~0.9998*0.10, with sub-percent room for the (small)
-    //  x-ray / annihilation channels of the real decay data.
-    BOOST_CHECK_MESSAGE( fabs( r.c_out - (1.0 - 0.9998*flat_tot) ) < 0.005,
-        "Co-60 " << r.energy_keV << " keV C_out = " << r.c_out
-        << " (expected ~" << (1.0 - 0.9998*flat_tot) << ")" );
-    BOOST_CHECK_LT( r.c_in, 0.005 );  //no pairs sum into 1173/1332
-  }//for( results )
+    for( const ceelo::CascadeMember &m : dc.members )
+    {
+      for( const ceelo::CoincidenceLink &lk : m.coincident )
+      {
+        const double e_partner = dc.members[lk.partner].energy_keV;
+        if( lk.has_correlation && (std::fabs(m.energy_keV + e_partner - 2505.72) < 0.1) )
+        {
+          a2 = lk.a2;
+          a4 = lk.a4;
+        }
+      }
+    }
+  }//for( cascades )
+  BOOST_REQUIRE_MESSAGE( a2 > 0.05, "No 1173-1332 keV angular correlation in the cascades" );
+
+  const GammaInteractionCalc::CascadeSummingCalc::DirectionMomentsFcn isotropic
+                         = []( double, bool, ceelo::DirectionMoments &moments ) -> bool {
+    moments = ceelo::DirectionMoments::cone( -1.0 );   //the whole sphere: <P2> = <P4> = 0
+    return true;
+  };
+
+  for( const bool isotropic_geom : { true, false } )
+  {
+    const vector<ceelo::AnalyticPeakResult> results
+              = calc.evaluate<double>( co60, 1.0*PhysicalUnits::year, fep_f, tot_f,
+                    isotropic_geom ? isotropic : GammaInteractionCalc::CascadeSummingCalc::DirectionMomentsFcn() );
+    BOOST_REQUIRE_EQUAL( results.size(), 2 );
+
+    const double g = isotropic_geom ? 1.0 : (1.0 + a2 + a4);
+    for( const ceelo::AnalyticPeakResult &r : results )
+    {
+      BOOST_REQUIRE( r.found );
+      // Expected: 1 - ~0.9998*0.10*g, with sub-percent room for the (small)
+      //  x-ray / annihilation channels of the real decay data.
+      BOOST_CHECK_MESSAGE( fabs( r.c_out - (1.0 - 0.9998*flat_tot*g) ) < 0.005,
+          "Co-60 " << r.energy_keV << " keV C_out = " << r.c_out
+          << " (expected ~" << (1.0 - 0.9998*flat_tot*g) << ", g = " << g << ")" );
+      BOOST_CHECK_LT( r.c_in, 0.005 );  //no pairs sum into 1173/1332
+    }//for( results )
+  }//for( isotropic / no geometry )
 }//BOOST_AUTO_TEST_CASE( CascadeCorrectionHandCheck )
 
 

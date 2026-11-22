@@ -164,6 +164,13 @@ Enable age fitting when:
 
 Isotopes of the same element typically share age (e.g., U-235 and U-238). Use `same_age_isotopes: true`.
 
+## Summing Corrections
+
+For sources close to the detector, or at high dead time, peak counts are affected by summing:
+
+- **Cascade (true-coincidence) summing** - cascade emitters (Co-60, Ba-133, Eu-152, Na-22, ...) within ~15 cm. Enable with `set_fit_options` `correct_for_cascade_summing: true`; needs a detector efficiency function with total-efficiency information (a Monte-Carlo characterization).
+- **Random (pile-up) summing** - when dead time is high (roughly 10% or more), or `sum_peak_check` finds random sums. Enable with `correct_for_random_summing: true`. The resolving time is fit from sum peaks used in the fit: mark each with `edit_analysis_peak`, passing `sum_peak_check`'s `userLabel` (e.g. `"Cs137 661.66+661.66 keV"`, `"Ba133 80.998+356.013 keV"`) as `source`. A sum peak whose two lines are a cascade of a fit nuclide also gets its cascade counts when `correct_for_cascade_summing` is on (otherwise a note says random summing is being fit to cascade counts). Every sum peak used sets the resolving time; `random_summing.notes` points out ones that disagree with the others or are mostly cascade summing - consider un-marking those. Without sum peaks, give `random_sum_time_us`. The result's `random_summing` reports the resolving time, the percent of counts lost, and each sum peak's random/cascade/line breakdown.
+
 ## Executing the Fit
 
 ### One-off Example

@@ -659,6 +659,91 @@ private:
   std::string back_decay_time_str( const SpecUtils::time_point_t &t );
 
 
+  /** The random-summing (pile-up) correction of #ShieldingSourceFitOptions::random_sum.
+
+   With a pulse-pair resolving time tau, and a true (input) pulse rate n, each full-energy event is
+   lost to summing with another pulse with probability 1 - exp(-2 tau n); n comes from the recorded
+   rate R = n exp(-tau n) (pulses that pile up are recorded as one).  Two lines of observed rates R1
+   and R2 sum into a peak at E1+E2 at about 2 tau R1 R2 (a line with itself at tau R1^2), times
+   SumPeakUtils::pileup_sum_in_factor, which makes it exact at high rates.  The loss is
+   nearly the same for every peak, so it can not be told from a lower activity: tau is only
+   determined by sum peaks (PeakDef::isSumPeak) in the fit, or else must be entered.
+   */
+  struct RandomSumSpec
+  {
+    /** Whether to correct for random summing: expected peak counts are reduced by the loss,
+     random sums of the peaks' photons are added to the peaks they land in, and sum peaks marked
+     for the fit (PeakDef::useForShieldingSourceFitAsSumPeak) are fit too.
+     */
+    bool enabled = false;
+
+    /** Whether to fit #resolving_time; possible only with at least one usable sum peak in the fit,
+     otherwise #resolving_time is used as is. */
+    bool fit_time = true;
+
+    /** The pile-up resolving time, PhysicalUnits; the starting value when fit, and updated with the
+     fit value by the GUI.  Zero (or less) is "not known": no correction unless it is fit. */
+    double resolving_time = 0.0;
+
+    /** True if nothing has been entered, in which case it is not serialized. */
+    bool is_default() const;
+
+    bool operator==( const RandomSumSpec &rhs ) const;
+    bool operator!=( const RandomSumSpec &rhs ) const;
+
+    /** Writes a <RandomSumming> node under `parent_node`, unless #is_default. */
+    void serialize( rapidxml::xml_node<char> *parent_node ) const;
+
+    /** Reads the <RandomSumming> node under `parent_node`, or resets to default if none. */
+    void deSerialize( const rapidxml::xml_node<char> *parent_node );
+  };//struct RandomSumSpec
+
+
+  /** What a fit that corrects for random summing found; see #RandomSumSpec. */
+  struct RandomSumResults
+  {
+    /** The resolving time used (PhysicalUnits), whether it was fit, and its uncertainty if so. */
+    double resolving_time = 0.0;
+    double resolving_time_uncert = 0.0;
+    bool time_was_fit = false;
+
+    /** The upper bound the fit held the time under (dead time per recorded count, or 50 us). */
+    double resolving_time_upper = 0.0;
+
+    /** The total recorded count rate, per live-time second (PhysicalUnits), and the fraction of
+     full-energy events lost to summing, 1 - exp(-2 tau n) (n the true rate R implies), with its
+     uncertainty. */
+    double total_rate = 0.0;
+    double loss_fraction = 0.0;
+    double loss_fraction_uncert = 0.0;
+
+    /** A sum peak used in the fit. */
+    struct SumPeak
+    {
+      double mean = 0.0;           ///< keV
+      double energies[2] = { 0.0, 0.0 };
+      std::string label;           ///< the peak's source label, if any
+      double observed_counts = 0.0, observed_uncert = 0.0;
+      double expected_counts = 0.0;
+      double random_counts = 0.0;  ///< tau*K
+      double cascade_counts = 0.0; ///< from the fit nuclides' decay cascades
+      double line_counts = 0.0;    ///< from real lines of the fit nuclides at its energy
+      double num_sigma_off = 0.0;
+
+      /** The resolving time that would make random summing account for what the peak has beyond
+       its cascade and line counts (PhysicalUnits); negative if it can not be given. */
+      double implied_resolving_time = -1.0;
+    };//struct SumPeak
+
+    std::vector<SumPeak> sum_peaks;
+
+    /** Notes on the sum peaks: those marked for the fit that could not be used, and why, cautions
+     about those used that may not be modelled well, and (after the fit) those that disagree with
+     the rest, or are mostly cascade summing.  These are also in ModelFitResults::warnings. */
+    std::vector<std::string> notes;
+  };//struct RandomSumResults
+
+
   struct ShieldingSourceFitOptions
   {
     bool multiple_nucs_contribute_to_peaks = true;
@@ -747,6 +832,9 @@ private:
      when enabled, a successful fit fills in #ModelFitResults::back_decay.
      */
     BackDecaySpec back_decay;
+
+    /** Correction for random (pile-up) summing; see #RandomSumSpec. */
+    RandomSumSpec random_sum;
 
 
     void serialize( rapidxml::xml_node<char> *parent_node ) const;
@@ -957,6 +1045,9 @@ private:
      that option is enabled (computed from `fit_src_info`, after the fit).
      */
     std::optional<BackDecayResults> back_decay;
+
+    /** Set for successful fits that correct for random summing (`options.random_sum.enabled`). */
+    std::optional<RandomSumResults> random_sum;
     
     std::unique_ptr<const std::vector<GammaInteractionCalc::PeakResultPlotInfo>> peak_comparisons;
 

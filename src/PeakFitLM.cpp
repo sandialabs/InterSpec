@@ -131,8 +131,8 @@ struct PeakDefImpWithCont : public RelActCalcAuto::PeakDefImp<T>
     this->m_rad_particle_index = parent.decayParticleIndex();
     this->m_xray_element = parent.xrayElement();
     this->m_reaction = parent.reaction();
-    this->m_src_energy = (this->m_parent_nuclide || this->m_xray_element || this->m_reaction)
-                          ? parent.gammaParticleEnergy() : 0.0f;
+    this->m_src_energy = (this->m_parent_nuclide || this->m_xray_element || this->m_reaction
+                          || parent.isSumPeak()) ? parent.gammaParticleEnergy() : 0.0f;
     this->m_gamma_type = parent.sourceGammaType();
     //m_rel_eff_index = ...
   }

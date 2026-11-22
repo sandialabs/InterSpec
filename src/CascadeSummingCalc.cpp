@@ -47,6 +47,7 @@
 
 #include "InterSpec_config.h"
 
+#include <map>
 #include <set>
 #include <cmath>
 #include <mutex>
@@ -60,10 +61,12 @@
 
 #include "SpecUtils/Filesystem.h"
 
+#include "io/DetectorResponse.h"
 #include "cascade/CascadeTypes.h"
 #include "cascade/AnalyticCascade.h"
 #include "cascade/SandiaDecayCascade.h"
 
+#include "InterSpec/CeeLoUtils.h"
 #include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/CascadeSummingCalc.h"
 #include "InterSpec/GadrasShieldScatter.h"
@@ -494,6 +497,97 @@ double CascadeSummingCalc::detectorTotEffAbs( const std::shared_ptr<const Detect
 }//detectorTotEffAbs(...)
 
 
+bool CascadeSummingCalc::responseDirectionMoments( const ceelo::DetectorResponse &response,
+                                                   const ceelo::ApertureQuadrature &quadrature,
+                                                   const double energy, const bool fep,
+                                                   ceelo::DirectionMoments &moments )
+{
+  std::vector<double> weights;
+  std::vector<Eigen::Vector3d> dirs;
+  if( fep || !response.tot_eff.characterized() )
+    response.fep_ray_weights( energy, quadrature, weights, dirs );
+  else
+    response.total_ray_weights( energy, quadrature, weights, dirs );
+
+  ceelo::DirectionMomentAccumulator acc;
+  for( size_t i = 0; i < weights.size(); ++i )
+    acc.add( weights[i], dirs[i].x(), dirs[i].y(), dirs[i].z() );
+
+  bool ok = false;
+  moments = acc.result( &ok );
+  return ok;
+}//responseDirectionMoments(...)
+
+
+CascadeSummingCalc::DirectionMomentsFcn CascadeSummingCalc::detectorDirectionMoments(
+                                          const std::shared_ptr<const DetectorPeakResponse> &drf,
+                                          const double theta, const double phi,
+                                          const double distance )
+{
+  if( !drf || !drf->isValid() || drf->isFixedGeometry() )
+    return DirectionMomentsFcn();
+
+  const shared_ptr<const ceelo::DetectorResponse> response = drf->ceeloResponse();
+  if( !response )
+  {
+    // The flat-disk model: one cone for every energy.
+    const double radius = 0.5 * drf->detectorDiameter();
+    const ceelo::DirectionMoments cone = ceelo::DirectionMoments::flat_disk( radius,
+                                                            distance + drf->detectorSetback() );
+    return [cone]( double, bool, ceelo::DirectionMoments &moments ) -> bool {
+      moments = cone;
+      return true;
+    };
+  }//if( no response )
+
+  // The same source position #detectorFepEffAbs queries, traced once here.
+  const Eigen::Vector3d pos = CeeLoUtils::sourcePositionFromFace( response->descriptor, theta, phi,
+                                                                  distance / PhysicalUnits::cm );
+  shared_ptr<const ceelo::ApertureQuadrature> quadrature;
+  try
+  {
+    quadrature = make_shared<const ceelo::ApertureQuadrature>( response->make_quadrature( pos ) );
+  }catch( std::exception & )
+  {
+    return DirectionMomentsFcn();
+  }
+
+  struct Memo
+  {
+    std::mutex mutex;
+    std::map<std::pair<double,bool>,std::pair<bool,ceelo::DirectionMoments>> values;
+  };
+  const shared_ptr<Memo> memo = make_shared<Memo>();
+
+  return [response, quadrature, memo]( const double energy, const bool fep,
+                                       ceelo::DirectionMoments &moments ) -> bool {
+    const pair<double,bool> key( energy, fep );
+    {
+      std::lock_guard<std::mutex> lock( memo->mutex );
+      const auto pos = memo->values.find( key );
+      if( pos != end(memo->values) )
+      {
+        moments = pos->second.second;
+        return pos->second.first;
+      }
+    }
+
+    bool ok = false;
+    try
+    {
+      ok = responseDirectionMoments( *response, *quadrature, energy, fep, moments );
+    }catch( std::exception & )
+    {
+      ok = false;
+    }
+
+    std::lock_guard<std::mutex> lock( memo->mutex );
+    memo->values.emplace( key, make_pair( ok, moments ) );
+    return ok;
+  };
+}//detectorDirectionMoments(...)
+
+
 namespace
 {
   /** Lazily-filled log-spaced interpolation of one efficiency function.
@@ -621,6 +715,7 @@ CascadeSummingCalc::CachedCascades CascadeSummingCalc::cachedCascades(
   opts.prompt_equilibrium = false;
 
   CachedCascades entry;
+  entry.age = age;
   entry.cascades = make_shared<const vector<ceelo::DecayCascade>>(
                           ceelo::cascade_adapter::build_cascades( nuc, opts ) );
   entry.model = make_shared<const ceelo::AnalyticCascadeModel>( entry.cascades );
@@ -637,6 +732,12 @@ std::shared_ptr<const std::vector<ceelo::DecayCascade>> CascadeSummingCalc::casc
 {
   return cachedCascades( nuc, age ).cascades;
 }//cascades(...)
+
+
+double CascadeSummingCalc::enumerationAge( const SandiaDecay::Nuclide *nuc, const double age ) const
+{
+  return cachedCascades( nuc, age ).age;
+}//enumerationAge(...)
 
 
 std::shared_ptr<const ceelo::AnalyticCascadeModel> CascadeSummingCalc::cascadeModel(

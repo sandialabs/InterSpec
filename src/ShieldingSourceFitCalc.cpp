@@ -52,7 +52,9 @@
 #include "InterSpec/PeakDef.h"
 #include "InterSpec/AppUtils.h"
 #include "InterSpec/SpecMeas.h"
+#include "InterSpec/SumPeakUtils.h"
 #include "InterSpec/MaterialDB.h"
+#include "InterSpec/CeeLoUtils.h"
 #include "InterSpec/CeresUtils.hpp"
 #include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/DecayBatchCalc.h"
@@ -2018,6 +2020,79 @@ void BackDecaySpec::deSerializeNode( const rapidxml::xml_node<char> *base_node )
 }//void BackDecaySpec::deSerializeNode(...)
 
 
+bool RandomSumSpec::is_default() const
+{
+  return (*this == RandomSumSpec());
+}
+
+
+bool RandomSumSpec::operator==( const RandomSumSpec &rhs ) const
+{
+  return (enabled == rhs.enabled) && (fit_time == rhs.fit_time)
+         && (fabs(resolving_time - rhs.resolving_time) <= 1.0E-9*std::max( fabs(resolving_time), 1.0E-6*PhysicalUnits::second ));
+}
+
+
+bool RandomSumSpec::operator!=( const RandomSumSpec &rhs ) const
+{
+  return !(*this == rhs);
+}
+
+
+void RandomSumSpec::serialize( rapidxml::xml_node<char> *parent_node ) const
+{
+  // Nothing written if never used, so setups without the correction serialize as they did before.
+  if( is_default() )
+    return;
+
+  rapidxml::xml_document<char> *doc = parent_node ? parent_node->document() : nullptr;
+  if( !doc )
+    throw runtime_error( "RandomSumSpec::serialize: invalid parent" );
+
+  rapidxml::xml_node<char> *base_node = doc->allocate_node( rapidxml::node_element, "RandomSumming" );
+  parent_node->append_node( base_node );
+
+  base_node->append_attribute( doc->allocate_attribute( "Enabled", enabled ? "1" : "0" ) );
+  base_node->append_attribute( doc->allocate_attribute( "FitTime", fit_time ? "1" : "0" ) );
+
+  char buffer[64] = { '\0' };
+  snprintf( buffer, sizeof(buffer), "%.17g", resolving_time / PhysicalUnits::second );
+  const char *value = doc->allocate_string( buffer );
+  base_node->append_node( doc->allocate_node( rapidxml::node_element, "ResolvingTime", value ) );
+}//void RandomSumSpec::serialize(...)
+
+
+void RandomSumSpec::deSerialize( const rapidxml::xml_node<char> *parent_node )
+{
+  *this = RandomSumSpec();
+
+  const rapidxml::xml_node<char> *base_node = parent_node ? XML_FIRST_NODE(parent_node, "RandomSumming") : nullptr;
+  if( !base_node )
+    return;
+
+  const auto attrib_bool = [base_node]( const char *name, const bool default_value ) -> bool {
+    const rapidxml::xml_attribute<char> *attrib = base_node->first_attribute( name );
+    if( !attrib )
+      return default_value;
+    const string val = SpecUtils::xml_value_str( attrib );
+    return (val == "1") || SpecUtils::iequals_ascii( val, "true" );
+  };
+
+  enabled = attrib_bool( "Enabled", false );
+  fit_time = attrib_bool( "FitTime", true );
+
+  const rapidxml::xml_node<char> *time_node = XML_FIRST_NODE( base_node, "ResolvingTime" );
+  if( time_node )
+  {
+    const string val = SpecUtils::xml_value_str( time_node );
+    double seconds = 0.0;
+    if( !(stringstream(val) >> seconds) || !std::isfinite(seconds) )
+      throw runtime_error( "RandomSumming invalid ResolvingTime: '" + val + "'" );
+    resolving_time = seconds * PhysicalUnits::second;
+  }//if( time_node )
+}//void RandomSumSpec::deSerialize(...)
+
+
 const BackDecaySourceResult *BackDecayResults::source( const SandiaDecay::Nuclide *nuc ) const
 {
   for( const BackDecaySourceResult &src : sources )
@@ -2493,6 +2568,7 @@ void ShieldingSourceFitOptions::serialize( rapidxml::xml_node<char> *parent_node
   parent_node->append_node( node );
 
   back_decay.serialize( parent_node );  //Writes nothing unless back-decay has been used
+  random_sum.serialize( parent_node );  //Writes nothing unless random summing has been used
 }//void serialize( rapidxml::xml_node<char> *parent_node ) const
   
   
@@ -2598,6 +2674,7 @@ void ShieldingSourceFitOptions::deSerialize( const rapidxml::xml_node<char> *par
   }//if( node )
 
   back_decay.deSerialize( parent_node );  //absent in older XML -> not enabled
+  random_sum.deSerialize( parent_node );  //absent in older XML -> not enabled
 }//void deSerialize( const rapidxml::xml_node<char> *parent_node )
   
   
@@ -2652,6 +2729,9 @@ void ShieldingSourceFitOptions::equalEnough( const ShieldingSourceFitOptions &lh
      || (!SpecUtils::is_special(lbd.date)
          && (std::chrono::abs(lbd.date - rbd.date) > std::chrono::microseconds(1))) )
     throw runtime_error( "ShieldingSourceFitOptions LHS back_decay.date != RHS back_decay.date" );
+
+  if( lhs.random_sum != rhs.random_sum )
+    throw runtime_error( "ShieldingSourceFitOptions LHS random_sum != RHS random_sum" );
 }//void equalEnough( const ShieldingSourceFitOptions &lhs, const ShieldingSourceFitOptions &rhs )
 #endif
   
@@ -2716,11 +2796,12 @@ static void assemble_included_observed( const GammaInteractionCalc::ShieldingSou
   const std::vector<PeakDef> &back_peaks = chi2Fcn.backgroundPeaks();
   for( const PeakDef &peak : fit_peaks )
   {
-    if( !peak.decayParticle() && (peak.sourceGammaType() != PeakDef::AnnihilationGamma) )
+    if( !GammaInteractionCalc::ShieldingSourceChi2Fcn::peakHasModelEntry( peak ) )
       continue;
 
     double observed_counts = peak.peakArea();
     double observed_uncertainty = peak.peakAreaUncert();
+
     const GammaInteractionCalc::BackgroundOverlap back_overlap
                               = GammaInteractionCalc::overlapping_background( peak, back_peaks );
     const double backCounts = back_overlap.counts, backUncert2 = back_overlap.uncert2;
@@ -2881,6 +2962,26 @@ static void check_for_fit_warnings( ShieldingSourceFitCalc::ModelFitResults &res
     }
   }
 
+  // A Monte-Carlo characterization that does not cover how this fit uses the detector - a source
+  //  beside it with no side & back coverage, cascade summing with no total efficiency, close in with
+  //  far-field-only tables or no near-field total, a modelled geometry with no response at all.
+  //  The Modify dialog offers the run that covers it.
+  {
+    const shared_ptr<const DetectorPeakResponse> &drf = chi2Fcn.detector();
+    if( drf && drf->isValid() && !drf->isFixedGeometry() )
+    {
+      try
+      {
+        const CeeLoUtils::McAssessment mc = CeeLoUtils::assessMcForUse( *drf, chi2Fcn.detectorUseNeeds( params ) );
+        if( mc.shortfall != CeeLoUtils::McShortfall::None )
+          results.warnings.push_back( CeeLoUtils::mcShortfallDescription( mc.shortfall ) );
+      }catch( std::exception & )
+      {
+        //a geometry the clearance functions do not model; nothing to say
+      }
+    }
+  }
+
   // Stale detector-efficiency-uncertainty selection: the user asked to propagate or fit with the
   //  efficiency uncertainty, but the DRF/peaks provided no efficiency covariance, so the fit ran
   //  statistics-only.  A restored session, a batch exemplar, or a DRF swapped after the choice was
@@ -3015,6 +3116,46 @@ static void check_for_fit_warnings( ShieldingSourceFitCalc::ModelFitResults &res
     }
   }//average peak deviation block
   
+  // Random summing
+  if( results.random_sum )
+  {
+    const ShieldingSourceFitCalc::RandomSumResults &rs = *results.random_sum;
+    const ShieldingSourceFitCalc::RandomSumSpec &spec = results.options.random_sum;
+    const double us = 1.0E-6 * PhysicalUnits::second;
+    char buffer[512];
+
+    for( const string &msg : rs.notes )
+      results.warnings.push_back( msg );
+
+    if( !rs.time_was_fit && !(rs.resolving_time > 0.0) )
+    {
+      results.warnings.push_back( "Random summing is corrected for, but no resolving time is known:"
+        " mark sum peaks for the fit to fit it from, or enter one." );
+    }else if( spec.fit_time && !rs.time_was_fit && rs.sum_peaks.empty() )
+    {
+      snprintf( buffer, sizeof(buffer), "There are no usable sum peaks to fit the random-summing"
+               " resolving time with, so the entered %.3g us was used.", rs.resolving_time / us );
+      results.warnings.push_back( buffer );
+    }
+
+    if( rs.time_was_fit && (rs.resolving_time >= 0.99*rs.resolving_time_upper) )
+    {
+      snprintf( buffer, sizeof(buffer), "The random-summing resolving time was fit to its upper limit"
+               " (%.3g us); a peak marked as a sum peak may instead be a real line.",
+               rs.resolving_time_upper / us );
+      results.warnings.push_back( buffer );
+    }
+
+    if( rs.loss_fraction > 0.05 )
+    {
+      snprintf( buffer, sizeof(buffer), "Random summing is estimated to take %.1f%% of every peak's"
+               " counts; corrections this large depend on how well the resolving time is known.",
+               100.0*rs.loss_fraction );
+      results.warnings.push_back( buffer );
+    }
+
+  }//if( results.random_sum )
+
   // x-ray peaks: their tabulated intensities can be misleading, so caution the user.  Kept last so
   //  higher-priority warnings above are shown first.
   {
@@ -3401,6 +3542,94 @@ static void fill_fit_results( std::shared_ptr<GammaInteractionCalc::ShieldingSou
     results->peak_calc_details = std::move(peak_calc_details);
     results->peak_comparisons.reset( new vector<GammaInteractionCalc::PeakResultPlotInfo>(peak_comparisons) );
 
+    // What the random-summing correction found.
+    results->random_sum.reset();
+    if( chi2Fcn->randomSumEnabled() )
+    {
+      using GammaInteractionCalc::PeakDetail;
+      ShieldingSourceFitCalc::RandomSumResults rs;
+      const size_t tau_index = chi2Fcn->randomSumParIndex();
+      const double us = 1.0E-6 * PhysicalUnits::second;
+
+      rs.resolving_time = chi2Fcn->randomSumTime( params );
+      rs.time_was_fit = chi2Fcn->randomSumTimeIsFit();
+      rs.resolving_time_uncert = (rs.time_was_fit && (tau_index < errors.size())) ? (errors[tau_index] * us) : 0.0;
+      rs.resolving_time_upper = chi2Fcn->randomSumTimeUpper();
+      rs.total_rate = chi2Fcn->randomSumTotalRate();
+      // loss = 1 - exp(-2x), x = tau*n from tau*R (SumPeakUtils::pileup_tau_true_rate), whose
+      //  derivative is dx/dtau = R exp(x)/(1-x)
+      const double tau_n = SumPeakUtils::pileup_tau_true_rate( rs.resolving_time * rs.total_rate );
+      const double loss_mult = std::exp( -2.0 * tau_n );
+      rs.loss_fraction = 1.0 - loss_mult;
+      rs.loss_fraction_uncert = 2.0 * loss_mult * rs.total_rate * std::exp( tau_n ) / (1.0 - tau_n)
+                                * rs.resolving_time_uncert;
+      rs.notes = chi2Fcn->randomSumNotes();
+
+      const vector<PeakDef> &fit_peaks = chi2Fcn->peaks();
+      const vector<double> &ks = chi2Fcn->randomSumK();
+      const vector<PeakDetail> &details = *results->peak_calc_details;
+      for( size_t i = 0; (i < fit_peaks.size()) && (i < details.size()) && (i < ks.size()); ++i )
+      {
+        const PeakDef &peak = fit_peaks[i];
+        const PeakDetail &detail = details[i];
+        if( !peak.isSumPeak() )
+          continue;
+
+        ShieldingSourceFitCalc::RandomSumResults::SumPeak sp;
+        sp.mean = peak.mean();
+        sp.energies[0] = detail.sumEnergies[0];
+        sp.energies[1] = detail.sumEnergies[1];
+        sp.label = peak.sourceName();
+        sp.observed_counts = detail.observedCounts;
+        sp.observed_uncert = detail.observedUncert;
+        sp.expected_counts = detail.expectedCounts;
+        sp.random_counts = detail.randomSumInCounts;
+        sp.cascade_counts = detail.sumCascadeCounts;
+        sp.line_counts = detail.sumLineCounts;
+        sp.num_sigma_off = detail.numSigmaOff;
+        if( ks[i] > 0.0 )
+          sp.implied_resolving_time = SumPeakUtils::pileup_tau_from_first_order(
+                       std::max( 0.0, sp.observed_counts - sp.cascade_counts - sp.line_counts ) / ks[i],
+                       rs.total_rate );
+        rs.sum_peaks.push_back( sp );
+      }//for( loop over fit peaks )
+
+      // Point out the sum peaks that disagree with the model (with several sum peaks setting the
+      //  resolving time: with the others), and those that are mostly cascade summing, so set the
+      //  resolving time only as well as that is modelled.
+      for( const ShieldingSourceFitCalc::RandomSumResults::SumPeak &sp : rs.sum_peaks )
+      {
+        const double cascade_frac = (sp.expected_counts > 0.0) ? (sp.cascade_counts / sp.expected_counts) : 0.0;
+        char desc[128], cascade_txt[160] = { '\0' }, buffer[640];
+        snprintf( desc, sizeof(desc), "The sum peak at %.2f keV (%.2f + %.2f keV)",
+                  sp.mean, sp.energies[0], sp.energies[1] );
+        if( cascade_frac >= 0.1 )
+          snprintf( cascade_txt, sizeof(cascade_txt), "; %.0f%% of it is modelled as cascade summing, so an"
+                    " error there would also do this", 100.0*cascade_frac );
+
+        if( fabs(sp.num_sigma_off) > 3.0 )
+        {
+          if( rs.time_was_fit && (rs.sum_peaks.size() > 1) && (sp.implied_resolving_time >= 0.0) )
+            snprintf( buffer, sizeof(buffer), "%s is %.1f sigma from the model: on its own it would give a"
+                      " resolving time of %.3g us, against the %.3g us fit to all %i sum peaks%s.  It may have"
+                      " other contributions, or not be a sum peak.", desc, sp.num_sigma_off,
+                      sp.implied_resolving_time / us, rs.resolving_time / us,
+                      static_cast<int>(rs.sum_peaks.size()), cascade_txt );
+          else
+            snprintf( buffer, sizeof(buffer), "%s is %.1f sigma from the model%s.  It may have other"
+                      " contributions, or not be a sum peak.", desc, sp.num_sigma_off, cascade_txt );
+          rs.notes.push_back( buffer );
+        }else if( rs.time_was_fit && (cascade_frac >= 0.5) )
+        {
+          snprintf( buffer, sizeof(buffer), "%s is %.0f%% cascade summing, as modelled, so the resolving"
+                    " time it gives is only as good as the cascade-summing model.", desc, 100.0*cascade_frac );
+          rs.notes.push_back( buffer );
+        }
+      }//for( loop over sum peaks )
+
+      results->random_sum = rs;
+    }//if( chi2Fcn->randomSumEnabled() )
+
 
     // Diagnose the per-peak pull trend vs energy (never let a diagnostic fail the fit).
     //  Uses the *fitted* shieldings and sources - the conclusions ("too much/little shielding",
@@ -3415,9 +3644,22 @@ static void fill_fit_results( std::shared_ptr<GammaInteractionCalc::ShieldingSou
       ShieldSourcePullTrend::set_summing_info( trend_config, chi2Fcn->distance(),
                                                chi2Fcn->options().correct_for_cascade_summing,
                                                chi2Fcn->detector(), results->fit_src_info );
+      // Sum peaks are not lines of the sources, so say nothing about the shielding's energy trend.
+      vector<GammaInteractionCalc::PeakResultPlotInfo> trend_comparisons;
+      vector<GammaInteractionCalc::PeakDetail> trend_details;
+      for( const GammaInteractionCalc::PeakResultPlotInfo &pc : *results->peak_comparisons )
+      {
+        if( !pc.isSumPeak )
+          trend_comparisons.push_back( pc );
+      }
+      for( const GammaInteractionCalc::PeakDetail &pd : *results->peak_calc_details )
+      {
+        if( !pd.isSumPeak )
+          trend_details.push_back( pd );
+      }
+
       results->pull_trend = make_shared<const ShieldSourcePullTrend::TrendResult>(
-        ShieldSourcePullTrend::fit_pull_trend( *results->peak_comparisons,
-                                               *results->peak_calc_details,
+        ShieldSourcePullTrend::fit_pull_trend( trend_comparisons, trend_details,
                                                shield_bases, trend_config ) );
     }catch( std::exception & )
     {
@@ -3637,8 +3879,12 @@ vector<SupplementalPeakInfo> compute_supplemental_peak_info(
   //  evaluation are collected as we go.
   vector<size_t> to_evaluate;  //indexes into `answer`
 
-  for( const shared_ptr<const PeakDef> &peak : input.foreground_peaks )
+  const vector<bool> &fit_used = chi2Fcn.inputPeakUsed();
+  assert( fit_used.size() == input.foreground_peaks.size() );
+
+  for( size_t peak_index = 0; peak_index < input.foreground_peaks.size(); ++peak_index )
   {
+    const shared_ptr<const PeakDef> &peak = input.foreground_peaks[peak_index];
     SupplementalPeakInfo info;
     info.peak = peak;
 
@@ -3650,7 +3896,8 @@ vector<SupplementalPeakInfo> compute_supplemental_peak_info(
       continue;
     }
 
-    info.used_for_fit = peak->useForShieldingSourceFit();
+    // `create(...)` decides which peaks are used - a sum peak only when correcting for random summing.
+    info.used_for_fit = (peak_index < fit_used.size()) ? fit_used[peak_index] : peak->useForShieldingSourceFit();
     info.synthetic = (synthetic_peaks.count(peak) > 0);
 
     // The detection-limit check is meaningful for every peak: for a peak that was fit it says
@@ -3705,6 +3952,12 @@ vector<SupplementalPeakInfo> compute_supplemental_peak_info(
       auto flagged = make_shared<PeakDef>( *peak );
       flagged->useForShieldingSourceFit( true );
       aug_input.foreground_peaks.push_back( flagged );
+
+      // A synthetic (not fitted) peak stays synthetic, so it is not taken as a constituent of the
+      //  random sums - which would change the used peaks' sum-in counts from the fit's.
+      if( std::find( begin(aug_input.synthetic_peaks), end(aug_input.synthetic_peaks), peak )
+          != end(aug_input.synthetic_peaks) )
+        aug_input.synthetic_peaks.push_back( flagged );
     }else
     {
       aug_input.foreground_peaks.push_back( peak );
@@ -3775,11 +4028,16 @@ vector<SupplementalPeakInfo> compute_supplemental_peak_info(
   // `details` is in the order of the peaks `create(...)` kept, which is the order they appear in
   //  `aug_input.foreground_peaks`, filtered on the fit flag.
   vector<shared_ptr<const PeakDef>> evaluated_peaks;
+  vector<bool> evaluated_used;   //parallel to `evaluated_peaks`: was used by the fit
+  const vector<bool> &aug_used = aug_fcn->inputPeakUsed();
   for( size_t i = 0; i < aug_input.foreground_peaks.size(); ++i )
   {
     const shared_ptr<const PeakDef> &p = aug_input.foreground_peaks[i];
-    if( p && p->useForShieldingSourceFit() )
+    if( p && (i < aug_used.size()) && aug_used[i] )
+    {
       evaluated_peaks.push_back( input.foreground_peaks[i] );  //the original, un-flagged peak
+      evaluated_used.push_back( (i < fit_used.size()) && fit_used[i] );
+    }
   }
 
   assert( evaluated_peaks.size() == details.size() );
@@ -3806,7 +4064,7 @@ vector<SupplementalPeakInfo> compute_supplemental_peak_info(
     for( size_t i = 0; i < evaluated_peaks.size(); ++i )
     {
       const shared_ptr<const PeakDef> &p = evaluated_peaks[i];
-      if( !p || !p->useForShieldingSourceFit() )
+      if( !p || !evaluated_used[i] )
         continue;
 
       if( fit_index >= results.peak_calc_details->size() )
@@ -3857,6 +4115,13 @@ vector<SupplementalPeakInfo> compute_supplemental_peak_info(
     assert( info );
     if( !info )
       continue;
+
+    // A sum peak has no nuclide to imply an activity of; its comparison is in the random-sum results.
+    if( peak->isSumPeak() )
+    {
+      update_supplemental_description( *info );
+      continue;
+    }
 
     const SandiaDecay::Nuclide * const nuc = peak->parentNuclide();
     assert( nuc );
@@ -4048,6 +4313,14 @@ namespace
 
       tf.lo = p.lower;
       tf.up = p.upper;
+
+      // The random-summing resolving time is often near zero; the sin-transform's zero derivative
+      //  at the limit would trap it there.
+      if( p.name == "RandomSumTime" )
+      {
+        tf.use_plain_bounds = true;
+        return tf;
+      }
 
       // Only "compact" parameters - whose full range is within a couple orders of
       //  magnitude of their step size (mass fractions in [0,1], atomic number in
@@ -5182,7 +5455,8 @@ void fit_model( const std::string wtsession,
 
     // Cascade decay corrections can take a lot longer, so we'll arbitrarily increase the time out by a factor
     //  of 10 for the moment.
-    const size_t fit_timeout_ms = (results->options.correct_for_cascade_summing ? 10 : 1) * sm_max_model_fit_time_ms;
+    const size_t fit_timeout_ms = ((results->options.correct_for_cascade_summing || chi2Fcn->cascadeCalc()) ? 10 : 1)
+                                  * sm_max_model_fit_time_ms;
 
     chi2Fcn->fittingIsStarting( fit_timeout_ms );
 

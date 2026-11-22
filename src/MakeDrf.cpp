@@ -619,6 +619,8 @@ namespace
           case PeakDef::SourceGammaType::XrayGamma:
             gammatype = " (x-ray)";
             break;
+          case PeakDef::SourceGammaType::SumPeak:   //has no nuclearTransition()
+            break;
         }//switch( m_peak->sourceGammaType() )
 
         snprintf( buffer, sizeof(buffer), "%s: %.2f keV peak with %.1f cps for %.2f keV gamma%s.",

@@ -899,6 +899,20 @@ add_test( NAME TPeakModel
   WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
 )
 
+add_executable( test_ShieldSourceRandomSum test_ShieldSourceRandomSum.cpp )
+target_link_libraries( test_ShieldSourceRandomSum PRIVATE InterSpecLib )
+add_test( NAME TShieldSourceRandomSum
+  COMMAND $<TARGET_FILE:test_ShieldSourceRandomSum> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
+
+add_executable( test_PeakDefSumPeak test_PeakDefSumPeak.cpp )
+target_link_libraries( test_PeakDefSumPeak PRIVATE InterSpecLib )
+add_test( NAME TPeakDefSumPeak
+  COMMAND $<TARGET_FILE:test_PeakDefSumPeak> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
+
 add_executable( test_fitPeaksForSources test_fitPeaksForSources.cpp )
 target_link_libraries( test_fitPeaksForSources PRIVATE InterSpecLib )
 add_test( NAME TFitPeaksForSources
@@ -972,6 +986,27 @@ if( USE_LLM_INTERFACE )
       WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
     )
     set_tests_properties( TDrfJrcPointSources PROPERTIES TIMEOUT 1800 )
+  endif()
+
+  # The Activity/Shielding fit's cascade and random summing corrections against the JRC point
+  #  sources, as characterized in InterSpec: an N42 with peak fits and source item records, and a
+  #  DRF with total efficiency (neither committed).  Without them the test passes having done nothing.
+  add_executable( test_JrcSumming test_JrcSumming.cpp )
+  target_link_libraries( test_JrcSumming PRIVATE InterSpecLib ${Wt_TEST_LIBRARY} )
+  option( INTERSPEC_ENABLE_JRC_SUMMING_TEST
+          "Register the JRC point-source summing-correction check (uncommitted data) as a ctest" OFF )
+  set( INTERSPEC_JRC_SUMMING_N42 "" CACHE STRING "N42 of the JRC point-source spectra, with peak fits and source records" )
+  set( INTERSPEC_JRC_SUMMING_DRF "" CACHE STRING "DRF XML (with total efficiency) for INTERSPEC_JRC_SUMMING_N42" )
+  if( INTERSPEC_ENABLE_JRC_SUMMING_TEST )
+    if( NOT INTERSPEC_JRC_SUMMING_N42 OR NOT INTERSPEC_JRC_SUMMING_DRF )
+      message( FATAL_ERROR "INTERSPEC_ENABLE_JRC_SUMMING_TEST is on, but INTERSPEC_JRC_SUMMING_N42 or INTERSPEC_JRC_SUMMING_DRF is not set." )
+    endif()
+    add_test( NAME TJrcSumming
+      COMMAND $<TARGET_FILE:test_JrcSumming> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
+              "--n42=${INTERSPEC_JRC_SUMMING_N42}" "--drf=${INTERSPEC_JRC_SUMMING_DRF}"
+      WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+    )
+    set_tests_properties( TJrcSumming PROPERTIES TIMEOUT 1800 )
   endif()
 
   add_executable( test_LlmActivityFitTool test_LlmActivityFitTool.cpp )

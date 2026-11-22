@@ -2837,6 +2837,12 @@ void SpectrumChart::drawPeakText( const PeakDef &peak, Wt::WPainter &painter,
     {
       txt = peak.reaction()->name();
       energy = peak.reactionEnergy();
+    }else if( peak.isSumPeak() )
+    {
+      txt = peak.sourceName();
+      if( txt.empty() )
+        txt = "Sum";
+      energy = peak.gammaParticleEnergy();
     }
 
     if( !txt.empty() && have_energy && showingPeakLabel( PeakLabelType::ShowPeakNuclideEnergies ) )
@@ -2849,6 +2855,7 @@ void SpectrumChart::drawPeakText( const PeakDef &peak, Wt::WPainter &painter,
         case PeakDef::XrayGamma:         type = " x-ray";  break;
         case PeakDef::DoubleEscapeGamma: type = " D.E.";   break;
         case PeakDef::SingleEscapeGamma: type = " S.E.";   break;
+        case PeakDef::SumPeak:           type = " sum";    break;
       }//switch( peak.sourceGammaType() )
 
       snprintf( buffer, sizeof(buffer), ", %.2f keV%s", energy, type );

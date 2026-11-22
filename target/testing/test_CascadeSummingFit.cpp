@@ -44,13 +44,24 @@
  (test_data/cascade_truth_side/, through test_BackIncidence's Detective-X
  response with side & back coverage); see side_truth_scenes().
 
- Truth counts for a peak are
+ The truth CSVs store
      counts = activity x live_time x p_emit x eff_with_summing x k(E),
  where p_emit is the per-parent-decay emission probability of the line(s) in
  the window (from the same SandiaDecay-adapter cascades the MC consumed),
  eff_with_summing is the FullRealization FEP efficiency including coincidence
- summing, and k(E) is the LANL-grounding ratio (model -> real detector) so
- the truth and the fit DRF describe the same physical detector.
+ summing, and k(E) is the LANL-grounding ratio (model -> real detector).  The
+ scene fits use counts / k with the UNgrounded response (#truth_fit_drf): the
+ detector the MC ran.  Grounding scales the response's total efficiency by k as
+ well as its FEP, but the MC's summing came from the ungrounded totals, so a fit
+ through the grounded response over-states summing-out by ~k (Co-60 at 2 cm:
+ 1.2% on the summing factor) - a fixture inconsistency, not a model error.
+
+ Regenerated 2026-11-20 after FullRealization's per-peak tally stopped counting the continuum
+ other lines leave in a window (it had read as summing-in: Eu-152 lines at 25 cm came out
+ 1.03-1.04, 244.7 keV behind 6 mm Pb 2.73), and since the MC now emits the Ra-226 chain's Bi-214
+ lines, ra226_fe10mm_25 is no longer advisory.  Regeneration's 1%-statistics check fails, as it
+ did for the previous fixtures at the same statistics, on the far / heavily shielded rows (e.g.
+ eu152_bare_25 ~2%) and on Ra-226's chain lines (1.4-4.6%: histories are shared over the chain).
 
  Until the cascade-summing fit option lands (plan Phases 3/4), only the
  non-cascade / far-field rows assert; the remaining rows are compiled but
@@ -445,8 +456,6 @@ vector<TruthScene> truth_scenes()
   //    a bug - cascade-on is dramatically better than off for every point row).
   //  - Extended scenes assert the summing-factor RATIO within `gate` (default
   //    3%); their absolute activity is advisory (the baseline eps_*_element gap).
-  //  - ra226_fe10mm_25 is advisory: the CeeLo FullRealization daughter-line gap
-  //    leaves only the heavily-attenuated 186 keV line (ill-conditioned).
   for( TruthScene &sc : all )
   {
     const string id = sc.id;
@@ -459,8 +468,6 @@ vector<TruthScene> truth_scenes()
     if( id == "cs137_bare_2" ) sc.gate = 0.035;
     if( id == "y88_bare_2" )   sc.gate = 0.05;
     if( id == "eu152_fe10mm_10" ) sc.gate = 0.09;
-
-    if( id == "ra226_fe10mm_25" ) sc.assert_now = false;  // single attenuated line
 
     // Fe-shielded thin disk at 1 cm: with the concentric 1 cm Fe shell the
     //  assembly's end face reaches the detector (half-length 1.05 cm at 1.05 cm),
@@ -620,7 +627,7 @@ shared_ptr<ceelo::DetectorResponse> grounded_response()
 }//grounded_response()
 
 
-/** The DRF the fits use: the LANL curve + the grounded MC response attached. */
+/** The LANL curve + the grounded MC response attached - a realistic DRF. */
 shared_ptr<DetectorPeakResponse> fit_drf()
 {
   shared_ptr<DetectorPeakResponse> lanl = lanl_detective_x_drf();
@@ -628,6 +635,17 @@ shared_ptr<DetectorPeakResponse> fit_drf()
   drf->setCeeloResponse( grounded_response() );
   return drf;
 }//fit_drf()
+
+
+/** The DRF the front truth scenes are fit with: the LANL curve + the response WITHOUT its grounding,
+ i.e. the detector the truth MC ran (see the file comment; read_truth_csv divides k back out). */
+shared_ptr<DetectorPeakResponse> truth_fit_drf()
+{
+  shared_ptr<DetectorPeakResponse> lanl = lanl_detective_x_drf();
+  auto drf = make_shared<DetectorPeakResponse>( *lanl );
+  drf->setCeeloResponse( CeeLoUtils::withoutGrounding( *grounded_response() ) );
+  return drf;
+}//truth_fit_drf()
 
 
 /** The response the side scenes' truth and fits share: Detective-X with an approximate back
@@ -744,6 +762,12 @@ vector<TruthRow> read_truth_csv( const string &path )
     r.counts_unc = fields[2];
     if( fields.size() > 6 )
       r.summing_factor = fields[6];  //eff_with_summing / eff_no_summing (volume-avg for extended)
+    if( (fields.size() > 7) && (fields[7] > 0.0) )
+    {
+      // The counts of the detector the MC ran (#truth_fit_drf), not of the grounded one.
+      r.counts /= fields[7];
+      r.counts_unc /= fields[7];
+    }
     rows.push_back( r );
   }//while( getline )
   return rows;
@@ -978,13 +1002,7 @@ GammaInteractionCalc::ShieldingSourceChi2Fcn::ShieldSourceInput build_scene_inpu
   BOOST_REQUIRE( nuc );
 
   // --- Peaks from the truth areas -------------------------------------------
-  // Skip rows the truth MC could not produce (zero counts): CeeLo's
-  //  FullRealization compute_cascade does not emit daughter-nuclide lines of a
-  //  multi-generation chain (e.g. the Bi-214 609/1120/1764 keV lines of aged
-  //  Ra-226), so those come back at zero efficiency.  The InterSpec analytic
-  //  fit path handles daughter lines fine; the gap is only in the MC truth
-  //  reference, so we validate the chain nuclide through the lines that do
-  //  have truth (e.g. Ra-226's own 186 keV).  Filed as a CeeLo follow-up.
+  // Skip rows the truth MC left empty (zero counts) - e.g. Eu-152's 121.8 keV behind 6 mm of lead.
   std::deque<std::shared_ptr<const PeakDef>> peaks;
   for( const TruthRow &row : truth )
   {
@@ -1137,7 +1155,7 @@ GammaInteractionCalc::ShieldingSourceChi2Fcn::ShieldSourceInput build_scene_inpu
   chi_input.config.shieldings = shieldings;
   chi_input.config.sources = src_definitions;
   chi_input.config.options = options;
-  chi_input.detector = sc.side ? side_fit_drf() : fit_drf();
+  chi_input.detector = sc.side ? side_fit_drf() : truth_fit_drf();
   chi_input.foreground = foreground;
   chi_input.background = nullptr;
   chi_input.foreground_peaks = peaks;
@@ -1435,10 +1453,11 @@ BOOST_AUTO_TEST_CASE( TruthActivityFits )
 
   apply_memo_override();
 
-  // A/B hook: the response-based partner legs (built for sources beside the detector) on every
-  //  response-modeled volumetric scene - INTERSPEC_CASCADE_RESPONSE_LEGS=1.
+  // A/B hook: INTERSPEC_CASCADE_RESPONSE_LEGS=0 puts the volumetric scenes in front of the
+  //  detector back on the flat-disk partner legs (=1, or unset, keeps the response legs).
   const char * const resp_legs = std::getenv( "INTERSPEC_CASCADE_RESPONSE_LEGS" );
-  GammaInteractionCalc::sm_cascade_response_legs_front = (resp_legs && (std::string(resp_legs) == "1"));
+  if( resp_legs )
+    GammaInteractionCalc::sm_cascade_response_legs_front = (std::string(resp_legs) != "0");
 
   check_scene_set( truth_scenes(), side_truth_scenes(), "truth scenes" );
 }//TruthActivityFits
@@ -1735,15 +1754,24 @@ BOOST_AUTO_TEST_CASE( FixedGeomVolumeAveragedSummingGap )
  The element path evaluates `cascade_correction_factor` once per element from a centre-ray walk;
  the line path tabulates it on a coarse field over the source and interpolates it along every
  chord (CascadeFieldT, VolumetricLineIntegration_imp.hpp).  Both are applied to the same
- grounded Detective-X response and the same fixtures, so the per-peak predicted counts must agree
+ Detective-X response and the same fixtures, so the per-peak predicted counts must agree
  to about the line/element quadrature difference plus the field's interpolation error; the
  cascade-off prediction is evaluated too so the test can see the correction is actually active.
+ The element path's partner legs are the flat disk, so the line path is held to those here too
+ (sm_cascade_response_legs_front off): this checks the quadrature, not the leg model.
  No fit, no Monte Carlo: one model evaluation per path per scene.
  */
 BOOST_AUTO_TEST_CASE( LineVsElementCascadeField )
 {
   using namespace GammaInteractionCalc;
   set_data_dir();
+
+  struct FlatDiskLegs
+  {
+    const bool prev = sm_cascade_response_legs_front;
+    FlatDiskLegs(){ sm_cascade_response_legs_front = false; }
+    ~FlatDiskLegs(){ sm_cascade_response_legs_front = prev; }
+  } flat_disk_legs;
 
   const vector<TruthScene> scenes = truth_scenes();
   vector<const TruthScene*> chosen;

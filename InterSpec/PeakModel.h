@@ -375,6 +375,16 @@ public:
                                     const PeakDef::SourceGammaType src_type,
                                     const double ref_energy,
                                     const double window_width = 0.0 );
+
+  /** Marks the peak as a sum peak of photons with energies \p energy_a and \p energy_b (keV).
+   \param label Optional source label for both photons: a nuclide ("Co60"), an element ("Pb", or
+          "Pb xray"), or a reaction; empty for none (e.g., a random sum of two sources' lines).
+   A peak newly marked as a sum peak is flagged for the Activity/Shielding fit (used only when the
+   fit corrects for random summing), and not for "Isotopics from peaks".
+   Returns FailedSourceChange if the label is not recognized.
+   */
+  static SetGammaSource setSumPeak( PeakDef &peak, const float energy_a, const float energy_b,
+                                    std::string label );
   
   
 /** Associates the peak with a given nuclide, x-ray, or reaction, specified using a string.
@@ -384,6 +394,7 @@ public:
   \c "H(n,g) 2223.248 keV"
   \c "Pb xray 84.9 kev"
   \c "Th232 D.E."
+  \c "Co60 1173.23+1332.49 keV" (a sum peak; see PeakDef::sumPeakFromUserInput)
   \c "none"
  Where for the first three examples, the energies given in the string will be used to associate the gamma with the peak, and for the
  fourth example that doesn't given an energy will use the peaks mean (with 1022 keV added since its a D.E.).  The sixth example of "none"

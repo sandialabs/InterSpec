@@ -38,6 +38,7 @@
 #include "SpecUtils/EnergyCalibration.h"
 
 #include "InterSpec/AnalystChecks.h"
+#include "InterSpec/SumPeakUtils.h"
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/PeakDef.h"
@@ -582,108 +583,6 @@ namespace
   }//refine_unfit_diagnostic_fwhm(...)
 
 
-  /** The decay cascades of a nuclide (and its progeny, grown in over its default age), with x-ray
-   and annihilation members, for finding coincident photon pairs; `per_parent_decay` is set to the
-   factor that turns a cascade's joint emission probability into one per decay of the nuclide.
-   */
-  std::vector<ceelo::DecayCascade> nuclide_cascades( const SandiaDecay::Nuclide *nuc, double &per_parent_decay )
-  {
-    per_parent_decay = 0.0;
-    if( !nuc )
-      return {};
-
-    const double age = PeakDef::defaultDecayTime( nuc, nullptr ) / PhysicalUnits::second;
-
-    ceelo::cascade_adapter::CascadeOptions copt;
-    copt.age_seconds = age;
-    copt.prompt_equilibrium = false;
-    copt.include_xrays = true;
-    copt.vacancy_xray_model = false;  // x-rays linked to the gammas, and K x-rays to each other
-    copt.include_annihilation = true;
-
-    // The adapter starts from a unit parent activity, decayed to `age`.
-    const double parent_activity = std::exp( -nuc->decayConstant() * age );
-    if( !(parent_activity > 0.0) || IsInf(parent_activity) )
-      return {};
-    per_parent_decay = 1.0 / parent_activity;
-
-    return ceelo::cascade_adapter::build_cascades( nuc, copt );
-  }//nuclide_cascades(...)
-
-
-  /** Probability per decay that two coincident photons, within `tol1` of `e1` and `tol2` of `e2`,
-   are emitted (summed over every such pair of lines, including two photons of one line, such as
-   two Kalpha1 x-rays from two K vacancies); `type` is set to the kind of pair with the largest
-   probability, e.g. "x-ray-gamma" or "x-ray-x-ray".  Zero if there is no such coincidence.
-   */
-  double cascade_pair_probability( const std::vector<ceelo::DecayCascade> &cascades,
-                                   const double per_parent_decay,
-                                   const double e1, const double tol1,
-                                   const double e2, const double tol2,
-                                   std::string &type )
-  {
-    const auto type_name = []( const ceelo::CascadeParticleType t ) -> const char * {
-      switch( t )
-      {
-        case ceelo::CascadeParticleType::Gamma:    return "gamma";
-        case ceelo::CascadeParticleType::Xray:     return "x-ray";
-        case ceelo::CascadeParticleType::Annih511: return "annihilation";
-      }
-      return "photon";
-    };
-
-    double total = 0.0, largest = 0.0;
-    type.clear();
-    for( const ceelo::DecayCascade &dc : cascades )
-    {
-      std::set<std::pair<size_t,size_t>> seen;  // a link may be listed from either member
-      for( size_t a = 0; a < dc.members.size(); ++a )
-      {
-        const ceelo::CascadeMember &ma = dc.members[a];
-
-        // Two photons of this one line (a link always joins two different members)
-        if( (ma.self_pair_prob > 0.0)
-           && (fabs(ma.energy_keV - e1) <= tol1) && (fabs(ma.energy_keV - e2) <= tol2) )
-        {
-          const double prob = per_parent_decay * dc.branch_weight * ma.self_pair_prob;
-          total += prob;
-          if( prob > largest )
-          {
-            largest = prob;
-            type = string( type_name( ma.type ) ) + "-" + type_name( ma.type );
-          }
-        }//if( member a pairs with itself )
-
-        for( const ceelo::CoincidenceLink &link : ma.coincident )
-        {
-          const size_t b = link.partner;
-          if( (b >= dc.members.size()) || (b == a) || !seen.insert( {std::min(a,b), std::max(a,b)} ).second )
-            continue;
-
-          const ceelo::CascadeMember &mb = dc.members[b];
-          const bool forward = (fabs(ma.energy_keV - e1) <= tol1) && (fabs(mb.energy_keV - e2) <= tol2);
-          const bool backward = (fabs(ma.energy_keV - e2) <= tol2) && (fabs(mb.energy_keV - e1) <= tol1);
-          if( !forward && !backward )
-            continue;
-
-          const double prob = per_parent_decay * dc.branch_weight * ma.intensity * link.prob;
-          if( !(prob > 0.0) )
-            continue;
-
-          total += prob;
-          if( prob > largest )
-          {
-            largest = prob;
-            // Gamma last, so the names read "x-ray-gamma", "annihilation-gamma"
-            const bool a_first = (ma.type != ceelo::CascadeParticleType::Gamma);
-            type = string( type_name( a_first ? ma.type : mb.type ) ) + "-" + type_name( a_first ? mb.type : ma.type );
-          }
-        }//for( loop over links of member a )
-      }//for( loop over members )
-    }//for( loop over cascades )
-
-    return total;
-  }//cascade_pair_probability(...)
 
 
 }//anonymous namespace
@@ -1881,6 +1780,9 @@ namespace AnalystChecks
             peak->setXray( old.xrayElement(), old.xrayEnergy() );
           else if( old.reaction() )
             peak->setReaction( old.reaction(), old.reactionEnergy(), old.sourceGammaType() );
+          else if( old.isSumPeak() )
+            peak->setSumPeak( old.sumPeakEnergies()[0], old.sumPeakEnergies()[1], old.sumPeakNuclide(),
+                              old.sumPeakElement(), old.sumPeakReaction() );
 
           peak->setLineColor( old.lineColor() );
           peak->setUserLabel( old.userLabel() );
@@ -5314,23 +5216,17 @@ namespace AnalystChecks
     const shared_ptr<const PeakDef> target_peak = nearest_peak( target_energy, result.searchWindow );
 
     // Decay cascades (with x-rays) of the nuclides assigned to peaks, built once each.
-    struct NucCascades
-    {
-      std::vector<ceelo::DecayCascade> cascades;
-      double per_parent_decay = 0.0;
-    };
-    std::map<const SandiaDecay::Nuclide *, NucCascades> cascade_cache;
-    const auto cascades_of = [&cascade_cache]( const SandiaDecay::Nuclide *nuc ) -> const NucCascades & {
+    std::map<const SandiaDecay::Nuclide *, SumPeakUtils::NuclideCascades> cascade_cache;
+    const auto cascades_of = [&cascade_cache]( const SandiaDecay::Nuclide *nuc ) -> const SumPeakUtils::NuclideCascades & {
       auto pos = cascade_cache.find( nuc );
       if( pos == end(cascade_cache) )
       {
-        NucCascades c;
+        SumPeakUtils::NuclideCascades c;
         try
         {
-          c.cascades = nuclide_cascades( nuc, c.per_parent_decay );
+          c = SumPeakUtils::nuclide_cascades( nuc );
         }catch( std::exception & )
         {
-          c.cascades.clear();
         }
         pos = cascade_cache.emplace( nuc, std::move(c) ).first;
       }
@@ -5343,27 +5239,13 @@ namespace AnalystChecks
       const SandiaDecay::Nuclide * const nuc = peak->parentNuclide();
       if( !nuc )
         return false;
-      const NucCascades &c = cascades_of( nuc );
       const double tol = std::max( 1.0, 0.5*peak->fwhm() );
-      string type;
-      return (cascade_pair_probability( c.cascades, c.per_parent_decay, peak->mean(), tol, peak->mean(), tol, type ) > 0.0);
+      return (SumPeakUtils::cascade_pair_probability( cascades_of( nuc ), peak->mean(), tol, peak->mean(), tol ) > 0.0);
     };
 
-    // True if `nuc` (with its progeny, at its default age) emits a photon within `tol` of `energy`
-    //  in at least `min_yield` of its decays.
     const auto nuclide_has_line_near = []( const SandiaDecay::Nuclide *nuc, const double energy,
                                            const double tol, const double min_yield = 1.0E-4 ) -> bool {
-      if( !nuc )
-        return false;
-      const double activity = 1.0*SandiaDecay::Bq;
-      SandiaDecay::NuclideMixture mix;
-      mix.addAgedNuclideByActivity( nuc, activity, PeakDef::defaultDecayTime( nuc, nullptr ) / PhysicalUnits::second );
-      for( const SandiaDecay::EnergyRatePair &erp : mix.photons( 0.0 ) )
-      {
-        if( ((erp.numPerSecond / activity) >= min_yield) && (fabs( erp.energy - energy ) <= tol) )
-          return true;
-      }
-      return false;
+      return SumPeakUtils::nuclide_has_line_near( nuc, energy, tol, min_yield );
     };
 
     // True if a peak has a source assigned with a real line at its energy (so it is not a sum peak).
@@ -5380,61 +5262,30 @@ namespace AnalystChecks
     bool tau_measured = false;
     if( has_valid_timing )
     {
-      // The dead time per count bounds the pile-up resolving time from above
       const double total_counts = spectrum->gamma_count_sum();
-      const double dead_time = spectrum->real_time() - spectrum->live_time();
-      const double tau_upper_bound = ((total_counts > 0.0) && (dead_time > 0.0)) ? (dead_time / total_counts) : -1.0;
+      const std::optional<double> tau_upper_bound = SumPeakUtils::tau_upper_bound( spectrum->live_time(),
+                                                                spectrum->real_time(), total_counts );
 
-      vector<double> taus;
-      string tau_sources;
-      for( const shared_ptr<const PeakDef> &parent : all_peaks )
+      const std::optional<SumPeakUtils::TauEstimate> measured
+             = SumPeakUtils::estimate_resolving_time( all_peaks, spectrum->live_time(), spectrum->real_time(),
+                                                      total_counts, window_at,
+                                                      [&]( const double sum_energy ) -> bool {
+          return fabs( sum_energy - target_energy ) <= std::max( window_at( sum_energy ), result.searchWindow );
+        } );
+
+      if( measured )
       {
-        if( !parent || !parent->gausPeak() || (significance( parent ) < 10.0) )
-          continue;
-
-        const double sum_energy = 2.0 * parent->mean();
-        const double window = window_at( sum_energy );
-        if( fabs( sum_energy - target_energy ) <= std::max( window, result.searchWindow ) )
-          continue;
-
-        // A peak at 2E may instead be a real line - of the peak's assigned source, or of the line's
-        //  own nuclide (e.g., Eu152's 688.7 keV next to 2 x 344.3 keV).
-        const shared_ptr<const PeakDef> sum_peak = nearest_peak( sum_energy, window );
-        if( !sum_peak || (significance( sum_peak ) < 3.0) || (sum_peak->peakArea() >= parent->peakArea())
-            || is_assigned_real_line( sum_peak ) || line_self_coincident( parent )
-            || nuclide_has_line_near( parent->parentNuclide(), sum_peak->mean(), window ) )
-          continue;
-
-        // ... and a "pile-up" time longer than the dead time per count means it is something else.
-        const double tau = sum_peak->peakArea() * live_time / (parent->peakArea() * parent->peakArea());
-        if( (tau_upper_bound > 0.0) && (tau > tau_upper_bound) )
-          continue;
-
-        taus.push_back( tau );
-
-        char buffer[96];
-        snprintf( buffer, sizeof(buffer), "%s%.2f keV = 2 x %.2f keV", (tau_sources.empty() ? "" : ", "),
-                  sum_peak->mean(), parent->mean() );
-        tau_sources += buffer;
-      }//for( loop over potential self-summing peaks )
-
-      if( !taus.empty() )
-      {
-        std::sort( begin(taus), end(taus) );
-        const size_t n = taus.size();
-        result.pileupTau = (n % 2) ? taus[n/2] : 0.5*(taus[n/2 - 1] + taus[n/2]);
+        result.pileupTau = measured->tau;
         result.pileupTauIsUpperBound = false;
-        result.pileupTauSource = "measured from the self-sum peak" + string(n > 1 ? "s " : " ") + tau_sources;
+        result.pileupTauSource = "measured from the self-sum peak" + string(measured->num_lines > 1 ? "s " : " ")
+                                 + measured->description;
         tau_measured = true;
-      }else
+      }else if( tau_upper_bound )
       {
-        if( tau_upper_bound > 0.0 )
-        {
-          result.pileupTau = tau_upper_bound;
-          result.pileupTauIsUpperBound = true;
-          result.pileupTauSource = "an upper bound from the dead time per count (no self-sum peak of a strong"
-                                   " line was found to measure it; pile-up is usually much rarer than this)";
-        }
+        result.pileupTau = *tau_upper_bound;
+        result.pileupTauIsUpperBound = true;
+        result.pileupTauSource = "an upper bound from the dead time per count (no self-sum peak of a strong"
+                                 " line was found to measure it; pile-up is usually much rarer than this)";
       }//if( measured tau ) / else
     }//if( has_valid_timing )
 
@@ -5507,10 +5358,10 @@ namespace AnalystChecks
           {
             if( !nuc || (nuc->symbol == candidate.cascade_nuclide) )
               continue;
-            const NucCascades &c = cascades_of( nuc );
             const double tol1 = std::max( 1.0, 0.5*peak1->fwhm() ), tol2 = std::max( 1.0, 0.5*peak2->fwhm() );
             string type;
-            const double prob = cascade_pair_probability( c.cascades, c.per_parent_decay, energy1, tol1, energy2, tol2, type );
+            const double prob = SumPeakUtils::cascade_pair_probability( cascades_of( nuc ), energy1, tol1,
+                                                                        energy2, tol2, &type );
             if( prob > 0.0 && ((candidate.cascade_nuclide.empty()) || (prob > candidate.coincidence_fraction)) )
             {
               candidate.cascade_nuclide = nuc->symbol;

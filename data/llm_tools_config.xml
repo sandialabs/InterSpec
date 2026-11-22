@@ -168,7 +168,7 @@ To fit several peaks in one ROI, give 'energy' as an array (a peak is fit at eac
               {"type": "string"},
               {"type": "array", "items": {"type": "string"}}
             ],
-            "description": "Optional: The parent nuclide (ex U235, I131, Ba133) or x-ray fluorescence element (ex Pb, U, W) or nuclear reaction (ex H(n,g)) assigned to the peak. For multiple energies, either one source for all peaks, or an array with one entry per energy (\"\" for none)."
+            "description": "Optional: The parent nuclide (ex U235, I131, Ba133) or x-ray fluorescence element (ex Pb, U, W) or nuclear reaction (ex H(n,g)) assigned to the peak; or, for a sum peak, its two energies joined by '+' (ex 'Co60 1173.23+1332.49 keV', 'Sum 661.66+1460.82 keV'). For multiple energies, either one source for all peaks, or an array with one entry per energy (\"\" for none)."
           },
           "roiLowerEnergy": {
             "type": "number",
@@ -253,7 +253,7 @@ A refit may adjust values you set; to lock a value, also set its fitFor flag to 
           },
           "source": {
             "type": "string",
-            "description": "Assign source (e.g., 'Ba133', 'Co60 1332.49 keV', 'Pb' for x-ray, 'H(n,g)' for reaction)."
+            "description": "Assign source (e.g., 'Ba133', 'Co60 1332.49 keV', 'Pb' for x-ray, 'H(n,g)' for reaction), or mark it as a sum peak of two energies (e.g., 'Ba133 80.998+356.013 keV', or 'Sum 661.66+1460.82 keV' for a random sum of two sources; sum_peak_check's 'userLabel' is in this form)."
           },
           "color": {
             "type": "string",
@@ -479,7 +479,7 @@ Continuum types (number of coefficients): NoOffset, Constant (1), Linear (2), Qu
   </Tool>
 
   <Tool name="sum_peak_check">
-    <Description>Check if a peak at the specified energy is a sum peak - two lower-energy photons detected together.  'sumType' is CascadeSum (true coincidence of photons from one decay - a gamma cascade, an electron-capture or conversion K x-ray with a gamma, two K x-rays, or annihilation with a gamma; needs the source close, typically &lt;15 cm), RandomSum (pile-up of photons from different decays; the only way a line sums with itself, except a K x-ray line, which one decay can emit twice), CascadeAndRandomSum (both contribute substantially), Unknown, or NotASumPeak; 'reason' says why.  Cascades are only found for a nuclide assigned to at least one of the two peaks.  The pile-up rate is measured from self-sum (2E) peaks of strong lines when possible, giving 'expectedRandomSumCps' to compare with 'observedSumCps'.  'otherSourcesWithLinesAtThisEnergy' lists sources whose own lines could explain the peak instead.  Give a 'distance' over 15 cm to rule out cascade sums.</Description>
+    <Description>Check if a peak at the specified energy is a sum peak - two lower-energy photons detected together.  'sumType' is CascadeSum (true coincidence of photons from one decay - a gamma cascade, an electron-capture or conversion K x-ray with a gamma, two K x-rays, or annihilation with a gamma; needs the source close, typically &lt;15 cm), RandomSum (pile-up of photons from different decays; the only way a line sums with itself, except a K x-ray line, which one decay can emit twice), CascadeAndRandomSum (both contribute substantially), Unknown, or NotASumPeak; 'reason' says why.  Cascades are only found for a nuclide assigned to at least one of the two peaks.  The pile-up rate is measured from self-sum (2E) peaks of strong lines when possible, giving 'expectedRandomSumCps' to compare with 'observedSumCps'.  'otherSourcesWithLinesAtThisEnergy' lists sources whose own lines could explain the peak instead.  Give a 'distance' over 15 cm to rule out cascade sums.  To mark the peak as a sum peak - e.g., so the activity fit can use it when correcting for random summing - pass 'userLabel' as the 'source' of edit_analysis_peak.</Description>
     <ParametersSchema>{
       "type": "object",
       "properties": {
@@ -1542,6 +1542,24 @@ Further investigation of top returned candidates is required to make sure they m
             "same_age_isotopes": {
               "type": "boolean",
               "description": "Isotopes of the same element share age (e.g., U235 and U238). Default: true"
+            },
+            "correct_for_cascade_summing": {
+              "type": "boolean",
+              "description": "Correct for true-coincidence (cascade) summing; needs a detector efficiency function with total-efficiency information. Default: false"
+            },
+            "correct_for_random_summing": {
+              "type": "boolean",
+              "description": "Correct for random (pile-up) summing; sum peaks (source like 'Cs137 661.66+661.66 keV') given in peak_energies determine the resolving time. Default: false"
+            },
+            "fit_random_sum_time": {
+              "type": "boolean",
+              "description": "Fit the random-summing resolving time from the sum peaks (else random_sum_time_us is used). Default: true"
+            },
+            "random_sum_time_us": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 50,
+              "description": "Random-summing resolving time in microseconds, used when not fit (and the starting value when fit). Default: 0"
             }
           }
         }
@@ -1682,6 +1700,24 @@ Further investigation of top returned candidates is required to make sure they m
       "include_assumed_drf_uncert": {
         "type": "boolean",
         "description": "For `set_fit_options`: also use an efficiency uncertainty that is assumed for a detector response stating none of its own (e.g., GADRAS detectors). Default: false - then only the geometry-model part of such a detector's uncertainty is used. The fit result's `fit_configuration.fit_options.drf_uncert_used` says what was used ('None', 'Stated', 'GeometryModelOnly', or 'IncludesAssumed')."
+      },
+      "correct_for_cascade_summing": {
+        "type": "boolean",
+        "description": "For `set_fit_options`: correct predicted peak counts for true-coincidence (cascade) summing - matters for cascade emitters (Co60, Ba133, Eu152, Na22, ...) within ~15 cm. Needs a detector efficiency function with total-efficiency information (a Monte-Carlo characterization). Default: false."
+      },
+      "correct_for_random_summing": {
+        "type": "boolean",
+        "description": "For `set_fit_options`: correct predicted peak counts for random (pile-up) summing - every peak keeps exp(-2 tau n) of its counts (tau the resolving time, n the true pulse rate, a little above the recorded rate at high rates), and random sums of the peaks' photons are added to the peaks they fall on. Peaks marked as sum peaks (source like 'Cs137 661.66+661.66 keV') and used for the fit determine tau. Matters at high dead time. Default: false."
+      },
+      "fit_random_sum_time": {
+        "type": "boolean",
+        "description": "For `set_fit_options`: fit the random-summing resolving time from the sum peaks used in the fit (if there are any; else `random_sum_time_us` is used). Default: true."
+      },
+      "random_sum_time_us": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 50,
+        "description": "For `set_fit_options`: the random-summing resolving time, in microseconds - used when not fit, and the starting value when fit. Digital electronics with pile-up rejection: typically 0.3-1 us; analog: a few us."
       }
     },
     "required": ["operation"],
@@ -1812,7 +1848,11 @@ Further investigation of top returned candidates is required to make sure they m
             { "required": ["background_peak_subtract"] },
             { "required": ["same_age_isotopes"] },
             { "required": ["drf_uncert_method"] },
-            { "required": ["include_assumed_drf_uncert"] }
+            { "required": ["include_assumed_drf_uncert"] },
+            { "required": ["correct_for_cascade_summing"] },
+            { "required": ["correct_for_random_summing"] },
+            { "required": ["fit_random_sum_time"] },
+            { "required": ["random_sum_time_us"] }
           ]
         }
       }
