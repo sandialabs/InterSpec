@@ -307,8 +307,8 @@ struct ReferenceLineInfo
 
   /** The shipped example HPGe response (a CeeLo full Monte Carlo response, with total efficiency)
    used where a calculation needs a detector and none is loaded: cascade summing, and the relative
-   heights of the "Random Sums" lines.  Loaded once; nullptr if the data file can not be read.
-   Thread safe.
+   heights of the "Random Sums" lines.  The same object as `CascadeSummingCalc::exampleDetector()`;
+   nullptr if the data file can not be read.  Thread safe.
    */
   static std::shared_ptr<const DetectorPeakResponse> exampleDetector();
   

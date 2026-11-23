@@ -1206,3 +1206,239 @@ BOOST_AUTO_TEST_CASE(t15_pair_survival_preserves_path_exclusivity) {
     BOOST_REQUIRE(r[0].found);
     BOOST_CHECK_SMALL(r[0].c_in, 1e-12);
 }
+
+// ======================= Vacancy x-ray primaries ===========================
+
+// A window on a K x-ray line finds the line's vacancy sources - here the EC
+// capture feeding level 2 and the K conversion of the 2->1 transition - and
+// sums each out against everything else its decay emits:
+//   EC vacancy:  the 2->1 transition (gamma or K x-ray) and the 50 keV gamma;
+//   IC vacancy:  the EC K x-ray and the 50 keV gamma (not its own transition).
+// The window's c_out is their emission-weighted mean (the line weight
+// cancels).  Checked with the level scheme's legacy EC fields and with the
+// categorical weak-outcome law, which must agree.  (A 150 keV crossover makes
+// level 2 reach the converting transition half the time: the IC source's
+// emission carries that reach.)
+BOOST_AUTO_TEST_CASE(t16_vacancy_xray_primary_cout) {
+    const std::vector<detail::XrayLine> kl = detail::k_lines(26);
+    BOOST_REQUIRE(kl.size() >= 2);
+    double W = 0.0;  // omega_K: the K x-ray lines per K vacancy
+    for (const detail::XrayLine& line : kl) W += line.weight;
+
+    const double a = 0.3, b = 0.2, d = 0.25, k = 0.4;  // eps_tot(100), (50), (150), (K lines)
+    MockProvider eff;
+    eff.set(100.0, 0.05, a);
+    eff.set(50.0, 0.05, b);
+    eff.set(150.0, 0.05, d);
+    for (const detail::XrayLine& line : kl) eff.set(line.energy, 0.1, k);
+
+    // EC vacancy: level 2 then exits by 2->1->0 or by the crossover, half each.
+    const double c_ec = 0.5 * (1.0 - 0.5 * a - 0.5 * W * k) * (1.0 - b) + 0.5 * (1.0 - d);
+    const double c_ic = (1.0 - 0.8 * W * k) * (1.0 - b);
+    const double expected = (0.8 * c_ec + 0.5 * 0.5 * c_ic) / (0.8 + 0.25);
+
+    for (const bool weak_law : {false, true}) {
+        DecayCascade dc;
+        dc.branch_weight = 1.0;
+        dc.daughter_Z = 26;
+        dc.members = {{100.0, CascadeParticleType::Gamma, 0.25},
+                      {50.0, CascadeParticleType::Gamma, 0.5},
+                      {150.0, CascadeParticleType::Gamma, 0.5}};
+        LevelScheme& ls = dc.level_scheme;
+        ls.daughter_Z = 26;
+        ls.levels.resize(3);
+        ls.levels[2].feeding = 1.0;
+        ls.levels[2].out.push_back({1, 0, 100.0, 1.0, /*pg*/0.5, /*icK*/0.5, 0, 0, 0});
+        ls.levels[2].out.push_back({0, 2, 150.0, 1.0, /*pg*/1.0, 0, 0, 0, 0});
+        ls.levels[1].out.push_back({0, 1, 50.0, 1.0, /*pg*/1.0, 0, 0, 0, 0});
+        ls.entry_probability = 1.0;
+        ls.valid = true;
+        if (weak_law)
+            dc.weak_outcome_law.outcomes = {
+                {WeakOutcomeKind::ElectronCapture, 2, 1.0, 1.0, 0.8, 0.0, 0.0}};
+        else
+            ls.levels[2].feed_ecK = 0.8;
+
+        // Two different K lines: they share their sources, so their factor.
+        const auto r = compute_cascade_analytic(
+            {dc}, {{kl[0].energy, 1e-6}, {kl[1].energy, 1e-6}}, eff);
+        for (const auto& res : r) {
+            BOOST_REQUIRE(res.found);
+            BOOST_CHECK_CLOSE(res.c_out, expected, 1e-9);
+            BOOST_CHECK_SMALL(res.c_in, 1e-15);
+            BOOST_CHECK_CLOSE(res.c_net, expected, 1e-9);
+            BOOST_CHECK_CLOSE(res.eff_no_summing, 0.1, 1e-9);
+        }
+    }
+}
+
+// The x-ray primary's survival reads the branch's x-ray deposit sums, which
+// summing-in prepares; a window on an x-ray evaluated before a gamma window in
+// the same call must leave the gamma window's result bit-identical (the sum-fed
+// 150 keV window's survival includes the converting 30 keV transition above).
+BOOST_AUTO_TEST_CASE(t17_xray_window_does_not_perturb_later_windows) {
+    const std::vector<detail::XrayLine> kl = detail::k_lines(26);
+    BOOST_REQUIRE(!kl.empty());
+    DecayCascade dc;
+    dc.branch_weight = 1.0;
+    dc.daughter_Z = 26;
+    dc.members = {{30.0, CascadeParticleType::Gamma, 0.5},
+                  {100.0, CascadeParticleType::Gamma, 0.5},
+                  {50.0, CascadeParticleType::Gamma, 0.5},
+                  {150.0, CascadeParticleType::Gamma, 0.5}};
+    LevelScheme& ls = dc.level_scheme;
+    ls.daughter_Z = 26;
+    ls.levels.resize(4);
+    ls.levels[3].feeding = 1.0;
+    ls.levels[3].feed_ecK = 0.8;
+    ls.levels[3].out.push_back({2, 0, 30.0, 1.0, /*pg*/0.5, /*icK*/0.5, 0, 0, 0});
+    ls.levels[2].out.push_back({1, 1, 100.0, 0.5, 1.0, 0, 0, 0, 0});
+    ls.levels[2].out.push_back({0, 3, 150.0, 0.5, 1.0, 0, 0, 0, 0});
+    ls.levels[1].out.push_back({0, 2, 50.0, 1.0, 1.0, 0, 0, 0, 0});
+    ls.entry_probability = 1.0;
+    ls.valid = true;
+
+    MockProvider eff;
+    eff.set(30.0, 0.2, 0.3);
+    eff.set(100.0, 0.2, 0.3);
+    eff.set(50.0, 0.2, 0.3);
+    eff.set(150.0, 0.2, 0.3);
+    for (const detail::XrayLine& line : kl) eff.set(line.energy, 0.1, 0.4);
+
+    const auto alone = compute_cascade_analytic({dc}, {{150.0, 0.1}}, eff);
+    const auto after = compute_cascade_analytic({dc}, {{kl[0].energy, 1e-6}, {150.0, 0.1}}, eff);
+    BOOST_REQUIRE(alone[0].found && after[0].found && after[1].found);
+    BOOST_REQUIRE_GT(alone[0].c_in, 0.0);
+    BOOST_CHECK_EQUAL(after[1].c_out, alone[0].c_out);
+    BOOST_CHECK_EQUAL(after[1].c_in, alone[0].c_in);
+}
+
+// A transition's conversion x-ray and its gamma are the same occurrence of the
+// transition, so with the angular correlation off (x-rays have none) a window
+// on a K line, or an L1 line, that only this transition converts into gets
+// exactly the gamma's summing-out - in the legacy and the weak-law forms.
+BOOST_AUTO_TEST_CASE(t18_conversion_xray_cout_equals_its_gamma) {
+    const std::vector<detail::XrayLine> kl = detail::k_lines(82);
+    const std::vector<detail::XrayLine> l1 = detail::l_lines(82, 0);
+    BOOST_REQUIRE(!kl.empty() && !l1.empty());
+
+    MockProvider eff;
+    for (const double e : {30.0, 100.0, 50.0, 150.0}) eff.set(e, 0.05, 0.2 + e / 1000.0);
+    for (const detail::XrayLine& line : kl) eff.set(line.energy, 0.1, 0.3);
+    for (int s = 0; s < 3; ++s)
+        for (const detail::XrayLine& line : detail::l_lines(82, s)) eff.set(line.energy, 0.1, 0.15);
+
+    AnalyticCascadeOptions opts;
+    opts.apply_angular_correlation = false;
+    for (const bool weak_law : {false, true}) {
+        DecayCascade dc;
+        dc.branch_weight = 1.0;
+        dc.daughter_Z = 82;
+        dc.members = {{30.0, CascadeParticleType::Gamma, 0.7},
+                      {100.0, CascadeParticleType::Gamma, 0.35},
+                      {50.0, CascadeParticleType::Gamma, 0.5},
+                      {150.0, CascadeParticleType::Gamma, 0.5}};
+        LevelScheme& ls = dc.level_scheme;
+        ls.daughter_Z = 82;
+        ls.levels.resize(4);
+        ls.levels[3].feeding = 1.0;
+        ls.levels[3].out.push_back({2, 0, 30.0, 1.0, /*pg*/0.7, 0, 0, 0, 0});
+        ls.levels[2].out.push_back({1, 1, 100.0, 1.0, /*pg*/0.7, /*icK*/0.2, /*L1*/0.1, 0, 0});
+        ls.levels[2].out.push_back({0, 3, 150.0, 1.0, /*pg*/1.0, 0, 0, 0, 0});
+        ls.levels[1].out.push_back({0, 2, 50.0, 1.0, /*pg*/1.0, 0, 0, 0, 0});
+        ls.entry_probability = 1.0;
+        ls.valid = true;
+        if (weak_law)
+            dc.weak_outcome_law.outcomes = {
+                {WeakOutcomeKind::ElectronCapture, 3, 1.0, 1.0, 0.0, 0.0, 0.0}};
+
+        const auto r = compute_cascade_analytic(
+            {dc}, {{100.0, 1e-6}, {kl[0].energy, 1e-6}, {l1[0].energy, 1e-6}}, eff, opts);
+        BOOST_REQUIRE(r[0].found && r[1].found && r[2].found);
+        BOOST_REQUIRE_LT(r[0].c_out, 0.9);
+        BOOST_CHECK_CLOSE(r[1].c_out, r[0].c_out, 1e-10);
+        BOOST_CHECK_CLOSE(r[2].c_out, r[0].c_out, 1e-10);
+    }
+}
+
+// A rejected branch (no valid level scheme) has no x-ray occurrences, but its
+// capture and conversion vacancies still emit the line: they count toward the
+// window's emission, so summing-in is not divided by a sliver of it, and sum
+// out pairwise against the branch's other emissions (its gammas, its other
+// vacancy), as its gamma primaries do.  A capture with nothing else emitted
+// sums out with nothing.
+BOOST_AUTO_TEST_CASE(t19_rejected_branch_vacancy_lines) {
+    const std::vector<detail::XrayLine> kl = detail::k_lines(26);
+    BOOST_REQUIRE(!kl.empty());
+    double W = 0.0;
+    for (const detail::XrayLine& line : kl) W += line.weight;
+    const double a = 0.3, k = 0.4;  // eps_tot(100), eps_tot(K lines)
+    MockProvider eff;
+    eff.set(100.0, 0.05, a);
+    for (const detail::XrayLine& line : kl) eff.set(line.energy, 0.1, k);
+
+    DecayCascade dc;  // level scheme left invalid
+    dc.branch_weight = 1.0;
+    dc.daughter_Z = 26;
+    dc.members = {{100.0, CascadeParticleType::Gamma, 0.6}};
+    dc.weak_outcome_law.outcomes = {
+        {WeakOutcomeKind::ElectronCapture, -1, 1.0, 1.0, 0.8, 0.0, 0.0}};
+    VacancyGroup ic;
+    ic.kind = VacancyGroupKind::InternalConversion;
+    ic.gamma_member = 0;
+    ic.transition_energy_keV = 100.0;
+    ic.p_K = 0.5;  // given the gamma is not emitted: 0.5 * (1 - 0.6) = 0.2 per firing
+    ic.p_none = 0.5;
+    dc.vacancy_groups.push_back(ic);
+
+    const auto r = compute_cascade_analytic({dc}, {{kl[0].energy, 1e-6}}, eff);
+    BOOST_REQUIRE(r[0].found);
+    BOOST_CHECK(!r[0].summing_model_complete);
+    const double c_ec = (1.0 - 0.6 * a) * (1.0 - 0.2 * W * k);
+    const double c_ic = 1.0 - 0.8 * W * k;  // its own gamma did not happen
+    BOOST_CHECK_CLOSE(r[0].c_out, (0.8 * c_ec + 0.2 * c_ic) / 1.0, 1e-9);
+    BOOST_CHECK_SMALL(r[0].c_in, 1e-15);
+
+    // Capture straight to the ground state (no gammas, no other vacancy).
+    DecayCascade ec_only;
+    ec_only.branch_weight = 1.0;
+    ec_only.daughter_Z = 26;
+    ec_only.weak_outcome_law.outcomes = dc.weak_outcome_law.outcomes;
+    const auto r0 = compute_cascade_analytic({ec_only}, {{kl[0].energy, 1e-6}}, eff);
+    BOOST_REQUIRE(r0[0].found);
+    BOOST_CHECK_EQUAL(r0[0].c_out, 1.0);
+}
+
+// A window whose only line is emitted less than min_line_emission per decay is
+// not a line window: dividing a strong pair's summing-in by that emission
+// would give an absurd factor (a 1e-17 progeny branch under a sum peak).  It
+// comes back not found, or as a pure sum.
+BOOST_AUTO_TEST_CASE(t20_negligible_line_is_not_found) {
+    DecayCascade cascade;  // 60 -> 40 -> ground: their sum lands on 100
+    cascade.branch_weight = 1.0;
+    cascade.members = {{60.0, CascadeParticleType::Gamma, 1.0},
+                       {40.0, CascadeParticleType::Gamma, 1.0}};
+    cascade.level_scheme.levels.resize(3);
+    cascade.level_scheme.levels[2].feeding = 1.0;
+    cascade.level_scheme.levels[2].out.push_back({1, 0, 60.0, 1.0, 1.0, 0, 0, 0, 0});
+    cascade.level_scheme.levels[1].out.push_back({0, 1, 40.0, 1.0, 1.0, 0, 0, 0, 0});
+    cascade.level_scheme.valid = true;
+
+    DecayCascade rare;  // a 100 keV line from a branch fired 1e-17 times per decay
+    rare.branch_weight = 1e-17;
+    rare.members = {{100.0, CascadeParticleType::Gamma, 1.0}};
+
+    MockProvider eff;
+    eff.set(60.0, 0.1, 0.2);
+    eff.set(40.0, 0.1, 0.2);
+    eff.set(100.0, 0.1, 0.2);
+    const auto r = compute_cascade_analytic({cascade, rare}, {{100.0, 0.5}}, eff);
+    BOOST_CHECK(!r[0].found);
+    BOOST_CHECK_EQUAL(r[0].c_net, 1.0);
+
+    AnalyticCascadeOptions opts;
+    opts.report_pure_sums = true;
+    const auto rp = compute_cascade_analytic({cascade, rare}, {{100.0, 0.5}}, eff, opts);
+    BOOST_CHECK(!rp[0].found);
+    BOOST_CHECK_CLOSE(rp[0].pure_sum_rate, 0.1 * 0.1, 1e-9);
+}

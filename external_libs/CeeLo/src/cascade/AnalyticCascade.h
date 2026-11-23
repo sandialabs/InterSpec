@@ -36,10 +36,11 @@
 // spec Eq. 10'): summing-OUT via a per-transition survival-factor DP over the
 // daughter level scheme (exact joints -> mutually-exclusive transitions are not
 // summed), including EC-feed and internal-conversion K/L vacancy x-rays as
-// coincident members; and summing-IN over gamma-gamma, gamma+x-ray and
-// x-ray+x-ray pairs (plus optional triples) with the exact joint emission
-// probabilities. The FullRealization MC (EfficiencyCalculator::compute_cascade,
-// CascadeMethod::FullRealization) is the ground-truth reference this matches.
+// coincident members (and as primaries: a window on an x-ray line); and
+// summing-IN over gamma-gamma, gamma+x-ray and x-ray+x-ray pairs (plus optional
+// triples) with the exact joint emission probabilities. The FullRealization MC
+// (EfficiencyCalculator::compute_cascade, CascadeMethod::FullRealization) is the
+// ground-truth reference this matches.
 //
 // The math (survival DP, no-triple-subtraction summing-in weight, same-vacancy
 // exclusivity, W(theta) g-factor) is documented at the call sites in
@@ -144,7 +145,10 @@ struct AnalyticCascadeOptions {
     // modeled here: for summing-OUT it is idempotent (the K x-ray already removed
     // the event, so the extra L deposit changes nothing) and for summing-IN it is
     // eps^2-small. It affects only the sum CONTINUUM, not the peak efficiencies —
-    // Ba-133 (Cs Kalpha->L) already agrees to <1% without it.
+    // Ba-133 (Cs Kalpha->L) already agrees to <1% without it.  The exception is a
+    // window on a K x-ray itself, whose own L x-ray sums it out: at ~5 keV for Cs
+    // only a detector with no endcap sees it, but for Bi-Pu daughters (10-20 keV,
+    // omega_L 0.3-0.5) a thin-window or BEGe detector misses ~0.3*eps_tot(L) of it.
     /// +/- half-width of the summing energy window (keV).
     double window_tol_keV = 1.5;
     /// Apply the gamma-gamma angular correlation W(theta) (a2/a4 of the cascade
@@ -185,6 +189,11 @@ struct AnalyticCascadeOptions {
     /// line's own rate.  kappa outside [0.5, 2] is taken as 1 (data too inconsistent to pick).
     /// Off by default: the level scheme alone is the FullRealization MC's normalization.
     bool anchor_pure_sums_to_line_intensities = false;
+    /// A window whose lines together are emitted less often than this, per decay of the cascades'
+    /// parent, holds no line (found == false; with report_pure_sums, a pure-sum window).  A line that
+    /// rare cannot be a peak, and dividing a window's summing-in by its emission would otherwise turn
+    /// e.g. a 1e-17 progeny branch's line under a sum peak into a factor of ~1e15.
+    double min_line_emission = 1e-9;
 };
 
 /// Per-peak analytic summing result. Mirrors PeakCascadeResult where they
@@ -193,7 +202,8 @@ struct AnalyticCascadeOptions {
 template <class T>
 struct AnalyticPeakResultT {
     double energy_keV = 0.0;
-    bool   found = false;                  ///< a matching gamma member was located
+    bool   found = false;                  ///< an emitted line (gamma, 511, or vacancy x-ray) is in the window
+                                           ///< (at least AnalyticCascadeOptions::min_line_emission)
     T c_out = T(1.0);                      ///< summing-out factor Pi(1 - ...)
     T c_in = T(0.0);                       ///< summing-in term (absolute gain / eps_FEP(peak))
     T c_net = T(1.0);                      ///< c_out + c_in
@@ -280,6 +290,18 @@ struct PreparedBranch {
     std::vector<Occ> occ;                ///< summing-in emission occurrences
     std::vector<int> ord;                ///< `occ` indices sorted by energy
     std::vector<double> es;              ///< `occ` energies, in `ord` order
+
+    /// A rejected branch's (no valid level scheme) atomic-vacancy sources, whose x-ray lines are not
+    /// in `occ`: the capture, each conversion group, and any host-built k_vacancies.  Per firing of
+    /// the branch: the K and L1-L3 vacancy probabilities, and the gamma member whose transition
+    /// converts (-1 for a capture or an E0).  Empty for a valid branch.
+    struct FallbackVacancy {
+        double pK = 0.0;
+        double pL[3] = {0.0, 0.0, 0.0};
+        int gamma_member = -1;
+        bool is_ec = false;
+    };
+    std::vector<FallbackVacancy> fallback_vac;
 
     explicit PreparedBranch(const DecayCascade& c);
 };

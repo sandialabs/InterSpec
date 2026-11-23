@@ -5031,40 +5031,8 @@ std::shared_ptr<ReferenceLineInfo> ReferenceLineInfo::generateRefLineInfo( RefLi
 
 std::shared_ptr<const DetectorPeakResponse> ReferenceLineInfo::exampleDetector()
 {
-  static std::mutex s_mutex;
-  static std::shared_ptr<const DetectorPeakResponse> s_det;
-  static bool s_tried = false;
-
-  std::lock_guard<std::mutex> lock( s_mutex );
-  if( s_tried )
-    return s_det;
-  s_tried = true;
-
-  try
-  {
-    const string path = SpecUtils::append_path( InterSpec::staticDataDirectory(),
-                                                "cascade_summing_example_response.xml" );
-    std::ifstream input( path.c_str(), std::ios::in | std::ios::binary );
-    if( !input.is_open() )
-      throw std::runtime_error( "could not open '" + path + "'" );
-
-    std::stringstream strm;
-    strm << input.rdbuf();
-
-    auto drf = std::make_shared<DetectorPeakResponse>( "CascadeSummingExample",
-                                                       "cascade summing example detector" );
-    drf->setIntrinsicEfficiencyFormula( "1.0", 5.0*PhysicalUnits::cm, PhysicalUnits::keV,
-                                        0.0f, 0.0f,
-                                        DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic );
-    drf->setCeeloResponse( ceelo::DetectorResponse::from_xml_string( strm.str() ) );
-    s_det = drf;
-  }catch( std::exception &e )
-  {
-    cerr << "Failed to load cascade-summing example detector: " << e.what() << endl;
-    s_det = nullptr;
-  }//try / catch
-
-  return s_det;
+  // The cascade-summing calculation's own cached copy, so the file is read (and a failure judged) once.
+  return GammaInteractionCalc::CascadeSummingCalc::exampleDetector();
 }//ReferenceLineInfo::exampleDetector()
 
 

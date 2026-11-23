@@ -180,11 +180,9 @@ namespace
     ~UpdateGuard(){ m_guard = false; }
   };
 
-  /** An example full-response detector (HPGe Monte-Carlo response with total
-   efficiency + angular response), used as a fallback for cascade summing when
-   the current DRF lacks total-efficiency info (borrow its total efficiency,
-   scaled by the FEP ratio) or when there is no current DRF at all (use it
-   wholesale).  Loaded once and cached.
+  /** The example full-response detector used as a fallback for cascade summing when the current DRF
+   lacks total-efficiency info (borrow its total efficiency, scaled by the FEP ratio) or when there
+   is no current DRF at all (use it wholesale).
    */
   std::shared_ptr<const DetectorPeakResponse> example_summing_detector()
   {
