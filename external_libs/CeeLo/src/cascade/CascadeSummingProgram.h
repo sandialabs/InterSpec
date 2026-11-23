@@ -76,15 +76,6 @@ inline double occurrence_marginal(const AnalyticCascadeModel& model, const int b
     return 0.0;
 }
 
-/// Whether the decay of `dc` leaves atomic vacancies (an electron capture, or internal conversion), whose x-ray
-/// lines a rejected level scheme does not model (compute_cascade_analytic's summing_model_complete test).
-inline bool cascade_has_vacancies(const DecayCascade& dc) {
-    bool vacancies = !dc.vacancy_groups.empty() || !dc.k_vacancies.empty();
-    for (const WeakOutcome& o : dc.weak_outcome_law.outcomes)
-        vacancies = vacancies || (o.ec_K > 0.0) || (o.ec_L > 0.0);
-    return vacancies;
-}
-
 }  // namespace detail
 
 /// Every pair of summing-in occurrences (gammas, the K/L x-ray lines of converting transitions and of
@@ -153,12 +144,15 @@ inline std::vector<CoincidenceSumPair> coincidence_sum_pairs(const AnalyticCasca
 /// A "line" is every emitted gamma (or 511) member within `tolerance_keV` of `energy_keV`, over all branches,
 /// and every vacancy x-ray line there - an occurrence of the K or L lines (PreparedBranch::kl / ll, CeeLo's
 /// relaxation data, not the decay data's x-ray list) of an electron capture, or of the internal conversion of a
-/// level-scheme or residual transition, in a branch with an accepted level scheme.  Its factor is the
-/// emission-weighted mean of its sources' factors.  (The engine weights the lines of a window by their
+/// level-scheme or residual transition, in a branch with an accepted level scheme - or of a capture or conversion
+/// vacancy of a branch without one (PreparedBranch::fallback_vac).  Its factor is the emission-weighted mean of
+/// its sources' factors; a line emitted less than AnalyticCascadeOptions::min_line_emission per decay is no
+/// line (factor one, emission zero), as for the engine.  (The engine weights the lines of a window by their
 /// full-energy efficiencies as well; the two agree for a window of one line energy.)  An x-ray source sums out
 /// against everything else its decay emits - compute_cascade_analytic's coincident survival of the lone
 /// occurrence: a conversion x-ray is constrained to its transition, as that transition's gamma is; a capture
-/// x-ray to the capture (so no positron), and its vacancy's other lines are never coincident.
+/// x-ray to the capture (so no positron), and its vacancy's other lines are never coincident; a rejected branch's
+/// vacancy sums out pairwise with the branch's members and other vacancies.
 ///
 /// Immutable after construction, so one program may be evaluated from several threads, each with its own
 /// Workspace.
@@ -198,8 +192,8 @@ public:
     double line_emission(std::size_t i) const { return line_emission_[i]; }
     /// The part of line_emission(i) that is vacancy x-rays, rather than gamma or 511 members.
     double line_xray_emission(std::size_t i) const { return line_xray_emission_[i]; }
-    /// False when a branch emitting line `i` has no accepted level graph, so that share of the factor is the
-    /// engine's flat pairwise form; or when such a branch's vacancy x-rays (not modelled) fall on the line.
+    /// False when a branch emitting line `i` (a gamma, or the x-rays of its vacancies) has no accepted level
+    /// graph, so that share of the factor is the engine's flat pairwise form.
     bool line_complete(std::size_t i) const { return line_complete_[i] != 0; }
 
     /// out[i] = summing-out factor of line i, with tot_eff[k] the total efficiency at energies()[k].  If
@@ -511,8 +505,9 @@ public:
                     }
                 }
 
-                // A capture rules out the positron, whose pair a capture x-ray therefore never sums with.
-                if (!br.weak && (p.xray != XrayKind::Capture)) {
+                // A capture rules out the positron, whose pair a capture x-ray therefore never sums with; a
+                // rejected branch's vacancy has its own list of partners, below.
+                if (!br.weak && (p.xray != XrayKind::Capture) && (p.xray != XrayKind::Fallback)) {
                     for (const std::pair<int, double>& ann : br.annih) {
                         if (ann.first == p.m) continue;  // the detected photon's partner points away
                         c *= (1.0 - ann.second * pair511);
@@ -522,6 +517,25 @@ public:
                 if (!br.valid) {
                     for (const std::pair<int, double>& mate : p.flat_mates)
                         c *= (1.0 - mate.second * tot_eff[mate.first]);
+                }
+
+                if (p.xray == XrayKind::Fallback) {
+                    // A rejected branch's vacancy: its other emissions taken as independent of it (the engine's
+                    // fallback_vacancy_cout) - the members, and the branch's other vacancies.
+                    for (const FallbackMate& mate : p.fallback_mates) {
+                        if (mate.pair) {
+                            T pair = 2.0 * tot_eff[mate.energy];  // back-to-back: one can deposit
+                            if (pair > 1.0) pair = T(1.0);
+                            c *= (1.0 - mate.prob * pair);
+                        } else {
+                            c *= (1.0 - mate.prob * tot_eff[mate.energy]);
+                        }
+                    }
+                    for (const VacancyProbs& v : p.other_vacancies) {
+                        T dep = v.pK * sumK;
+                        for (int x = 0; x < 3; ++x) dep += v.pL[x] * sumL[x];
+                        c *= (1.0 - dep);
+                    }
                 }
 
                 out[static_cast<size_t>(p.line)] += p.share * c;
@@ -554,8 +568,14 @@ private:
     /// Coefficients of a level's start weight in (1, sumK, dep_lmix, positron survival).
     struct StartCoef { double plain = 0.0, ec_k = 0.0, ec_l = 0.0, positron = 0.0; };
 
-    /// What a vacancy x-ray primary's vacancy came from (None: a gamma or 511 member).
-    enum class XrayKind { None, Conversion, Residual, Capture };
+    /// What a vacancy x-ray primary's vacancy came from (None: a gamma or 511 member; Fallback: a vacancy of a
+    /// branch without an accepted level scheme, PreparedBranch::fallback_vac).
+    enum class XrayKind { None, Conversion, Residual, Capture, Fallback };
+
+    /// A partner of a rejected branch's vacancy: a member, or a back-to-back annihilation pair.
+    struct FallbackMate { int energy = -1; double prob = 0.0; bool pair = false; };
+    /// K and L1-L3 vacancy probabilities of a rejected branch's other vacancy source.
+    struct VacancyProbs { double pK = 0.0, pL[3] = {0.0, 0.0, 0.0}; };
 
     struct Prim {
         int line = -1;
@@ -572,6 +592,8 @@ private:
         bool separate_ec = false;
         double base = 0.0, pec_k = 0.0, pec_l = 0.0;
         std::vector<std::pair<int, double>> flat_mates;  ///< no level graph: (energy index, P(mate | primary))
+        std::vector<FallbackMate> fallback_mates;      ///< Fallback: the members it sums out with, in order
+        std::vector<VacancyProbs> other_vacancies;     ///< Fallback: the branch's vacancies coincident with it
     };
 
     /// A weak outcome that can produce both transitions of a pair.
@@ -666,7 +688,7 @@ private:
         };
 
         // Pass 1: the primaries of each branch (as compute_cascade_analytic locates a window's lines).
-        struct Found { int b, m, t, line; double p_emit; int occ; };
+        struct Found { int b, m, t, line; double p_emit; int occ; int fvac = -1; };
         std::vector<Found> found;
         for (int b = 0; b < static_cast<int>(all.size()); ++b) {
             const detail::PreparedBranch& pb = all[static_cast<size_t>(b)];
@@ -697,15 +719,28 @@ private:
 
             // Vacancy x-ray lines are not members - the engine expands them from the daughter's relaxation
             // data into the summing-in occurrences - so a line at one is found among those: each capture,
-            // conversion and residual-conversion source of it.  A rejected level scheme's vacancies are not
-            // modelled, so its share of such a line is missing.
+            // conversion and residual-conversion source of it.  A rejected level scheme has no occurrences;
+            // its capture and conversion vacancies (PreparedBranch::fallback_vac) emit the line all the same,
+            // and sum out pairwise, as its gammas do.
             if (!dag.valid) {
-                if (!(dc.branch_weight > 0.0) || !detail::cascade_has_vacancies(dc)) continue;
-                for (const std::vector<detail::XrayLine>* xlines : {&pb.kl, &pb.ll[0], &pb.ll[1], &pb.ll[2]})
-                    for (const detail::XrayLine& ln : *xlines)
-                        for (size_t i = 0; i < lines_.size(); ++i)
-                            if (std::abs(ln.energy - lines_[i].energy_keV) <= lines_[i].tolerance_keV)
-                                line_complete_[i] = 0;
+                for (int sv = 0; sv < static_cast<int>(pb.fallback_vac.size()); ++sv) {
+                    const detail::PreparedBranch::FallbackVacancy& v = pb.fallback_vac[static_cast<size_t>(sv)];
+                    auto add_lines = [&](const std::vector<detail::XrayLine>& xlines, const double p_vac) {
+                        if (!(p_vac > 0.0)) return;
+                        for (const detail::XrayLine& ln : xlines) {
+                            const double p_emit = dc.branch_weight * p_vac * ln.weight;
+                            if (!(p_emit > 0.0)) continue;
+                            for (const int line : lines_of(ln.energy)) {
+                                found.push_back({b, -1, -1, line, p_emit, -1, sv});
+                                line_emission_[static_cast<size_t>(line)] += p_emit;
+                                line_xray_emission_[static_cast<size_t>(line)] += p_emit;
+                                line_complete_[static_cast<size_t>(line)] = 0;
+                            }
+                        }
+                    };
+                    add_lines(pb.kl, v.pK);
+                    for (int x = 0; x < 3; ++x) add_lines(pb.ll[x], v.pL[x]);
+                }
                 continue;
             }
             for (const int oi : pb.ord) {
@@ -720,6 +755,23 @@ private:
                     line_xray_emission_[static_cast<size_t>(line)] += p_emit;
                 }
             }
+        }
+
+        // A line emitted less than the engine's AnalyticCascadeOptions::min_line_emission per decay is no line
+        // (the engine's window comes back not found): its factor is one.
+        {
+            const double min_emission = AnalyticCascadeOptions().min_line_emission;
+            std::vector<char> dropped(lines_.size(), 0);
+            for (size_t i = 0; i < lines_.size(); ++i) {
+                if (line_emission_[i] > 0.0 && line_emission_[i] < min_emission) {
+                    dropped[i] = 1;
+                    line_emission_[i] = line_xray_emission_[i] = 0.0;
+                    line_complete_[i] = 1;
+                }
+            }
+            found.erase(std::remove_if(found.begin(), found.end(),
+                                       [&dropped](const Found& f) { return dropped[static_cast<size_t>(f.line)] != 0; }),
+                        found.end());
         }
 
         // Pass 2: every energy the branches with a primary (or a pair) can deposit at.
@@ -816,6 +868,38 @@ private:
                 p.m = f.m;
                 p.t = f.t;
                 p.share = f.p_emit / line_emission_[static_cast<size_t>(f.line)];
+
+                if (f.fvac >= 0) {
+                    // A vacancy x-ray of a branch without an accepted level scheme: summed out with every member
+                    // but the gamma its transition converts instead of emitting (the gamma's coincidence links,
+                    // if it has them, else each member's intensity), and with the branch's other vacancies - a
+                    // capture with neither the positron nor another capture.
+                    const detail::PreparedBranch::FallbackVacancy& v = pb.fallback_vac[static_cast<size_t>(f.fvac)];
+                    p.xray = XrayKind::Fallback;
+                    const bool have_gamma = (v.gamma_member >= 0) && (static_cast<size_t>(v.gamma_member) < nmem);
+                    for (int mm = 0; mm < static_cast<int>(nmem); ++mm) {
+                        const CascadeMember& mate = dc.members[static_cast<size_t>(mm)];
+                        if (mm == v.gamma_member) continue;
+                        if (mate.type == CascadeParticleType::Annih511) {
+                            if (v.is_ec) continue;  // capture and positron emission are exclusive
+                            p.fallback_mates.push_back({energy_index(mate.energy_keV),
+                                cascade_fallback_photon_probability(dc, static_cast<size_t>(mm)), true});
+                            continue;
+                        }
+                        double pmate = std::clamp(mate.intensity, 0.0, 1.0);
+                        if (have_gamma)
+                            for (const CoincidenceLink& lk : dc.members[static_cast<size_t>(v.gamma_member)].coincident)
+                                if (lk.partner == mm) { pmate = lk.prob; break; }
+                        p.fallback_mates.push_back({energy_index(mate.energy_keV), pmate, false});
+                    }
+                    for (size_t s2 = 0; s2 < pb.fallback_vac.size(); ++s2) {
+                        const detail::PreparedBranch::FallbackVacancy& o = pb.fallback_vac[s2];
+                        if (static_cast<int>(s2) == f.fvac || (v.is_ec && o.is_ec)) continue;
+                        p.other_vacancies.push_back({o.pK, {o.pL[0], o.pL[1], o.pL[2]}});
+                    }
+                    br.prims.push_back(std::move(p));
+                    continue;
+                }//if( a rejected branch's vacancy x-ray )
 
                 if (f.occ >= 0) {
                     // A vacancy x-ray (only found in a branch with an accepted level scheme).

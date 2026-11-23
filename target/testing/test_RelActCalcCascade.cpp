@@ -527,16 +527,18 @@ BOOST_AUTO_TEST_CASE( decay_xray_lines_match_engine )
   //  factor is then the engine's for a window on that line.  The response is characterized from 59.5 keV, so
   //  these are K x-rays of heavy elements: thorium and protactinium from U-235's alpha and Th-231's beta decay,
   //  uranium from Pu-239's, lead / bismuth / polonium from Ra-226's progeny, and lead from Bi-207's electron
-  //  capture (the capture vacancy, and a weak-decay outcome law).
+  //  capture (the capture vacancy, and a weak-decay outcome law).  Some of these come from decays whose level
+  //  scheme CeeLo rejects (Bi-214's, Bi-207's capture to the Pb-207m isomer, with no gamma of its own), whose
+  //  vacancies sum out pairwise - for the engine as for the summing model.
   const shared_ptr<const DetectorPeakResponse> drf = example_hpge_mc();
   using GammaInteractionCalc::CascadeSummingCalc;
 
   struct XraySource { const char *name; double age_years; double min_yield; double min_loss_at_contact; };
-  // (The losses at contact are 2.9%, 0.26%, 0.42% and 8.0%: Bi-207's capture is followed by its 570 and
-  //  1064 keV cascade; the alpha emitters' conversions by little.)
+  // (The largest losses at contact are 2.9%, 0.78%, 9.9% and 1.6%.  Most of Bi-207's K x-rays are from its
+  //  capture to the Pb-207m isomer, whose 570 and 1064 keV gammas follow 0.8 s later - not in coincidence.)
   const XraySource xray_sources[] = {
-    { "U235", 20.0, 1.0E-4, 0.015 }, { "Pu239", 20.0, 1.0E-5, 0.001 }, { "Ra226", 20.0, 1.0E-3, 0.002 },
-    { "Bi207", 1.0, 1.0E-3, 0.04 }
+    { "U235", 20.0, 1.0E-4, 0.015 }, { "Pu239", 20.0, 1.0E-5, 0.004 }, { "Ra226", 20.0, 1.0E-3, 0.05 },
+    { "Bi207", 1.0, 1.0E-3, 0.008 }
   };
 
   for( const XraySource &src : xray_sources )
@@ -1173,8 +1175,9 @@ BOOST_AUTO_TEST_CASE( solver_fixed_distance )
 
     // The decay x-rays the fit models (those within reach of a ROI: K lines of thorium, protactinium and
     //  uranium, from the alpha and beta decays of the chains) are corrected too; the K lines of one element
-    //  in one source's chain alike, as they share their vacancies.  (U-238's uranium K lines lose ~10%, from
-    //  Pa-234m/Pa-234's cascades; its thorium ones, from U-238's own alpha decay, nothing.)
+    //  in one source's chain alike, as they share their vacancies.  (U-238's uranium K lines lose ~30%, most of
+    //  it from Pa-234's cascade-rich decay - a level scheme CeeLo rejects, so summed out pairwise; its thorium
+    //  ones, from U-238's own alpha decay, nothing.)
     size_t num_xray_lines = 0;
     map<pair<string,int>,vector<double>> element_factors;  //(source, element Z) -> K line factors
     for( const CascadeInfo::LineFactor &line : info.lines )
@@ -1186,7 +1189,7 @@ BOOST_AUTO_TEST_CASE( solver_fixed_distance )
         continue;
       ++num_xray_lines;
       BOOST_CHECK_LT( line.factor, 1.0 );
-      BOOST_CHECK_GT( line.factor, 0.8 );
+      BOOST_CHECK_GT( line.factor, 0.6 );
       // K lines are above 85 keV for these elements (Th-U), L lines below 25 keV.
       if( line.energy > 85.0 )  //a K line, for these elements (L lines are below 25 keV)
         element_factors[{ nuc->symbol, xray_element( nuc, 20.0*PhysicalUnits::year, line.energy ) }].push_back( line.factor );

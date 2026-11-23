@@ -3287,7 +3287,8 @@ struct RelActAutoSolution
          decay has no level scheme the calculation could use (its intensities do not balance), and the
          factor is from the pairwise coincidence fractions tabulated with the decay data instead - an
          approximation; on uranium's Pa-234 lines it gives about the measured change with distance, perhaps
-         somewhat more.  (For an x-ray line, such a decay's share of the line is not corrected at all.)
+         somewhat more.  (For an x-ray line, the pairwise form is for such a decay's capture and conversion
+         vacancies.)
          */
         bool from_level_scheme = true;
       };//struct LineFactor

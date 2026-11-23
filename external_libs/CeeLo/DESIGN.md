@@ -538,8 +538,10 @@ nuclide at changing efficiencies, in a differentiable scalar type.
   transition's gamma is, a residual one is off-scheme, and a capture x-ray reads the survival
   below the levels the capture fed (with no positron); without a weak-outcome law, a conversion
   x-ray with a capture vacancy above it takes that vacancy as a mean factor, as the engine's
-  pair survival does. Each line is its own window, so lines closer than their tolerances share
-  the emissions between them.
+  pair survival does; a rejected branch's capture and conversion vacancies (`fallback_vac`) sum
+  out pairwise, as the engine's `fallback_vacancy_cout`. Each line is its own window, so lines
+  closer than their tolerances share the emissions between them, and one emitted less than
+  `min_line_emission` is no line.
 - `coincidence_sum_pairs( model, lo, hi )` lists the photon pairs whose energies sum into a
   range, each with its joint emission probability times the angular factor
   (`detail::occurrence_pair_joint`, the function the engine's summing-in uses, lifted out of

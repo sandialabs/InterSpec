@@ -3563,8 +3563,7 @@ struct RelActAutoCostFcn
     /** `line_has_level_scheme[model source][line]`: whether every decay branch that emits the line has a
      level scheme the summing engine accepted.  A line of a decay it could not accept (one whose
      intensities do not balance) is corrected from the pairwise coincidence fractions tabulated with the
-     decay data instead - an approximation, which the fit's results flag (an x-ray line's share from such a
-     decay is not corrected).
+     decay data instead - an approximation, which the fit's results flag.
      */
     std::vector<std::vector<char>> line_has_level_scheme;
 

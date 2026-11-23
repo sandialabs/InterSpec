@@ -60,19 +60,19 @@ namespace GammaInteractionCalc{ class ShieldScatterAugment; }
 
  A decay x-ray line (of an electron capture, or an internal conversion, in the source's chain) gets a
  summing-out factor like a gamma line: each of its vacancy sources is summed out by everything else its decay
- emits (validated against CeeLo's FullRealization Monte Carlo for Ba-133, Eu-152, I-125 and U-235, HPGe and
- NaI at 1-2 cm: within about one standard deviation).  It is found among CeeLo's relaxation lines of its
- element, which are not the decay data's own x-ray list (see `SourceInput::line_energies`).  X-rays that are
- not part of a decay - fluorescence of the source material, or of anything else - are not the source's lines,
- and get no factor.
+ emits (checked against CeeLo's FullRealization Monte Carlo for Ba-133, Eu-152, I-125 and U-235, HPGe and NaI
+ at 1-2 cm: they agree within that comparison's statistics, about 2% on the strong K lines, |z| at most 1.8).
+ It is found among CeeLo's relaxation lines of its element, which are not the decay data's own x-ray list (see
+ `SourceInput::line_energies`).  X-rays that are not part of a decay - fluorescence of the source material, or
+ of anything else - are not the source's lines, and get no factor.
 
  Not modeled: sums of three or more photons (at most a few percent of a two-photon peak for uranium, but
  up to a fifth of one for a cascade-rich nuclide like Eu-152 touching the detector); the L x-ray that follows a
  K x-ray (a summing-out channel of the K x-ray line, a few keV, which an endcap or window normally absorbs);
- vacancies of a decay whose level scheme CeeLo does not accept (a share of an x-ray line missing, see
- `SummingModel::Source::line_complete`), and its sum peaks (its gamma lines still get summing-out factors, from
- pairwise coincidence data); and photons below the energy the detector response is characterized from (see
- `DetectorEfficiencies::lower_energy`), which are taken as not detected.
+ sum peaks of a decay whose level scheme CeeLo does not accept (its gamma lines, and the x-rays of its capture
+ and conversion vacancies, still get summing-out factors, from pairwise coincidence data; see
+ `SummingModel::Source::line_complete`); and photons below the energy the detector response is characterized
+ from (see `DetectorEfficiencies::lower_energy`), which are taken as not detected.
 
  The attenuation enters smoothly except through `A_n`, which is interpolated linearly in a table, so has
  kinks (it is continuous) at the table's atomic numbers and areal densities.
@@ -316,8 +316,8 @@ namespace RelActCalcCascade
       SourceInput input;
 
       /** Whether each line was found among the nuclide's cascade gammas or decay x-rays (its factor is 1 if
-       not), and whether its decay branches all have an accepted level scheme (if not, part of a gamma line's
-       factor uses CeeLo's simpler pairwise form, and part of an x-ray line is not modeled at all).
+       not), and whether its decay branches all have an accepted level scheme (if not, part of its factor uses
+       CeeLo's simpler pairwise form).
        */
       std::vector<char> line_found, line_complete;
 
