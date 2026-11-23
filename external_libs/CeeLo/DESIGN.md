@@ -528,7 +528,13 @@ nuclide at changing efficiencies, in a differentiable scalar type.
   survival, factored as one transfer pass per distinct pair target and a per-pair tail (the
   engine's `constrained_survival_table`), the quantity a sum peak's rate needs.
   `first_order_coefficients()` gives d(factor)/d(eff) at zero efficiency, for a caller to
-  drop partners that cannot matter.
+  drop partners that cannot matter. A line at a vacancy x-ray gets the engine's x-ray factor
+  (above) from the same passes: a conversion x-ray is constrained to its transition as the
+  transition's gamma is, a residual one is off-scheme, and a capture x-ray reads the survival
+  below the levels the capture fed (with no positron); without a weak-outcome law, a conversion
+  x-ray with a capture vacancy above it takes that vacancy as a mean factor, as the engine's
+  pair survival does. Each line is its own window, so lines closer than their tolerances share
+  the emissions between them.
 - `coincidence_sum_pairs( model, lo, hi )` lists the photon pairs whose energies sum into a
   range, each with its joint emission probability times the angular factor
   (`detail::occurrence_pair_joint`, the function the engine's summing-in uses, lifted out of

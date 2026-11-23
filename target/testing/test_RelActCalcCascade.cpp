@@ -149,6 +149,46 @@ vector<double> strong_lines( const SandiaDecay::Nuclide * const nuc, const doubl
 }//strong_lines(...)
 
 
+/** The x-ray lines of the decays of `nuc` (and its progeny) at `age`, emitted more often than `min_yield` per
+ decay, above `min_energy` - as RelActCalcAuto lists a nuclide's x-ray lines. */
+vector<double> decay_xray_lines( const SandiaDecay::Nuclide * const nuc, const double age, const double min_yield,
+                                 const double min_energy )
+{
+  SandiaDecay::NuclideMixture mix;
+  mix.addAgedNuclideByActivity( nuc, 1.0, age );
+  vector<double> energies;
+  for( const SandiaDecay::EnergyRatePair &erp : mix.xrays( 0.0, SandiaDecay::NuclideMixture::OrderByEnergy ) )
+  {
+    if( (erp.numPerSecond >= min_yield) && (erp.energy >= min_energy)
+       && (energies.empty() || (erp.energy != energies.back())) )
+      energies.push_back( erp.energy );
+  }
+  return energies;
+}//decay_xray_lines(...)
+
+
+/** The element (atomic number) whose x-ray line, of the decays of `nuc`'s chain at `age`, is at `energy`: the
+ daughter of a transition that lists it; 0 if none does. */
+int xray_element( const SandiaDecay::Nuclide * const nuc, const double age, const double energy )
+{
+  SandiaDecay::NuclideMixture mix;
+  mix.addAgedNuclideByActivity( nuc, 1.0, age );
+  for( const SandiaDecay::NuclideActivityPair &nap : mix.activity( 0.0 ) )
+  {
+    for( const SandiaDecay::Transition *transition : nap.nuclide->decaysToChildren )
+    {
+      for( const SandiaDecay::RadParticle &particle : transition->products )
+      {
+        if( (particle.type == SandiaDecay::ProductType::XrayParticle) && (particle.energy == energy)
+           && transition->child )
+          return transition->child->atomicNumber;
+      }
+    }
+  }
+  return 0;
+}//xray_element(...)
+
+
 struct TestSource
 {
   const char *name;
@@ -480,6 +520,110 @@ BOOST_AUTO_TEST_CASE( point_source_matches_engine )
 }//point_source_matches_engine
 
 
+BOOST_AUTO_TEST_CASE( decay_xray_lines_match_engine )
+{
+  // A decay's x-ray lines - its capture and conversion vacancies - sum out like its gammas.  The decay data's
+  //  x-ray energies are not CeeLo's relaxation lines; each is found as the nearest line of its element, and its
+  //  factor is then the engine's for a window on that line.  The response is characterized from 59.5 keV, so
+  //  these are K x-rays of heavy elements: thorium and protactinium from U-235's alpha and Th-231's beta decay,
+  //  uranium from Pu-239's, lead / bismuth / polonium from Ra-226's progeny, and lead from Bi-207's electron
+  //  capture (the capture vacancy, and a weak-decay outcome law).
+  const shared_ptr<const DetectorPeakResponse> drf = example_hpge_mc();
+  using GammaInteractionCalc::CascadeSummingCalc;
+
+  struct XraySource { const char *name; double age_years; double min_yield; double min_loss_at_contact; };
+  // (The losses at contact are 2.9%, 0.26%, 0.42% and 8.0%: Bi-207's capture is followed by its 570 and
+  //  1064 keV cascade; the alpha emitters' conversions by little.)
+  const XraySource xray_sources[] = {
+    { "U235", 20.0, 1.0E-4, 0.015 }, { "Pu239", 20.0, 1.0E-5, 0.001 }, { "Ra226", 20.0, 1.0E-3, 0.002 },
+    { "Bi207", 1.0, 1.0E-3, 0.04 }
+  };
+
+  for( const XraySource &src : xray_sources )
+  {
+    const SandiaDecay::Nuclide * const nuc = nuclide( src.name );
+    const double age = src.age_years*PhysicalUnits::year;
+
+    RelActCalcCascade::SourceInput input;
+    input.nuclide = nuc;
+    input.age = age;
+    const vector<double> xrays = decay_xray_lines( nuc, age, src.min_yield, 65.0 );
+    BOOST_REQUIRE_MESSAGE( !xrays.empty(), src.name );
+    input.line_energies = xrays;
+    for( const double energy : strong_lines( nuc, age, 100.0*src.min_yield, 65.0 ) )
+      input.line_energies.push_back( energy );
+    std::sort( begin(input.line_energies), end(input.line_energies) );
+    input.line_energies.erase( std::unique( begin(input.line_energies), end(input.line_energies) ),
+                               end(input.line_energies) );
+
+    const RelActCalcCascade::SummingModel model( { input }, drf );
+    const RelActCalcCascade::SummingModel::Source &source = model.sources()[0];
+    const ceelo::SummingOutProgram &program = *source.program;
+
+    // Each x-ray line is found, as the CeeLo line of its element nearest it; the lines CeeLo and the decay
+    //  data both have are within 0.03 keV of each other.
+    vector<size_t> xray_index;
+    vector<ceelo::PeakWindow> windows;
+    vector<pair<double,double>> peak_widths;
+    size_t num_close = 0;
+    for( size_t line = 0; line < input.line_energies.size(); ++line )
+    {
+      if( !std::binary_search( begin(xrays), end(xrays), input.line_energies[line] ) )
+        continue;
+      const double cascade_energy = program.line( line ).energy_keV;
+      BOOST_CHECK_MESSAGE( source.line_found[line], src.name << " x-ray " << input.line_energies[line] << " keV not found" );
+      BOOST_CHECK_GT( program.line_xray_emission( line ), 0.0 );
+      BOOST_CHECK_LE( fabs( cascade_energy - input.line_energies[line] ), 1.0 );
+      num_close += (fabs( cascade_energy - input.line_energies[line] ) < 0.03);
+      xray_index.push_back( line );
+      ceelo::PeakWindow w;
+      w.energy_keV = cascade_energy;
+      w.tolerance_keV = 1.0E-3;
+      windows.push_back( w );
+      peak_widths.emplace_back( cascade_energy, 1.0 );
+    }//for( loop over lines )
+    BOOST_CHECK_GT( 2*num_close, xray_index.size() );
+
+    const CascadeSummingCalc calc( { { nuc, age } }, peak_widths, 1.0, drf, 0.0, false, g_data_dir );
+    const vector<double> &energies = model.energies();
+    for( const double dist_cm : { 0.0, 2.0 } )
+    {
+      const double g0 = model.front_solid_angle( dist_cm*PhysicalUnits::cm );
+      const RelActCalcCascade::EvalResult<double> result = evaluate_model<double>( model, g0, nullopt, {} );
+      vector<double> fep_abs, tot_abs;
+      model.point_efficiencies( g0, fep_abs, tot_abs );
+      auto at_model_energy = [&energies]( const vector<double> &values, const double e ) -> double {
+        const int index = CascadeSummingCalc::nearestEnergyIndex( energies, e );
+        return ((index >= 0) && (fabs( energies[index] - e ) < 1.0E-6)) ? values[index] : 0.0;
+      };
+      const function<double(double)> fep_fcn = [&]( double e ) -> double { return at_model_energy( fep_abs, e ); };
+      const function<double(double)> tot_fcn = [&]( double e ) -> double { return at_model_energy( tot_abs, e ); };
+      const vector<ceelo::AnalyticPeakResultT<double>> engine
+                                          = calc.evaluateWindows<double>( nuc, age, windows, fep_fcn, tot_fcn );
+
+      double largest_loss = 0.0, worst = 0.0;
+      for( size_t i = 0; i < xray_index.size(); ++i )
+      {
+        const size_t line = xray_index[i];
+        const double kernel = result.summing_out[0][line];
+        BOOST_REQUIRE( engine[i].found );
+        worst = max( worst, fabs( kernel - engine[i].c_out ) );
+        largest_loss = max( largest_loss, 1.0 - kernel );
+        BOOST_CHECK_MESSAGE( fabs( kernel - engine[i].c_out ) < 2.0E-6, src.name << " x-ray "
+                             << input.line_energies[line] << " keV (" << program.line( line ).energy_keV
+                             << " keV in the cascade) at " << dist_cm << " cm: kernel " << kernel << ", engine "
+                             << engine[i].c_out );
+        BOOST_CHECK_LE( kernel, 1.0 );
+      }
+      BOOST_TEST_MESSAGE( src.name << " at " << dist_cm << " cm: " << xray_index.size() << " x-ray lines, largest loss "
+                          << largest_loss << ", worst |diff| from the engine " << worst );
+      if( dist_cm == 0.0 )
+        BOOST_CHECK_GT( largest_loss, src.min_loss_at_contact );
+    }//for( loop over distances )
+  }//for( loop over sources )
+}//decay_xray_lines_match_engine
+
+
 BOOST_AUTO_TEST_CASE( slab_closed_form_co60 )
 {
   // Co-60: each of the two gammas is followed by the other in (nearly) every decay, so for a slab, with only
@@ -554,16 +698,32 @@ BOOST_AUTO_TEST_CASE( derivatives_match_finite_differences )
   const SandiaDecay::Nuclide * const u238 = nuclide( "U238" );
   const double age = 20.0*PhysicalUnits::year;
 
-  vector<RelActCalcCascade::SourceInput> inputs( 2 );
+  // With x-ray lines: U-235's (conversions after alpha and beta decays) and Bi-207's (its electron capture).
+  const SandiaDecay::Nuclide * const bi207 = nuclide( "Bi207" );
+  vector<RelActCalcCascade::SourceInput> inputs( 3 );
   inputs[0].nuclide = u235;
   inputs[0].age = age;
   inputs[0].line_energies = strong_lines( u235, age, 1.0E-4, 120.0 );
+  for( const double energy : decay_xray_lines( u235, age, 1.0E-3, 80.0 ) )
+    inputs[0].line_energies.push_back( energy );
   inputs[0].sum_ranges.push_back( { 270.0, 400.0, 0.0 } );
   inputs[1].nuclide = u238;
   inputs[1].age = age;
   inputs[1].line_energies = strong_lines( u238, age, 1.0E-5, 120.0 );
+  inputs[2].nuclide = bi207;
+  inputs[2].age = PhysicalUnits::year;
+  inputs[2].line_energies = strong_lines( bi207, inputs[2].age, 1.0E-3, 120.0 );
+  for( const double energy : decay_xray_lines( bi207, inputs[2].age, 1.0E-3, 65.0 ) )
+    inputs[2].line_energies.push_back( energy );
   const RelActCalcCascade::SummingModel model( inputs, drf );
   BOOST_REQUIRE( !model.sources()[0].sum_peaks.empty() );
+  size_t num_xrays_found = 0;
+  for( const size_t src : { size_t(0), size_t(2) } )
+  {
+    for( size_t line = 0; line < inputs[src].line_energies.size(); ++line )
+      num_xrays_found += (model.sources()[src].program->line_xray_emission( line ) > 0.0);
+  }
+  BOOST_CHECK_GE( num_xrays_found, 6u );
 
   const shared_ptr<const Material> uo3 = MaterialDB::instance()->material( "Uranium trioxide" );
   const shared_ptr<const Material> iron = MaterialDB::instance()->material( "Fe (iron)" );
@@ -1010,6 +1170,34 @@ BOOST_AUTO_TEST_CASE( solver_fixed_distance )
     BOOST_CHECK_GT( factor( "U238", 258.26 ), 0.80 );
     BOOST_CHECK_LT( 1.0 - factor( "U238", 766.37 ), 0.25*(1.0 - factor( "U238", 258.26 )) );
     BOOST_CHECK_LT( 1.0 - factor( "U235", 185.71 ), 0.25*(1.0 - factor( "U235", 202.11 )) );
+
+    // The decay x-rays the fit models (those within reach of a ROI: K lines of thorium, protactinium and
+    //  uranium, from the alpha and beta decays of the chains) are corrected too; the K lines of one element
+    //  in one source's chain alike, as they share their vacancies.  (U-238's uranium K lines lose ~10%, from
+    //  Pa-234m/Pa-234's cascades; its thorium ones, from U-238's own alpha decay, nothing.)
+    size_t num_xray_lines = 0;
+    map<pair<string,int>,vector<double>> element_factors;  //(source, element Z) -> K line factors
+    for( const CascadeInfo::LineFactor &line : info.lines )
+    {
+      const SandiaDecay::Nuclide * const nuc = RelActCalcAuto::nuclide( line.source );
+      BOOST_REQUIRE( nuc );
+      const vector<double> xrays = decay_xray_lines( nuc, 20.0*PhysicalUnits::year, 0.0, 0.0 );
+      if( !std::binary_search( begin(xrays), end(xrays), line.energy ) )
+        continue;
+      ++num_xray_lines;
+      BOOST_CHECK_LT( line.factor, 1.0 );
+      BOOST_CHECK_GT( line.factor, 0.8 );
+      // K lines are above 85 keV for these elements (Th-U), L lines below 25 keV.
+      if( line.energy > 85.0 )  //a K line, for these elements (L lines are below 25 keV)
+        element_factors[{ nuc->symbol, xray_element( nuc, 20.0*PhysicalUnits::year, line.energy ) }].push_back( line.factor );
+      BOOST_TEST_MESSAGE( "  " << nuc->symbol << " x-ray " << line.energy << " keV: factor " << line.factor );
+    }
+    BOOST_CHECK_GT( num_xray_lines, 0u );
+    for( const auto &shell_factors : element_factors )
+    {
+      for( const double f : shell_factors.second )
+        BOOST_CHECK_CLOSE( f, shell_factors.second.front(), 0.5 );  //node weights differ a little by line
+    }
 
     bool have_sum = false;
     for( const CascadeInfo::SumPeak &peak : info.sum_peaks )

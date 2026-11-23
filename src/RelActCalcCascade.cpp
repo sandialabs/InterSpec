@@ -60,6 +60,14 @@ namespace
    */
   const double ns_line_match_kev = 1.0E-3;
 
+  /** A decay x-ray line is matched to the nearest of CeeLo's relaxation lines of its element within this (keV).
+   The two line lists come from different data: SandiaDecay's from the decay data, CeeLo's from EADL binding
+   energies, which agree to 0.02 keV for the lines both have; a weak line only the decay data lists (a K-L1
+   "K alpha 3") is up to ~0.8 keV from its nearest CeeLo line, which is of the same shell - and every K line of
+   an element has the same summing factor, as they share their vacancies.
+   */
+  const double ns_xray_match_kev = 1.0;
+
   /** Sums of photon pairs closer than this (keV) are one sum peak. */
   const double ns_sum_merge_kev = 0.2;
 
@@ -210,6 +218,101 @@ namespace
       s_models.clear();
     return s_models.emplace( key, model ).first->second;
   }//cascade_model(...)
+
+
+  /** The energy to give the summing-out program for each of a source's lines.
+
+   A gamma (or annihilation) line is a cascade member, found at its own energy.  A decay x-ray is not: the
+   cascade expands each capture or conversion vacancy into CeeLo's relaxation lines of the daughter element
+   (`PreparedBranch::kl` / `ll`), which are not the decay data's x-ray list - their energies differ a little, and
+   the decay data lists lines CeeLo does not.  So a line that is not a member, but is an x-ray of a decay in the
+   source's chain, is given the energy of the nearest of CeeLo's lines of the same element (within
+   #ns_xray_match_kev): it has that line's vacancy sources, so its summing-out.  Any other line keeps its energy
+   (and is found among the members, or not at all).
+   */
+  vector<double> program_line_energies( const ceelo::AnalyticCascadeModel &model,
+                                        const RelActCalcCascade::SourceInput &input )
+  {
+    vector<double> answer = input.line_energies;
+
+    // The element (atomic number) of each decay x-ray energy of the chain, as the source's lines were made.
+    map<double,vector<int>> xray_elements;
+    {
+      SandiaDecay::NuclideMixture mix;
+      mix.addAgedNuclideByActivity( input.nuclide, 1.0, input.age );
+      for( const SandiaDecay::NuclideActivityPair &nap : mix.activity( 0.0 ) )
+      {
+        if( !nap.nuclide || !(nap.activity > 0.0) )
+          continue;
+        for( const SandiaDecay::Transition *transition : nap.nuclide->decaysToChildren )
+        {
+          if( !transition || !transition->child )
+            continue;
+          for( const SandiaDecay::RadParticle &particle : transition->products )
+          {
+            if( particle.type != SandiaDecay::ProductType::XrayParticle )
+              continue;
+            vector<int> &elements = xray_elements[particle.energy];
+            if( std::find( begin(elements), end(elements), transition->child->atomicNumber ) == end(elements) )
+              elements.push_back( transition->child->atomicNumber );
+          }//for( loop over the transition's products )
+        }//for( loop over the nuclide's decays )
+      }//for( loop over the chain's nuclides )
+    }
+
+    const vector<ceelo::detail::PreparedBranch> &branches = model.branches();
+    for( size_t line = 0; line < answer.size(); ++line )
+    {
+      const double energy = input.line_energies[line];
+
+      bool is_member = false;
+      for( size_t b = 0; !is_member && (b < branches.size()); ++b )
+      {
+        for( const ceelo::CascadeMember &member : branches[b].dc->members )
+          is_member = (is_member || (fabs( member.energy_keV - energy ) <= ns_line_match_kev));
+      }
+      if( is_member )
+        continue;
+
+      const vector<int> *elements_ptr = nullptr;
+      double closest = ns_line_match_kev;
+      for( auto pos = xray_elements.lower_bound( energy - ns_line_match_kev );
+           (pos != end(xray_elements)) && (pos->first <= (energy + ns_line_match_kev)); ++pos )
+      {
+        if( fabs( pos->first - energy ) <= closest )
+        {
+          closest = fabs( pos->first - energy );
+          elements_ptr = &pos->second;
+        }
+      }
+      if( !elements_ptr )
+        continue;  //not a decay x-ray of the chain
+      const vector<int> &elements = *elements_ptr;
+
+      double nearest = ns_xray_match_kev, nearest_energy = energy;
+      for( const ceelo::detail::PreparedBranch &branch : branches )
+      {
+        if( std::find( begin(elements), end(elements), branch.Z ) == end(elements) )
+          continue;
+        for( const vector<ceelo::detail::XrayLine> *lines : { &branch.kl, &branch.ll[0], &branch.ll[1], &branch.ll[2] } )
+        {
+          for( const ceelo::detail::XrayLine &xray : *lines )
+          {
+            const double diff = fabs( xray.energy - energy );
+            if( diff < nearest )
+            {
+              nearest = diff;
+              nearest_energy = xray.energy;
+            }
+          }//for( loop over the shell's lines )
+        }//for( loop over shells )
+      }//for( loop over the cascade's branches )
+
+      answer[line] = nearest_energy;
+    }//for( loop over lines )
+
+    return answer;
+  }//program_line_energies(...)
 
 
   /** The energies (keV) the per-response tables are made at, for interpolating to a model's own energies:
@@ -694,10 +797,11 @@ SummingModel::SummingModel( const std::vector<SourceInput> &sources,
       }//for( loop over groups of pairs with (nearly) the same sum )
     }//for( loop over sum ranges )
 
-    // The summing-out program: the modeled lines, then the gamma members of the sum pairs whose coincident
-    //  survival is estimated from their members' own summing-out (those not of two level-scheme transitions).
+    // The summing-out program: the modeled lines (a decay x-ray at the energy of the cascade's line of it), then
+    //  the gamma members of the sum pairs whose coincident survival is estimated from their members' own
+    //  summing-out (those not of two level-scheme transitions).
     vector<ceelo::SummingOutProgram::Line> program_lines;
-    for( const double energy : input.line_energies )
+    for( const double energy : program_line_energies( *pend.model, input ) )
       program_lines.push_back( { energy, ns_line_match_kev } );
 
     for( const vector<PendingPair> &peak : pend.peaks )

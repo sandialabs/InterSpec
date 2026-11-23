@@ -3563,7 +3563,8 @@ struct RelActAutoCostFcn
     /** `line_has_level_scheme[model source][line]`: whether every decay branch that emits the line has a
      level scheme the summing engine accepted.  A line of a decay it could not accept (one whose
      intensities do not balance) is corrected from the pairwise coincidence fractions tabulated with the
-     decay data instead - an approximation, which the fit's results flag.
+     decay data instead - an approximation, which the fit's results flag (an x-ray line's share from such a
+     decay is not corrected).
      */
     std::vector<std::vector<char>> line_has_level_scheme;
 
@@ -17825,12 +17826,15 @@ struct RelActAutoCostFcn
           start_age = PeakDef::defaultDecayTime( age_nuc, nullptr );
         input.age = std::max( 0.0, start_age );
 
-        // The gamma lines in or near a ROI.
+        // The lines in or near a ROI: gammas, and the x-rays of the decays (which sum out like the gammas they
+        //  are coincident with).  An element's fluorescence x-rays are a source of their own, without a
+        //  nuclide, so never get here.
         std::vector<double> yields;
         for( const NucInputGamma::EnergyYield &line : *src.nominal_gammas )
         {
           if( (line.gamma_type != PeakDef::SourceGammaType::NormalGamma)
-             && (line.gamma_type != PeakDef::SourceGammaType::AnnihilationGamma) )
+             && (line.gamma_type != PeakDef::SourceGammaType::AnnihilationGamma)
+             && (line.gamma_type != PeakDef::SourceGammaType::XrayGamma) )
             continue;
 
           const double reach = line_reach( line.energy );

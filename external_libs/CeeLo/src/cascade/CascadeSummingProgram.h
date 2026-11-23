@@ -52,6 +52,41 @@ struct CoincidenceSumPair {
     int transition_b = -1;
 };
 
+namespace detail {
+
+/// P_branch(occurrence `o` of branch `b` is emitted), conditional on the branch firing: the single-occurrence
+/// analogue of occurrence_pair_joint, and what compute_cascade_analytic weights a window's vacancy x-ray
+/// primaries by.  Multiply by DecayCascade::branch_weight for a per-parent-decay probability.
+inline double occurrence_marginal(const AnalyticCascadeModel& model, const int b, const Occ& o) {
+    const PreparedBranch& pb = model.branches()[static_cast<std::size_t>(b)];
+    const DecayCascade& dc = *pb.dc;
+    if (o.residual >= 0) return o.factor;  // residual factors are already absolute
+    if (o.trans >= 0) return model.weak_subset_probability(b, {o.trans}) * o.factor;
+    if (o.is_ec) {
+        if (dc.weak_outcome_law.usable()) {
+            const WeakOutcomeKind ec = WeakOutcomeKind::ElectronCapture;
+            return model.weak_subset_probability(b, {}, &ec, o.ec_isL ? 2 : 1) * o.factor;
+        }
+        return (o.ec_isL ? pb.legacy_ec.total_l : pb.legacy_ec.total_k) * o.factor;
+    }
+    if (o.is_annih) {
+        const double pm = dc.weak_outcome_law.usable() ? weak_kind_mass(dc, WeakOutcomeKind::Positron) : 1.0;
+        return pm * o.factor;
+    }
+    return 0.0;
+}
+
+/// Whether the decay of `dc` leaves atomic vacancies (an electron capture, or internal conversion), whose x-ray
+/// lines a rejected level scheme does not model (compute_cascade_analytic's summing_model_complete test).
+inline bool cascade_has_vacancies(const DecayCascade& dc) {
+    bool vacancies = !dc.vacancy_groups.empty() || !dc.k_vacancies.empty();
+    for (const WeakOutcome& o : dc.weak_outcome_law.outcomes)
+        vacancies = vacancies || (o.ec_K > 0.0) || (o.ec_L > 0.0);
+    return vacancies;
+}
+
+}  // namespace detail
+
 /// Every pair of summing-in occurrences (gammas, the K/L x-ray lines of converting transitions and of
 /// electron-capture vacancies, 511) of one decay branch with lo_keV <= E_a + E_b <= hi_keV and weight > 0, with
 /// exactly the joint probability and (if `apply_angular_correlation`) the collinear angular factor
@@ -76,23 +111,7 @@ inline std::vector<CoincidenceSumPair> coincidence_sum_pairs(const AnalyticCasca
         };
 
         // P_branch(occurrence alone): the joint's single-occurrence analogue.
-        auto marginal = [&](const detail::Occ& o) -> double {
-            if (o.residual >= 0) return o.factor;
-            if (o.trans >= 0) return wsp({o.trans}) * o.factor;
-            if (o.is_ec) {
-                if (dc.weak_outcome_law.usable()) {
-                    const WeakOutcomeKind ec = WeakOutcomeKind::ElectronCapture;
-                    return wsp({}, &ec, o.ec_isL ? 2 : 1) * o.factor;
-                }
-                return (o.ec_isL ? pb.legacy_ec.total_l : pb.legacy_ec.total_k) * o.factor;
-            }
-            if (o.is_annih) {
-                const double pm = dc.weak_outcome_law.usable()
-                    ? detail::weak_kind_mass(dc, WeakOutcomeKind::Positron) : 1.0;
-                return pm * o.factor;
-            }
-            return 0.0;
-        };
+        auto marginal = [&](const detail::Occ& o) -> double { return detail::occurrence_marginal(model, b, o); };
 
         for (std::size_t ia = 0; ia < nocc; ++ia) {
             const detail::Occ& x = occ[static_cast<std::size_t>(ord[ia])];
@@ -131,9 +150,15 @@ inline std::vector<CoincidenceSumPair> coincidence_sum_pairs(const AnalyticCasca
 /// The summing-out factors of a fixed list of lines, as a function of the total (any-deposit) efficiency at a
 /// fixed list of energies - compute_cascade_analytic's summing-out, with nothing left to look up.
 ///
-/// A "line" is every emitted gamma member within `tolerance_keV` of `energy_keV`, over all branches; its
-/// factor is the emission-weighted mean of its members' factors.  (The engine weights the lines of a window by
-/// their full-energy efficiencies as well; the two agree for a window of one line energy.)
+/// A "line" is every emitted gamma (or 511) member within `tolerance_keV` of `energy_keV`, over all branches,
+/// and every vacancy x-ray line there - an occurrence of the K or L lines (PreparedBranch::kl / ll, CeeLo's
+/// relaxation data, not the decay data's x-ray list) of an electron capture, or of the internal conversion of a
+/// level-scheme or residual transition, in a branch with an accepted level scheme.  Its factor is the
+/// emission-weighted mean of its sources' factors.  (The engine weights the lines of a window by their
+/// full-energy efficiencies as well; the two agree for a window of one line energy.)  An x-ray source sums out
+/// against everything else its decay emits - compute_cascade_analytic's coincident survival of the lone
+/// occurrence: a conversion x-ray is constrained to its transition, as that transition's gamma is; a capture
+/// x-ray to the capture (so no positron), and its vacancy's other lines are never coincident.
 ///
 /// Immutable after construction, so one program may be evaluated from several threads, each with its own
 /// Workspace.
@@ -154,7 +179,7 @@ public:
 
     template <class T>
     struct Workspace {
-        std::vector<T> f_t, f_ec, down, up, start, residual, transfer;
+        std::vector<T> f_t, f_ec, down, up, start, residual, transfer, up_no_ec;
     };
 
     SummingOutProgram(std::shared_ptr<const AnalyticCascadeModel> model, const std::vector<Line>& lines,
@@ -169,10 +194,12 @@ public:
     std::size_t num_lines() const { return lines_.size(); }
     std::size_t num_pairs() const { return pairs_.size(); }
     const Line& line(std::size_t i) const { return lines_[i]; }
-    /// Emission probability of line `i` per parent decay (0 if no member matched it; its factor is then 1).
+    /// Emission probability of line `i` per parent decay (0 if nothing emitted matched it; its factor is then 1).
     double line_emission(std::size_t i) const { return line_emission_[i]; }
+    /// The part of line_emission(i) that is vacancy x-rays, rather than gamma or 511 members.
+    double line_xray_emission(std::size_t i) const { return line_xray_emission_[i]; }
     /// False when a branch emitting line `i` has no accepted level graph, so that share of the factor is the
-    /// engine's flat pairwise form.
+    /// engine's flat pairwise form; or when such a branch's vacancy x-rays (not modelled) fall on the line.
     bool line_complete(std::size_t i) const { return line_complete_[i] != 0; }
 
     /// out[i] = summing-out factor of line i, with tot_eff[k] the total efficiency at energies()[k].  If
@@ -255,6 +282,14 @@ public:
                             ws.start[static_cast<size_t>(l)] = dag.feed[static_cast<size_t>(l)] * ws.f_ec[static_cast<size_t>(l)];
                         up_pass(dag, ws.f_t, ws.start, ws.up);
                     }
+                    if (br.need_up_no_ec) {
+                        // The same with no capture vacancy, which a conversion x-ray primary takes as a
+                        // separate factor (as the engine's pair survival does).
+                        ws.start.assign(static_cast<size_t>(dag.n), T(0.0));
+                        for (int l = 0; l < dag.n; ++l)
+                            ws.start[static_cast<size_t>(l)] = T(dag.feed[static_cast<size_t>(l)]);
+                        up_pass(dag, ws.f_t, ws.start, ws.up_no_ec);
+                    }
                 }
             }
 
@@ -306,6 +341,48 @@ public:
                     const double ep = dc.level_scheme.entry_probability;
                     off_scheme = ep * s_full + (1.0 - ep) * ws.f_ec[0];
                     off_scheme_annih = off_scheme;
+                }
+            }
+
+            // The survival seen by a capture x-ray primary - the whole scheme below the level the capture fed,
+            // with no positron, and the vacancy's own other lines never coincident - per shell (K, then L).
+            T capture_survival[2] = {T(1.0), T(1.0)};
+            if (br.valid && br.any_capture_primary) {
+                if (br.weak) {
+                    T unknown_start(0.0);
+                    double assigned = 0.0;
+                    for (int l = 0; l < dag.n; ++l) {
+                        const double w = pb.start_w[static_cast<size_t>(l)];
+                        if (w == 0.0) continue;
+                        unknown_start += w * ws.down[static_cast<size_t>(l)];
+                        assigned += w;
+                    }
+                    unknown_start += std::max(0.0, 1.0 - assigned);
+
+                    for (int shell = 0; shell < 2; ++shell) {
+                        T num(0.0);
+                        double den = 0.0;
+                        for (const WeakOutcome& o : dc.weak_outcome_law.outcomes) {
+                            if (o.kind != WeakOutcomeKind::ElectronCapture) continue;
+                            const double w = o.selected_mass * (shell ? o.ec_L : o.ec_K);
+                            if (!(w > 0.0)) continue;
+                            const T so = (o.fed_level >= 0 && o.fed_level < dag.n)
+                                ? ws.down[static_cast<size_t>(o.fed_level)] : unknown_start;
+                            num += w * so;
+                            den += w;
+                        }
+                        if (den > 0.0) capture_survival[shell] = num * (1.0 / den);
+                    }
+                } else {
+                    for (int shell = 0; shell < 2; ++shell) {
+                        const std::vector<double>& starts = shell ? pb.legacy_ec.l : pb.legacy_ec.k;
+                        const double den = shell ? pb.legacy_ec.total_l : pb.legacy_ec.total_k;
+                        if (!(den > 0.0)) continue;
+                        T s(0.0);
+                        for (int l = 0; l < dag.n; ++l)
+                            s += starts[static_cast<size_t>(l)] * ws.down[static_cast<size_t>(l)];
+                        capture_survival[shell] = s * (1.0 / den);
+                    }
                 }
             }
 
@@ -402,15 +479,24 @@ public:
             for (const Prim& p : br.prims) {
                 T c(1.0);
                 if (br.valid) {
-                    if (p.t >= 0) {
+                    if (p.xray == XrayKind::Capture) {
+                        c = capture_survival[p.ec_isL ? 1 : 0];
+                    } else if (p.t >= 0) {
                         const LevelDag::Tr& tr = dag.ts[static_cast<size_t>(p.t)];
                         if (br.weak) {
                             // (up x b) is the survival-weighted probability of arriving through the primary;
-                            // p.reach is the same with every survival set to 1.
+                            // p.reach is the same with every survival set to 1.  A conversion x-ray of the
+                            // transition is constrained as its gamma is.
                             c = (p.reach > 0.0)
                                 ? T(ws.up[static_cast<size_t>(tr.from)] * tr.b * ws.down[static_cast<size_t>(tr.to)]
                                     / p.reach)
                                 : T(1.0);
+                        } else if (p.xray == XrayKind::Conversion && p.separate_ec) {
+                            // The engine's pair survival for the lone transition: the paths through it, with the
+                            // capture vacancy above as a mean factor rather than per fed level.
+                            c = ws.up_no_ec[static_cast<size_t>(tr.from)] * tr.b * ws.down[static_cast<size_t>(tr.to)]
+                                / p.base;
+                            c *= (1.0 - p.pec_k * sumK - p.pec_l * dep_lmix);
                         } else {
                             c = dag.survival_out(p.t, ws.down, ws.up);
                         }
@@ -425,7 +511,8 @@ public:
                     }
                 }
 
-                if (!br.weak) {
+                // A capture rules out the positron, whose pair a capture x-ray therefore never sums with.
+                if (!br.weak && (p.xray != XrayKind::Capture)) {
                     for (const std::pair<int, double>& ann : br.annih) {
                         if (ann.first == p.m) continue;  // the detected photon's partner points away
                         c *= (1.0 - ann.second * pair511);
@@ -467,13 +554,23 @@ private:
     /// Coefficients of a level's start weight in (1, sumK, dep_lmix, positron survival).
     struct StartCoef { double plain = 0.0, ec_k = 0.0, ec_l = 0.0, positron = 0.0; };
 
+    /// What a vacancy x-ray primary's vacancy came from (None: a gamma or 511 member).
+    enum class XrayKind { None, Conversion, Residual, Capture };
+
     struct Prim {
         int line = -1;
-        int m = -1, t = -1;
+        int m = -1, t = -1;        ///< m = -1 for an x-ray; t its converting transition, if any
         double share = 0.0;        ///< p_emit / (the line's total emission)
         double reach = 0.0;        ///< weak law, t >= 0: P_branch(the primary's transition is passed)
         int residual = -1;         ///< the primary's own residual transition, or -1
         bool is_annih = false;
+        XrayKind xray = XrayKind::None;
+        bool ec_isL = false;       ///< capture x-ray: of an L (rather than K) vacancy
+        /// No weak law, conversion x-ray with a capture vacancy above its transition: the engine's pair
+        /// survival takes the vacancy as the factor (1 - pec_k sumK - pec_l dep_lmix), with base the
+        /// probability the transition is passed.
+        bool separate_ec = false;
+        double base = 0.0, pec_k = 0.0, pec_l = 0.0;
         std::vector<std::pair<int, double>> flat_mates;  ///< no level graph: (energy index, P(mate | primary))
     };
 
@@ -498,6 +595,7 @@ private:
     struct Branch {
         int model_branch = -1;
         bool valid = false, weak = false, any_scheme_primary = false, any_off_scheme_primary = false;
+        bool any_capture_primary = false, need_up_no_ec = false;
         std::vector<PairProg> pairs;
         std::vector<int> pair_targets;      ///< the distinct levels the pairs' transitions leave
         std::vector<std::pair<int, double>> k_lines, l_lines[3];  ///< (energy index, weight)
@@ -553,10 +651,22 @@ private:
         using std::size_t;
         const std::vector<detail::PreparedBranch>& all = model_->branches();
         line_emission_.assign(lines_.size(), 0.0);
+        line_xray_emission_.assign(lines_.size(), 0.0);
         line_complete_.assign(lines_.size(), 1);
 
+        // The lines an emission at `energy` belongs to: each line is its own window, as each of the engine's
+        // windows is, so lines closer than their tolerances share the emissions between them.
+        std::vector<int> in_lines;
+        auto lines_of = [this, &in_lines](const double energy) -> const std::vector<int>& {
+            in_lines.clear();
+            for (size_t i = 0; i < lines_.size(); ++i)
+                if (std::abs(energy - lines_[i].energy_keV) <= lines_[i].tolerance_keV)
+                    in_lines.push_back(static_cast<int>(i));
+            return in_lines;
+        };
+
         // Pass 1: the primaries of each branch (as compute_cascade_analytic locates a window's lines).
-        struct Found { int b, m, t, line; double p_emit; };
+        struct Found { int b, m, t, line; double p_emit; int occ; };
         std::vector<Found> found;
         for (int b = 0; b < static_cast<int>(all.size()); ++b) {
             const detail::PreparedBranch& pb = all[static_cast<size_t>(b)];
@@ -564,14 +674,7 @@ private:
             const LevelDag& dag = pb.dag;
             for (int m = 0; m < static_cast<int>(dc.members.size()); ++m) {
                 const CascadeMember& mem = dc.members[static_cast<size_t>(m)];
-                int line = -1;
-                for (size_t i = 0; i < lines_.size(); ++i) {
-                    if (std::abs(mem.energy_keV - lines_[i].energy_keV) <= lines_[i].tolerance_keV) {
-                        line = static_cast<int>(i);
-                        break;
-                    }
-                }
-                if (line < 0) continue;
+                if (lines_of(mem.energy_keV).empty()) continue;
                 const int t = dag.valid ? dag.transition_of(m) : -1;
                 double member_prob = mem.intensity;
                 const int residual = (t < 0) ? pb.member_residual[static_cast<size_t>(m)] : -1;
@@ -585,9 +688,37 @@ private:
                     ? dc.branch_weight * model_->weak_subset_probability(b, {t}) * dag.ts[static_cast<size_t>(t)].p_gamma
                     : dc.branch_weight * member_prob;
                 if (p_emit <= 0.0) continue;
-                found.push_back({b, m, t, line, p_emit});
-                line_emission_[static_cast<size_t>(line)] += p_emit;
-                if (!dag.valid) line_complete_[static_cast<size_t>(line)] = 0;
+                for (const int line : in_lines) {
+                    found.push_back({b, m, t, line, p_emit, -1});
+                    line_emission_[static_cast<size_t>(line)] += p_emit;
+                    if (!dag.valid) line_complete_[static_cast<size_t>(line)] = 0;
+                }
+            }
+
+            // Vacancy x-ray lines are not members - the engine expands them from the daughter's relaxation
+            // data into the summing-in occurrences - so a line at one is found among those: each capture,
+            // conversion and residual-conversion source of it.  A rejected level scheme's vacancies are not
+            // modelled, so its share of such a line is missing.
+            if (!dag.valid) {
+                if (!(dc.branch_weight > 0.0) || !detail::cascade_has_vacancies(dc)) continue;
+                for (const std::vector<detail::XrayLine>* xlines : {&pb.kl, &pb.ll[0], &pb.ll[1], &pb.ll[2]})
+                    for (const detail::XrayLine& ln : *xlines)
+                        for (size_t i = 0; i < lines_.size(); ++i)
+                            if (std::abs(ln.energy - lines_[i].energy_keV) <= lines_[i].tolerance_keV)
+                                line_complete_[i] = 0;
+                continue;
+            }
+            for (const int oi : pb.ord) {
+                const detail::Occ& o = pb.occ[static_cast<size_t>(oi)];
+                if (o.member >= 0 || o.is_annih) continue;  // gammas and 511s are members, above
+                if (lines_of(o.energy).empty()) continue;
+                const double p_emit = dc.branch_weight * detail::occurrence_marginal(*model_, b, o);
+                if (!(p_emit > 0.0)) continue;
+                for (const int line : in_lines) {
+                    found.push_back({b, -1, o.trans, line, p_emit, oi});
+                    line_emission_[static_cast<size_t>(line)] += p_emit;
+                    line_xray_emission_[static_cast<size_t>(line)] += p_emit;
+                }
             }
         }
 
@@ -685,6 +816,39 @@ private:
                 p.m = f.m;
                 p.t = f.t;
                 p.share = f.p_emit / line_emission_[static_cast<size_t>(f.line)];
+
+                if (f.occ >= 0) {
+                    // A vacancy x-ray (only found in a branch with an accepted level scheme).
+                    const detail::Occ& o = pb.occ[static_cast<size_t>(f.occ)];
+                    p.residual = o.residual;
+                    if (o.is_ec) {
+                        p.xray = XrayKind::Capture;
+                        p.ec_isL = o.ec_isL;
+                        p.t = -1;
+                        br.any_capture_primary = true;
+                    } else if (o.trans >= 0) {
+                        p.xray = XrayKind::Conversion;
+                        br.any_scheme_primary = true;
+                        if (br.weak) {
+                            p.reach = model_->weak_subset_probability(b, {o.trans});
+                        } else {
+                            p.base = dag.pass(o.trans);
+                            if (p.base > 0.0) {
+                                p.pec_k = dag.up_reach_ec(o.trans, dc.level_scheme, false) / p.base;
+                                p.pec_l = dag.up_reach_ec(o.trans, dc.level_scheme, true) / p.base;
+                            }
+                            // Without a capture vacancy above the transition, this is the gamma's own form.
+                            p.separate_ec = (p.base > 0.0) && ((p.pec_k != 0.0) || (p.pec_l != 0.0));
+                            br.need_up_no_ec = (br.need_up_no_ec || p.separate_ec);
+                        }
+                    } else {
+                        p.xray = XrayKind::Residual;
+                        br.any_off_scheme_primary = true;
+                    }
+                    br.prims.push_back(std::move(p));
+                    continue;
+                }//if( a vacancy x-ray )
+
                 p.residual = pb.member_residual[static_cast<size_t>(f.m)];
                 p.is_annih = (dc.members[static_cast<size_t>(f.m)].type == CascadeParticleType::Annih511);
                 if (dag.valid && f.t >= 0) {
@@ -762,7 +926,7 @@ private:
     std::vector<Pair> pairs_;
     std::vector<double> energies_;
     int idx511_ = 0;
-    std::vector<double> line_emission_;
+    std::vector<double> line_emission_, line_xray_emission_;
     std::vector<char> line_complete_;
     std::vector<Branch> branches_;
 };
