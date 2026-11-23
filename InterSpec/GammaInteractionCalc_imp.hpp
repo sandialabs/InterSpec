@@ -6149,7 +6149,7 @@ void ShieldingSourceChi2Fcn::applyCascadeToClusterMap( std::map<double,T> &clust
                                  const SandiaDecay::Nuclide *nuclide,
                                  const T &age,
                                  const PointSrcAttenContext<T> &atten_ctx,
-                                 std::vector<GammaInteractionCalc::PeakDetail> *log_info,
+                                 std::map<double,double> *corrected_lines,
                                  std::map<double,T> *pure_sums ) const
 {
   // Lines are corrected only when correcting for cascade summing; the sum-peak windows (their lines,
@@ -6255,11 +6255,11 @@ void ShieldingSourceChi2Fcn::applyCascadeToClusterMap( std::map<double,T> &clust
     return pointSourceDirectionMoments( energy, fep, moments );
   };
 
-  // Applies one correction to the cluster map (and the calc log).  `c_net` is `T` on the
-  //  freshly-computed path, which is what carries the derivative when a shield IS being fitted, and
-  //  `T(scalar)` on the cached path, where the guard below guarantees that derivative is zero.
-  const auto apply_one = [&cluster_map,log_info]( const double energy_keV, const T &c_net,
-                                                 const double c_out, const double c_in )
+  // Applies one correction to the cluster map (and notes it for the calc log).  `c_net` is `T` on
+  //  the freshly-computed path, which is what carries the derivative when a shield IS being fitted,
+  //  and `T(scalar)` on the cached path, where the guard below guarantees that derivative is zero.
+  const auto apply_one = [&cluster_map,corrected_lines]( const double energy_keV, const T &c_net,
+                                                         const double c_in )
   {
     const auto pos = cluster_map.find( energy_keV );
     if( pos == std::end(cluster_map) )
@@ -6267,21 +6267,11 @@ void ShieldingSourceChi2Fcn::applyCascadeToClusterMap( std::map<double,T> &clust
 
     pos->second *= c_net;
 
-    if( log_info )
+    if( corrected_lines )
     {
-      for( GammaInteractionCalc::PeakDetail &log_peak : *log_info )
-      {
-        if( std::fabs(log_peak.decayParticleEnergy - energy_keV) > 0.01 )
-          continue;
-        // Emission-weighted merge if several source nuclides feed this peak
-        //  (each nuclide's factor applies to its own contribution; for the
-        //  log, report the product of applied multipliers).
-        log_peak.cascadeCorrApplied = true;
-        log_peak.cascadeNetMult *= scalar_of( c_net );
-        log_peak.cascadeSummingOut *= c_out;
-        log_peak.cascadeSummingIn += c_in;
-      }
-    }//if( log_info )
+      assert( !corrected_lines->count( energy_keV ) );  //one correction per line
+      (*corrected_lines)[energy_keV] = c_in;
+    }
   };//apply_one
 
   // The correction never depends on activity, so when nothing it DOES depend on carries a derivative
@@ -6347,7 +6337,6 @@ void ShieldingSourceChi2Fcn::applyCascadeToClusterMap( std::map<double,T> &clust
       entry.energy_keV = corr.energy_keV;
       entry.found = corr.found;
       entry.c_net = scalar_of( corr.c_net );
-      entry.c_out = scalar_of( corr.c_out );
       entry.c_in = scalar_of( corr.c_in );
       entry.pure_sum_rate = corr.found ? 0.0 : (scalar_of( corr.pure_sum_rate ) * per_parent);
       entries.push_back( entry );
@@ -6366,7 +6355,7 @@ void ShieldingSourceChi2Fcn::applyCascadeToClusterMap( std::map<double,T> &clust
       for( const ceelo::AnalyticPeakResultT<T> &corr : corrections )
       {
         if( corr.found )
-          apply_one( corr.energy_keV, corr.c_net, scalar_of(corr.c_out), scalar_of(corr.c_in) );
+          apply_one( corr.energy_keV, corr.c_net, scalar_of(corr.c_in) );
       }
     }else
     {
@@ -6376,7 +6365,7 @@ void ShieldingSourceChi2Fcn::applyCascadeToClusterMap( std::map<double,T> &clust
       } );
 
       for( const CascadeCorrEntry &corr : entries )
-        apply_one( corr.energy_keV, T(corr.c_net), corr.c_out, corr.c_in );
+        apply_one( corr.energy_keV, T(corr.c_net), corr.c_in );
     }//if( the correction moves with a fitted parameter ) / else
   }//if( correct_lines )
 
@@ -6394,11 +6383,11 @@ void ShieldingSourceChi2Fcn::applyCascadeToClusterMap( std::map<double,T> &clust
     }
 
     const auto use_result = [&]( const double energy_keV, const bool found, const T &c_net,
-                                 const double c_out, const double c_in, const T &pure_rate ){
+                                 const double c_in, const T &pure_rate ){
       if( found )
       {
         if( !correct_lines )
-          apply_one( energy_keV, c_net, c_out, c_in );
+          apply_one( energy_keV, c_net, c_in );
       }else if( pure_sums )
       {
         (*pure_sums)[energy_keV] += pure_rate;
@@ -6414,7 +6403,7 @@ void ShieldingSourceChi2Fcn::applyCascadeToClusterMap( std::map<double,T> &clust
       for( const ceelo::AnalyticPeakResultT<T> &res : results )
       {
         if( res.found || (scalar_of(res.pure_sum_rate) > 0.0) )
-          use_result( res.energy_keV, res.found, res.c_net, scalar_of(res.c_out), scalar_of(res.c_in),
+          use_result( res.energy_keV, res.found, res.c_net, scalar_of(res.c_in),
                       res.pure_sum_rate * per_parent );
       }
     }else
@@ -6425,7 +6414,7 @@ void ShieldingSourceChi2Fcn::applyCascadeToClusterMap( std::map<double,T> &clust
       } );
 
       for( const CascadeCorrEntry &entry : entries )
-        use_result( entry.energy_keV, entry.found, T(entry.c_net), entry.c_out, entry.c_in,
+        use_result( entry.energy_keV, entry.found, T(entry.c_net), entry.c_in,
                     T(entry.pure_sum_rate) );
     }//if( !use_memo ) / else
   }//if( do_sum_windows )

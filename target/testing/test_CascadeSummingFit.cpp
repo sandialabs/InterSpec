@@ -2135,6 +2135,148 @@ BOOST_AUTO_TEST_CASE( CascadeBranchWeightsArePureParentAged )
 }//BOOST_AUTO_TEST_CASE( CascadeBranchWeightsArePureParentAged )
 
 
+/** When several sources feed one peak, the calculation log reports the multiplier the peak's counts
+ carry: each source's summing factor weighted by its uncorrected contribution - not the product of
+ the factors.  Na-22's 1274.54 keV and Eu-154's 1274.43 keV share a peak, both summing (Na-22 with its
+ annihilation photons); Na-22 is a point source and Eu-154 is spread through a 2 mm water sphere
+ around it (the volumetric path), so both kinds of source enter the merge.  The log's multiplier must
+ equal the ratio of the peak's expected counts with and without the correction - for the shared peak
+ and the single-source ones alike - and so lie between the two sources' own factors. */
+BOOST_AUTO_TEST_CASE( CascadeLogWeightsSourcesOfOnePeak )
+{
+  set_data_dir();
+  using Fcn = GammaInteractionCalc::ShieldingSourceChi2Fcn;
+
+  const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
+  const SandiaDecay::Nuclide * const na22 = db->nuclide( "Na22" );
+  const SandiaDecay::Nuclide * const eu154 = db->nuclide( "Eu154" );
+  BOOST_REQUIRE( na22 && eu154 );
+  const shared_ptr<const MaterialDB> matdb = MaterialDB::instance();
+  const shared_ptr<const Material> water = material_or_fail( *matdb, "water" );
+  const double cm = PhysicalUnits::cm;
+  const shared_ptr<DetectorPeakResponse> drf = fit_drf();
+
+  // The shared peak (assigned to Na-22), then two Eu-154 peaks of its own.
+  struct PeakSpec { const SandiaDecay::Nuclide *nuc; double energy; };
+  const vector<PeakSpec> specs{ { na22, 1274.537 }, { eu154, 723.3014 }, { eu154, 1004.725 } };
+  std::deque<std::shared_ptr<const PeakDef>> peaks;
+  for( const PeakSpec &spec : specs )
+  {
+    auto peak = make_shared<PeakDef>();
+    peak->setMean( spec.energy );
+    peak->setSigma( 1.0 );
+    peak->setPeakArea( 1.0E4 );
+    peak->setPeakAreaUncert( 100.0 );
+    const SandiaDecay::Transition *transition = nullptr;
+    int particle_index = -1;
+    BOOST_REQUIRE( find_gamma_transition( spec.nuc, spec.energy, transition, particle_index ) );
+    peak->setNuclearTransition( spec.nuc, transition, particle_index, PeakDef::SourceGammaType::NormalGamma );
+    peak->useForShieldingSourceFit( true );
+    peaks.push_back( peak );
+  }//for( const PeakSpec &spec : specs )
+
+  // The calculation log with the correction on or off; a source of zero activity drops out.
+  const auto peak_details = [&]( const bool cascade, const double na_act,
+                                 const double eu_act ) -> vector<GammaInteractionCalc::PeakDetail> {
+    ShieldingSourceFitCalc::SourceFitDef na_src;
+    na_src.nuclide = na22;
+    na_src.activity = na_act;
+    na_src.fitActivity = true;
+    na_src.age = PeakDef::defaultDecayTime( na22 );
+    na_src.fitAge = false;
+    na_src.ageDefiningNuc = nullptr;
+    na_src.sourceType = ShieldingSourceFitCalc::ModelSourceType::Point;
+
+    ShieldingSourceFitCalc::SourceFitDef eu_src = na_src;
+    eu_src.nuclide = eu154;
+    eu_src.activity = eu_act;
+    eu_src.age = PeakDef::defaultDecayTime( eu154 );
+    eu_src.sourceType = ShieldingSourceFitCalc::ModelSourceType::Trace;
+
+    ShieldingSourceFitCalc::ShieldingInfo sph;
+    sph.m_geometry = GammaInteractionCalc::GeometryType::Spherical;
+    sph.m_isGenericMaterial = false;
+    sph.m_forFitting = false;
+    sph.m_material = water;
+    sph.m_dimensions[0] = 0.2*cm;
+    sph.m_fitDimensions[0] = sph.m_fitDimensions[1] = sph.m_fitDimensions[2] = false;
+    ShieldingSourceFitCalc::TraceSourceInfo trace;
+    trace.m_type = GammaInteractionCalc::TraceActivityType::TotalActivity;
+    trace.m_fitActivity = true;
+    trace.m_nuclide = eu154;
+    trace.m_activity = eu_act;
+    trace.m_relaxationDistance = 0.0f;
+    sph.m_traceSources.push_back( trace );
+
+    Fcn::ShieldSourceInput input;
+    input.config.distance = 5.0*cm;
+    input.config.geometry = GammaInteractionCalc::GeometryType::Spherical;
+    input.config.shieldings = { sph };
+    input.config.sources = { na_src, eu_src };
+    input.config.options.attenuate_for_air = false;
+    input.config.options.multiple_nucs_contribute_to_peaks = true;
+    input.config.options.correct_for_cascade_summing = cascade;
+    auto foreground = make_shared<SpecUtils::Measurement>();
+    foreground->set_gamma_counts( make_shared<vector<float>>( 16, 1.0f ), 600.0f, 600.0f );
+    input.foreground = foreground;
+    input.foreground_peaks = peaks;
+    input.detector = drf;
+    input.supplemental_options.compute = false;
+
+    pair<shared_ptr<Fcn>, ShieldingSourceFitCalc::FitParameters> fcn = Fcn::create( input );
+    Fcn::NucMixtureCache cache;
+    vector<GammaInteractionCalc::PeakDetail> log_info;
+    fcn.first->energy_chi_contributions( fcn.second.values(), {}, cache, &log_info );
+    BOOST_REQUIRE_EQUAL( log_info.size(), specs.size() );
+    return log_info;
+  };//peak_details
+
+  // The shared peak's summing factor with only one of the sources present.
+  const double na_act = 3.0*PhysicalUnits::microCi, eu_act = 10.0*PhysicalUnits::microCi;
+  const auto shared_factor = [&]( const double na, const double eu ) -> double {
+    const double without = peak_details( false, na, eu ).front().expectedCounts;
+    BOOST_REQUIRE( without > 0.0 );
+    return peak_details( true, na, eu ).front().expectedCounts / without;
+  };
+  const double na_alone = shared_factor( na_act, 0.0 ), eu_alone = shared_factor( 0.0, eu_act );
+  BOOST_TEST_MESSAGE( "  1274 keV summing factor, Na-22 alone " << na_alone << ", Eu-154 alone " << eu_alone );
+  BOOST_REQUIRE( (na_alone < 0.995) && (eu_alone < 0.995) );   //both sources are corrected
+
+  const vector<GammaInteractionCalc::PeakDetail> off = peak_details( false, na_act, eu_act );
+  const vector<GammaInteractionCalc::PeakDetail> on = peak_details( true, na_act, eu_act );
+  for( size_t i = 0; i < on.size(); ++i )
+  {
+    const GammaInteractionCalc::PeakDetail &with = on[i], &without = off[i];
+    BOOST_REQUIRE( std::fabs( with.decayParticleEnergy - without.decayParticleEnergy ) < 1.0E-6 );
+    BOOST_REQUIRE( without.expectedCounts > 0.0 );
+    const double f = with.expectedCounts / without.expectedCounts;
+
+    std::set<const SandiaDecay::Nuclide *> sources;
+    for( const GammaInteractionCalc::PeakDetailSrc &src : with.m_sources )
+      sources.insert( src.nuclide );
+    BOOST_TEST_MESSAGE( "  " << with.decayParticleEnergy << " keV (" << sources.size()
+                        << " source nuclides): summing factor " << std::setprecision(8) << f
+                        << " (log: applied " << with.cascadeCorrApplied << ", net " << with.cascadeNetMult
+                        << ", out " << with.cascadeSummingOut << ", in " << with.cascadeSummingIn << ")" );
+
+    BOOST_CHECK( (f > 0.8) && (f < 1.0) );
+    BOOST_CHECK( with.cascadeCorrApplied );
+    BOOST_CHECK( !without.cascadeCorrApplied );
+    BOOST_CHECK_CLOSE( with.cascadeNetMult, f, 1.0E-6 );
+    BOOST_CHECK_CLOSE( with.cascadeSummingOut + with.cascadeSummingIn, with.cascadeNetMult, 1.0E-6 );
+    BOOST_CHECK( with.cascadeSummingIn >= 0.0 );
+
+    if( i == 0 )
+    {
+      // The shared peak: both sources feed it, and its multiplier is their weighted mean.
+      BOOST_CHECK_EQUAL( sources.size(), size_t(2) );
+      BOOST_CHECK( with.cascadeNetMult > std::min( na_alone, eu_alone ) );
+      BOOST_CHECK( with.cascadeNetMult < std::max( na_alone, eu_alone ) );
+    }
+  }//for( size_t i = 0; i < on.size(); ++i )
+}//BOOST_AUTO_TEST_CASE( CascadeLogWeightsSourcesOfOnePeak )
+
+
 /** Beside the detector, cascade summing through the two independent response-based paths - a point
  source's partner legs over its ray fan (pointFanEfficiencies) and a volumetric source's legs from
  the response at its field nodes (build_cascade_fields) - must agree on a source small enough to be

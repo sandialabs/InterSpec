@@ -659,12 +659,14 @@ struct PeakDetail
 
   /** True-coincidence (cascade) summing correction applied to this peaks
    expected counts (`correct_for_cascade_summing` option).  cascadeNetMult is
-   the emission-weighted net multiplier over the peaks source nuclides
-   (= C_out + C_in); the out/in decomposition is per the analytic engine.
+   the multiplier the peaks expected counts carry from it: the mean of each
+   sources multiplier, weighted by that sources uncorrected detected
+   contribution to the peak (a source that was not corrected counting as 1),
+   so expected counts = cascadeNetMult x what they would be uncorrected.
+   It splits as cascadeSummingOut + cascadeSummingIn, per the analytic engine.
    For a volumetric (trace or self-attenuating) source the correction varies
-   over the source, and these are its means weighted by each point's
-   uncorrected detected contribution - the multiplier the integrated counts
-   actually carry (see GammaInteractionCalc::VolumetricCascadeLog).
+   over the source, and its multiplier is the same weighted mean over the
+   source's points (see GammaInteractionCalc::VolumetricCascadeLog).
    All 1.0/0.0 when the correction was not applied.
    */
   bool cascadeCorrApplied = false;
@@ -2080,7 +2082,7 @@ protected:
   struct CascadeCorrEntry
   {
     double energy_keV = 0.0;
-    double c_net = 1.0, c_out = 1.0, c_in = 0.0;
+    double c_net = 1.0, c_in = 0.0;
 
     /** For a sum-peak window (#m_sumPeakWindows): if it holds a line of the nuclide (then the c_
      values apply to it), else its pure cascade-sum rate, per decay of the parent at the fit age. */
@@ -2323,8 +2325,9 @@ public:
    net correction at the fit geometry - every entry when correcting for cascade
    summing, else only the sum-peak windows' (#m_sumPeakWindows).  No-op when
    #m_cascadeCalc is null.
-   When `log_info` is provided (the logging double path), the per-peak
-   cascade fields are also filled.
+   When `corrected_lines` is provided (the logging double path), it receives each entry it
+   corrected, with the summing-in part of that entry's multiplier (the calculation log weights
+   them over every source of the line - see #energy_chi_contributions).
 
    If `pure_sums` is non-null, it receives, for each sum-peak window holding no line of the
    nuclide, the rate of the nuclide's cascade sums detected in it (shielding, air, and detector
@@ -2336,7 +2339,7 @@ public:
                                  const SandiaDecay::Nuclide *nuclide,
                                  const T &age,
                                  const PointSrcAttenContext<T> &atten_ctx,
-                                 std::vector<GammaInteractionCalc::PeakDetail> *log_info,
+                                 std::map<double,double> *corrected_lines,
                                  std::map<double,T> *pure_sums = nullptr ) const;
 
 protected:

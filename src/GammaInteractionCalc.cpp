@@ -6061,6 +6061,20 @@ vector<PeakResultPlotInfo>
   // Detected rates of the cascade sums into the sum peaks; see expected_peak_counts_imp.
   EnergyCountMap cascade_sum_rates;
   std::set<const SandiaDecay::Nuclide *> cascade_sums_done;
+
+  // For the log: per line (energy_count_map key), its sources' contributions with and without the
+  //  cascade-summing correction, so the log reports the multiplier the line's counts carry - each
+  //  source's multiplier weighted by its uncorrected contribution, an uncorrected source counting as
+  //  1.  Point sources accumulate as source rates and are converted to detected rates (one factor per
+  //  line) once their efficiency is applied; volumetric sources then add detected rates.
+  struct CascadeLogSums
+  {
+    double corrected = 0.0;
+    double uncorrected = 0.0;
+    double summing_in = 0.0;   //the summing-in part of `corrected`
+    bool applied = false;      //some source of the line was corrected
+  };
+  map<double,CascadeLogSums> cascade_log_sums;
   
   auto cluster_one_nuclide = [&]( const SandiaDecay::Nuclide *nuclide, const double act,
                                   const double thisage, const double energyToCluster,
@@ -6083,10 +6097,25 @@ vector<PeakResultPlotInfo>
                              m_options.photopeak_cluster_sigma, energyToCluster,
                              m_options.account_for_decay_during_meas, m_realTime,
                              log_info );
-    applyCascadeToClusterMap( nuc_map, nuclide, thisage, cascade_atten_ctx, log_info,
-                              want_sums ? &nuc_sums : nullptr );
+    const EnergyCountMap nuc_uncorrected = log_info ? nuc_map : EnergyCountMap{};
+    map<double,double> corrected_lines;  //line -> the summing-in part of its multiplier
+    applyCascadeToClusterMap( nuc_map, nuclide, thisage, cascade_atten_ctx,
+                              log_info ? &corrected_lines : nullptr, want_sums ? &nuc_sums : nullptr );
     for( const EnergyCountMap::value_type &ec : nuc_map )
       energy_count_map[ec.first] += ec.second;
+
+    for( const EnergyCountMap::value_type &ec : nuc_uncorrected )
+    {
+      CascadeLogSums &sums = cascade_log_sums[ec.first];
+      sums.uncorrected += ec.second;
+      sums.corrected += nuc_map[ec.first];
+      const map<double,double>::const_iterator line_pos = corrected_lines.find( ec.first );
+      if( line_pos != end(corrected_lines) )
+      {
+        sums.applied = true;
+        sums.summing_in += ec.second * line_pos->second;
+      }
+    }//for( const EnergyCountMap::value_type &ec : nuc_uncorrected )
     const double meas_avg = m_options.account_for_decay_during_meas
                               ? decayDuringMeasurementFactor( nuclide, m_realTime ) : 1.0;
     for( const EnergyCountMap::value_type &ec : nuc_sums )
@@ -6428,11 +6457,24 @@ vector<PeakResultPlotInfo>
   std::vector<std::unique_ptr<DistributedSrcCalcT<double>>> calculators
                      = build_volumetric_calculators<double>( x, mixturecache, energie_widths, log_info );
 
+  // energy_count_map holds just the point sources' detected rates so far: bring their cascade-log
+  //  sums from source rates to those.
+  for( pair<const double,CascadeLogSums> &line : cascade_log_sums )
+  {
+    CascadeLogSums &sums = line.second;
+    const EnergyCountMap::const_iterator pos = energy_count_map.find( line.first );
+    const double detected = (pos != end(energy_count_map)) ? pos->second : 0.0;
+    const double to_detected = (sums.corrected > 0.0) ? (detected / sums.corrected) : 0.0;
+    sums.corrected *= to_detected;
+    sums.uncorrected *= to_detected;
+    sums.summing_in *= to_detected;
+  }//for( pair<const double,CascadeLogSums> &line : cascade_log_sums )
+
 
   if( calculators.size() )
   {
     // For the log, also the cascade-summing correction each calculator applied - accumulated in the
-    //  same integration (the point sources' is filled by applyCascadeToClusterMap).
+    //  same integration.
     vector<VolumetricCascadeLog> cascade_logs;
     integrate_volumetric_calculators<double>( calculators, m_options.multithread_self_atten,
                                               log_info ? &cascade_logs : nullptr );
@@ -6464,6 +6506,22 @@ vector<PeakResultPlotInfo>
 //             << " cm" << endl;
         energy_count_map[calculator->m_energy] = contrib;
       }
+
+      if( log_info )
+      {
+        // This source's share of its line's cascade-log sums (its multiplier is the mean over its volume).
+        CascadeLogSums &sums = cascade_log_sums[calculator->m_energy];
+        const VolumetricCascadeLog &cascade = cascade_logs[calc_index];
+        double uncorrected = contrib;
+        if( cascade.applied && (cascade.net_mult > 0.0) )
+        {
+          uncorrected = contrib / cascade.net_mult;
+          sums.applied = true;
+          sums.summing_in += uncorrected * cascade.summing_in;
+        }
+        sums.corrected += contrib;
+        sums.uncorrected += uncorrected;
+      }//if( log_info )
       
       if( log_info )
       {
@@ -6625,17 +6683,6 @@ vector<PeakResultPlotInfo>
           peak.detSolidAngle = det_solid_angle;
           peak.m_totalAttenFactor = src.averageEfficiencyPerSourceGamma / model_eff;
           peak.m_totalShieldAttenFactor = peak.m_totalAttenFactor / peak.m_airAttenFactor;
-
-          // The correction is a contribution-weighted mean over the source volume; several sources
-          //  of one peak merge as the point sources' do (applyCascadeToClusterMap).
-          const VolumetricCascadeLog &cascade = cascade_logs[calc_index];
-          if( cascade.applied )
-          {
-            peak.cascadeCorrApplied = true;
-            peak.cascadeNetMult *= cascade.net_mult;
-            peak.cascadeSummingOut *= cascade.summing_out;
-            peak.cascadeSummingIn += cascade.summing_in;
-          }//if( cascade.applied )
           
           peak.m_volumetric_srcs.push_back( std::move(src) );
         }//if( pos != end(*log_info) )
@@ -6644,6 +6691,27 @@ vector<PeakResultPlotInfo>
   }//if( calculators.size() )
 
   
+  // The log's cascade-summing fields: the multiplier each line's counts carry, over all its sources.
+  if( log_info )
+  {
+    for( const pair<const double,CascadeLogSums> &line : cascade_log_sums )
+    {
+      const CascadeLogSums &sums = line.second;
+      if( !sums.applied || !(sums.uncorrected > 0.0) )
+        continue;
+
+      for( GammaInteractionCalc::PeakDetail &log_peak : *log_info )
+      {
+        if( log_peak.decayParticleEnergy != line.first )
+          continue;
+        log_peak.cascadeCorrApplied = true;
+        log_peak.cascadeNetMult = sums.corrected / sums.uncorrected;
+        log_peak.cascadeSummingIn = sums.summing_in / sums.uncorrected;
+        log_peak.cascadeSummingOut = log_peak.cascadeNetMult - log_peak.cascadeSummingIn;
+      }//for( GammaInteractionCalc::PeakDetail &log_peak : *log_info )
+    }//for( const pair<const double,CascadeLogSums> &line : cascade_log_sums )
+  }//if( log_info )
+
   //Account for live time
   for( EnergyCountMap::value_type &energy_count : energy_count_map )
     energy_count.second *= m_liveTime;
