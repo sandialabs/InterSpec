@@ -163,7 +163,7 @@
   <message id="window-title-mc-response">Characterize Detector Response by Monte Carlo</message>
   <message id="window-title-modify-drf">Modify Detector Response</message>
   <message id="window-title-create-drf">Create Detector Response Function</message>
-  <message id="window-title-file-parameters">File Parameters</message>
+  <message id="window-title-file-meta-info">File Meta-Info</message>
   <message id="window-title-energy-range-sum">Energy Range Sum</message>
   <message id="window-title-external-rid">External RID</message>
   <message id="window-title-license-credit">Disclaimers, Licenses, Credit, and Contact</message>
@@ -292,6 +292,8 @@
   <message id="app-mi-tt-view-rid">Shows the detectors ID analysis results included in the spectrum file.</message>
   <message id="app-mi-view-img">Show Images</message>
   <message id="app-mi-tt-view-img">Shows images included in the spectrum file.</message>
+  <message id="app-mi-view-file-meta">File Meta-Info</message>
+  <message id="app-mi-tt-view-file-meta">View the meta-information of the spectrum file - instrument, measurement times, positions, remarks, parse warnings, and instrument RID results - and, optionally, edit it.</message>
   <message id="app-mi-view-feature-markers">Feature Markers...</message>
   <message id="app-mi-view-hide-feature-markers">Hide Feature Markers</message>
   <message id="app-mi-view-enable-dynamic-ref-lines">Show Dynamic Reference Lines</message>
@@ -355,8 +357,6 @@
   <message id="app-mi-tt-tools-select-drf">Allows user to change the detector response function.</message>
   <message id="app-mi-tools-make-drf">Make Detector Response</message>
   <message id="app-mi-tt-tools-make-drf">Create detector response function from characterization data.</message>
-  <message id="app-mi-tools-file-par">File Parameters</message>
-  <message id="app-mi-tt-tools-file-par">Allows user to view/edit the file parameters. If ever the application is unable to render activity calculation, use this tool to provide parameters the original file did not provide; <code>InterSpec</code> needs all parameters for activity calculation.</message>
   <message id="app-mi-tools-en-sum">Energy Range Sum</message>
   <message id="app-mi-tt-tools-llm">Open the Large Language Model assistant for spectrum analysis help.</message>
   <message id="app-mi-tt-tools-en-sum">Sums the number of gammas in region of interest (ROI). Can also be accessed by left-click dragging over the ROI while holding both the <kbd><b>ALT</b></kbd> and <kbd><b>SHIFT</b></kbd> keys.</message>

@@ -157,7 +157,7 @@
   <message id="window-title-select-det-eff-fcn">Selección de función de respuesta del detector</message>
   <message id="window-title-add-fwhm">Añadir FWHM a función de respuesta del detector</message>
   <message id="window-title-create-drf">Crear función de respuesta del detector</message>
-  <message id="window-title-file-parameters">Parámetros del archivo</message>
+  <message id="window-title-file-meta-info">Metainformación del archivo</message>
   <message id="window-title-energy-range-sum">Suma de rango de energía</message>
   <message id="window-title-external-rid">RID externo</message>
   <message id="window-title-license-credit">Exenciones, licencias, créditos y contacto</message>
@@ -278,6 +278,8 @@
   <message id="app-mi-tt-view-rid">Muestra los resultados de análisis de ID del detector incluidos en el archivo de espectro.</message>
   <message id="app-mi-view-img">Mostrar imágenes</message>
   <message id="app-mi-tt-view-img">Muestra imágenes incluidas en el archivo de espectro.</message>
+  <message id="app-mi-view-file-meta">Metainformación del archivo</message>
+  <message id="app-mi-tt-view-file-meta">Ver la metainformación del archivo de espectro (instrumento, tiempos de medición, posiciones, observaciones, advertencias de lectura y resultados de identificación del instrumento) y, opcionalmente, editarla.</message>
   <message id="app-mi-view-feature-markers">Marcadores de características...</message>
   <message id="app-mi-view-hide-feature-markers">Ocultar marcadores de características</message>
   <message id="app-mi-view-enable-dynamic-ref-lines">Mostrar líneas de referencia dinámicas</message>
@@ -341,8 +343,6 @@
   <message id="app-mi-tt-tools-select-drf">Permite al usuario cambiar la función de respuesta del detector.</message>
   <message id="app-mi-tools-make-drf">Crear respuesta del detector</message>
   <message id="app-mi-tt-tools-make-drf">Crear función de respuesta del detector a partir de datos de caracterización.</message>
-  <message id="app-mi-tools-file-par">Parámetros del archivo</message>
-  <message id="app-mi-tt-tools-file-par">Permite al usuario ver/editar los parámetros del archivo. Si alguna vez la aplicación no puede renderizar el cálculo de actividad, use esta herramienta para proporcionar parámetros que el archivo original no proporcionó; <code>InterSpec</code> necesita todos los parámetros para el cálculo de actividad.</message>
   <message id="app-mi-tools-en-sum">Suma de rango de energía</message>
   <message id="app-mi-tt-tools-en-sum">Suma el número de rayos gamma en región de interés (ROI). También se puede acceder haciendo clic izquierdo y arrastrando sobre la ROI mientras mantiene presionadas las teclas <kbd><b>ALT</b></kbd> y <kbd><b>SHIFT</b></kbd>.</message>
   <message id="app-mi-tools-query">Herramienta de consulta de archivos</message>

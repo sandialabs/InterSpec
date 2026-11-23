@@ -146,6 +146,14 @@ public:
   //  and serializing the the SpecMeas to a temporary location on file
   void setMeasurmentInfo( std::shared_ptr<SpecMeas> measurment );
 
+  /** Re-reads the cached display information (name, times, counts, per-sample info, RIID summary,
+   UUID) from `measurment`, e.g., after the user edited its meta-information.
+
+   Unlike #setMeasurmentInfo, does not change the upload time, database state, caching, or
+   temporary-file state.  Callers should use SpectraFileModel::refreshFileHeader so views update.
+   */
+  void refreshDisplayInfo( const std::shared_ptr<const SpecMeas> &measurment );
+
   //saveToFileSystem(...): If there is currently a file pointed to by
   //  m_fileSystemLocation, than it will be deleted.
   //  If 'measurment' and measurementIfInMemory() are non-null, they must
@@ -455,6 +463,20 @@ public:
   
   //Following fnct untested wcjohns 20120807
   Wt::WModelIndex index( std::shared_ptr<const SpecUtils::SpecFile> measinfo ) const;
+
+  /** After the meta-information of an in-memory file was edited (e.g., file name, or a record's
+   live time), re-reads the files cached display info, and emits layoutAboutToBeChanged() and
+   layoutChanged() so views (Spectrum Manager, Spectrum Files tab) update.
+
+   Does nothing if `meas` is not in this model.
+
+   TODO: SpectraFileHeader::refreshDisplayInfo rebuilds all of the per-sample entries, which
+     invalidates the sample-level model indexes (so sample selections in the Spectrum Manager are
+     lost), and is relatively slow for large search-mode files - and this is called on every
+     meta-info edit.  Updating the existing entries in place, when the samples are unchanged,
+     would fix both.
+   */
+  void refreshFileHeader( const std::shared_ptr<const SpecUtils::SpecFile> &meas );
 
   std::shared_ptr<const SpectraFileHeader> fileHeader( int row ) const;
   int addRow( std::shared_ptr<SpectraFileHeader> fileInfo );

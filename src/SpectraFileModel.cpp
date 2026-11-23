@@ -1276,9 +1276,42 @@ void SpectraFileHeader::setMeasurmentInfo( std::shared_ptr<SpecMeas> info )
   RecursiveLock lock( m_mutex);
 
   m_userStateDbId = -1;  // Only valid while a (previous) measurement is not in memory
+  m_uploadTime = WDateTime::currentDateTime();
+
+  refreshDisplayInfo( info );
+
+  if( m_keepCache )
+    m_cachedMeasurement = info;
+
+  m_weakMeasurmentPtr = info;
+
+
+  if( m_fileSystemLocation.size() )
+  {
+    SpecUtils::remove_file( m_fileSystemLocation);
+    m_fileSystemLocation = "";
+  }//if( m_fileSystemLocation.size() )
+
+
+  if( info )
+  {
+    if( m_aboutToBeDeletedConnection.isConnected() )
+      m_aboutToBeDeletedConnection.disconnect();
+    m_aboutToBeDeletedConnection
+             = info->aboutToBeDeleted().connect( [this, rawInfo = info.get()](){ saveToFileSystemImmediately( rawInfo); } );
+  }
+}//void setMeasurmentInfo( std::shared_ptr<SpecMeas>);
+
+
+void SpectraFileHeader::refreshDisplayInfo( const std::shared_ptr<const SpecMeas> &info )
+{
+  if( !info )
+    return;
+
+  RecursiveLock lock( m_mutex);
+
   m_displayName = info->filename();
 
-  m_uploadTime = WDateTime::currentDateTime();
   const set<int> sample_numbers = info->sample_numbers();
   const vector<int> &detector_numbers = info->detector_numbers();
   m_numSamples = static_cast<int>( sample_numbers.size());
@@ -1359,28 +1392,7 @@ void SpectraFileHeader::setMeasurmentInfo( std::shared_ptr<SpecMeas> info )
 //    SpecUtils::do_asyncronous_work( workers, false);
     pool.join();
   }//if( sample_numbers.size() < 250 ) / else
-
-  if( m_keepCache )
-    m_cachedMeasurement = info;
-
-  m_weakMeasurmentPtr = info;
-
-
-  if( m_fileSystemLocation.size() )
-  {
-    SpecUtils::remove_file( m_fileSystemLocation);
-    m_fileSystemLocation = "";
-  }//if( m_fileSystemLocation.size() )
-
-
-  if( info )
-  {
-    if( m_aboutToBeDeletedConnection.isConnected() )
-      m_aboutToBeDeletedConnection.disconnect();
-    m_aboutToBeDeletedConnection
-             = info->aboutToBeDeleted().connect( [this, rawInfo = info.get()](){ saveToFileSystemImmediately( rawInfo); } );
-  }
-}//void setMeasurmentInfo( std::shared_ptr<SpecMeas>);
+}//void refreshDisplayInfo( const std::shared_ptr<const SpecMeas> & )
 
 
 void SpectraFileHeader::setFile( const std::string &displayFileName, std::shared_ptr<SpecMeas> info )
@@ -1944,6 +1956,21 @@ Wt::WModelIndex SpectraFileModel::index( std::shared_ptr<const SpecUtils::SpecFi
 
   return WModelIndex();
 }//Wt::WModelIndex SpectraFileModel::index( std::shared_ptr<SpecMeas> measinfo ) const
+
+
+void SpectraFileModel::refreshFileHeader( const std::shared_ptr<const SpecUtils::SpecFile> &meas )
+{
+  const std::shared_ptr<SpectraFileHeader> header = fileHeader( meas );
+  const std::shared_ptr<SpecMeas> spec = header ? header->measurementIfInMemory() : nullptr;
+  if( !spec )
+    return;
+
+  // A layout change (rather than dataChanged) is what CompactFileManager listens for, and lets the
+  //  Spectrum Manager tree pick up per-sample changes too; it keeps selection/expansion state.
+  layoutAboutToBeChanged().emit();
+  header->refreshDisplayInfo( spec );
+  layoutChanged().emit();
+}//void refreshFileHeader( const std::shared_ptr<const SpecUtils::SpecFile> & )
 
 
 int SpectraFileModel::addRow( std::shared_ptr<SpectraFileHeader> fileInfo )

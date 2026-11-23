@@ -1499,6 +1499,7 @@ InterSpec::~InterSpec() noexcept(true)
   AuxWindow::deleteAuxWindow( m_unitsConverter.get() );
   AuxWindow::deleteAuxWindow( m_fluxTool.get() );
   AuxWindow::deleteAuxWindow( m_makeDrfTool.get() );
+  AuxWindow::deleteAuxWindow( m_fileMetaInfoWindow.get() );
   AuxWindow::deleteAuxWindow( m_simpleActivityCalcWindow.get() );
   AuxWindow::deleteAuxWindow( m_helpWindow.get() );
   AuxWindow::deleteAuxWindow( m_useInfoWindow.get() );
@@ -1545,7 +1546,7 @@ InterSpec::~InterSpec() noexcept(true)
     m_fileManager->deleteSpectrumManager();
 
   // Backstop for every dialog the named teardowns above do not cover.  Most tool dialogs are
-  //  created *locally* with no member holding them (`SpecFileSummary`, the External RID warning,
+  //  created *locally* with no member holding them (the External RID warning, the Peak Editor,
   //  ...), yet their handlers capture an `InterSpec *` just the same - and since `AuxWindow::make`
   //  gives ownership to `wApp`, nothing else would ever destroy them.  Both factories register here
   //  via `WidgetUtils::trackSessionDialog`, so this catches those, and any window added in future.
@@ -1820,6 +1821,8 @@ void InterSpec::layoutSizeChanged( int w, int h )
         // The help window is kept open (it is often read alongside the app), just re-fit to the screen.
         if( m_helpWindow )
           m_helpWindow->refitPhoneFullScreen();
+        if( m_fileMetaInfoWindow )
+          m_fileMetaInfoWindow->refitPhoneFullScreen();
         if( m_licenseWindow )
           deleteLicenseAndDisclaimersWindow();
         if( m_useInfoWindow )
@@ -8019,6 +8022,15 @@ void InterSpec::addViewMenu( WWidget *parent )
   m_showMultimedia->triggered().connect( this, [this](){ showMultimedia( SpecUtils::SpectrumType::Foreground ); } );
   HelpSystem::attachToolTipOn( m_showMultimedia, WString::tr("app-mi-tt-view-img"), showToolTips );
   m_showMultimedia->disable();
+
+  PopupDivMenuItem *fileMetaItem = m_displayOptionsPopupDiv->addMenuItem( WString::tr("app-mi-view-file-meta"), "" );
+  fileMetaItem->triggered().connect( this, [this](){ showFileMetaInfoTool( SpecUtils::SpectrumType::Foreground ); } );
+  HelpSystem::attachToolTipOn( fileMetaItem, WString::tr("app-mi-tt-view-file-meta"), showToolTips );
+  fileMetaItem->setDisabled( !m_dataMeasurement );
+  displayedSpectrumChanged().connect( fileMetaItem, [this,fileMetaItem]( SpecUtils::SpectrumType,
+                                     std::shared_ptr<SpecMeas>, std::set<int>, std::vector<std::string> ){
+    fileMetaItem->setDisabled( !m_dataMeasurement );
+  } );
   
   m_featureMarkerMenuItem = m_displayOptionsPopupDiv->addMenuItem( WString::tr("app-mi-view-feature-markers"), "", true );
   HelpSystem::attachToolTipOn( m_featureMarkerMenuItem, WString::tr("app-mi-tt-view-feature-markers"),
@@ -10383,11 +10395,76 @@ void InterSpec::deleteDecayBatchCalcWindow()
 }//void deleteDecayBatchCalcWindow()
 
 
-void InterSpec::createFileParameterWindow( const SpecUtils::SpectrumType type )
+SpecFileSummary *InterSpec::showFileMetaInfoTool( const SpecUtils::SpectrumType type )
 {
-  SpecFileSummary *window = AuxWindow::make<SpecFileSummary>( type, this );
-  window->addChild( std::make_unique<UndoRedoManager::BlockGuiUndoRedo>() ); // BlockGuiUndoRedo is WObject, so this `new` doesnt leak
-}//void createFileParameterWindow()
+  if( m_fileMetaInfoWindow )
+  {
+    m_fileMetaInfoWindow->setSpectrumType( type );
+    m_fileMetaInfoWindow->show();
+    m_fileMetaInfoWindow->centerWindowHeavyHanded();
+    return m_fileMetaInfoWindow.get();
+  }//if( m_fileMetaInfoWindow )
+
+  m_fileMetaInfoWindow = AuxWindow::make<SpecFileSummary>( type, this );
+  m_fileMetaInfoWindow->finished().connect( this, &InterSpec::closeFileMetaInfoTool );
+
+  if( m_undo && m_undo->canAddUndoRedoNow() )
+  {
+    auto undo = [](){
+      InterSpec *viewer = InterSpec::instance();
+      if( viewer )
+        viewer->closeFileMetaInfoTool();
+    };
+    auto redo = [type](){
+      InterSpec *viewer = InterSpec::instance();
+      if( viewer )
+        viewer->showFileMetaInfoTool( type );
+    };
+    m_undo->addUndoRedoStep( std::move(undo), std::move(redo), "Show File Meta-Info." );
+  }//if( m_undo && m_undo->canAddUndoRedoNow() )
+
+  return m_fileMetaInfoWindow.get();
+}//SpecFileSummary *showFileMetaInfoTool( const SpecUtils::SpectrumType type )
+
+
+void InterSpec::closeFileMetaInfoTool()
+{
+  if( !m_fileMetaInfoWindow )
+    return;
+
+  // Commit an edit the user may still have had focus in, so it isnt lost.
+  m_fileMetaInfoWindow->commitPendingEdits();
+
+  if( m_undo && m_undo->canAddUndoRedoNow() )
+  {
+    // Re-open showing the same measurement; the file is looked up when executed, and if it is no
+    //  longer displayed, the sample may not exist, in which case the tool shows its default.
+    const SpecUtils::SpectrumType type = m_fileMetaInfoWindow->spectrumType();
+    const int sampleNumber = m_fileMetaInfoWindow->sampleNumber();
+    const string detName = m_fileMetaInfoWindow->detectorName();
+    auto undo = [type, sampleNumber, detName](){
+      InterSpec *viewer = InterSpec::instance();
+      SpecFileSummary *tool = viewer ? viewer->showFileMetaInfoTool( type ) : nullptr;
+      if( tool )
+        tool->selectMeasurement( sampleNumber, detName );
+    };
+    auto redo = [](){
+      InterSpec *viewer = InterSpec::instance();
+      if( viewer )
+        viewer->closeFileMetaInfoTool();
+    };
+    m_undo->addUndoRedoStep( std::move(undo), std::move(redo), "Close File Meta-Info." );
+  }//if( m_undo && m_undo->canAddUndoRedoNow() )
+
+  AuxWindow::deleteAuxWindow( m_fileMetaInfoWindow.get() );
+  assert( !m_fileMetaInfoWindow );
+}//void closeFileMetaInfoTool()
+
+
+SpecFileSummary *InterSpec::fileMetaInfoTool()
+{
+  return m_fileMetaInfoWindow.get();
+}//SpecFileSummary *fileMetaInfoTool()
 
 
 #if( USE_GOOGLE_MAP )
@@ -11463,10 +11540,6 @@ void InterSpec::addToolsMenu( Wt::WWidget *parent )
     item->triggered().connect( this, [this](){ showMakeDrfWindow(); } );
   }
   
-  item = popup->addMenuItem( WString::tr("app-mi-tools-file-par") );
-  HelpSystem::attachToolTipOn( item, WString::tr("app-mi-tt-tools-file-par"), showToolTips );
-  item->triggered().connect( this, [this](){ createFileParameterWindow( SpecUtils::SpectrumType::Foreground ); } );
-
   item = popup->addMenuItem( WString::tr("app-mi-tools-en-sum") );
   HelpSystem::attachToolTipOn( item, WString::tr("app-mi-tt-tools-en-sum"), showToolTips );
   item->triggered().connect( this, [this](){ showGammaCountDialog(); } );
@@ -13635,34 +13708,6 @@ void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
 }//void setSpectrum(...)
 
 
-void InterSpec::reloadCurrentSpectrum( SpecUtils::SpectrumType spec_type )
-{
-  std::shared_ptr<SpecMeas> meas;
-  std::set<int> sample_numbers;
-
-  switch( spec_type )
-  {
-    case SpecUtils::SpectrumType::Foreground:
-      meas = m_dataMeasurement;
-      sample_numbers = m_displayedSamples;
-    break;
-
-    case SpecUtils::SpectrumType::SecondForeground:
-      meas = m_secondDataMeasurement;
-      sample_numbers = m_sectondForgroundSampleNumbers;
-    break;
-
-    case SpecUtils::SpectrumType::Background:
-      meas = m_backgroundMeasurement;
-      sample_numbers = m_backgroundSampleNumbers;
-    break;
-  }//switch( spec_type )
-
-  setSpectrum( meas, sample_numbers, spec_type, {} );
-}//void reloadCurrentSpectrum( SpecUtils::SpectrumType spec_type )
-
-
-
 void InterSpec::finishLoadUserFilesystemOpenedFile(
                                 std::shared_ptr<SpecMeas> meas,
                                 std::shared_ptr<SpectraFileHeader> header,
@@ -15274,6 +15319,83 @@ void InterSpec::refreshDisplayedCharts()
     }//if( either min or max range is outside of the data )
   }//if( possible energy range is valid )
 }//void refreshDisplayedCharts()
+
+
+void InterSpec::handleSpecMeasMetaInfoEdited( const std::shared_ptr<SpecMeas> &meas,
+                                              const bool dataDisplayChanged )
+{
+  if( !meas )
+    return;
+
+  const bool isFore = (meas == m_dataMeasurement);
+  const bool isBack = (meas == m_backgroundMeasurement);
+  const bool isSecond = (meas == m_secondDataMeasurement);
+
+  if( dataDisplayChanged && (isFore || isBack || isSecond) )
+  {
+    // Re-summing resets the background/secondary display scale factors to the live-time ratio,
+    //  which is what we want, since live times may have changed - unless the user had set a
+    //  scale factor by hand, which we detect by it differing from the (previous) live-time ratio.
+    const shared_ptr<const SpecUtils::Measurement> foreSum = m_spectrum->data();
+    const auto userScaleFactor = [this,&foreSum]( const SpecUtils::SpectrumType type, float &sf ) -> bool {
+      const bool isBackType = (type == SpecUtils::SpectrumType::Background);
+      const shared_ptr<const SpecUtils::Measurement> other = isBackType ? m_spectrum->background()
+                                                                        : m_spectrum->secondData();
+      if( !other )
+        return false;
+
+      const bool validLt = (foreSum && (foreSum->live_time() > 0.0f) && (other->live_time() > 0.0f));
+      const float autoSf = validLt ? (foreSum->live_time() / other->live_time()) : 1.0f;
+      sf = m_spectrum->displayScaleFactor( type );
+      return (fabs(sf - autoSf) > 1.0E-5f * std::max( fabs(sf), fabs(autoSf) ));
+    };//userScaleFactor lambda
+
+    float backSf = 1.0f, secondSf = 1.0f;
+    const bool keepBackSf = userScaleFactor( SpecUtils::SpectrumType::Background, backSf );
+    const bool keepSecondSf = userScaleFactor( SpecUtils::SpectrumType::SecondForeground, secondSf );
+
+    if( isFore )
+      displayForegroundData( true );
+    if( isSecond )
+      displaySecondForegroundData();
+    if( isBack )
+      displayBackgroundData();
+
+    if( keepSecondSf && m_spectrum->secondData() )
+      m_spectrum->setDisplayScaleFactor( secondSf, SpecUtils::SpectrumType::SecondForeground );
+    if( keepBackSf && m_spectrum->background() )
+      m_spectrum->setDisplayScaleFactor( backSf, SpecUtils::SpectrumType::Background );
+
+    // Let tools showing scaled counts (e.g., Energy Range Sum) know of a changed scale factor
+    for( const SpecUtils::SpectrumType type : { SpecUtils::SpectrumType::SecondForeground,
+                                                SpecUtils::SpectrumType::Background } )
+    {
+      const bool isBackType = (type == SpecUtils::SpectrumType::Background);
+      if( !(isBackType ? m_spectrum->background() : m_spectrum->secondData()) )
+        continue;
+      const float oldSf = isBackType ? backSf : secondSf;
+      const float newSf = m_spectrum->displayScaleFactor( type );
+      if( newSf != oldSf )
+        m_spectrumScaleFactorChanged.emit( type, static_cast<double>(newSf) );
+    }//for( loop over secondary and background )
+
+    // D3TimeChart::setData(...) only re-sends data when the file changes, so force it.
+    if( isFore && m_timeSeries && !m_timeSeries->isHidden() )
+      m_timeSeries->scheduleRenderAll();
+  }//if( need to re-sum displayed spectra )
+
+  // Updates the cached file name, times, etc used by the Spectrum Manager and Spectrum Files tab.
+  if( m_fileManager && m_fileManager->model() )
+    m_fileManager->model()->refreshFileHeader( meas );
+
+#if( USE_GOOGLE_MAP || USE_LEAFLET_MAP )
+  if( isFore && m_mapMenuItem )
+    m_mapMenuItem->setDisabled( !meas->has_gps_info() );
+#endif
+
+  if( m_fileMetaInfoWindow )
+    m_fileMetaInfoWindow->handleMetaInfoEdited( meas );
+}//void handleSpecMeasMetaInfoEdited(...)
 
 
 void InterSpec::checkEnableViewImageMenuItem()

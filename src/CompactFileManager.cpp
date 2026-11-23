@@ -382,7 +382,7 @@ CompactFileManager::CompactFileManager( SpecMeasManager *fileManager,
 
     m_moreInfoBtn[typeindex] = btndiv->addNew<WPushButton>( WString::tr("cfm-more-info-btn") );
     m_moreInfoBtn[typeindex]->addStyleClass( "LinkBtn MoreInfoBtn" );
-    m_moreInfoBtn[typeindex]->clicked().connect( this, [this, type](){ m_interspec->createFileParameterWindow( type ); } );
+    m_moreInfoBtn[typeindex]->clicked().connect( this, [this, type](){ m_interspec->showFileMetaInfoTool( type ); } );
     m_moreInfoBtn[typeindex]->hide();
 
     //Lets add in a few more customizations based on the display type

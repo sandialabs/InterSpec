@@ -157,7 +157,7 @@
   <message id="window-title-select-det-eff-fcn">डिटेक्टर प्रतिक्रिया फ़ंक्शन चयन</message>
   <message id="window-title-add-fwhm">डिटेक्टर प्रतिक्रिया फ़ंक्शन में FWHM जोड़ें</message>
   <message id="window-title-create-drf">डिटेक्टर प्रतिक्रिया फ़ंक्शन बनाएं</message>
-  <message id="window-title-file-parameters">फ़ाइल पैरामीटर</message>
+  <message id="window-title-file-meta-info">फ़ाइल मेटा-जानकारी</message>
   <message id="window-title-energy-range-sum">ऊर्जा सीमा योग</message>
   <message id="window-title-external-rid">बाहरी RID</message>
   <message id="window-title-license-credit">अस्वीकरण, लाइसेंस, क्रेडिट और संपर्क</message>
@@ -278,6 +278,8 @@
   <message id="app-mi-tt-view-rid">स्पेक्ट्रम फ़ाइल में शामिल डिटेक्टर ID विश्लेषण परिणाम दिखाता है।</message>
   <message id="app-mi-view-img">छवियां दिखाएं</message>
   <message id="app-mi-tt-view-img">स्पेक्ट्रम फ़ाइल में शामिल छवियां दिखाता है।</message>
+  <message id="app-mi-view-file-meta">फ़ाइल मेटा-जानकारी</message>
+  <message id="app-mi-tt-view-file-meta">स्पेक्ट्रम फ़ाइल की मेटा-जानकारी देखें - उपकरण, माप समय, स्थिति, टिप्पणियां, पार्स चेतावनियां और उपकरण RID परिणाम - और वैकल्पिक रूप से उसे संपादित करें।</message>
   <message id="app-mi-view-feature-markers">विशेषता मार्कर...</message>
   <message id="app-mi-view-hide-feature-markers">विशेषता मार्कर छिपाएं</message>
   <message id="app-mi-view-enable-dynamic-ref-lines">गतिशील संदर्भ रेखाएं दिखाएं</message>
@@ -340,8 +342,6 @@
   <message id="app-mi-tt-tools-select-drf">उपयोगकर्ता को डिटेक्टर प्रतिक्रिया फ़ंक्शन बदलने की अनुमति देता है।</message>
   <message id="app-mi-tools-make-drf">डिटेक्टर प्रतिक्रिया बनाएं</message>
   <message id="app-mi-tt-tools-make-drf">विशेषता डेटा से डिटेक्टर प्रतिक्रिया फ़ंक्शन बनाएं।</message>
-  <message id="app-mi-tools-file-par">फ़ाइल पैरामीटर</message>
-  <message id="app-mi-tt-tools-file-par">उपयोगकर्ता को फ़ाइल पैरामीटर देखने/संपादित करने की अनुमति देता है। यदि कभी एप्लिकेशन गतिविधि गणना को प्रस्तुत करने में असमर्थ है, तो उन पैरामीटर प्रदान करने के लिए इस उपकरण का उपयोग करें जो मूल फ़ाइल प्रदान नहीं करती थी; <code>InterSpec</code> को गतिविधि गणना के लिए सभी पैरामीटर की आवश्यकता है।</message>
   <message id="app-mi-tools-en-sum">ऊर्जा सीमा योग</message>
   <message id="app-mi-tt-tools-en-sum">रुचि के क्षेत्र (ROI) में गामा की संख्या जोड़ता है। <kbd><b>ALT</b></kbd> और <kbd><b>SHIFT</b></kbd> दोनों कुंजियों को दबाकर ROI पर बाएं-क्लिक ड्रैग करके भी एक्सेस किया जा सकता है।</message>
   <message id="app-mi-tools-query">फ़ाइल क्वेरी उपकरण</message>
