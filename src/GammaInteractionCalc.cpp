@@ -6431,10 +6431,15 @@ vector<PeakResultPlotInfo>
 
   if( calculators.size() )
   {
-    integrate_volumetric_calculators<double>( calculators, m_options.multithread_self_atten );
+    // For the log, also the cascade-summing correction each calculator applied - accumulated in the
+    //  same integration (the point sources' is filled by applyCascadeToClusterMap).
+    vector<VolumetricCascadeLog> cascade_logs;
+    integrate_volumetric_calculators<double>( calculators, m_options.multithread_self_atten,
+                                              log_info ? &cascade_logs : nullptr );
 
-    for( const unique_ptr<DistributedSrcCalcT<double>> &calculator : calculators )
+    for( size_t calc_index = 0; calc_index < calculators.size(); ++calc_index )
     {
+      const unique_ptr<DistributedSrcCalcT<double>> &calculator = calculators[calc_index];
       double contrib = calculator->integral * calculator->m_srcVolumetricActivity;
 
       // FlatDisk folds intrinsic efficiency in here; MCTransfer/EffTran already applied the
@@ -6620,6 +6625,17 @@ vector<PeakResultPlotInfo>
           peak.detSolidAngle = det_solid_angle;
           peak.m_totalAttenFactor = src.averageEfficiencyPerSourceGamma / model_eff;
           peak.m_totalShieldAttenFactor = peak.m_totalAttenFactor / peak.m_airAttenFactor;
+
+          // The correction is a contribution-weighted mean over the source volume; several sources
+          //  of one peak merge as the point sources' do (applyCascadeToClusterMap).
+          const VolumetricCascadeLog &cascade = cascade_logs[calc_index];
+          if( cascade.applied )
+          {
+            peak.cascadeCorrApplied = true;
+            peak.cascadeNetMult *= cascade.net_mult;
+            peak.cascadeSummingOut *= cascade.summing_out;
+            peak.cascadeSummingIn += cascade.summing_in;
+          }//if( cascade.applied )
           
           peak.m_volumetric_srcs.push_back( std::move(src) );
         }//if( pos != end(*log_info) )

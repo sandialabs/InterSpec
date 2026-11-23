@@ -1346,6 +1346,17 @@ struct DistributedSrcCalcT
   mutable T m_ray_cascade_an_ad{ 0.0 };
   mutable T m_ray_air_dist{ 0.0 };
 
+  /** What the most recent #cascade_correction_factor call returned, split into its parts (scalars;
+   written on every call, read only by the calculation-log pass - see #VolumetricCascadeLog).
+   Same one-thread-per-calculator rule as the scratch above. */
+  struct CascadeEval
+  {
+    double net = 1.0;
+    double in = 0.0;      //the summing-in part of `net` (exactly 0 for a line with no summing-in)
+    bool found = false;   //the engine found this calculator's line in the nuclide's cascades
+  };
+  mutable CascadeEval m_cascade_last;
+
   T eval_spherical( const double xx[], const int ndim ) const;
   T eval_cylinder( const double xx[], const int ndim ) const;
   T eval_rect( const double xx[], const int ndim ) const;
@@ -1478,6 +1489,8 @@ T DistributedSrcCalcT<T>::cascade_correction_factor( const T &det_factor,
                                                      const double near_field_ratio,
                                                      const CascadeLegs *legs ) const
 {
+  m_cascade_last = CascadeEval{};
+
   if( !m_cascade || !m_cascade->calc || !m_nuclide )
     return T(1.0);
 
@@ -1595,6 +1608,10 @@ T DistributedSrcCalcT<T>::cascade_correction_factor( const T &det_factor,
 
   if( results.empty() || !results[0].found )
     return T(1.0);
+
+  m_cascade_last.net = scalar_of( results[0].c_net );
+  m_cascade_last.in = scalar_of( results[0].c_in );
+  m_cascade_last.found = true;
 
   return results[0].c_net;
 }//cascade_correction_factor(...)
@@ -3321,17 +3338,107 @@ std::vector<DistributedSrcCalcT<T>> split_source_subdomains( const DistributedSr
 }//split_source_subdomains(...)
 
 
-/** Integrates one volumetric (trace / self-attenuating) source calculator:
- integrates `calculator` over its source volume, filling
- `calculator.integral` (plus m_num_evals / m_est_rel_error).
+/** `N` quantities integrated together by #adaptive_unit_cube_integrate, whose refinement follows
+ c[0] (#scalar_of).  See #CascadeLogComponents and #EffShieldComponents for what each holds. */
+template<size_t N>
+struct IntegrandComponents
+{
+  std::array<double,N> c;
+
+  IntegrandComponents() { c.fill( 0.0 ); }
+  explicit IntegrandComponents( const double val ) { c.fill( val ); }
+
+  IntegrandComponents &operator+=( const IntegrandComponents &rhs )
+  {
+    for( size_t i = 0; i < N; ++i )
+      c[i] += rhs.c[i];
+    return *this;
+  }
+
+  IntegrandComponents &operator-=( const IntegrandComponents &rhs )
+  {
+    for( size_t i = 0; i < N; ++i )
+      c[i] -= rhs.c[i];
+    return *this;
+  }
+
+  friend IntegrandComponents operator*( const double lhs, const IntegrandComponents &rhs )
+  {
+    IntegrandComponents result( rhs );
+    for( size_t i = 0; i < N; ++i )
+      result.c[i] *= lhs;
+    return result;
+  }
+
+  friend IntegrandComponents operator*( const IntegrandComponents &lhs, const double rhs )
+  {
+    return rhs * lhs;
+  }
+};//struct IntegrandComponents
+
+template<size_t N>
+inline double scalar_of( const IntegrandComponents<N> &val )
+{
+  return val.c[0];
+}
+
+
+/** A volumetric source's cascade-summing correction, integrated for the calculation log.  The
+ correction multiplies each emission point's detected contribution t by that point's net summing
+ factor C_net = C_out + C_in, so over the source
+   c[0] = Int t C_net dV   (the corrected integral - the calculator's `integral`)
+   c[1] = Int t dV         (the uncorrected one)
+   c[2] = Int t C_in dV    (its summing-in part)
+ and the applied multiplier is the contribution-weighted mean c[0]/c[1], of which c[2]/c[1] is
+ summing in and the rest summing out (#VolumetricCascadeLog).  The summing-in part is the one carried
+ because it is exactly zero for a line nothing sums into, so the log shows exactly 0 there rather
+ than the rounding residue of a difference.
+ */
+using CascadeLogComponents = IntegrandComponents<3>;
+
+
+/** The cascade-summing correction a volumetric source calculator applied, for the calculation log
+ (PeakDetail::cascadeNetMult, cascadeSummingOut, cascadeSummingIn): the contribution-weighted means of
+ #CascadeLogComponents over the source.  As for a point source, net = out + in.  Not applied (and
+ 1/1/0) when the calculator carries no correction, or the engine has no line of the nuclide's cascades
+ in its window.
+ */
+struct VolumetricCascadeLog
+{
+  bool applied = false;
+  double net_mult = 1.0;
+  double summing_out = 1.0;
+  double summing_in = 0.0;
+
+  static VolumetricCascadeLog from( const CascadeLogComponents &comps, const bool found )
+  {
+    VolumetricCascadeLog answer;
+    if( !found || !(comps.c[1] > 0.0) )
+      return answer;
+
+    answer.applied = true;
+    answer.net_mult = comps.c[0] / comps.c[1];
+    answer.summing_in = comps.c[2] / comps.c[1];
+    answer.summing_out = answer.net_mult - answer.summing_in;
+    return answer;
+  }//from(...)
+};//struct VolumetricCascadeLog
+
+
+/** The element path's integral of `calculator` over its source volume, generic in what each element
+ contributes: `element_value( sub, eval )` maps the element integrand - `eval()`, evaluated on the
+ source sub-domain `sub` - to the integrated quantity R: the integrand itself for
+ #self_shielding_integration_imp, #CascadeLogComponents for #self_shielding_cascade_log_integration.
+ Refinement follows #scalar_of(R).  `est_error` and `num_evals` receive the absolute error estimate
+ and the integrand evaluation count.
 
  Exceptions from the integrand (e.g., inconsistent
  geometry) propagate to the caller, which decides the failure policy.
  */
-template<typename T>
-void self_shielding_integration_imp( DistributedSrcCalcT<T> &calculator,
-                                     const double epsrel = 1.0E-4,
-                                     const size_t max_evals = 5000000 )
+template<typename R, typename T, typename ElementValue>
+R integrate_source_elements( DistributedSrcCalcT<T> &calculator, const ElementValue &element_value,
+                             const double epsrel, const size_t max_evals,
+                             double &est_error, size_t &num_evals )
 {
   calculator.finalize_shell_coefficients();
 
@@ -3360,7 +3467,7 @@ void self_shielding_integration_imp( DistributedSrcCalcT<T> &calculator,
 
     case GeometryType::NumGeometryType:
       assert( 0 );
-      throw std::runtime_error( "self_shielding_integration_imp: invalid geometry" );
+      throw std::runtime_error( "integrate_source_elements: invalid geometry" );
   }//switch( calculator.m_geometry )
 
   // Hollow source shells get tiled into smooth sub-domains - see #split_source_subdomains
@@ -3394,47 +3501,49 @@ void self_shielding_integration_imp( DistributedSrcCalcT<T> &calculator,
                             && (scalar_of(calculator.m_detector.position[1]) == 0.0);
 
   // Integrates one sub-domain, dispatching to the right evaluator
-  const auto integrate_sub = [ndim,rect_quarter]( const DistributedSrcCalcT<T> &sub,
+  const auto integrate_sub = [ndim,rect_quarter,&element_value]( const DistributedSrcCalcT<T> &sub,
                                      const double sub_epsrel, const double sub_epsabs,
                                      const size_t sub_max_evals,
-                                     double &sub_error, size_t &sub_evals ) -> T {
+                                     double &sub_error, size_t &sub_evals ) -> R {
     switch( sub.m_geometry )
     {
       case GeometryType::Spherical:
       {
-        const auto f = [&sub,ndim]( const double xx[3] ) -> T {
-          return sub.eval_spherical( xx, ndim );
+        const auto f = [&sub,ndim,&element_value]( const double xx[3] ) -> R {
+          return element_value( sub, [&sub,ndim,xx]() -> T { return sub.eval_spherical( xx, ndim ); } );
         };
-        return adaptive_unit_cube_integrate<T>( f, ndim, sub_epsrel, sub_max_evals, &sub_error, &sub_evals, sub_epsabs );
+        return adaptive_unit_cube_integrate<R>( f, ndim, sub_epsrel, sub_max_evals, &sub_error, &sub_evals, sub_epsabs );
       }//case GeometryType::Spherical:
 
       case GeometryType::CylinderEndOn:
       {
-        const auto f = [&sub,ndim]( const double xx[3] ) -> T {
-          return sub.eval_cylinder( xx, ndim );
+        const auto f = [&sub,ndim,&element_value]( const double xx[3] ) -> R {
+          return element_value( sub, [&sub,ndim,xx]() -> T { return sub.eval_cylinder( xx, ndim ); } );
         };
-        return adaptive_unit_cube_integrate<T>( f, ndim, sub_epsrel, sub_max_evals, &sub_error, &sub_evals, sub_epsabs );
+        return adaptive_unit_cube_integrate<R>( f, ndim, sub_epsrel, sub_max_evals, &sub_error, &sub_evals, sub_epsabs );
       }//case GeometryType::CylinderEndOn:
 
       case GeometryType::CylinderSideOn:
       {
-        const auto f = [&sub,ndim]( const double xx[3] ) -> T {
-          return sub.eval_cylinder( xx, ndim );
+        const auto f = [&sub,ndim,&element_value]( const double xx[3] ) -> R {
+          return element_value( sub, [&sub,ndim,xx]() -> T { return sub.eval_cylinder( xx, ndim ); } );
         };
-        return adaptive_unit_cube_integrate<T>( f, ndim, sub_epsrel, sub_max_evals, &sub_error, &sub_evals, sub_epsabs );
+        return adaptive_unit_cube_integrate<R>( f, ndim, sub_epsrel, sub_max_evals, &sub_error, &sub_evals, sub_epsabs );
       }//case GeometryType::CylinderSideOn:
 
       case GeometryType::Rectangular:
       {
-        const auto f = [&sub,ndim,rect_quarter]( const double xx[3] ) -> T {
-          if( !rect_quarter )
-            return sub.eval_rect( xx, ndim );
+        const auto f = [&sub,ndim,rect_quarter,&element_value]( const double xx[3] ) -> R {
+          return element_value( sub, [&sub,ndim,rect_quarter,xx]() -> T {
+            if( !rect_quarter )
+              return sub.eval_rect( xx, ndim );
 
-          // Fold onto the +x,+y quarter; see rect_quarter above for why no factor is needed.
-          const double folded[3] = { 0.5 + 0.5*xx[0], 0.5 + 0.5*xx[1], xx[2] };
-          return sub.eval_rect( folded, ndim );
+            // Fold onto the +x,+y quarter; see rect_quarter above for why no factor is needed.
+            const double folded[3] = { 0.5 + 0.5*xx[0], 0.5 + 0.5*xx[1], xx[2] };
+            return sub.eval_rect( folded, ndim );
+          } );
         };
-        return adaptive_unit_cube_integrate<T>( f, ndim, sub_epsrel, sub_max_evals, &sub_error, &sub_evals, sub_epsabs );
+        return adaptive_unit_cube_integrate<R>( f, ndim, sub_epsrel, sub_max_evals, &sub_error, &sub_evals, sub_epsabs );
       }//case GeometryType::Rectangular:
 
       case GeometryType::NumGeometryType:
@@ -3442,12 +3551,12 @@ void self_shielding_integration_imp( DistributedSrcCalcT<T> &calculator,
         break;
     }//switch( sub.m_geometry )
 
-    return T(0.0);
+    return R(0.0);
   };//integrate_sub lambda
 
-  T total(0.0);
-  double est_error = 0.0;
-  size_t num_evals = 0;
+  R total(0.0);
+  est_error = 0.0;
+  num_evals = 0;
 
   if( subdomains.size() == 1 )
   {
@@ -3461,7 +3570,7 @@ void self_shielding_integration_imp( DistributedSrcCalcT<T> &calculator,
     //  near-discontinuity) inherits all the budget the easy ones didnt need.
     const size_t num_subs = subdomains.size();
 
-    std::vector<T> rough_vals( num_subs, T(0.0) );
+    std::vector<R> rough_vals( num_subs, R(0.0) );
     std::vector<double> rough_errs( num_subs, 0.0 );
     double total_rough = 0.0;
 
@@ -3509,11 +3618,81 @@ void self_shielding_integration_imp( DistributedSrcCalcT<T> &calculator,
     }//for( final pass over sub-domains, easiest first )
   }//if( single domain ) / else
 
-  calculator.integral = total;
+  return total;
+}//integrate_source_elements(...)
+
+
+/** Integrates one volumetric (trace / self-attenuating) source calculator:
+ integrates `calculator` over its source volume, filling
+ `calculator.integral` (plus m_num_evals / m_est_rel_error).
+
+ Exceptions from the integrand (e.g., inconsistent
+ geometry) propagate to the caller, which decides the failure policy.
+ */
+template<typename T>
+void self_shielding_integration_imp( DistributedSrcCalcT<T> &calculator,
+                                     const double epsrel = 1.0E-4,
+                                     const size_t max_evals = 5000000 )
+{
+  double est_error = 0.0;
+  size_t num_evals = 0;
+  calculator.integral = integrate_source_elements<T>( calculator,
+                            []( const DistributedSrcCalcT<T> &, const auto &eval ) -> T { return eval(); },
+                            epsrel, max_evals, est_error, num_evals );
   calculator.m_num_evals = num_evals;
   const double integral_scalar = std::fabs( scalar_of(calculator.integral) );
   calculator.m_est_rel_error = (integral_scalar > 0.0) ? (est_error / integral_scalar) : est_error;
 }//self_shielding_integration_imp(...)
+
+
+/** #self_shielding_integration_imp for the calculation log of a cascade-corrected calculator: the
+ same integration (same tolerances, refinement following c[0], the integrand itself), filling
+ `integral` etc. from c[0] of the #CascadeLogComponents it accumulates alongside, and returning the
+ correction it applied - no second integration.
+
+ Equal to #self_shielding_integration_imp's integral to rounding, NOT bit for bit: `sum += w*val`
+ contracts to an FMA for a double but not through the components' operators, so the cells' error
+ estimates differ in the last bits and a rare near-tie in the refinement order or stopping test can
+ move the result by up to the integration tolerance.  Only the log pass uses this, and only for a
+ cascade-corrected calculator on the element path.
+ */
+inline VolumetricCascadeLog self_shielding_cascade_log_integration( DistributedSrcCalcT<double> &calculator,
+                                                                   const double epsrel = 1.0E-4,
+                                                                   const size_t max_evals = 5000000 )
+{
+  using CascadeEval = DistributedSrcCalcT<double>::CascadeEval;
+
+  bool found = false;
+  const auto element_value = [&found]( const DistributedSrcCalcT<double> &sub,
+                                       const auto &eval ) -> CascadeLogComponents {
+    // Cleared first: an element can return before applying the correction (a point in an inner core).
+    sub.m_cascade_last = CascadeEval{};
+    const double t = eval();
+    const CascadeEval &applied = sub.m_cascade_last;
+    found = (found || applied.found);
+
+    CascadeLogComponents value;
+    value.c[0] = t;
+    assert( applied.net > 0.0 );   //the summing-out survival fraction plus summing-in
+    if( applied.net > 0.0 )
+    {
+      value.c[1] = t / applied.net;
+      value.c[2] = value.c[1] * applied.in;
+    }
+    return value;
+  };//element_value
+
+  double est_error = 0.0;
+  size_t num_evals = 0;
+  const CascadeLogComponents comps = integrate_source_elements<CascadeLogComponents>( calculator,
+                                                    element_value, epsrel, max_evals, est_error, num_evals );
+  calculator.integral = comps.c[0];
+  calculator.m_num_evals = num_evals;
+  const double integral_scalar = std::fabs( calculator.integral );
+  calculator.m_est_rel_error = (integral_scalar > 0.0) ? (est_error / integral_scalar) : est_error;
+
+  return VolumetricCascadeLog::from( comps, found );
+}//self_shielding_cascade_log_integration(...)
 
 
 /** Mass-fraction-weighted average atomic number of a material (a simple Zbar; a
@@ -3585,43 +3764,10 @@ inline double material_hydrogen_mass_fraction( const Material &material )
    c[4] = t*dV * sum_l(mu_l * d_l)      (cross-section weighting normalization)
    c[5] = t*dV * sum_l(AN_l * mu_l * d_l) (cross-section-weighted AN numerator)
  */
-struct EffShieldComponents
-{
-  std::array<double,6> c;
+using EffShieldComponents = IntegrandComponents<6>;
 
-  EffShieldComponents() : c{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 } {}
-  explicit EffShieldComponents( const double val ) : c{ val, val, val, val, val, val } {}
-
-  EffShieldComponents &operator+=( const EffShieldComponents &rhs )
-  {
-    for( size_t i = 0; i < c.size(); ++i )
-      c[i] += rhs.c[i];
-    return *this;
-  }
-
-  EffShieldComponents &operator-=( const EffShieldComponents &rhs )
-  {
-    for( size_t i = 0; i < c.size(); ++i )
-      c[i] -= rhs.c[i];
-    return *this;
-  }
-
-  friend EffShieldComponents operator*( const double lhs, const EffShieldComponents &rhs )
-  {
-    EffShieldComponents result( rhs );
-    for( size_t i = 0; i < result.c.size(); ++i )
-      result.c[i] *= lhs;
-    return result;
-  }
-
-  friend EffShieldComponents operator*( const EffShieldComponents &lhs, const double rhs )
-  {
-    return rhs * lhs;
-  }
-};//struct EffShieldComponents
-
-/** Refinement of the adaptive integration of #EffShieldComponents is driven by the
- plain detection-probability component.
+/* Refinement of the adaptive integration of #EffShieldComponents is driven by the
+ plain detection-probability component (#scalar_of of #IntegrandComponents).
 
  TODO: refinement/convergence is driven solely by c[0] (the detection probability).
  The reported effective-AD/AN/H ratios are formed from c[1]..c[5], which ride along but
@@ -3631,10 +3777,6 @@ struct EffShieldComponents
  convergence test by the max relative error across the components actually consumed.
  This is a post-fit diagnostic only, so it does not affect fit results.
  */
-inline double scalar_of( const EffShieldComponents &val )
-{
-  return val.c[0];
-}
 
 
 /** How the effective atomic number is weighted across the materials a ray traverses;
@@ -4351,11 +4493,13 @@ void ShieldingSourceChi2Fcn::cluster_peak_activities_imp( std::map<double,T> &en
 
 
 
-/** Integrates every calculator on the line path where it applies, else the element path.
+/** Integrates every calculator on the line path where it applies, else the element path;
+ `cascade_log` (double only) also receives the cascade-summing correction each applied.
  Defined in VolumetricLineIntegration_imp.hpp (included at the end of this header). */
 template<typename T>
 void integrate_volumetric_calculators( const std::vector<std::unique_ptr<DistributedSrcCalcT<T>>> &calculators,
-                                       const bool multithread );
+                                       const bool multithread,
+                                       std::vector<VolumetricCascadeLog> *cascade_log = nullptr );
 
 /** The effective-shielding components of every calculator (line path where it applies, else
  #integrate_effective_shielding).  Defined in VolumetricLineIntegration_imp.hpp. */

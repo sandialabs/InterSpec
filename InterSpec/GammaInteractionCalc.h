@@ -661,6 +661,10 @@ struct PeakDetail
    expected counts (`correct_for_cascade_summing` option).  cascadeNetMult is
    the emission-weighted net multiplier over the peaks source nuclides
    (= C_out + C_in); the out/in decomposition is per the analytic engine.
+   For a volumetric (trace or self-attenuating) source the correction varies
+   over the source, and these are its means weighted by each point's
+   uncorrected detected contribution - the multiplier the integrated counts
+   actually carry (see GammaInteractionCalc::VolumetricCascadeLog).
    All 1.0/0.0 when the correction was not applied.
    */
   bool cascadeCorrApplied = false;
