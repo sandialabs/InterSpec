@@ -892,14 +892,17 @@ Found by review on 2026-11-03 and measured there with direct Monte Carlo; not ye
     x-ray / EC / annihilation triples, 4+-member sums and topology-free residual gammas are
     omitted (ε³-small, and a perf necessity).
   - **Non-gamma primaries**: a 511 primary uses a marginal-product fallback.  A vacancy x-ray
-    primary (since 2026-11-23) sums out against everything its source's decay emits (matches
-    FullRealization's spectrum within ~1σ: Ba-133, Eu-152, I-125 on HPGe and NaI at 1-2 cm), but
-    a rejected branch's vacancies are not modelled, so its share of a line is missing (the
-    window then reports `summing_model_complete = false`).
+    primary (since 2026-11-23) sums out against everything its source's decay emits; checked
+    against FullRealization's summed-spectrum peaks (Ba-133, Eu-152, I-125 on HPGe and NaI at
+    1-2 cm) to about ±2-3 % absolute on the factor - the comparison's own statistics.  A rejected
+    branch's (no level scheme) vacancy lines sum out pairwise against its other emissions, as its
+    gammas do (`summing_model_complete = false`).  Those gamma primaries do not yet count the
+    branch's vacancy x-rays as partners (Ho-166m's gammas against its Er K x-rays).
   - IC-electron deposition is whatever the ε provider models; Kα→L secondary vacancies are
     dropped (summing-out of another primary is idempotent, summing-in ε²-small).  For a K x-ray
-    primary they are a summing-out channel of its own - the L x-ray following a Kα (ω_L ~0.1
-    for Cs) - that any endcap absorbs, but a bare or thin-Be-window detector would see.
+    primary they are a summing-out channel of its own - the L x-ray following a Kα.  For Cs that
+    is ω_L ~0.1 at ~5 keV, which any endcap absorbs; for Bi-Pu daughters it is ω_L ~0.3-0.5 at
+    10-20 keV, about 0.3·ε_tot(L) of missing summing-out on a thin-window or BEGe detector.
 - **Implementation:** a deposit-spectrum-aware provider (escape energy + fraction); a real
   angular joint acceptance; EC/annihilation triples if a case needs them.
 - **Shows up:** very low-energy lines just above the detector K edge at contact;

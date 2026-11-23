@@ -362,6 +362,44 @@ inline PreparedBranch::PreparedBranch(const DecayCascade& c)
                        false, false, true, m});
     }
 
+    // A rejected branch's vacancies: the capture (its shell masses from the weak-outcome law) and
+    // each conversion source, absolute per branch firing.  A conversion group's shell
+    // probabilities are conditional on its gamma not being emitted (a memberless E0's are not).
+    if (!dag.valid) {
+        auto gate = [&c](int member) -> double {
+            if (member < 0 || static_cast<std::size_t>(member) >= c.members.size()) return 1.0;
+            return std::max(0.0, 1.0 - std::clamp(c.members[static_cast<std::size_t>(member)].intensity, 0.0, 1.0));
+        };
+        FallbackVacancy ec;
+        ec.is_ec = true;
+        for (const WeakOutcome& o : c.weak_outcome_law.outcomes) {
+            if (o.kind != WeakOutcomeKind::ElectronCapture) continue;
+            ec.pK += o.selected_mass * o.ec_K;
+            for (int s = 0; s < 3; ++s) ec.pL[s] += o.selected_mass * o.ec_L * kLOcc[s];
+        }
+        if (ec.pK > 0.0 || ec.pL[0] > 0.0) fallback_vac.push_back(ec);
+        for (const VacancyGroup& g : c.vacancy_groups) {
+            const bool ic = (g.kind == VacancyGroupKind::InternalConversion);
+            const double w = ic ? gate(g.gamma_member) : 1.0;
+            FallbackVacancy v;
+            v.gamma_member = ic ? g.gamma_member : -1;
+            v.pK = w * g.p_K;
+            v.pL[0] = w * g.p_L1;
+            v.pL[1] = w * g.p_L2;
+            v.pL[2] = w * g.p_L3;
+            if (v.pK > 0.0 || v.pL[0] > 0.0 || v.pL[1] > 0.0 || v.pL[2] > 0.0) fallback_vac.push_back(v);
+        }
+        for (const KVacancySource& k : c.k_vacancies) {
+            FallbackVacancy v;
+            v.gamma_member = k.gamma_member;
+            const double p = k.prob * gate(k.gamma_member);
+            if (!k.is_L) v.pK = p;
+            else if (k.l_subshell >= 0 && k.l_subshell < 3) v.pL[k.l_subshell] = p;
+            else for (int s = 0; s < 3; ++s) v.pL[s] = p * kLOcc[s];
+            if (p > 0.0) fallback_vac.push_back(v);
+        }
+    }//if (!dag.valid)
+
     // Sorted by energy, so each window can sweep its partner range.
     ord.resize(occ.size());
     for (int i = 0; i < (int)occ.size(); ++i) ord[i] = i;
@@ -404,6 +442,11 @@ struct BranchEval {
     struct Surv { T value; std::vector<double> miss; };
     std::unordered_map<std::uint64_t, Surv> surv_memo;      ///< pair survival by key
     std::unordered_map<std::uint64_t, double> wsp_memo;     ///< weak_subset_probability
+
+    // Summing-out of each PreparedBranch::fallback_vac source (memo).
+    std::vector<signed char> fvac_done;
+    std::vector<T> fvac_cout;
+    std::vector<std::vector<double>> fvac_miss;
 };
 
 /// Memo key for a summing-in pair's coincident survival: everything
@@ -980,7 +1023,7 @@ std::vector<AnalyticPeakResultT<T>> compute_cascade_analytic(
     auto pair_ft_state = [&](int b) {
         detail::BranchEval<T>& be = bev[b];
         if (be.pair_ft_ready) return;
-        assert(be.in_ready);  //reads in_state's x-ray sums, and memoizes what it built from them
+        in_state(b);  // its x-ray sums - this memoizes what it builds from them
         be.pair_ft_ready = true;
         const detail::PreparedBranch& pb = branches[b];
         const DecayCascade& dc = *pb.dc;
@@ -1289,7 +1332,7 @@ std::vector<AnalyticPeakResultT<T>> compute_cascade_analytic(
         const DecayCascade& dc = *pb.dc;
         const Occ& x = pb.occ[static_cast<std::size_t>(oi)];
         const Occ none{-1, 0.0, 0.0, -1, false, false, false, -1, -1};
-        in_state(b);  //the survival's x-ray deposit sums; summing-out runs before summing-in sets them
+        in_state(b);  // the x-ray sums the survival uses (and their lookups, for the window's log)
         T c = pair_coincident_survival(b, x, none);
         // Annihilation pairs without a weak-outcome law (where they are folded into the outcome
         // mixture above) are independent members, as for a gamma primary (compute_cout) - except
@@ -1302,6 +1345,57 @@ std::vector<AnalyticPeakResultT<T>> compute_cascade_analytic(
                     c *= (1.0 - std::min(1.0, mm.intensity) * surv_pair);
         }
         return c;
+    };
+
+    // C_out of an x-ray line of a rejected branch's vacancy source `s` (PreparedBranch::
+    // fallback_vac): with no level scheme, the branch's other emissions are taken as independent of
+    // it - the pairwise approximation its gamma primaries get (compute_cout) - except what the
+    // source rules out: the gamma of the transition it converts, the branch's other capture
+    // vacancy, and (for a capture) the positron.  A conversion source uses its gamma's coincidence
+    // links where it has them.  Memoized per source; merges its queries into the window's log.
+    auto fallback_vacancy_cout = [&](int b, int s) -> T {
+        detail::BranchEval<T>& be = bev[b];
+        const detail::PreparedBranch& pb = branches[b];
+        if (be.fvac_done.empty()) {
+            be.fvac_done.assign(pb.fallback_vac.size(), 0);
+            be.fvac_cout.assign(pb.fallback_vac.size(), T(1.0));
+            be.fvac_miss.assign(pb.fallback_vac.size(), {});
+        }
+        const std::size_t us = static_cast<std::size_t>(s);
+        in_state(b);  // the branch's x-ray deposit sums
+        if (!be.fvac_done[us]) {
+            MissScope scope(eff, &be.fvac_miss[us]);
+            const DecayCascade& dc = *pb.dc;
+            const detail::PreparedBranch::FallbackVacancy& v = pb.fallback_vac[us];
+            T c(1.0);
+            for (int m = 0; m < static_cast<int>(dc.members.size()); ++m) {
+                const CascadeMember& mem = dc.members[static_cast<std::size_t>(m)];
+                if (m == v.gamma_member) continue;
+                if (mem.type == CascadeParticleType::Annih511) {
+                    if (v.is_ec) continue;  // capture and positron emission are exclusive
+                    T pair = 2.0 * eff.tot(mem.energy_keV);  // back-to-back: one can deposit
+                    if (pair > 1.0) pair = T(1.0);
+                    c *= (1.0 - cascade_fallback_photon_probability(dc, static_cast<std::size_t>(m)) * pair);
+                    continue;
+                }
+                double pmate = std::clamp(mem.intensity, 0.0, 1.0);
+                if (v.gamma_member >= 0)
+                    for (const CoincidenceLink& lk : dc.members[static_cast<std::size_t>(v.gamma_member)].coincident)
+                        if (lk.partner == m) { pmate = lk.prob; break; }
+                c *= (1.0 - pmate * eff.tot(mem.energy_keV));
+            }
+            for (std::size_t s2 = 0; s2 < pb.fallback_vac.size(); ++s2) {
+                const detail::PreparedBranch::FallbackVacancy& o = pb.fallback_vac[s2];
+                if (s2 == us || (v.is_ec && o.is_ec)) continue;
+                T dep = o.pK * be.sumK;
+                for (int x = 0; x < 3; ++x) dep += o.pL[x] * be.sumL[x];
+                c *= (1.0 - dep);
+            }
+            be.fvac_cout[us] = c;
+            be.fvac_done[us] = 1;
+        }
+        append_misses(window_miss, be.fvac_miss[us]);
+        return be.fvac_cout[us];
     };
 
     std::vector<AnalyticPeakResultT<T>> results;
@@ -1323,8 +1417,9 @@ std::vector<AnalyticPeakResultT<T>> compute_cascade_analytic(
         // EC branch has different coincident sets — only the beta+ carries the 511
         // pair). Per-decay window rates: R_no (no summing), R_out (after summing-
         // out), R_in (summing-in); SF = (R_out + R_in) / R_no.
-        // `occ` >= 0 marks a vacancy x-ray primary (an index into PreparedBranch::occ; m = -1).
-        struct Prim { int b, m, t; double p_emit; int occ = -1; };
+        // `occ` >= 0 marks a vacancy x-ray primary (an index into PreparedBranch::occ; m = -1), and
+        // `fvac` >= 0 one of a rejected branch (an index into PreparedBranch::fallback_vac).
+        struct Prim { int b, m, t; double p_emit; int occ = -1; int fvac = -1; };
         struct Component { double energy; std::vector<Prim> prims; double A = 0.0; };
         std::vector<Component> comps;
         auto add_prim = [&](double E, const Prim& p) {
@@ -1377,7 +1472,23 @@ std::vector<AnalyticPeakResultT<T>> compute_cascade_analytic(
             // finds them here: each EC, internal-conversion and residual-conversion source of
             // the line.  An occurrence's factor is its line probability given its source.
             const detail::PreparedBranch& pb = branches[b];
-            if (!pb.dag.valid) continue;  //an invalid branch's vacancies are not modelled
+            if (!pb.dag.valid) {
+                // A rejected branch's vacancy lines (pairwise summing-out; see fallback_vacancy_cout).
+                for (int sv = 0; sv < static_cast<int>(pb.fallback_vac.size()); ++sv) {
+                    const detail::PreparedBranch::FallbackVacancy& v = pb.fallback_vac[static_cast<std::size_t>(sv)];
+                    auto add_lines = [&](const std::vector<XrayLine>& lines, double p_vac) {
+                        if (!(p_vac > 0.0)) return;
+                        for (const XrayLine& ln : lines) {
+                            const double p_emit = dc.branch_weight * p_vac * ln.weight;
+                            if (std::abs(ln.energy - pk.energy_keV) <= win && p_emit > 0.0)
+                                add_prim(ln.energy, {b, -1, -1, p_emit, -1, sv});
+                        }
+                    };
+                    add_lines(pb.kl, v.pK);
+                    for (int x = 0; x < 3; ++x) add_lines(pb.ll[x], v.pL[x]);
+                }
+                continue;
+            }
             const auto first = std::lower_bound(pb.es.begin(), pb.es.end(), pk.energy_keV - win);
             for (auto it = first; (it != pb.es.end()) && (*it <= pk.energy_keV + win); ++it) {
                 const int oi = pb.ord[static_cast<std::size_t>(it - pb.es.begin())];
@@ -1392,6 +1503,10 @@ std::vector<AnalyticPeakResultT<T>> compute_cascade_analytic(
                 add_prim(o.energy, {b, -1, o.trans, p_emit, oi});
             }
         }
+        // Lines too rare to be a peak do not make a window a line window.
+        double window_emission = 0.0;
+        for (const Component& c : comps) window_emission += c.A;
+        if (window_emission < options.min_line_emission) comps.clear();
         // A window with no emitted line has nothing to correct; with
         // report_pure_sums it still gets its pure coincidence-sum rate (below),
         // from the same summing-in enumeration a line's window uses.
@@ -1419,19 +1534,6 @@ std::vector<AnalyticPeakResultT<T>> compute_cascade_analytic(
             if (cascade_invalid_branch_can_feed_peak(
                     *branches[b].dc, pk.energy_keV, win, excluded))
                 res.summing_model_complete = false;
-        }
-        // Nor are a rejected branch's vacancy x-rays modelled, so a window on one of its K or L
-        // lines is missing that branch's share of the line.
-        for (const detail::PreparedBranch& pb : branches) {
-            const DecayCascade& dc = *pb.dc;
-            bool vacancies = !dc.vacancy_groups.empty() || !dc.k_vacancies.empty();
-            for (const WeakOutcome& o : dc.weak_outcome_law.outcomes)
-                vacancies = vacancies || (o.ec_K > 0.0) || (o.ec_L > 0.0);
-            if (pb.dag.valid || !(dc.branch_weight > 0.0) || !vacancies) continue;
-            for (const std::vector<XrayLine>* lines : {&pb.kl, &pb.ll[0], &pb.ll[1], &pb.ll[2]})
-                for (const XrayLine& ln : *lines)
-                    if (std::abs(ln.energy - pk.energy_keV) <= win)
-                        res.summing_model_complete = false;
         }
 
         // ---------------- Summing-IN (C_in) ----------------
@@ -1607,7 +1709,8 @@ std::vector<AnalyticPeakResultT<T>> compute_cascade_analytic(
             T num(0.0);
             for (const Prim& p : c.prims)
                 num += p.p_emit * ((p.occ >= 0) ? vacancy_cout(p.b, p.occ)
-                                                : cout_for_primary(p.b, p.m, p.t));
+                                   : (p.fvac >= 0) ? fallback_vacancy_cout(p.b, p.fvac)
+                                                   : cout_for_primary(p.b, p.m, p.t));
             const T c_out_c = (c.A > 0.0) ? T(num / c.A) : T(1.0);
             R_out += c.A * eff.fep(c.energy) * c_out_c;
         }

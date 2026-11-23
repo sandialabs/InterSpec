@@ -508,9 +508,14 @@ Providers must be deterministic and side-effect free.
 A window's lines are its gamma and 511 members, and also its vacancy x-ray lines (EC capture,
 internal or residual conversion), which are not members: each such source of the line is a
 primary whose summing-out is the coincident survival a summing-in pair gets, for the single
-occurrence (its transition, EC shell or residual is the constraint).  FullRealization reports
-summing factors for gamma members only, so these were checked against its summed spectrum's
-full-energy spikes (Ba-133, Eu-152, I-125; HPGe and NaI at 1-2 cm: within ~1σ).
+occurrence (its transition, EC shell or residual is the constraint).  A rejected branch's
+vacancy lines (`PreparedBranch::fallback_vac`) are primaries too, summed out pairwise against
+the branch's other emissions as its gammas are, so a window is always normalized by all of its
+line emission: dividing summing-in by a sliver of it gave Am-243's Pu Kα1 a factor of 2.6e5.  A
+window whose lines are emitted less than `min_line_emission` (1e-9 per decay) holds no line.
+FullRealization reports summing factors for gamma members only, so the x-ray factors were checked
+against its summed spectrum's full-energy peaks, as a near/far distance ratio (Ba-133, Eu-152,
+I-125; HPGe and NaI at 1-2 cm): they agree to about ±2-3 % absolute, the comparison's statistics.
 
 `cascade/CascadeSummingProgram.h` packages the same physics for a caller that evaluates it
 inside an optimizer (InterSpec's relative-efficiency fit): thousands of evaluations of one
