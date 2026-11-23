@@ -646,6 +646,15 @@ std::vector<AnalyticPeakResultT<T>> compute_cascade_analytic(
         return v;
     };
 
+    // P(the electron capture leaves a K - or, with isL, an L - vacancy) per firing of branch b.
+    auto ec_shell_marginal = [&](int b, bool isL) -> double {
+        if (branches[b].dc->weak_outcome_law.usable()) {
+            const WeakOutcomeKind ec = WeakOutcomeKind::ElectronCapture;
+            return wsp(b, {}, &ec, isL ? 2 : 1);
+        }
+        return isL ? branches[b].legacy_ec.total_l : branches[b].legacy_ec.total_k;
+    };
+
     // ---------------- Summing-OUT building blocks ----------------
     // Per-transition survival factors f_t[i] = P(transition i contributes no
     // deposit), per-level EC survival f_EC[l], and their DPs: depend only on
@@ -971,6 +980,7 @@ std::vector<AnalyticPeakResultT<T>> compute_cascade_analytic(
     auto pair_ft_state = [&](int b) {
         detail::BranchEval<T>& be = bev[b];
         if (be.pair_ft_ready) return;
+        assert(be.in_ready);  //reads in_state's x-ray sums, and memoizes what it built from them
         be.pair_ft_ready = true;
         const detail::PreparedBranch& pb = branches[b];
         const DecayCascade& dc = *pb.dc;
@@ -1267,6 +1277,33 @@ std::vector<AnalyticPeakResultT<T>> compute_cascade_analytic(
         return pos->second.value;
     };
 
+    // C_out of a vacancy x-ray primary: occurrence `oi` of branch b, one line of an EC, internal-
+    // conversion or residual vacancy.  The event leaves the peak when any OTHER emission of the
+    // decay deposits, which is the coincident survival a summing-in pair gets, here for a single
+    // occurrence: its transition (or EC shell, or residual) is the constraint, and its other
+    // lines are the same vacancy, so never coincident.  X-rays carry no angular correlation.
+    // Memoized with the pair survivals - a lone occurrence cannot share a pair's key, since every
+    // real occurrence sets one of trans / residual / is_ec / is_annih.
+    auto vacancy_cout = [&](int b, int oi) -> T {
+        const detail::PreparedBranch& pb = branches[b];
+        const DecayCascade& dc = *pb.dc;
+        const Occ& x = pb.occ[static_cast<std::size_t>(oi)];
+        const Occ none{-1, 0.0, 0.0, -1, false, false, false, -1, -1};
+        in_state(b);  //the survival's x-ray deposit sums; summing-out runs before summing-in sets them
+        T c = pair_coincident_survival(b, x, none);
+        // Annihilation pairs without a weak-outcome law (where they are folded into the outcome
+        // mixture above) are independent members, as for a gamma primary (compute_cout) - except
+        // that a capture vacancy rules out the positron.
+        if (!dc.weak_outcome_law.usable() && !x.is_ec) {
+            T surv_pair = 2.0 * eff.tot(kAnnih511);
+            if (surv_pair > 1.0) surv_pair = T(1.0);
+            for (const CascadeMember& mm : dc.members)
+                if (mm.type == CascadeParticleType::Annih511)
+                    c *= (1.0 - std::min(1.0, mm.intensity) * surv_pair);
+        }
+        return c;
+    };
+
     std::vector<AnalyticPeakResultT<T>> results;
     results.reserve(peaks.size());
 
@@ -1286,9 +1323,18 @@ std::vector<AnalyticPeakResultT<T>> compute_cascade_analytic(
         // EC branch has different coincident sets — only the beta+ carries the 511
         // pair). Per-decay window rates: R_no (no summing), R_out (after summing-
         // out), R_in (summing-in); SF = (R_out + R_in) / R_no.
-        struct Prim { int b, m, t; double p_emit; };
+        // `occ` >= 0 marks a vacancy x-ray primary (an index into PreparedBranch::occ; m = -1).
+        struct Prim { int b, m, t; double p_emit; int occ = -1; };
         struct Component { double energy; std::vector<Prim> prims; double A = 0.0; };
         std::vector<Component> comps;
+        auto add_prim = [&](double E, const Prim& p) {
+            Component* c = nullptr;
+            for (auto& cc : comps)
+                if (std::abs(cc.energy - E) <= options.match_tol_keV) { c = &cc; break; }
+            if (!c) { comps.push_back({E, {}, 0.0}); c = &comps.back(); }
+            c->prims.push_back(p);
+            c->A += p.p_emit;
+        };
         for (int b = 0; b < (int)branches.size(); ++b) {
             const DecayCascade& dc = *branches[b].dc;
             const LevelDag& dag = branches[b].dag;
@@ -1323,12 +1369,27 @@ std::vector<AnalyticPeakResultT<T>> compute_cascade_analytic(
                                    dag.ts[t].p_gamma
                              : dc.branch_weight * member_prob;
                 if (p_emit <= 0.0) continue;
-                Component* c = nullptr;
-                for (auto& cc : comps)
-                    if (std::abs(cc.energy - E) <= options.match_tol_keV) { c = &cc; break; }
-                if (!c) { comps.push_back({E, {}, 0.0}); c = &comps.back(); }
-                c->prims.push_back({b, m, t, p_emit});
-                c->A += p_emit;
+                add_prim(E, {b, m, t, p_emit});
+            }
+
+            // Vacancy x-ray lines are not members - the engine expands them from the daughter's
+            // relaxation data into the summing-in occurrences - so a window on a K or L x-ray
+            // finds them here: each EC, internal-conversion and residual-conversion source of
+            // the line.  An occurrence's factor is its line probability given its source.
+            const detail::PreparedBranch& pb = branches[b];
+            if (!pb.dag.valid) continue;  //an invalid branch's vacancies are not modelled
+            const auto first = std::lower_bound(pb.es.begin(), pb.es.end(), pk.energy_keV - win);
+            for (auto it = first; (it != pb.es.end()) && (*it <= pk.energy_keV + win); ++it) {
+                const int oi = pb.ord[static_cast<std::size_t>(it - pb.es.begin())];
+                const Occ& o = pb.occ[static_cast<std::size_t>(oi)];
+                if (o.member >= 0 || o.is_annih) continue;  //gammas and 511s are members, above
+                double p_source = 0.0;
+                if (o.residual >= 0) p_source = 1.0;  //residual factors are already absolute
+                else if (o.trans >= 0) p_source = wsp(b, {o.trans});
+                else if (o.is_ec) p_source = ec_shell_marginal(b, o.ec_isL);
+                const double p_emit = dc.branch_weight * p_source * o.factor;
+                if (p_emit <= 0.0) continue;
+                add_prim(o.energy, {b, -1, o.trans, p_emit, oi});
             }
         }
         // A window with no emitted line has nothing to correct; with
@@ -1358,6 +1419,19 @@ std::vector<AnalyticPeakResultT<T>> compute_cascade_analytic(
             if (cascade_invalid_branch_can_feed_peak(
                     *branches[b].dc, pk.energy_keV, win, excluded))
                 res.summing_model_complete = false;
+        }
+        // Nor are a rejected branch's vacancy x-rays modelled, so a window on one of its K or L
+        // lines is missing that branch's share of the line.
+        for (const detail::PreparedBranch& pb : branches) {
+            const DecayCascade& dc = *pb.dc;
+            bool vacancies = !dc.vacancy_groups.empty() || !dc.k_vacancies.empty();
+            for (const WeakOutcome& o : dc.weak_outcome_law.outcomes)
+                vacancies = vacancies || (o.ec_K > 0.0) || (o.ec_L > 0.0);
+            if (pb.dag.valid || !(dc.branch_weight > 0.0) || !vacancies) continue;
+            for (const std::vector<XrayLine>* lines : {&pb.kl, &pb.ll[0], &pb.ll[1], &pb.ll[2]})
+                for (const XrayLine& ln : *lines)
+                    if (std::abs(ln.energy - pk.energy_keV) <= win)
+                        res.summing_model_complete = false;
         }
 
         // ---------------- Summing-IN (C_in) ----------------
@@ -1532,7 +1606,8 @@ std::vector<AnalyticPeakResultT<T>> compute_cascade_analytic(
         for (const auto& c : comps) {
             T num(0.0);
             for (const Prim& p : c.prims)
-                num += p.p_emit * cout_for_primary(p.b, p.m, p.t);
+                num += p.p_emit * ((p.occ >= 0) ? vacancy_cout(p.b, p.occ)
+                                                : cout_for_primary(p.b, p.m, p.t));
             const T c_out_c = (c.A > 0.0) ? T(num / c.A) : T(1.0);
             R_out += c.A * eff.fep(c.energy) * c_out_c;
         }

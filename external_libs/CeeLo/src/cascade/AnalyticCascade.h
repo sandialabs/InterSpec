@@ -36,10 +36,11 @@
 // spec Eq. 10'): summing-OUT via a per-transition survival-factor DP over the
 // daughter level scheme (exact joints -> mutually-exclusive transitions are not
 // summed), including EC-feed and internal-conversion K/L vacancy x-rays as
-// coincident members; and summing-IN over gamma-gamma, gamma+x-ray and
-// x-ray+x-ray pairs (plus optional triples) with the exact joint emission
-// probabilities. The FullRealization MC (EfficiencyCalculator::compute_cascade,
-// CascadeMethod::FullRealization) is the ground-truth reference this matches.
+// coincident members (and as primaries: a window on an x-ray line); and
+// summing-IN over gamma-gamma, gamma+x-ray and x-ray+x-ray pairs (plus optional
+// triples) with the exact joint emission probabilities. The FullRealization MC
+// (EfficiencyCalculator::compute_cascade, CascadeMethod::FullRealization) is the
+// ground-truth reference this matches.
 //
 // The math (survival DP, no-triple-subtraction summing-in weight, same-vacancy
 // exclusivity, W(theta) g-factor) is documented at the call sites in
@@ -133,7 +134,9 @@ struct AnalyticCascadeOptions {
     // modeled here: for summing-OUT it is idempotent (the K x-ray already removed
     // the event, so the extra L deposit changes nothing) and for summing-IN it is
     // eps^2-small. It affects only the sum CONTINUUM, not the peak efficiencies —
-    // Ba-133 (Cs Kalpha->L) already agrees to <1% without it.
+    // Ba-133 (Cs Kalpha->L) already agrees to <1% without it.  The exception is a
+    // window on a K x-ray itself, whose own L x-ray sums it out; at ~5 keV for Cs,
+    // that matters only to a detector with no endcap.
     /// +/- half-width of the summing energy window (keV).
     double window_tol_keV = 1.5;
     /// Apply the gamma-gamma angular correlation W(theta) to correlated SUMMING-IN
@@ -163,7 +166,7 @@ struct AnalyticCascadeOptions {
 template <class T>
 struct AnalyticPeakResultT {
     double energy_keV = 0.0;
-    bool   found = false;                  ///< a matching gamma member was located
+    bool   found = false;                  ///< an emitted line (gamma, 511, or vacancy x-ray) is in the window
     T c_out = T(1.0);                      ///< summing-out factor Pi(1 - ...)
     T c_in = T(0.0);                       ///< summing-in term (absolute gain / eps_FEP(peak))
     T c_net = T(1.0);                      ///< c_out + c_in
