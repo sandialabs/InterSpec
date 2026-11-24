@@ -508,6 +508,18 @@ segments rounds differently from one re-traced). A ray trace through a bulletize
 from ~1 µs to ~0.2 µs (most of it the fillet solver), and instructions per event fell
 1.7–2.3× for the Fast path and 1.13–1.21× for the Detailed one.
 
+**Cross-section lookups** follow the same rule (the same numbers, fewer lookups). Every
+Compton vertex is a new energy, so the work is in the miss: `Material` keeps a per-thread
+cache of its macroscopic cross sections that also holds each element's partials
+(`select_element` and the K-shell fraction read them; a miss computes the elements
+directly, one `log10` per material, rather than through `all_cross_sections`' own cache);
+both caches reorder an index array rather than their entries; the photon loop remembers
+its last lookup; and S(x,Z) node values are decoded once at start-up. CPU time fell
+1.02–1.06× for HPGe and NaI and ~1.19× for multi-element materials at low energy (1 cm
+CZT at 60 keV, a cellulose box at 122 keV), bit-identical. A contiguous copy of the energy
+grids (one load per bisection step instead of two) cut instructions 0.4% but ran 3–7%
+slower, so it, and bucketing the search, were not kept.
+
 ### The full-energy window
 
 `src/physics/FepWindow.h` holds the single definition of "in the peak":

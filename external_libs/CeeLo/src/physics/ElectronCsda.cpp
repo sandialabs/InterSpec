@@ -33,7 +33,6 @@
 
 #include <Eigen/Geometry>
 
-#include <cstdio>   // TEMP(perf)
 #include <cmath>
 #include <cassert>
 #include <algorithm>
@@ -51,49 +50,6 @@ static_assert(estar_data::kElementCount == static_cast<std::size_t>(kMaxElectron
               "ESTAR tables must cover exactly the electron-table domain");
 
 namespace {
-
-// TEMP(perf): RNG-state marker for divergence hunting.
-#define CEELO_PERF_MARK(tag)                                                        \
-    do {                                                                            \
-        static const bool kDump_ = std::getenv("CEELO_PERF_TRACE_DUMP") != nullptr; \
-        if (kDump_) {                                                               \
-            std::mt19937_64 peek_ = rng;                                            \
-            std::fprintf(stderr, "MARK %s %llu\n", tag,                             \
-                         static_cast<unsigned long long>(peek_()));                 \
-        }                                                                           \
-    } while (0)
-
-// TEMP(perf): what the two Detailed-walk guards remove, accumulated over a run and
-// printed at exit (CEELO_PERF_GUARD_DIAG=1; meaningful for single-threaded runs).
-struct GuardDiag {
-    bool on = std::getenv("CEELO_PERF_GUARD_DIAG") != nullptr;
-    // all-hard elastic steps: G1 - G1_hard, mathematically zero
-    unsigned long long steps = 0, all_hard = 0, all_hard_pos = 0, all_hard_neg = 0;
-    double max_abs_rel = 0.0;         // max |G1 - G1_hard| / G1 over all-hard steps
-    double max_soft_mean = 0.0;       // max <1 - cos theta> of a hinge taken on that noise
-    unsigned long long noise_hinges = 0;
-    // flights whose CSDA loss is below 1e-12 of the energy
-    unsigned long long flights = 0, tiny = 0, tiny_nonzero = 0;
-    double tiny_max_keV = 0.0, tiny_sum_keV = 0.0, tiny_max_density = 0.0;
-    double tiny_max_path_over_range = 0.0, loss_sum_keV = 0.0;
-    ~GuardDiag() {
-        if (!on) return;
-        std::fprintf(stderr,
-            "GUARD-DIAG elastic steps=%llu all_hard=%llu (G1-G1_hard >0: %llu, <0: %llu, ==0: %llu) "
-            "max|G1-G1_hard|/G1=%.3e noise_hinges=%llu max_soft_mean=%.3e (theta_rms=%.3e rad)\n",
-            steps, all_hard, all_hard_pos, all_hard_neg, all_hard - all_hard_pos - all_hard_neg,
-            max_abs_rel, noise_hinges, max_soft_mean, std::sqrt(2.0 * max_soft_mean));
-        std::fprintf(stderr,
-            "GUARD-DIAG flights=%llu tiny_loss=%llu (nonzero: %llu) max=%.3e keV sum=%.3e keV "
-            "of total loss %.6e keV; max density there=%.3e g/cm3, max path/range=%.3e\n",
-            flights, tiny, tiny_nonzero, tiny_max_keV, tiny_sum_keV, loss_sum_keV,
-            tiny_max_density, tiny_max_path_over_range);
-    }
-};
-GuardDiag g_guard_diag;
-
-// TEMP(perf): same-binary A/B switch for the region shortcuts.
-const bool kNoRegionShortcuts = std::getenv("CEELO_PERF_NO_REGION_SHORTCUTS") != nullptr;
 
 // ============================================================
 // Electron-side element domain
@@ -772,12 +728,6 @@ double sample_step_bremsstrahlung(
         ? csda.brems_emission_rate_per_gcm2(mat, electron_kinetic_energy_keV, is_positron, *at)
         : csda.brems_emission_rate_per_gcm2(mat, electron_kinetic_energy_keV, is_positron);
     const double mean_multiplicity = macro_xs * step_gcm2;
-    {   // TEMP(perf)
-        static const bool kDump_ = std::getenv("CEELO_PERF_TRACE_DUMP") != nullptr;
-        if (kDump_)
-            std::fprintf(stderr, "BREMS KE=%.17g step=%.17g macro=%.17g mean=%.17g\n",
-                         electron_kinetic_energy_keV, step_gcm2, macro_xs, mean_multiplicity);
-    }
     if (!(mean_multiplicity > 0.0))
         return 0.0;
 
@@ -1802,8 +1752,7 @@ ElectronDepositResult ElectronCsda::deposited_in_scoring(
     // draws, same result.  The margin keeps the particle clear of the traces'
     // own 1e-8 cm boundary tolerance, where "the region it is in" is ambiguous.
     const bool region_shortcuts = start_region.material != nullptr
-                                  && geometry.regions_disjoint()
-                                  && !kNoRegionShortcuts;
+                                  && geometry.regions_disjoint();
 
     // ----------------------------------------------------------------
     // Low energy (KE ≤ 200 keV): straight-line CSDA.
@@ -2307,7 +2256,6 @@ struct ElasticStep {
     double A = 1.0;           ///< Wentzel screening
     double P_hard = 1.0;      ///< fraction of collisions that are hard
     double G1_soft = 0.0;     ///< soft first transport coefficient (1/(g/cm²))
-    double G1_noise = 0.0;    ///< TEMP(perf): the all-hard rounding residue, draw-only mode
 };
 
 ElasticStep elastic_step(const ElasticTable& t, double KE_keV, double range_g,
@@ -2331,45 +2279,12 @@ ElasticStep elastic_step(const ElasticTable& t, double KE_keV, double range_g,
         * (std::log((1.0 + A) / (A + mu_c)) + A / (1.0 + A) - A / (A + mu_c));
     // With every collision hard (P_hard == 1, mu_c == 0) the hard part IS the
     // whole of G1 and there is no soft part.  G1 - G1_hard is then zero only
-    // mathematically: computed, it is rounding noise of either sign, and a
-    // positive speck of it (~1e-16 G1, a ~1e-8 rad hinge deflection) made the
-    // walk draw two random numbers it otherwise would not -- so the random
+    // mathematically: computed, it is rounding noise of either sign (up to
+    // ~2e-14 of G1 in Ge and NaI, ~4e-10 in CZT, where A is large), and a
+    // positive speck of it (a hinge deflection of ~1e-7 rad, ~1e-5 in CZT) made
+    // the walk draw two random numbers it otherwise would not -- so the random
     // stream of every slow electron hung on the last bit of its energy.
-    static const bool kLegacyG1Soft =   // TEMP(perf): A/B switch
-        std::getenv("CEELO_PERF_LEGACY_G1SOFT") != nullptr;
-    if (g_guard_diag.on) {   // TEMP(perf)
-        ++g_guard_diag.steps;
-        if (!(e.P_hard < 1.0)) {
-            ++g_guard_diag.all_hard;
-            const double rel = (G1 - G1_hard) / G1;
-            if (rel > 0.0) ++g_guard_diag.all_hard_pos;
-            if (rel < 0.0) ++g_guard_diag.all_hard_neg;
-            g_guard_diag.max_abs_rel = std::max(g_guard_diag.max_abs_rel, std::abs(rel));
-        }
-    }
-    e.G1_soft = (e.P_hard < 1.0 || kLegacyG1Soft) ? std::max(0.0, G1 - G1_hard) : 0.0;
-    // TEMP(perf): CEELO_PERF_G1SOFT_DRAWONLY keeps the OLD random stream (the hinge
-    // still draws its two numbers wherever the residue was positive) but applies no
-    // deflection -- so a run differs from the old behaviour by the guard's physics
-    // alone, with no change of stream.
-    static const bool kDrawOnly = std::getenv("CEELO_PERF_G1SOFT_DRAWONLY") != nullptr;
-    if (kDrawOnly && !(e.P_hard < 1.0)) {
-        e.G1_soft = 0.0;
-        e.G1_noise = std::max(0.0, G1 - G1_hard);
-    }
-    // TEMP(perf): CEELO_PERF_G1SOFT_PERTURB keeps the NEW (guarded, stable) random
-    // stream and puts the removed deflection back, at its worst case -- the residue's
-    // magnitude on EVERY all-hard step, whatever its sign -- drawn from a separate
-    // generator.  What it changes is the whole physical effect of the guard.
-    // Its value scales the residue (1 = as it was; 1000 = a thousand times larger).
-    static const double kPerturb = [] {
-        const char* v = std::getenv("CEELO_PERF_G1SOFT_PERTURB");
-        return v ? std::max(1.0, std::atof(v)) : 0.0;
-    }();
-    if (kPerturb > 0.0 && !(e.P_hard < 1.0)) {
-        e.G1_soft = 0.0;
-        e.G1_noise = -kPerturb * std::abs(G1 - G1_hard);   // negative marks "perturb"
-    }
+    e.G1_soft = (e.P_hard < 1.0) ? std::max(0.0, G1 - G1_hard) : 0.0;
     return e;
 }
 
@@ -2705,8 +2620,6 @@ ElectronDepositResult ElectronCsda::deposited_in_scoring_detailed(
     // hinge, 2 = flying from the hinge to the step end.
     int phase = 0;
     double flight_left_g = 0.0, after_hinge_g = 0.0, soft_mean = 0.0;
-    bool noise_hinge = false;   // TEMP(perf): draw-only diagnostic mode
-    double perturb_soft_mean = 0.0;   // TEMP(perf): perturb diagnostic mode
     bool step_hard = false;
     ElasticStep step;
     const Material* last_mat = nullptr;
@@ -2754,7 +2667,7 @@ ElectronDepositResult ElectronCsda::deposited_in_scoring_detailed(
     // when it is clear of the traces' boundary tolerance, where they would
     // agree with the caller about which region this is.
     if (start_region.material != nullptr && geometry.regions_disjoint()
-        && !kNoRegionShortcuts && farther_than(kRegionShortcutMargin_cm)) {
+        && farther_than(kRegionShortcutMargin_cm)) {
         need_region = false;
         region_mat = start_region.material;
         region_scoring = start_region.is_scoring;
@@ -2834,7 +2747,6 @@ ElectronDepositResult ElectronCsda::deposited_in_scoring_detailed(
                 KE = 0.0;
                 break;
             }
-            CEELO_PERF_MARK("step");
             step = elastic_step(*elastic, KE, range_g, kC1, kC2);
             const double s_hard = -std::log(1.0 - uniform(rng)) * step.lambda_h_g;
             const double s_cap  = kC2 * range_g;
@@ -2842,12 +2754,6 @@ ElectronDepositResult ElectronCsda::deposited_in_scoring_detailed(
             const double s = step_hard ? s_hard : s_cap;
             const double tau = uniform(rng) * s;
             soft_mean = -std::expm1(-step.G1_soft * s);   // <1 - cos theta> of the soft part
-            noise_hinge = step.G1_noise > 0.0 && -std::expm1(-step.G1_noise * s) > 0.0;
-            perturb_soft_mean = step.G1_noise < 0.0 ? -std::expm1(step.G1_noise * s) : 0.0;
-            if (g_guard_diag.on && !(step.P_hard < 1.0) && soft_mean > 0.0) {   // TEMP(perf)
-                ++g_guard_diag.noise_hinges;
-                g_guard_diag.max_soft_mean = std::max(g_guard_diag.max_soft_mean, soft_mean);
-            }
             flight_left_g = tau;
             after_hinge_g = s - tau;
             phase = 1;
@@ -2874,15 +2780,6 @@ ElectronDepositResult ElectronCsda::deposited_in_scoring_detailed(
         const bool hit_boundary = d_bound_g < flight_left_g;
         const double path_g = hit_boundary ? d_bound_g : flight_left_g;
         const double path_cm = path_g / rho;
-        CEELO_PERF_MARK("flight");
-        {   // TEMP(perf): flight dump for divergence hunting.
-            static const bool kDump = std::getenv("CEELO_PERF_TRACE_DUMP") != nullptr;
-            if (kDump)
-                std::fprintf(stderr, "FLIGHT phase=%d KE=%.17g left_g=%.17g dbound_cm=%.17g hit=%d "
-                             "range_g=%.17g scoring=%d rho=%.6g primary=%d\n",
-                             phase, KE, flight_left_g, d_bound_cm, int(hit_boundary),
-                             range_g, int(region_scoring), rho, int(primary));
-        }
         const Eigen::Vector3d flight_start = pos;
         const Eigen::Vector3d flight_dir = dir;
 
@@ -2915,7 +2812,6 @@ ElectronDepositResult ElectronCsda::deposited_in_scoring_detailed(
                 &at_KE);
         }
 
-        CEELO_PERF_MARK("after_brems");
         // Impact ionization over the flight: the CSDA yield of the rest of the
         // slowing-down if the particle stops in it, else the rate times the path.
         if (impact && loss_path_g > 0.0) {
@@ -2928,7 +2824,6 @@ ElectronDepositResult ElectronCsda::deposited_in_scoring_detailed(
             emit_impact_xrays(flight_start, flight_dir, loss_path_g / rho, region_scoring);
         }
 
-        CEELO_PERF_MARK("after_impact");
         if (stops) {
             if (region_scoring)
                 result.deposited_scoring_keV += std::max(0.0, KE - brems_keV);
@@ -2951,50 +2846,11 @@ ElectronDepositResult ElectronCsda::deposited_in_scoring_detailed(
         // as exactly 0 or as ~1e-14 keV by the last bit of KE, and whether it is
         // zero decides if the samplers below draw random numbers at all.  It is
         // none.
-        static const bool kLegacyTinyLoss =   // TEMP(perf): A/B switch
-            std::getenv("CEELO_PERF_LEGACY_TINY_LOSS") != nullptr;
-        if (g_guard_diag.on) {   // TEMP(perf)
-            ++g_guard_diag.flights;
-            g_guard_diag.loss_sum_keV += std::max(0.0, dE);
-            if (dE < 1.0e-12 * KE) {
-                ++g_guard_diag.tiny;
-                if (dE != 0.0) ++g_guard_diag.tiny_nonzero;
-                g_guard_diag.tiny_max_keV = std::max(g_guard_diag.tiny_max_keV, std::abs(dE));
-                g_guard_diag.tiny_sum_keV += std::abs(dE);
-                g_guard_diag.tiny_max_density = std::max(g_guard_diag.tiny_max_density, rho);
-                g_guard_diag.tiny_max_path_over_range =
-                    std::max(g_guard_diag.tiny_max_path_over_range, path_g / range_g);
-            }
-        }
-        // TEMP(perf): CEELO_PERF_TINY_LOSS_DRAWONLY keeps the OLD random stream (the
-        // samplers run on the rounding-noise loss as they used to) and then discards
-        // what they produced -- the guard's physics alone, with no change of stream.
-        static const bool kTinyDrawOnly =
-            std::getenv("CEELO_PERF_TINY_LOSS_DRAWONLY") != nullptr;
-        const bool tiny_loss = dE < 1.0e-12 * KE;
-        // TEMP(perf): CEELO_PERF_TINY_LOSS_PERTURB keeps the NEW random stream (no
-        // sampler is run on the loss) and puts the removed loss back, at its worst
-        // case: its magnitude, on every flight where the guard acts.
-        static const double kTinyPerturb = [] {
-            const char* v = std::getenv("CEELO_PERF_TINY_LOSS_PERTURB");
-            return v ? std::max(1.0, std::atof(v)) : 0.0;
-        }();
-        const double tiny_perturb_keV =
-            (tiny_loss && kTinyPerturb > 0.0) ? kTinyPerturb * std::abs(dE) : 0.0;
-        if (tiny_loss && !kLegacyTinyLoss && !kTinyDrawOnly) dE = 0.0;
+        if (dE < 1.0e-12 * KE) dE = 0.0;
         double hard_keV = 0.0;
         if (kMollerWcc > 0.0 && dE > 0.0) {
             const MollerHard h = moller_hard(KE, kMollerWcc, 6.02214076e23 * ZoverA);
-            {   // TEMP(perf)
-                static const bool kDump = std::getenv("CEELO_PERF_TRACE_DUMP") != nullptr;
-                if (kDump) {
-                    const double m_ = dE - h.mean_W_per_g * path_g, v_ = h.soft_var_per_g * path_g;
-                    std::fprintf(stderr, "SOFT dE=%.17g mean=%.17g var=%.17g ratio=%.17g n_hard_mean=%.17g\n",
-                                 dE, m_, v_, (v_ > 0 ? m_ * m_ / v_ : 0.0), h.n_per_g * path_g);
-                }
-            }
             dE = sample_soft_loss(dE - h.mean_W_per_g * path_g, h.soft_var_per_g * path_g, rng);
-            CEELO_PERF_MARK("after_soft");
             if (h.n_per_g > 0.0) {
                 std::poisson_distribution<int> count(h.n_per_g * path_g);
                 for (int i = count(rng); i > 0; --i) {
@@ -3019,9 +2875,6 @@ ElectronDepositResult ElectronCsda::deposited_in_scoring_detailed(
                 1000.0 * std::sqrt(kBohrXi_MeV2cm2g * ZoverA * path_g * (1.0 - 0.5 * beta2));
             dE += std::min(sigma, dE) * gauss(rng);
         }
-        CEELO_PERF_MARK("after_hard");
-        if (tiny_loss && kTinyDrawOnly) dE = 0.0;   // TEMP(perf)
-        dE += tiny_perturb_keV;                     // TEMP(perf)
         dE = std::clamp(dE, 0.0, KE - hard_keV);
         double deposit = dE;
         if (brems_keV > KE - hard_keV - dE) deposit = std::max(0.0, KE - hard_keV - brems_keV);
@@ -3043,15 +2896,6 @@ ElectronDepositResult ElectronCsda::deposited_in_scoring_detailed(
                 const double theta = std::sqrt(-2.0 * soft_mean * std::log(1.0 - uniform(rng)));
                 deflect(dir, std::cos(std::min(theta, 3.141592653589793)),
                         kTwoPi_ * uniform(rng));
-            } else if (noise_hinge) {   // TEMP(perf): the old stream, no deflection
-                (void)uniform(rng);
-                (void)uniform(rng);
-            } else if (perturb_soft_mean > 0.0) {   // TEMP(perf): new stream, old deflection
-                static thread_local std::mt19937_64 aux(0xA5A5A5A5ULL);
-                const double theta =
-                    std::sqrt(-2.0 * perturb_soft_mean * std::log(1.0 - uniform(aux)));
-                deflect(dir, std::cos(std::min(theta, 3.141592653589793)),
-                        kTwoPi_ * uniform(aux));
             }
             flight_left_g = after_hinge_g;
             phase = 2;

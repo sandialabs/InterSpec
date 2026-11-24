@@ -27,10 +27,6 @@
 #include <cmath>
 #include <algorithm>
 #include <limits>
-#include <atomic>    // TEMP(perf)
-#include <cstdio>    // TEMP(perf)
-#include <cstdlib>   // TEMP(perf)
-#include <string>    // TEMP(perf)
 
 namespace ceelo {
 
@@ -467,144 +463,7 @@ double minimize_fillet_G(const Eigen::Vector3d& origin,
     return t;
 }
 
-// ---------------------------------------------------------------------------
-// TEMP(perf): the pre-optimization fillet solver, kept verbatim for same-binary
-// A/B and shadow checking (CEELO_PERF_FILLET=legacy|shadow).  Removed once the
-// new solver has passed its gates.
-// ---------------------------------------------------------------------------
-inline double legacy_fillet_dG_at(const Eigen::Vector3d& origin,
-                                  const Eigen::Vector3d& direction,
-                                  const FrontFillet& f, double t) {
-    const Eigen::Vector3d p = origin + direction * t;
-    const double rho = std::sqrt(p.x() * p.x() + p.y() * p.y());
-    const double dq  = 2.0 * (p.x() * direction.x() + p.y() * direction.y());
-    const double drho_term = (rho > 0.0) ? dq * (1.0 - f.rho_c / rho) : 0.0;
-    return drho_term + 2.0 * direction.z() * (p.z() - f.z_c);
-}
-
-double legacy_solve_fillet_root(const Eigen::Vector3d& origin,
-                                const Eigen::Vector3d& direction,
-                                const FrontFillet& f, double t_out, double t_in,
-                                int* iters = nullptr) {
-    double x_pos = t_out;  // G > 0
-    double x_neg = t_in;   // G <= 0
-    double t = 0.5 * (x_pos + x_neg);
-    int iter = 0;
-    for (; iter < 80; ++iter) {
-        const double g = fillet_G_at(origin, direction, f, t);
-        if (g > 0.0) x_pos = t; else x_neg = t;
-
-        const double lo = std::min(x_neg, x_pos);
-        const double hi = std::max(x_neg, x_pos);
-
-        const double dg = legacy_fillet_dG_at(origin, direction, f, t);
-        double t_next = (dg != 0.0) ? (t - g / dg) : 0.5 * (lo + hi);
-        if (!(t_next > lo && t_next < hi)) {
-            t_next = 0.5 * (lo + hi);
-        }
-
-        const double step = std::abs(t_next - t);
-        t = t_next;
-        if (step <= 1.0e-14 * (1.0 + std::abs(t))) break;
-    }
-    if (iters) *iters = iter;
-    return t;
-}
-
-double legacy_minimize_fillet_G(const Eigen::Vector3d& origin,
-                                const Eigen::Vector3d& direction,
-                                const FrontFillet& f, double lo, double hi) {
-    if (legacy_fillet_dG_at(origin, direction, f, lo) >= 0.0) return lo;
-    if (legacy_fillet_dG_at(origin, direction, f, hi) <= 0.0) return hi;
-
-    for (int iter = 0; iter < 80; ++iter) {
-        const double mid = 0.5 * (lo + hi);
-        if (mid <= lo || mid >= hi) break;  // exhausted double precision
-        if (legacy_fillet_dG_at(origin, direction, f, mid) > 0.0) hi = mid; else lo = mid;
-    }
-
-    return 0.5 * (lo + hi);
-}
-
-bool legacy_correct_hit_for_front_fillet(
-    const Eigen::Vector3d& origin,
-    const Eigen::Vector3d& direction,
-    const FrontFillet& fillet,
-    RayHit& hit,
-    int* max_iters = nullptr)
-{
-    const bool fix_enter =
-        in_removed_corner(origin + direction * hit.t_enter, fillet);
-    const bool fix_exit =
-        in_removed_corner(origin + direction * hit.t_exit, fillet);
-
-    if (!fix_enter && !fix_exit) {
-        return true;
-    }
-
-    double in_enter = hit.t_enter, in_exit = hit.t_exit;
-    bool have_enter = false, have_exit = false;
-
-    if (fix_enter) {
-        const double t = corner_exit_forward(origin, direction, fillet,
-                                             hit.t_enter, hit.t_exit);
-        if (fillet_G_at(origin, direction, fillet, t) <= 0.0) {
-            in_enter = t;
-            have_enter = true;
-        }
-    }
-    if (fix_exit) {
-        const double t = corner_exit_backward(origin, direction, fillet,
-                                              hit.t_exit, hit.t_enter);
-        if (fillet_G_at(origin, direction, fillet, t) <= 0.0) {
-            in_exit = t;
-            have_exit = true;
-        }
-    }
-
-    if ((fix_enter && !have_enter) || (fix_exit && !have_exit)) {
-        const double t_min = legacy_minimize_fillet_G(origin, direction, fillet,
-                                                      hit.t_enter, hit.t_exit);
-        if (fillet_G_at(origin, direction, fillet, t_min) >= 0.0) {
-            return false;
-        }
-        if (fix_enter && !have_enter) { in_enter = t_min; have_enter = true; }
-        if (fix_exit  && !have_exit)  { in_exit  = t_min; have_exit  = true; }
-    }
-
-    int it = 0, it_max = 0;
-    if (fix_enter) {
-        hit.t_enter = legacy_solve_fillet_root(origin, direction, fillet,
-                                               hit.t_enter, in_enter, &it);
-        it_max = std::max(it_max, it);
-    }
-    if (fix_exit) {
-        hit.t_exit = legacy_solve_fillet_root(origin, direction, fillet,
-                                              hit.t_exit, in_exit, &it);
-        it_max = std::max(it_max, it);
-    }
-    if (max_iters) *max_iters = it_max;
-
-    return hit.t_enter < hit.t_exit;
-}
-
-// 0 = new solver, 1 = legacy solver, 2 = shadow (run both, report mismatches).
-int perf_fillet_mode() {
-    static const int mode = [] {
-        const char* e = std::getenv("CEELO_PERF_FILLET");
-        if (!e) return 0;
-        const std::string v(e);
-        return v == "legacy" ? 1 : (v == "shadow" ? 2 : 0);
-    }();
-    return mode;
-}
-// ---------------------------------------------------------------------------
-
 } // anonymous namespace
-
-static bool correct_hit_for_front_fillet_impl(   // TEMP(perf): split for the shadow mode
-    const Eigen::Vector3d& origin, const Eigen::Vector3d& direction,
-    const FrontFillet& fillet, RayHit& hit, bool forward_only);
 
 bool correct_hit_for_front_fillet(
     const Eigen::Vector3d& origin,
@@ -618,57 +477,6 @@ bool correct_hit_for_front_fillet(
     // cylinder -- t_enter < 0 < t_exit -- and not in the removed corner) then
     // clamps to 0 whatever its exact value, so it is left where it is; the
     // solid is convex, so the exit is found exactly as before.
-    // TEMP(perf): legacy / shadow modes.
-    if (const int mode = perf_fillet_mode()) {
-        RayHit legacy_hit = hit;
-        int iters = 0;
-        const bool legacy_ok = legacy_correct_hit_for_front_fillet(
-            origin, direction, fillet, legacy_hit, &iters);
-        if (mode == 1) {
-            hit = legacy_hit;
-            return legacy_ok;
-        }
-        RayHit new_hit = hit;
-        const bool new_ok = correct_hit_for_front_fillet_impl(
-            origin, direction, fillet, new_hit, forward_only);
-        // Compare what a forward-only caller sees: validity, and the interval
-        // clamped to t >= 0.
-        const bool legacy_valid = legacy_ok && legacy_hit.t_exit > 0.0;
-        const bool new_valid = new_ok && new_hit.t_exit > 0.0;
-        const double d_enter = std::abs(std::max(legacy_hit.t_enter, 0.0)
-                                        - std::max(new_hit.t_enter, 0.0));
-        const double d_exit = std::abs(legacy_hit.t_exit - new_hit.t_exit);
-        static std::atomic<int> n_reported{0};
-        static const double tol = [] {
-            const char* e = std::getenv("CEELO_PERF_FILLET_TOL");
-            return e ? std::atof(e) : 1.0e-11;
-        }();
-        if ((legacy_valid != new_valid
-             || (legacy_valid && (d_enter > tol || d_exit > tol)))
-            && n_reported.fetch_add(1) < 40) {
-            std::fprintf(stderr,
-                "FILLET MISMATCH legacy(ok=%d [%.17g, %.17g] iters=%d) new(ok=%d [%.17g, %.17g])"
-                " sharp[%.17g, %.17g]\n  origin=(%.17g, %.17g, %.17g) dir=(%.17g, %.17g, %.17g)"
-                " fillet(rho_c=%.17g z_c=%.17g r_b=%.17g) fwd=%d\n",
-                int(legacy_ok), legacy_hit.t_enter, legacy_hit.t_exit, iters,
-                int(new_ok), new_hit.t_enter, new_hit.t_exit, hit.t_enter, hit.t_exit,
-                origin.x(), origin.y(), origin.z(),
-                direction.x(), direction.y(), direction.z(),
-                fillet.rho_c, fillet.z_c, fillet.r_b, int(forward_only));
-        }
-        hit = new_hit;
-        return new_ok;
-    }
-    return correct_hit_for_front_fillet_impl(origin, direction, fillet, hit, forward_only);
-}
-
-static bool correct_hit_for_front_fillet_impl(
-    const Eigen::Vector3d& origin,
-    const Eigen::Vector3d& direction,
-    const FrontFillet& fillet,
-    RayHit& hit,
-    bool forward_only)
-{
     const bool entry_irrelevant = forward_only && hit.t_enter < 0.0
                                   && !in_removed_corner(origin, fillet);
     const bool fix_enter = !entry_irrelevant &&

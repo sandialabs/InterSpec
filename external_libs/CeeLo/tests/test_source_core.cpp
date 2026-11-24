@@ -346,46 +346,54 @@ BOOST_AUTO_TEST_SUITE(SourceCoreTransport)
 // silently wrong until an adversarial review found them.
 
 BOOST_AUTO_TEST_CASE(fep_only_self_core_matches_the_solid_it_equals) {
-    // compute_transmission_fep_only() walks the stack with a REUSED segment
-    // buffer and re-traces after every Rayleigh turn.  trace_cored_segments()
-    // appends, so a missing clear() made each turn re-process the segments
-    // already walked: attenuation applied twice, and the exit point ran far
-    // outside the source (a 2 cm source reported >100 cm), which then fed a
-    // bogus air gap downstream.
-    //
-    // A core of the shell's own material is the same solid, so the two must
-    // agree.  60 keV iron is chosen because Rayleigh is strong there
-    // (mu_rs * L ~ 1.5), which is what drives the retrace.
+    // SourceGeometry::fep_only_scattered_walk follows a photon segment by
+    // segment and re-traces the stack after every scatter.  A core of the
+    // shell's own iron (a separate Material object, so the trace keeps the core
+    // and the shell as two segments) is the same solid as an uncored sphere, so
+    // from the same random stream each history must come out the same: the
+    // same draws, weight, exit point and direction.  This catches any slip in
+    // where along a multi-segment flight a scatter is placed, and every exit
+    // must lie on the sphere (the walk this replaced once sent a 2 cm source's
+    // exits over 100 cm out, re-processing segments it had already walked).
+    // 60 keV iron, where Rayleigh drives the re-traces; a 3 keV window so that
+    // Compton scatters re-trace as well.
     Material fe = make_Iron();
+    Material fe_core = make_Iron();
+    const double R = 0.3;
 
     SourceGeometry cored, solid;
-    cored.configure_spherical(Eigen::Vector3d(0, 0, 0), 1.0, 0.5, Eigen::Matrix3d::Identity());
+    cored.configure_spherical(Eigen::Vector3d(0, 0, 0), R, 0.5 * R, Eigen::Matrix3d::Identity());
     cored.set_source_material(&fe);
-    cored.add_core(&fe, 0.5);
-    solid.configure_spherical(Eigen::Vector3d(0, 0, 0), 1.0, 0.0, Eigen::Matrix3d::Identity());
+    cored.add_core(&fe_core, 0.5 * R);
+    solid.configure_spherical(Eigen::Vector3d(0, 0, 0), R, 0.0, Eigen::Matrix3d::Identity());
     solid.set_source_material(&fe);
 
-    std::mt19937_64 rng_a(12345), rng_b(12345);
-    double sum_a = 0.0, sum_b = 0.0, max_exit_a = 0.0;
-    const int N = 4000;
+    std::mt19937_64 rng_a(12345), rng_b(12345), pick(777);
+    std::uniform_real_distribution<double> u(0.0, 1.0);
+    const int N = 20000;
+    int alive = 0, turned = 0, differ = 0;
     for (int i = 0; i < N; ++i) {
-        const Eigen::Vector3d dir(0.0, 0.0, 1.0);
-        // NOTE keV vs MeV: this entry point takes MeV.  Passing 60.0 here means
-        //  60 MeV, where Rayleigh is negligible, no retrace ever happens and the
-        //  test is vacuous -- which is exactly how the first version of it passed
-        //  against the un-fixed code.
-        auto a = cored.compute_transmission_fep_only(Eigen::Vector3d(0, 0, -1.0), dir, 0.060, rng_a);
-        auto b = solid.compute_transmission_fep_only(Eigen::Vector3d(0, 0, -1.0), dir, 0.060, rng_b);
-        sum_a += a.weight;
-        sum_b += b.weight;
-        max_exit_a = std::max(max_exit_a, a.exit_position.norm());
+        const double c = 2.0 * u(pick) - 1.0, s = std::sqrt(1.0 - c * c), phi = 2.0 * M_PI * u(pick);
+        const Eigen::Vector3d dir(s * std::cos(phi), s * std::sin(phi), c);
+        const Eigen::Vector3d start = 0.5 * R * u(pick) * dir;   // in the core
+        rng_b = rng_a;
+        const auto a = cored.fep_only_scattered_walk(start, dir, 60.0, 3.0, rng_a);
+        const auto b = solid.fep_only_scattered_walk(start, dir, 60.0, 3.0, rng_b);
+        // Agreement to rounding; a rare rounding-decided branch is tolerated.
+        const bool same = rng_a == rng_b
+            && std::abs(a.weight - b.weight) <= 1e-12 * std::max(a.weight, b.weight)
+            && (a.weight == 0.0 || ((a.position - b.position).norm() < 1e-12
+                                    && (a.direction - b.direction).norm() < 1e-12));
+        differ += !same;
+        if (a.weight > 0.0) {
+            ++alive;
+            BOOST_CHECK_SMALL(a.position.norm() - R, 1e-9);   // leaves from the surface
+            turned += (a.direction.dot(dir) < 0.99);
+        }
     }
-    // The exit point must stay on the source, not run away down the ray.
-    BOOST_CHECK_LT(max_exit_a, 1.01);
-    // Same optical medium, same chord => same mean weight.  The tolerance is
-    // loose only because the cored path re-traces the post-scatter leg, which
-    // the aggregated legacy path does not model.
-    BOOST_CHECK_CLOSE(sum_a / N, sum_b / N, 12.0);
+    BOOST_CHECK_LE(differ, N / 1000);
+    BOOST_CHECK_GT(alive, N / 4);
+    BOOST_CHECK_GT(turned, 100);   // the re-traces really happened
 }
 
 BOOST_AUTO_TEST_CASE(an_electron_crossing_the_cavity_has_not_escaped) {

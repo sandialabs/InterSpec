@@ -33,7 +33,6 @@
 #include "geometry/Geometry.h"
 #include <Eigen/Core>
 #include <vector>
-#include <random>
 
 namespace ceelo {
 
@@ -62,33 +61,5 @@ double compute_active_path_length(const std::vector<PathSegment>& segments);
 /// @return  Transmission factor (0 to 1)
 double compute_transmission_no_rayleigh(const std::vector<PathSegment>& segments,
                                          double energy_MeV);
-
-/// Result of stochastic Rayleigh transmission through non-scoring segments.
-struct RayleighTransmissionResult {
-    double weight;              ///< Product of exp(-mu_no_rayleigh * L) factors
-    Eigen::Vector3d position;   ///< Entry point to scoring volume (or last position)
-    Eigen::Vector3d direction;  ///< Final direction after any Rayleigh scatters
-    bool hit_scoring;           ///< Whether ray still intersects scoring volume
-};
-
-/// Compute transmission through non-scoring segments with stochastic Rayleigh.
-///
-/// For each non-scoring segment:
-///   1. Weight by exp(-mu_no_rs * L) (analytical for energy-changing processes)
-///   2. Stochastic Rayleigh: sample number of scatters from Poisson(mu_rs * L),
-///      apply direction changes, and re-trace from the scatter position.
-///
-/// @param start_position  Ray origin (source position)
-/// @param start_direction Ray direction (normalized)
-/// @param energy_keV      Photon energy in keV
-/// @param geometry        Detector geometry for ray tracing
-/// @param rng             Random number generator
-/// @return Transmission result with weight, final position/direction, and hit flag
-RayleighTransmissionResult compute_transmission_stochastic_rayleigh(
-    const Eigen::Vector3d& start_position,
-    const Eigen::Vector3d& start_direction,
-    double energy_keV,
-    const Geometry& geometry,
-    std::mt19937_64& rng);
 
 } // namespace ceelo

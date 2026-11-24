@@ -1407,9 +1407,6 @@ EfficiencyCalculator::ThreadTally EfficiencyCalculator::simulate_thread(
 
     std::vector<PathSegment> event_segments;
 
-    // TEMP(perf): the starting commit's FEP-only transport, for A/B.
-    static const bool kLegacyFepOnly = std::getenv("CEELO_PERF_LEGACY_FEP_ONLY") != nullptr;
-
     // FEP-only with source effects splits the events between two strata (see
     // below): the direct one in `kFepDirectSlots` of every `kFepStrataSlots`
     // events, the scattered one in the rest, each weighted by the inverse of
@@ -1418,7 +1415,7 @@ EfficiencyCalculator::ThreadTally EfficiencyCalculator::simulate_thread(
     // precision per CPU second; tuned on iron and lead shields at 59.5-662 keV
     // and water and soil volume sources (within 15% of each case's best).
     const bool fep_source_strata =
-        fep_only_mode_ && !kLegacyFepOnly && source_geometry_.has_source_effects();
+        fep_only_mode_ && source_geometry_.has_source_effects();
     constexpr int kFepStrataSlots = 20;
     constexpr int kFepDirectSlots = 10;
     constexpr double kFepScatterAlpha = 0.75;
@@ -2290,62 +2287,17 @@ EfficiencyCalculator::ThreadTally EfficiencyCalculator::simulate_thread(
             continue;
         }
 
-        // FEP-only mode with source effects: stochastic Rayleigh
-        //  (TEMP(perf): only the starting commit's FEP-only path gets here).
-        if (source_geometry_.has_source_effects()) {
-            auto src_result = source_geometry_.compute_transmission_fep_only(
-                src_pos, direction, energy_keV * 1e-3, rng);
-            total_weight *= src_result.weight;
-
-            if (src_result.direction != direction) {
-                direction = src_result.direction;
-                geometry_.trace_ray(src_pos, direction, event_segments);
-                if (event_segments.empty()) continue;
-                first_seg = nullptr;
-                for (const auto& seg : event_segments) {
-                    if (seg.material) { first_seg = &seg; break; }
-                }
-                if (!first_seg) continue;
-            }
-
-            // Air attenuation: distance from source exit to detector entry
-            if (mu_air_removal > 0.0) {
-                Eigen::Vector3d det_entry = src_pos + direction * std::max(first_seg->t_start, 0.0);
-                double air_dist = (det_entry - src_result.exit_position).norm();
-                total_weight *= std::exp(-mu_air_removal * air_dist);
-            }
-        } else if (mu_air_removal > 0.0) {
-            // No source effects: air gap = distance from source to detector entry
+        // No source effects from here on: with them, full mode took its own
+        // branch above and FEP-only the direct stratum.
+        if (mu_air_removal > 0.0) {
+            // Air gap = distance from source to detector entry
             double air_dist = std::max(first_seg->t_start, 0.0);
             total_weight *= std::exp(-mu_air_removal * air_dist);
         }
 
         Eigen::Vector3d entry_point = src_pos + direction * std::max(first_seg->t_start, 0.0);
 
-        if (fep_only_mode_ && kLegacyFepOnly) {
-            auto rayleigh_result = compute_transmission_stochastic_rayleigh(
-                src_pos, direction, energy_keV, geometry_, rng);
-
-            if (!rayleigh_result.hit_scoring) {
-                continue;
-            }
-            total_weight *= rayleigh_result.weight;
-
-            TransportConfig fep_config = transport_config_;
-            fep_config.fep_only_mode = true;
-            fep_config.force_first_interaction = force_interaction;
-            auto transport_result = transport_photon(
-                rayleigh_result.position, rayleigh_result.direction, energy_keV,
-                geometry_, fep_config, rng);
-            total_weight *= transport_result.weight;
-            if (transport_result.forced_absorption) tally.num_forced_absorption++;
-
-            if (std::abs(transport_result.energy_deposited_scoring - energy_keV) < fep_window_keV_) {
-                tally.num_fep++;
-                tally.sum_fep_weights += total_weight;
-                tally.sum_fep_w_sq += total_weight * total_weight;
-            }
-        } else if (fep_only_mode_) {
+        if (fep_only_mode_) {
             score_fep_only(src_pos, direction, energy_keV,
                            std::max(first_seg->t_start, 0.0), total_weight);
         } else {

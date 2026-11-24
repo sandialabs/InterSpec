@@ -246,22 +246,6 @@ public:
     /// Outermost extent radius (for overlap checking).
     double outermost_extent_radius() const;
 
-    /// Result of FEP-only source transmission with stochastic Rayleigh.
-    struct SourceTransmissionResult {
-        double weight;                  ///< Transmission weight (product of exp(-mu_no_rs * L))
-        Eigen::Vector3d direction;      ///< May be modified by Rayleigh scatters
-        Eigen::Vector3d exit_position;  ///< 3D point where photon exits outermost shield
-    };
-
-    /// Compute transmission through source material + shields with stochastic Rayleigh.
-    /// Same as compute_transmission() but treats Rayleigh elastically: weights by
-    /// exp(-mu_no_rs * path) and stochastically applies Rayleigh direction changes.
-    SourceTransmissionResult compute_transmission_fep_only(
-        const Eigen::Vector3d& position,
-        const Eigen::Vector3d& direction,
-        double energy_MeV,
-        std::mt19937_64& rng) const;
-
     /// A secondary photon produced in source material (e.g., 511 keV from PP).
     struct SourceSecondaryPhoton {
         enum class Origin : std::uint8_t {

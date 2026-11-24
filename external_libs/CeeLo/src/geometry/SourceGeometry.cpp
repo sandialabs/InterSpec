@@ -1168,191 +1168,6 @@ double SourceGeometry::point_source_transmission(double energy_MeV) const {
     return std::exp(-total_mu_L);
 }
 
-SourceGeometry::SourceTransmissionResult SourceGeometry::compute_transmission_fep_only(
-    const Eigen::Vector3d& position,
-    const Eigen::Vector3d& direction,
-    double energy_MeV,
-    std::mt19937_64& rng) const
-{
-    constexpr double kTwoPi = 2.0 * 3.14159265358979323846;
-    std::uniform_real_distribution<double> uniform(0.0, 1.0);
-
-    double energy_keV = energy_MeV * 1e3;
-    double weight = 1.0;
-    Eigen::Vector3d dir = direction;
-    double total_path = 0.0;  // accumulate path for exit_position
-
-    // Helper: process a single material layer (path length known)
-    auto process_layer = [&](const Material* mat, double path) {
-        if (!mat || path <= 0.0) return;
-        total_path += path;
-        MacroscopicXS xs = mat->macroscopic_xs(energy_MeV);
-        double mu_no_rs = xs.mu_pe + xs.mu_cs + xs.mu_pp;
-        double mu_rs = rayleigh_enabled_ ? xs.mu_rs : 0.0;
-
-        weight *= std::exp(-mu_no_rs * path);
-
-        // Stochastic Rayleigh
-        double lambda_rs = mu_rs * path;
-        int n_scatter = 0;
-        if (lambda_rs > 0.01) {
-            std::poisson_distribution<int> poisson(lambda_rs);
-            n_scatter = poisson(rng);
-        } else if (lambda_rs > 1e-10) {
-            n_scatter = (uniform(rng) < lambda_rs) ? 1 : 0;
-        }
-
-        if (n_scatter > 0) {
-            int Z_rs = mat->select_element(energy_MeV, 2 /*RS*/, uniform(rng));
-            for (int i = 0; i < n_scatter; ++i) {
-                double cos_theta = sample_rayleigh_cos_theta(Z_rs, energy_keV, rng);
-                double phi = kTwoPi * uniform(rng);
-                dir = rotate_direction(dir, cos_theta, phi);
-            }
-        }
-    };
-
-    // With cores, one ordered walk replaces the per-layer loops (see
-    //  compute_transmission).  process_layer can turn the photon (Rayleigh), and
-    //  every layer past a turn must be traced along the NEW direction - which is
-    //  what the per-shape loops below do by re-deriving the direction each
-    //  iteration.  Here that means re-tracing the rest of the stack from the
-    //  turn point.  Voids advance the position without being processed.
-    if (has_attenuating_interior_) {
-        constexpr int kMaxRetrace = 32;
-        Eigen::Vector3d pos = position;
-        std::vector<SourcePathSegment> segments;
-        for (int retrace = 0; retrace < kMaxRetrace; ++retrace) {
-            const Eigen::Vector3d dir_before = dir;
-            trace_cored_segments(pos, dir_before, segments, SIZE_MAX);
-
-            bool turned = false;
-            for (const SourcePathSegment& seg : segments) {
-                process_layer(seg.material, seg.length);
-                pos += dir_before * seg.length;
-                if (dir != dir_before) { turned = true; break; }
-            }
-            if (!turned) break;
-        }
-        return {weight, dir, pos};
-    }
-
-    // Source material attenuation
-    if (source_material_) {
-        double path = source_material_path(position, direction);
-        process_layer(source_material_, path);
-    }
-
-    // Shielding layers
-    if (shape_ == Shape::Point) {
-        for (const auto& layer : shields()) {
-            assert(layer.is_uniform());
-            process_layer(layer.material, layer.scalar_thickness());
-        }
-    } else if (shape_ == Shape::Cylindrical) {
-        double inner_r = cyl_radius_;
-        double inner_half_z = cyl_half_length_;
-        Eigen::Vector3d local_pos = cyl_rotation_ * (position - cyl_center_);
-
-        for (const auto& layer : shields()) {
-            // Recompute local_dir each iteration: process_layer may change dir
-            // via Rayleigh scattering in an earlier layer.
-            Eigen::Vector3d local_dir = cyl_rotation_ * dir;
-
-            assert(layer.tx == layer.ty);
-            double outer_r = inner_r + layer.tx;
-            double outer_half_z = inner_half_z + layer.tz;
-
-            auto outer_hit = intersect_cylinder(local_pos, local_dir,
-                                                outer_r, -outer_half_z, outer_half_z);
-            auto inner_hit = intersect_cylinder(local_pos, local_dir,
-                                                inner_r, -inner_half_z, inner_half_z);
-
-            double path = 0.0;
-            if (outer_hit && outer_hit->valid()) {
-                double t0_out = std::max(outer_hit->t_enter, 0.0);
-                double t1_out = outer_hit->t_exit;
-                if (inner_hit && inner_hit->valid()) {
-                    double t1_in = inner_hit->t_exit;
-                    if (t1_in < t1_out) path = t1_out - t1_in;
-                    double t0_in = std::max(inner_hit->t_enter, 0.0);
-                    if (t0_out < t0_in) path += t0_in - t0_out;
-                } else {
-                    path = t1_out - t0_out;
-                }
-            }
-
-            process_layer(layer.material, path);
-
-            inner_r = outer_r;
-            inner_half_z = outer_half_z;
-        }
-    } else if (shape_ == Shape::Rectangular) {
-        double inner_hx = rect_half_dims_.x();
-        double inner_hy = rect_half_dims_.y();
-        double inner_hz = rect_half_dims_.z();
-        Eigen::Vector3d local_pos = rect_rotation_ * (position - rect_center_);
-
-        for (const auto& layer : shields()) {
-            // Recompute local_dir each iteration: process_layer may change dir
-            // via Rayleigh scattering in an earlier layer.
-            Eigen::Vector3d local_dir = rect_rotation_ * dir;
-
-            double outer_hx = inner_hx + layer.tx;
-            double outer_hy = inner_hy + layer.ty;
-            double outer_hz = inner_hz + layer.tz;
-
-            auto outer_hit = intersect_box(local_pos, local_dir,
-                                           outer_hx, outer_hy, -outer_hz, outer_hz);
-            auto inner_hit = intersect_box(local_pos, local_dir,
-                                           inner_hx, inner_hy, -inner_hz, inner_hz);
-
-            double path = 0.0;
-            if (outer_hit && outer_hit->valid()) {
-                double t0_out = std::max(outer_hit->t_enter, 0.0);
-                double t1_out = outer_hit->t_exit;
-                if (inner_hit && inner_hit->valid()) {
-                    double t1_in = inner_hit->t_exit;
-                    if (t1_in < t1_out) path = t1_out - t1_in;
-                    double t0_in = std::max(inner_hit->t_enter, 0.0);
-                    if (t0_out < t0_in) path += t0_in - t0_out;
-                } else {
-                    path = t1_out - t0_out;
-                }
-            }
-
-            process_layer(layer.material, path);
-
-            inner_hx = outer_hx;
-            inner_hy = outer_hy;
-            inner_hz = outer_hz;
-        }
-    } else if (shape_ == Shape::Sphere) {
-        // Spherical shells: ray-trace each shell with the current direction
-        // (Rayleigh in an earlier layer may have changed `dir`).
-        double inner_r = sphere_radius_;
-        for (const auto& layer : shields()) {
-            assert(layer.is_uniform());
-            double outer_r = inner_r + layer.scalar_thickness();
-            double path = spherical_shell_path(sphere_center_, position, dir,
-                                               inner_r, outer_r);
-            process_layer(layer.material, path);
-            inner_r = outer_r;
-        }
-    } else if (shape_ == Shape::Marinelli) {
-        // Beaker wall: path depends on exit surface. Well opening has no wall.
-        double wall_factor = marinelli_wall_factor(position, direction);
-        if (wall_factor > 0.0) {
-            for (const auto& layer : shields()) {
-                assert(layer.is_uniform());
-                process_layer(layer.material, layer.scalar_thickness() * wall_factor);
-            }
-        }
-    }
-
-    return {weight, dir, position + dir * total_path};
-}
-
 std::vector<SourceGeometry::SourcePathSegment> SourceGeometry::trace_source_segments(
     const Eigen::Vector3d& position,
     const Eigen::Vector3d& direction,
@@ -1514,11 +1329,11 @@ void SourceGeometry::trace_cored_segments(
     std::vector<SourcePathSegment>& segments,
     std::size_t max_segments) const
 {
-    // Clear, like trace_source_segments() does.  compute_transmission_fep_only()
-    //  reuses ONE buffer across its retrace iterations, so appending here made
-    //  every Rayleigh turn re-process the segments already walked: the
-    //  attenuation was applied twice and `pos` ran away past the source (a 2 cm
-    //  source reported exit positions over 100 cm out, feeding a bogus air gap).
+    // Clear, like trace_source_segments() does.  The photon walks reuse ONE
+    //  buffer across their re-traces, so appending here made every turn
+    //  re-process the segments already walked: the attenuation was applied twice
+    //  and the position ran away past the source (a 2 cm source reported exit
+    //  positions over 100 cm out, feeding a bogus air gap).
     segments.clear();
 
     // Cores only make sense for an extended source with a hollow interior.
@@ -2099,7 +1914,7 @@ SourceGeometry::SourceFullTransportResult SourceGeometry::transport_source_photo
                         const double sigma_K =
                             xs_data.sigma_K_photoelectric(Z_pe, energy_MeV);
                         const double sigma_tot =
-                            xs_data.sigma_photoelectric(Z_pe, energy_MeV);
+                            seg.material->element_sigma_pe(energy_MeV, Z_pe);
                         f_K = (sigma_tot > 0.0)
                             ? std::min(sigma_K / sigma_tot, 1.0) : 1.0;
                         k_shell = uniform(rng) < f_K;

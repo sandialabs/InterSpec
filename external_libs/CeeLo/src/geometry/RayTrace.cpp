@@ -26,22 +26,14 @@
 #include "geometry/Cylinder.h"
 #include "geometry/Box.h"
 #include "materials/Material.h"
-#include "transport/ComptonScatter.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cassert>
 #include <limits>
 #include <optional>
-#include <random>
-#include <cstdio>    // TEMP(perf)
-#include <cstdlib>   // TEMP(perf)
 
 namespace ceelo {
-
-namespace {
-constexpr double kTwoPi = 2.0 * 3.14159265358979323846;
-} // anonymous namespace
 
 // ---- Geometry member implementations for ray tracing ----
 
@@ -256,17 +248,6 @@ void Geometry::trace_ray(
         trace_cylinder_geometry(origin, direction, segments);
     } else {
         trace_box_geometry(origin, direction, segments);
-    }
-
-    // TEMP(perf): trace dump for divergence hunting.
-    static const bool kDump = std::getenv("CEELO_PERF_TRACE_DUMP") != nullptr;
-    if (kDump) {
-        std::fprintf(stderr, "TRACE o=(%.17g,%.17g,%.17g) d=(%.17g,%.17g,%.17g) n=%zu",
-                     origin.x(), origin.y(), origin.z(),
-                     direction.x(), direction.y(), direction.z(), segments.size());
-        for (const auto& sg : segments)
-            std::fprintf(stderr, " [%.17g,%.17g,%d]", sg.t_start, sg.t_end, int(sg.is_scoring));
-        std::fprintf(stderr, "\n");
     }
 }
 
@@ -842,127 +823,6 @@ double compute_transmission_no_rayleigh(const std::vector<PathSegment>& segments
     }
 
     return std::exp(-total_mu_L);
-}
-
-RayleighTransmissionResult compute_transmission_stochastic_rayleigh(
-    const Eigen::Vector3d& start_position,
-    const Eigen::Vector3d& start_direction,
-    double energy_keV,
-    const Geometry& geometry,
-    std::mt19937_64& rng)
-{
-    std::uniform_real_distribution<double> uniform(0.0, 1.0);
-    std::poisson_distribution<int> poisson; // parameterized per-segment
-
-    double energy_MeV = energy_keV * 1e-3;
-    Eigen::Vector3d position = start_position;
-    Eigen::Vector3d direction = start_direction;
-    double weight = 1.0;
-
-    constexpr int kMaxRetraces = 10;
-    std::vector<PathSegment> segments;
-
-    for (int retrace = 0; retrace <= kMaxRetraces; ++retrace) {
-        geometry.trace_ray(position, direction, segments);
-
-        if (segments.empty()) {
-            return {weight, position, direction, false};
-        }
-
-        bool did_scatter = false;
-
-        for (const auto& seg : segments) {
-            if (seg.is_scoring && seg.material) {
-                // Reached scoring volume — return entry point
-                Eigen::Vector3d entry = position + direction * std::max(seg.t_start, 0.0);
-                return {weight, entry, direction, true};
-            }
-
-            if (!seg.material) continue;
-
-            double L = seg.length();
-            if (L <= 0.0) continue;
-
-            MacroscopicXS xs = seg.material->macroscopic_xs(energy_MeV);
-            double mu_no_rs = xs.mu_pe + xs.mu_cs + xs.mu_pp;
-            double mu_rs = xs.mu_rs;
-
-            // TEMP(perf): A/B switch for the weighting fix below.
-            static const bool kLegacyRayleighWeight =
-                std::getenv("CEELO_PERF_LEGACY_RAYLEIGH_WEIGHT") != nullptr;
-
-            // Analytical weight for energy-changing processes over this segment.
-            // A photon that Rayleigh-scatters inside it is attenuated only as far
-            // as the scatter point: from there it is re-traced along its new
-            // direction, and the rest of this layer is charged then.  (Charging
-            // the whole segment first and the remainder again after the re-trace
-            // attenuated every scattered photon twice over the part of the layer
-            // beyond its scatter point -- 1-2% of the full-energy peak at 60 keV
-            // behind a germanium dead layer.)
-            const double full_segment_weight = weight * std::exp(-mu_no_rs * L);
-            if (kLegacyRayleighWeight) {
-                weight = full_segment_weight;
-                if (weight < 1e-30) {
-                    return {0.0, position, direction, false};
-                }
-            }
-
-            // Stochastic Rayleigh scattering
-            double lambda_rs = mu_rs * L;
-            int n_scatter = 0;
-
-            if (lambda_rs > 0.01) {
-                poisson = std::poisson_distribution<int>(lambda_rs);
-                n_scatter = poisson(rng);
-            } else if (lambda_rs > 1e-10) {
-                // Bernoulli shortcut for thin layers
-                n_scatter = (uniform(rng) < lambda_rs) ? 1 : 0;
-            }
-
-            if (n_scatter == 0 && !kLegacyRayleighWeight) {
-                weight = full_segment_weight;
-                if (weight < 1e-30) {
-                    return {0.0, position, direction, false};
-                }
-            }
-
-            if (n_scatter > 0) {
-                // Sample scatter position: uniform within the segment
-                double frac = uniform(rng);
-                if (!kLegacyRayleighWeight) {
-                    weight *= std::exp(-mu_no_rs * (frac * L));
-                    if (weight < 1e-30) {
-                        return {0.0, position, direction, false};
-                    }
-                }
-                double t_scatter = std::max(seg.t_start, 0.0) + frac * L;
-                position = position + direction * t_scatter;
-
-                // Select element for Rayleigh scattering (use first element by
-                // XS weight — for compounds, select proportionally)
-                int Z_rs = seg.material->select_element(energy_MeV, 2 /*RS*/, uniform(rng));
-
-                // Apply all n_scatter Rayleigh deflections
-                for (int i = 0; i < n_scatter; ++i) {
-                    double cos_theta = sample_rayleigh_cos_theta(Z_rs, energy_keV, rng);
-                    double phi = kTwoPi * uniform(rng);
-                    direction = rotate_direction(direction, cos_theta, phi);
-                }
-
-                // Must re-trace from new position/direction
-                did_scatter = true;
-                break;
-            }
-        }
-
-        if (!did_scatter) {
-            // Traversed all segments without Rayleigh scatter, no scoring hit
-            return {weight, position, direction, false};
-        }
-    }
-
-    // Exceeded max retraces — treat as miss
-    return {weight, position, direction, false};
 }
 
 } // namespace ceelo

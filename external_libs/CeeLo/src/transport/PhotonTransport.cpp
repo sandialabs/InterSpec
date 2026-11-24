@@ -35,7 +35,6 @@
 
 #include <cmath>
 #include <cassert>
-#include <cstdlib>   // TEMP(perf): getenv for the A/B switches
 #include <algorithm>
 #include <deque>
 #include <random>
@@ -46,15 +45,6 @@ namespace ceelo {
 namespace {
 constexpr double kPi    = 3.14159265358979323846;
 constexpr double kTwoPi = 2.0 * kPi;
-
-// TEMP(perf): same-binary A/B switches.
-const bool kNoLadder = std::getenv("CEELO_PERF_NO_LADDER") != nullptr;
-const bool kNoPhotonSafety = std::getenv("CEELO_PERF_NO_PHOTON_SAFETY") != nullptr;
-const bool kNoEntryReuse = std::getenv("CEELO_PERF_NO_ENTRY_REUSE") != nullptr;
-const bool kLegacyFepVoidKill = std::getenv("CEELO_PERF_LEGACY_FEP_VOID_KILL") != nullptr;
-// The FEP-only transport of the starting commit: photons killed on leaving the
-// scoring volume, forced-interaction ladder cut there too.
-const bool kLegacyFepOnly = std::getenv("CEELO_PERF_LEGACY_FEP_ONLY") != nullptr;
 
 /// A segment buffer for one transport_photon frame.  transport_photon recurses
 /// (fluorescence x-rays, bremsstrahlung, annihilation photons), so each live
@@ -383,6 +373,22 @@ TransportResult transport_photon(
 
     double energy_MeV = energy_keV * 1e-3;
 
+    // The last material cross-section lookup.  A photon that crosses a region
+    // without interacting, or whose trace-free step falls through to a traced
+    // one, asks for the same material at the same energy again; this answers
+    // without the thread-local cache.
+    const Material* memo_mat = nullptr;
+    double memo_E_MeV = -1.0;
+    MacroscopicXS memo_xs{0.0, 0.0, 0.0, 0.0};
+    auto material_xs = [&](const Material* mat) {
+        if (mat != memo_mat || energy_MeV != memo_E_MeV) {
+            memo_xs = mat->macroscopic_xs(energy_MeV);
+            memo_mat = mat;
+            memo_E_MeV = energy_MeV;
+        }
+        return memo_xs;
+    };
+
     // Maximum number of transport steps to prevent infinite loops
     const int max_steps = 500;
 
@@ -406,7 +412,7 @@ TransportResult transport_photon(
     // step re-traces, as it always did.
     // ------------------------------------------------------------------
     const bool disjoint = geometry.regions_disjoint();
-    const bool keep_ladder = disjoint && !kNoLadder;
+    const bool keep_ladder = disjoint;
     bool ladder_valid = false;
     double t_pos = 0.0;
     size_t i_seg = 0;
@@ -430,7 +436,7 @@ TransportResult transport_photon(
     };
 
     // Start on the caller's trace of this ray, if it has one.
-    if (traced_ray.segments != nullptr && keep_ladder && !kNoEntryReuse) {
+    if (traced_ray.segments != nullptr && keep_ladder) {
         segments = *traced_ray.segments;
         t_pos = traced_ray.t_position;
         i_seg = 0;
@@ -458,7 +464,7 @@ TransportResult transport_photon(
             mu = 0.0;
             len = seg.t_end - std::max(seg.t_start, t_pos);   // the part ahead of the photon
             if (!seg.material || len <= 0.0) return 0.0;
-            MacroscopicXS xs = seg.material->macroscopic_xs(energy_MeV);
+            MacroscopicXS xs = material_xs(seg.material);
             if (!config.enable_rayleigh) xs.mu_rs = 0.0;
             if (!config.enable_pair_production || energy_keV < 1022.0) xs.mu_pp = 0.0;
             mu = xs.mu_total();
@@ -466,14 +472,8 @@ TransportResult transport_photon(
         };
 
         double tau_total = 0.0;
-        bool seen_scoring = false;
         size_t num_ladder_segs = 0;
         for (const auto& seg : segments) {
-            if (kLegacyFepOnly && config.fep_only_mode && seen_scoring &&
-                seg.material && !seg.is_scoring) {
-                break;   // TEMP(perf): the starting commit's truncated ladder
-            }
-            if (seg.material && seg.is_scoring) seen_scoring = true;
             double mu, len;
             tau_total += segment_tau(seg, mu, len);
             ++num_ladder_segs;
@@ -551,8 +551,8 @@ TransportResult transport_photon(
         // so: a trace would report this region with a boundary farther off than
         // the sampled distance.  Same cross sections, same draw, same point.
         bool interact_here = false;
-        if (!ladder_valid && region_mat != nullptr && !kNoPhotonSafety) {
-            xs = region_mat->macroscopic_xs(energy_MeV);
+        if (!ladder_valid && region_mat != nullptr) {
+            xs = material_xs(region_mat);
             if (!config.enable_rayleigh) xs.mu_rs = 0.0;
             if (!config.enable_pair_production || energy_keV < 1022.0) xs.mu_pp = 0.0;
             const double mu_region = xs.mu_total();
@@ -614,7 +614,7 @@ TransportResult transport_photon(
             in_scoring = seg.is_scoring;
 
             // Compute macroscopic cross-sections in the current material
-            xs = cur_mat->macroscopic_xs(energy_MeV);
+            xs = material_xs(cur_mat);
 
             if (!config.enable_rayleigh) xs.mu_rs = 0.0;
             if (!config.enable_pair_production || energy_keV < 1022.0) xs.mu_pp = 0.0;
@@ -647,48 +647,6 @@ TransportResult transport_photon(
                 // can no longer be full-energy (fep_killed, after each
                 // interaction) -- which is what happens to nearly every photon
                 // that interacts out there.
-                // TEMP(perf): the starting commit's kill-on-exit, for A/B.
-                if (kLegacyFepOnly && config.fep_only_mode && in_scoring) {
-                    bool next_is_scoring = false;
-                    if (keep_ladder) {
-                        // The next region along the ray, 1e-9 past the boundary.
-                        const double t_peek = t_pos + t_end_rel + 1e-9;
-                        size_t j = i_seg + 1;
-                        while (j < segments.size() && segments[j].t_end - t_peek <= 0.0) ++j;
-                        if (j < segments.size()) {
-                            const double gap = std::max(segments[j].t_start - t_peek, 0.0);
-                            // Straight across a void (the bore of a coaxial
-                            // crystal, the removed corner of a bulletized one)
-                            // the photon arrives with its full energy: the
-                            // region beyond the void is what counts.
-                            if (gap < 1e-8 || !kLegacyFepVoidKill)
-                                next_is_scoring = segments[j].is_scoring;
-                        }
-                    } else {
-                        // Overlapping regions: no ladder, so look by ray trace.
-                        std::vector<PathSegment> next_segs;
-                        const Eigen::Vector3d next_pos =
-                            position + direction * (t_end_rel + 1e-9);
-                        geometry.trace_ray(next_pos, direction, next_segs);
-                        bool in_region = false;
-                        for (const auto& ns : next_segs) {
-                            if (ns.t_start < 1e-8 || (ns.t_end > 1e-8 && ns.t_start <= 1e-8)) {
-                                next_is_scoring = ns.is_scoring;
-                                in_region = true;
-                                break;
-                            }
-                        }
-                        // In a void: the nearest region ahead is what counts.
-                        if (!in_region && !next_segs.empty() && !kLegacyFepVoidKill)
-                            next_is_scoring = next_segs.front().is_scoring;
-                    }
-                    if (!next_is_scoring) {
-                        // Energy escaping scoring volume — kill for FEP-only
-                        result.energy_deposited_scoring = 0.0;
-                        result.any_interaction_in_scoring = false;
-                        goto done;
-                    }
-                }
                 // Advance to just past the boundary
                 advance(t_end_rel + 1e-9);
                 continue;
@@ -759,7 +717,7 @@ TransportResult transport_photon(
                     // f_K = σ_K / σ_PE_total.
                     const auto& xs_data = CrossSectionData::instance();
                     double sigma_K = xs_data.sigma_K_photoelectric(Z_pe, energy_MeV);
-                    double sigma_tot = xs_data.sigma_photoelectric(Z_pe, energy_MeV);
+                    double sigma_tot = cur_mat->element_sigma_pe(energy_MeV, Z_pe);
                     double f_K = (sigma_tot > 0.0) ? std::min(sigma_K / sigma_tot, 1.0) : 1.0;
 
                     if (uniform(rng) >= f_K) {
