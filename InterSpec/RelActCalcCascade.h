@@ -82,6 +82,13 @@ namespace GammaInteractionCalc{ class ShieldScatterAugment; }
  (`ceelo::coincidence_sum_pairs`), with the pairs' coincident survival the engine's exact one for pairs of
  level-scheme transitions, and estimated for the rest (see `SummingModel::evaluate`).
 
+ Gammas angularly correlated in the decay data (a2/a4 of their coincidence link) are not independent in
+ direction: a partner removes a line's count with probability eps_tot x g, and a pair sums with its full-energy
+ rate times g, where g = 1 + a2 <P2> + a4 <P4> over the two photons' directions (as CeeLo's engine; see its
+ AngularCorrelation.h).  Those directions are taken as the uniform cone the detector face subtends from the
+ source - the flat-disk model, at the front solid angle - so g goes from the collinear W(0) far away to one at
+ contact (a hemisphere); a geometry-aware response's own (energy-dependent) direction weighting is not used.
+
  Everything is a continuous function of the inputs, and is templated on their type, so it can be evaluated
  inside a Ceres cost function with `ceres::Jet`s.  Units are PhysicalUnits, except energies, which are keV.
  */
@@ -208,8 +215,13 @@ namespace RelActCalcCascade
     /** Indices into `SummingModel::energies()` of the two photons (a is the lower energy one). */
     size_t energy_a = 0, energy_b = 0;
 
-    /** Pairs emitted per (current) decay of the source nuclide; includes the angular-correlation factor. */
+    /** Pairs emitted per (current) decay of the source nuclide, without the angular-correlation factor (which
+     depends on the geometry: it is in `SumPairValue`).
+     */
     double weight = 0.0;
+
+    /** The pair's angular-correlation coefficients (two gammas linked in the decay data), else zero. */
+    double a2 = 0.0, a4 = 0.0;
 
     /** P(b emitted | a emitted), and the reverse - without the angular factor. */
     double prob_b_given_a = 0.0, prob_a_given_b = 0.0;
@@ -278,8 +290,9 @@ namespace RelActCalcCascade
   struct SumPairValue
   {
     /** Absolute full-energy efficiency of photon b, averaged over where photon a's detected counts come from,
-     times the probability nothing else of the decay deposits (the pair's coincident survival); and the same
-     with the roles swapped.  A sum peak's counts are then
+     times the probability nothing else of the decay deposits (the pair's coincident survival), times the pair's
+     angular-correlation factor for the geometry; and the same with the roles swapped.  A sum peak's counts are
+     then
 
          (counts of line a per unit yield) * weight * b_given_a  ==  (same for b) * weight * a_given_b
 

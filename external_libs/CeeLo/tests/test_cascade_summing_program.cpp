@@ -437,16 +437,93 @@ BOOST_AUTO_TEST_CASE(xray_summing_out_matches_engine_rejected_branch) {
 
 BOOST_AUTO_TEST_CASE(first_order_coefficients_are_the_derivative) {
     const std::shared_ptr<const AnalyticCascadeModel> model = make_model({"Co60", 1.0});
-    const SummingOutProgram program(model, {{1173.228, 0.01}, {1332.492, 0.01}});
-    // Emission is per decay of the parent at age zero: after a year, 0.877 of Co-60's initial activity is left.
-    BOOST_CHECK_CLOSE(program.line_emission(0), 0.9985 * std::exp(-std::log(2.0) / 5.2711), 0.1);
-    BOOST_CHECK_CLOSE(program.line_emission(1), 0.9998 * std::exp(-std::log(2.0) / 5.2711), 0.1);
-    const std::vector<std::vector<double>> coef = program.first_order_coefficients();
-    // Each Co-60 line's partner is the other one, emitted in (nearly) every decay that emits it.
-    const std::vector<double>& energies = program.energies();
-    for (std::size_t k = 0; k < energies.size(); ++k) {
-        if (std::abs(energies[k] - 1332.492) < 0.01) BOOST_CHECK_CLOSE(coef[0][k], 1.0, 0.5);
-        if (std::abs(energies[k] - 1173.228) < 0.01) BOOST_CHECK_CLOSE(coef[1][k], 1.0, 0.5);
+    // Each Co-60 line's partner is the other one, emitted in (nearly) every decay that emits it: a coefficient of
+    // one, times the pair's angular factor - collinear, W(0) = 1 + a2 + a4, when no geometry is given.
+    double w0 = 1.0;
+    for (const DecayCascade& dc : model->cascades())
+        for (int m = 0; m < static_cast<int>(dc.members.size()); ++m)
+            for (int mm = 0; mm < static_cast<int>(dc.members.size()); ++mm) {
+                const std::pair<double, double> a = detail::member_link_a2a4(dc, m, mm);
+                if ((a.first != 0.0 || a.second != 0.0)
+                    && std::abs(dc.members[static_cast<std::size_t>(m)].energy_keV - 1173.228) < 0.01
+                    && std::abs(dc.members[static_cast<std::size_t>(mm)].energy_keV - 1332.492) < 0.01)
+                    w0 = angular_correlation_factor_w0(a.first, a.second);
+            }
+    BOOST_TEST_MESSAGE("Co-60 1173/1332 keV W(0) = " << w0);
+    BOOST_CHECK_GT(w0, 1.05);
+
+    for (const bool angular : {false, true}) {
+        const SummingOutProgram program(model, {{1173.228, 0.01}, {1332.492, 0.01}}, {}, angular);
+        // Emission is per decay of the parent at age zero: after a year, 0.877 of Co-60's initial activity is left.
+        BOOST_CHECK_CLOSE(program.line_emission(0), 0.9985 * std::exp(-std::log(2.0) / 5.2711), 0.1);
+        BOOST_CHECK_CLOSE(program.line_emission(1), 0.9998 * std::exp(-std::log(2.0) / 5.2711), 0.1);
+        const std::vector<std::vector<double>> coef = program.first_order_coefficients();
+        const std::vector<double>& energies = program.energies();
+        const double expected = angular ? w0 : 1.0;
+        for (std::size_t k = 0; k < energies.size(); ++k) {
+            if (std::abs(energies[k] - 1332.492) < 0.01) BOOST_CHECK_CLOSE(coef[0][k], expected, 0.5);
+            if (std::abs(energies[k] - 1173.228) < 0.01) BOOST_CHECK_CLOSE(coef[1][k], expected, 0.5);
+        }
+    }
+}
+
+
+// With direction moments - the uniform cone a source sees a flat detector face in, from far away (collinear,
+// W(0)) to touching it (a hemisphere, where the correlation averages out) - the program, given the cone's
+// Legendre moments, matches the engine given the same cone's DirectionMoments.
+BOOST_AUTO_TEST_CASE(angular_factor_with_a_cone_matches_engine) {
+    struct ConeProvider final : EfficiencyProvider {
+        double tot_scale = 1.0, cos_half_angle = 1.0;
+        double fep(double) const override { return 0.05; }
+        double total(double e) const override { return tot_scale * total_eff(e); }
+        bool direction_moments(double, bool, DirectionMoments& m) const override {
+            m = DirectionMoments::cone(cos_half_angle);
+            return true;
+        }
+    };
+    for (const Case& c : {Case{"Co60", 1.0}, Case{"Eu152", 1.0}, Case{"U232", 20.0}, Case{"Th232", 20.0},
+                          Case{"Ba133", 1.0}, Case{"U238", 20.0}}) {
+        const std::shared_ptr<const AnalyticCascadeModel> model = make_model(c);
+        const std::vector<double> energies = line_energies(*model, 1.0e-7);
+        std::vector<PeakWindow> windows;
+        std::vector<SummingOutProgram::Line> lines;
+        for (const double e : energies) {
+            windows.push_back({e, 1.0e-4});
+            lines.push_back({e, 1.0e-4});
+        }
+        const SummingOutProgram program(model, lines);
+        SummingOutProgram::Workspace<double> ws;
+        std::vector<double> tot(program.energies().size()), out(lines.size());
+        double largest_angular_effect = 0.0;
+        for (const double solid_angle : {0.0, 0.01, 0.1, 0.3, 0.5}) {
+            ConeProvider prov;
+            prov.cos_half_angle = 1.0 - 2.0 * solid_angle;
+            const std::vector<AnalyticPeakResult> ref = compute_cascade_analytic(*model, windows, prov);
+            for (std::size_t k = 0; k < tot.size(); ++k) tot[k] = prov.total(program.energies()[k]);
+            const double cq = prov.cos_half_angle;
+            const std::vector<double> q2(tot.size(), 0.5 * cq * (1.0 + cq));
+            const std::vector<double> q4(tot.size(), 0.125 * cq * (1.0 + cq) * (7.0 * cq * cq - 3.0));
+            AxialMoments<double> moments;
+            moments.fep_q2 = moments.tot_q2 = q2.data();
+            moments.fep_q4 = moments.tot_q4 = q4.data();
+            program.evaluate<double>(tot.data(), out.data(), ws, nullptr, &moments);
+
+            std::vector<double> collinear(lines.size());
+            program.evaluate(tot.data(), collinear.data(), ws);
+
+            double worst = 0.0;
+            for (std::size_t i = 0; i < lines.size(); ++i) {
+                if (!ref[i].found) continue;
+                worst = std::max(worst, std::abs(out[i] - ref[i].c_out));
+                largest_angular_effect = std::max(largest_angular_effect, std::abs(out[i] - collinear[i]));
+                BOOST_CHECK_MESSAGE(std::abs(out[i] - ref[i].c_out) < 1.0e-12, c.nuclide << " " << lines[i].energy_keV
+                                    << " keV, solid angle " << solid_angle << ": program " << out[i] << " engine "
+                                    << ref[i].c_out);
+                if (solid_angle == 0.0) BOOST_CHECK_SMALL(out[i] - collinear[i], 1.0e-15);
+            }
+            BOOST_TEST_MESSAGE(c.nuclide << " solid angle " << solid_angle << ": worst |diff| " << worst);
+        }
+        BOOST_TEST_MESSAGE(c.nuclide << ": largest change from the collinear factor " << largest_angular_effect);
     }
 }
 

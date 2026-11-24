@@ -541,7 +541,12 @@ nuclide at changing efficiencies, in a differentiable scalar type.
   pair survival does; a rejected branch's capture and conversion vacancies (`fallback_vac`) sum
   out pairwise, as the engine's `fallback_vacancy_cout`. Each line is its own window, so lines
   closer than their tolerances share the emissions between them, and one emitted less than
-  `min_line_emission` is no line.
+  `min_line_emission` is no line. A gamma primary's correlated partners (a2/a4 linked) remove it
+  with probability eps_tot x g, as the engine's `compute_cout` has it: such a primary gets its own
+  copy of the transition survivals and of the passes over them. `g` comes from the caller's
+  `AxialMoments` - the Legendre moments of the detected directions about the detector axis, per
+  energy - or is the collinear W(0) without them (the engine without direction moments);
+  `coincidence_sum_pairs` gives each pair's a2/a4 for the same purpose.
 - `coincidence_sum_pairs( model, lo, hi )` lists the photon pairs whose energies sum into a
   range, each with its joint emission probability times the angular factor
   (`detail::occurrence_pair_joint`, the function the engine's summing-in uses, lifted out of

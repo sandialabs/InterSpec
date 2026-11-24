@@ -36,7 +36,8 @@ struct CoincidenceSumPair {
     int branch = -1;           ///< index into AnalyticCascadeModel::branches()
     double energy_a = 0.0;     ///< keV; energy_a <= energy_b
     double energy_b = 0.0;
-    /// Pairs emitted per parent decay: branch_weight x P_branch(a and b) x the angular factor W(0) (if asked for).
+    /// Pairs emitted per parent decay: branch_weight x P_branch(a and b) x the collinear angular factor W(0) (if
+    /// asked for) - the factor for a distant detector; a caller that knows its geometry uses `joint`, `a2` and `a4`.
     double weight = 0.0;
     /// `weight` without the angular factor: the probability, per parent decay, that both are emitted.
     double joint = 0.0;
@@ -50,6 +51,9 @@ struct CoincidenceSumPair {
     /// The members' level-scheme transitions (LevelDag::ts index), or -1.
     int transition_a = -1;
     int transition_b = -1;
+    /// The pair's angular-correlation coefficients (two gammas linked in the decay data), else zero: its factor is
+    /// g = 1 + a2 <P2(u.v)> + a4 <P4(u.v)> over the two photons' detected directions u, v (AngularCorrelation.h).
+    double a2 = 0.0, a4 = 0.0;
 };
 
 namespace detail {
@@ -80,9 +84,11 @@ inline double occurrence_marginal(const AnalyticCascadeModel& model, const int b
 
 /// Every pair of summing-in occurrences (gammas, the K/L x-ray lines of converting transitions and of
 /// electron-capture vacancies, 511) of one decay branch with lo_keV <= E_a + E_b <= hi_keV and weight > 0, with
-/// exactly the joint probability and (if `apply_angular_correlation`) the collinear angular factor
-/// compute_cascade_analytic gives the pair.  Pairs are not merged.  The engine's coincident-survival factor
-/// (no third emission deposits) is efficiency dependent, and so is not part of `weight`.
+/// exactly the joint probability and (if `apply_angular_correlation`) the collinear angular factor W(0) that
+/// compute_cascade_analytic gives the pair when its efficiency provider has no direction moments (no detector
+/// geometry; with them, the engine uses the finite-solid-angle factor, AngularCorrelation.h).  Pairs are not
+/// merged.  The engine's coincident-survival factor (no third emission deposits) is efficiency dependent, and so
+/// is not part of `weight`.
 inline std::vector<CoincidenceSumPair> coincidence_sum_pairs(const AnalyticCascadeModel& model,
                                                              const double lo_keV, const double hi_keV,
                                                              const bool apply_angular_correlation = true) {
@@ -114,9 +120,11 @@ inline std::vector<CoincidenceSumPair> coincidence_sum_pairs(const AnalyticCasca
                 const double J = detail::occurrence_pair_joint(pb, x, y, wsp);
                 if (J <= 0.0) continue;
                 double g = 1.0;
-                if (apply_angular_correlation && x.member >= 0 && y.member >= 0 && !x.is_annih && !y.is_annih) {
-                    const std::pair<double, double> a = detail::member_link_a2a4(dc, x.member, y.member);
-                    if (a.first != 0.0 || a.second != 0.0) g = angular_correlation_factor_w0(a.first, a.second);
+                std::pair<double, double> a(0.0, 0.0);
+                if (x.member >= 0 && y.member >= 0 && !x.is_annih && !y.is_annih) {
+                    a = detail::member_link_a2a4(dc, x.member, y.member);
+                    if (apply_angular_correlation && (a.first != 0.0 || a.second != 0.0))
+                        g = angular_correlation_factor_w0(a.first, a.second);
                 }
                 CoincidenceSumPair p;
                 p.branch = b;
@@ -130,12 +138,30 @@ inline std::vector<CoincidenceSumPair> coincidence_sum_pairs(const AnalyticCasca
                 p.b_is_gamma = (y.member >= 0);
                 p.transition_a = x.trans;
                 p.transition_b = y.trans;
+                p.a2 = a.first;
+                p.a4 = a.second;
                 pairs.push_back(p);
             }
         }
     }
     return pairs;
 }
+
+
+/// Where the photons a detector records from the source come from, for the gamma-gamma angular correlation: the
+/// Legendre moments q2 = <P2(cos b)>, q4 = <P4(cos b)> of their directions' angle b to the detector axis, at each
+/// of SummingOutProgram::energies(), weighted by full-energy detection (fep_*) or by any deposit (tot_*).  For
+/// directions axially symmetric about one axis, a correlated pair's factor is
+/// g = 1 + a2 q2(a) q2(b) + a4 q4(a) q4(b) - the engine's AngularCorrelation.h with DirectionMoments::axisymmetric
+/// (a uniform cone of fractional solid angle f: q2 = c(1+c)/2, q4 = c(1+c)(7c^2-3)/8, c = 1 - 2f).  A null
+/// array is the collinear limit, q = 1: the engine's factor when its provider has no direction moments.
+template <class T>
+struct AxialMoments {
+    const T* fep_q2 = nullptr;
+    const T* fep_q4 = nullptr;
+    const T* tot_q2 = nullptr;
+    const T* tot_q4 = nullptr;
+};
 
 
 /// The summing-out factors of a fixed list of lines, as a function of the total (any-deposit) efficiency at a
@@ -173,12 +199,14 @@ public:
 
     template <class T>
     struct Workspace {
-        std::vector<T> f_t, f_ec, down, up, start, residual, transfer, up_no_ec;
+        std::vector<T> f_t, f_ec, down, up, start, residual, transfer, up_no_ec, start_no_ec, f_corr, down_corr, up_corr;
     };
 
+    /// `apply_angular_correlation`: as AnalyticCascadeOptions::apply_angular_correlation - a gamma primary's
+    /// summing-out by a gamma linked to it in the decay data is scaled by their angular factor (see evaluate()).
     SummingOutProgram(std::shared_ptr<const AnalyticCascadeModel> model, const std::vector<Line>& lines,
-                      const std::vector<Pair>& pairs = {})
-        : model_(std::move(model)), lines_(lines), pairs_(pairs) {
+                      const std::vector<Pair>& pairs = {}, const bool apply_angular_correlation = true)
+        : model_(std::move(model)), lines_(lines), pairs_(pairs), angular_(apply_angular_correlation) {
         if (!model_) throw std::invalid_argument("SummingOutProgram: null model");
         build();
     }
@@ -199,11 +227,30 @@ public:
     /// out[i] = summing-out factor of line i, with tot_eff[k] the total efficiency at energies()[k].  If
     /// `pair_survival` is given, pair_survival[j] = the coincident survival of pair j: the probability that
     /// nothing else emitted with the pair deposits energy (the engine's pair_coincident_survival).
+    ///
+    /// A gamma primary is removed by a gamma angularly correlated with it with probability eps_tot x g, g over
+    /// (primary full-energy, partner any-deposit) directions, from `moments` (null: the collinear limit, as the
+    /// engine without direction moments) - per primary, so such a primary gets its own survival passes, as in
+    /// the engine's compute_cout.  Pair survivals and x-ray sources have no angular factor.
     template <class T>
-    void evaluate(const T* tot_eff, T* out, Workspace<T>& ws, T* pair_survival = nullptr) const {
+    void evaluate(const T* tot_eff, T* out, Workspace<T>& ws, T* pair_survival = nullptr,
+                  const AxialMoments<T>* moments = nullptr) const {
         using std::size_t;
         const size_t nlines = lines_.size();
         for (size_t i = 0; i < nlines; ++i) out[i] = T(0.0);
+
+        // The angular factor of a primary (full-energy, energy index ka) and a partner (any deposit, kb).
+        auto moment = [](const T* q, const int k) -> T { return q ? q[k] : T(1.0); };
+        auto angular_g = [&](const int ka, const int kb, const double a2, const double a4) -> T {
+            const T* fq2 = moments ? moments->fep_q2 : nullptr;
+            const T* fq4 = moments ? moments->fep_q4 : nullptr;
+            const T* tq2 = moments ? moments->tot_q2 : nullptr;
+            const T* tq4 = moments ? moments->tot_q4 : nullptr;
+            T g = 1.0 + a2 * moment(fq2, ka) * moment(tq2, kb) + a4 * moment(fq4, ka) * moment(tq4, kb);
+            if (g < 0.0) g = T(0.0);
+            return g;
+        };
+
         if (pair_survival)
             for (size_t j = 0; j < pairs_.size(); ++j) pair_survival[j] = T(1.0);
 
@@ -279,10 +326,10 @@ public:
                     if (br.need_up_no_ec) {
                         // The same with no capture vacancy, which a conversion x-ray primary takes as a
                         // separate factor (as the engine's pair survival does).
-                        ws.start.assign(static_cast<size_t>(dag.n), T(0.0));
+                        ws.start_no_ec.assign(static_cast<size_t>(dag.n), T(0.0));
                         for (int l = 0; l < dag.n; ++l)
-                            ws.start[static_cast<size_t>(l)] = T(dag.feed[static_cast<size_t>(l)]);
-                        up_pass(dag, ws.f_t, ws.start, ws.up_no_ec);
+                            ws.start_no_ec[static_cast<size_t>(l)] = T(dag.feed[static_cast<size_t>(l)]);
+                        up_pass(dag, ws.f_t, ws.start_no_ec, ws.up_no_ec);
                     }
                 }
             }
@@ -477,12 +524,35 @@ public:
                         c = capture_survival[p.ec_isL ? 1 : 0];
                     } else if (p.t >= 0) {
                         const LevelDag::Tr& tr = dag.ts[static_cast<size_t>(p.t)];
+
+                        // Gammas angularly correlated with this (gamma) primary: their survival terms, and the
+                        // passes built on them, are its own (the engine's per-primary f_t copy).
+                        const std::vector<T>* down = &ws.down;
+                        const std::vector<T>* up = &ws.up;
+                        if (!p.ang.empty()) {
+                            bool corr = false;
+                            for (const AngPartner& ap : p.ang) {
+                                const T g = angular_g(p.energy, ap.energy, ap.a2, ap.a4);
+                                if (g == 1.0) continue;
+                                if (!corr) { ws.f_corr = ws.f_t; corr = true; }
+                                T& f = ws.f_corr[static_cast<size_t>(ap.t)];
+                                f = f - ap.p_gamma * tot_eff[ap.energy] * (g - 1.0);
+                                if (f < 0.0) f = T(0.0);
+                            }
+                            if (corr) {
+                                down_pass(dag, ws.f_corr, ws.down_corr);
+                                up_pass(dag, ws.f_corr, ws.start, ws.up_corr);
+                                down = &ws.down_corr;
+                                up = &ws.up_corr;
+                            }
+                        }
+
                         if (br.weak) {
                             // (up x b) is the survival-weighted probability of arriving through the primary;
                             // p.reach is the same with every survival set to 1.  A conversion x-ray of the
                             // transition is constrained as its gamma is.
                             c = (p.reach > 0.0)
-                                ? T(ws.up[static_cast<size_t>(tr.from)] * tr.b * ws.down[static_cast<size_t>(tr.to)]
+                                ? T((*up)[static_cast<size_t>(tr.from)] * tr.b * (*down)[static_cast<size_t>(tr.to)]
                                     / p.reach)
                                 : T(1.0);
                         } else if (p.xray == XrayKind::Conversion && p.separate_ec) {
@@ -492,7 +562,7 @@ public:
                                 / p.base;
                             c *= (1.0 - p.pec_k * sumK - p.pec_l * dep_lmix);
                         } else {
-                            c = dag.survival_out(p.t, ws.down, ws.up);
+                            c = dag.survival_out(p.t, *down, *up);
                         }
                     } else {
                         c = p.is_annih ? off_scheme_annih : off_scheme;
@@ -515,8 +585,12 @@ public:
                 }
 
                 if (!br.valid) {
-                    for (const std::pair<int, double>& mate : p.flat_mates)
-                        c *= (1.0 - mate.second * tot_eff[mate.first]);
+                    for (const FlatMate& mate : p.flat_mates) {
+                        if (mate.a2 != 0.0 || mate.a4 != 0.0)
+                            c *= (1.0 - mate.prob * tot_eff[mate.energy] * angular_g(p.energy, mate.energy, mate.a2, mate.a4));
+                        else
+                            c *= (1.0 - mate.prob * tot_eff[mate.energy]);
+                    }
                 }
 
                 if (p.xray == XrayKind::Fallback) {
@@ -572,6 +646,13 @@ private:
     /// branch without an accepted level scheme, PreparedBranch::fallback_vac).
     enum class XrayKind { None, Conversion, Residual, Capture, Fallback };
 
+    /// A gamma partner angularly correlated with a gamma primary: its transition, energy index, gamma probability
+    /// given the transition, and the pair's a2/a4.
+    struct AngPartner { int t = -1; int energy = -1; double p_gamma = 0.0, a2 = 0.0, a4 = 0.0; };
+    /// A partner of a primary of a branch without a level graph: energy index, P(mate | primary), and the pair's
+    /// angular coefficients (zero if uncorrelated).
+    struct FlatMate { int energy = -1; double prob = 0.0, a2 = 0.0, a4 = 0.0; };
+
     /// A partner of a rejected branch's vacancy: a member, or a back-to-back annihilation pair.
     struct FallbackMate { int energy = -1; double prob = 0.0; bool pair = false; };
     /// K and L1-L3 vacancy probabilities of a rejected branch's other vacancy source.
@@ -591,7 +672,9 @@ private:
         /// probability the transition is passed.
         bool separate_ec = false;
         double base = 0.0, pec_k = 0.0, pec_l = 0.0;
-        std::vector<std::pair<int, double>> flat_mates;  ///< no level graph: (energy index, P(mate | primary))
+        int energy = -1;                               ///< a gamma primary: its energy index (for its moments)
+        std::vector<AngPartner> ang;                   ///< a gamma primary on a transition: correlated partners
+        std::vector<FlatMate> flat_mates;              ///< no level graph: its partners
         std::vector<FallbackMate> fallback_mates;      ///< Fallback: the members it sums out with, in order
         std::vector<VacancyProbs> other_vacancies;     ///< Fallback: the branch's vacancies coincident with it
     };
@@ -935,9 +1018,24 @@ private:
 
                 p.residual = pb.member_residual[static_cast<size_t>(f.m)];
                 p.is_annih = (dc.members[static_cast<size_t>(f.m)].type == CascadeParticleType::Annih511);
+                p.energy = energy_index(dc.members[static_cast<size_t>(f.m)].energy_keV);
                 if (dag.valid && f.t >= 0) {
                     br.any_scheme_primary = true;
                     if (br.weak) p.reach = model_->weak_subset_probability(b, {f.t});
+                    // The gammas of other transitions that the decay data correlate with this one (as the
+                    // engine's compute_cout scans them).
+                    if (angular_ && !p.is_annih) {
+                        for (int i = 0; i < static_cast<int>(dag.ts.size()); ++i) {
+                            const LevelDag::Tr& tr = dag.ts[static_cast<size_t>(i)];
+                            if (i == f.t || tr.gamma_member < 0 || static_cast<size_t>(tr.gamma_member) >= nmem
+                                || !(tr.p_gamma > 0.0))
+                                continue;
+                            const std::pair<double, double> a = detail::member_link_a2a4(dc, f.m, tr.gamma_member);
+                            if (a.first == 0.0 && a.second == 0.0) continue;
+                            p.ang.push_back({i, energy_index(dc.members[static_cast<size_t>(tr.gamma_member)].energy_keV),
+                                             tr.p_gamma, a.first, a.second});
+                        }
+                    }
                 } else if (dag.valid) {
                     br.any_off_scheme_primary = true;
                 }
@@ -949,11 +1047,14 @@ private:
                         double pmate = mate.intensity;
                         for (const CoincidenceLink& lk : primary.coincident)
                             if (lk.partner == mm) { pmate = lk.prob; break; }
-                        p.flat_mates.emplace_back(energy_index(mate.energy_keV), pmate);
+                        const std::pair<double, double> a = (angular_ && !p.is_annih)
+                            ? detail::member_link_a2a4(dc, f.m, mm) : std::pair<double, double>(0.0, 0.0);
+                        p.flat_mates.push_back({energy_index(mate.energy_keV), pmate, a.first, a.second});
                     }
                     if (primary.self_pair_prob > 0.0 && primary.intensity > 0.0)
-                        p.flat_mates.emplace_back(energy_index(primary.energy_keV),
-                                                  std::min(1.0, 2.0 * primary.self_pair_prob / primary.intensity));
+                        p.flat_mates.push_back({energy_index(primary.energy_keV),
+                                                std::min(1.0, 2.0 * primary.self_pair_prob / primary.intensity),
+                                                0.0, 0.0});
                 }
                 br.prims.push_back(std::move(p));
             }
@@ -1008,6 +1109,7 @@ private:
     std::shared_ptr<const AnalyticCascadeModel> model_;
     std::vector<Line> lines_;
     std::vector<Pair> pairs_;
+    bool angular_ = true;
     std::vector<double> energies_;
     int idx511_ = 0;
     std::vector<double> line_emission_, line_xray_emission_;

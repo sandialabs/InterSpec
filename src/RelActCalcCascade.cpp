@@ -710,7 +710,9 @@ SummingModel::SummingModel( const std::vector<SourceInput> &sources,
         const double fep_b = pair_effs.fep[index_of_energy( pair_energies, pair.energy_b )];
         PendingPair cand;
         cand.pair = pair;
-        cand.pair.weight *= per_current_decay;
+        // The pair's angular factor depends on the geometry, so is applied when the model is evaluated: the
+        //  weight is the isotropic one (the bound below is then the one at contact, where the factor is one).
+        cand.pair.weight = pair.joint * per_current_decay;
         cand.pair.joint *= per_current_decay;
         cand.pair.emission_a *= per_current_decay;
         cand.pair.emission_b *= per_current_decay;
@@ -946,8 +948,10 @@ SummingModel::SummingModel( const std::vector<SourceInput> &sources,
         pair.energy_a = index_of_energy( m_energies, cp.energy_a );
         pair.energy_b = index_of_energy( m_energies, cp.energy_b );
         pair.weight = cp.weight;
-        // `weight` carries the angular factor of a both-full-energy pair; a partner's any-deposit does not.
-        //  These are expected numbers of the partner per photon, so can pass one: an annihilation gives two.
+        pair.a2 = cp.a2;
+        pair.a4 = cp.a4;
+        // These are expected numbers of the partner per photon (no angular factor: a partner's any-deposit is
+        //  only used to estimate survival), so can pass one: an annihilation gives two.
         pair.prob_b_given_a = (cp.emission_a > 0.0) ? std::min( 2.0, cp.joint / cp.emission_a ) : 0.0;
         pair.prob_a_given_b = (cp.emission_b > 0.0) ? std::min( 2.0, cp.joint / cp.emission_b ) : 0.0;
         for( size_t i = 0; (pair.program_pair < 0) && (i < pend.program_pairs.size()); ++i )

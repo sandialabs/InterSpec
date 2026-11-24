@@ -149,6 +149,15 @@ vector<double> strong_lines( const SandiaDecay::Nuclide * const nuc, const doubl
 }//strong_lines(...)
 
 
+/** Direction moments of the uniform cone of fractional solid angle `solid_angle` - where the summing model takes
+ the detected photons of a source at that front solid angle to come from - for the engine's angular correlation. */
+GammaInteractionCalc::CascadeSummingCalc::DirectionMomentsFcn cone_moments( const double solid_angle )
+{
+  const ceelo::DirectionMoments cone = ceelo::DirectionMoments::cone( 1.0 - 2.0*solid_angle );
+  return [cone]( double, bool, ceelo::DirectionMoments &m ) -> bool { m = cone; return true; };
+}
+
+
 /** The x-ray lines of the decays of `nuc` (and its progeny) at `age`, emitted more often than `min_yield` per
  decay, above `min_energy` - as RelActCalcAuto lists a nuclide's x-ray lines. */
 vector<double> decay_xray_lines( const SandiaDecay::Nuclide * const nuc, const double age, const double min_yield,
@@ -479,10 +488,12 @@ BOOST_AUTO_TEST_CASE( point_source_matches_engine )
         return g0*RelActCalcCascade::detector_efficiencies( drf, { e } ).total[0];   //a pruned partner
       };
 
+      // The angular correlation over the cone the kernel takes the detected photons to come from.
+      const CascadeSummingCalc::DirectionMomentsFcn cone = cone_moments( g0 );
       const vector<ceelo::AnalyticPeakResultT<double>> same
-                                            = calc.evaluateWindows<double>( nuc, age, windows, fep_fcn, tot_fcn );
+                             = calc.evaluateWindows<double>( nuc, age, windows, fep_fcn, tot_fcn, false, cone );
       const vector<ceelo::AnalyticPeakResultT<double>> full
-                                       = calc.evaluateWindows<double>( nuc, age, windows, fep_fcn, tot_full_fcn );
+                        = calc.evaluateWindows<double>( nuc, age, windows, fep_fcn, tot_full_fcn, false, cone );
 
       double worst_same = 0.0, worst_full = 0.0, largest_loss = 0.0;
       size_t nfound = 0;
@@ -601,7 +612,7 @@ BOOST_AUTO_TEST_CASE( decay_xray_lines_match_engine )
       const function<double(double)> fep_fcn = [&]( double e ) -> double { return at_model_energy( fep_abs, e ); };
       const function<double(double)> tot_fcn = [&]( double e ) -> double { return at_model_energy( tot_abs, e ); };
       const vector<ceelo::AnalyticPeakResultT<double>> engine
-                                          = calc.evaluateWindows<double>( nuc, age, windows, fep_fcn, tot_fcn );
+                         = calc.evaluateWindows<double>( nuc, age, windows, fep_fcn, tot_fcn, false, cone_moments( g0 ) );
 
       double largest_loss = 0.0, worst = 0.0;
       for( size_t i = 0; i < xray_index.size(); ++i )
@@ -897,12 +908,19 @@ BOOST_AUTO_TEST_CASE( sum_peaks_match_engine )
       struct Provider final : public ceelo::EfficiencyProviderT<double>
       {
         const function<double(double)> *fep_f = nullptr, *tot_f = nullptr;
+        double cone_cos = 1.0;
         double fep( double e ) const override { return (*fep_f)( e ); }
         double total( double e ) const override { return (*tot_f)( e ); }
+        bool direction_moments( double, bool, ceelo::DirectionMoments &m ) const override
+        {
+          m = ceelo::DirectionMoments::cone( cone_cos );  //the kernel's cone
+          return true;
+        }
       };
       Provider prov;
       prov.fep_f = &fep_fcn;
       prov.tot_f = &tot_fcn;
+      prov.cone_cos = 1.0 - 2.0*g0;
       ceelo::AnalyticCascadeOptions opts;
       opts.report_pure_sums = true;
       opts.enumerate_triples = false;
@@ -1748,6 +1766,15 @@ BOOST_AUTO_TEST_CASE( sum_pair_in_a_slab_closed_form )
   vector<double> fep, total;
   model.point_efficiencies( g0, fep, total );
 
+  // The 1173 and 1332 keV gammas are angularly correlated (a 4-2-0 cascade): the pair's factor over the cone
+  //  of the front solid angle, between one (touching) and the collinear W(0) = 1 + a2 + a4 (far away).
+  BOOST_CHECK_GT( pair.a2, 0.05 );
+  const double cone_cos = 1.0 - 2.0*g0;
+  const double q2 = 0.5*cone_cos*(1.0 + cone_cos), q4 = 0.125*cone_cos*(1.0 + cone_cos)*(7.0*cone_cos*cone_cos - 3.0);
+  const double angular = 1.0 + pair.a2*q2*q2 + pair.a4*q4*q4;
+  BOOST_CHECK_GT( angular, 1.0 );
+  BOOST_CHECK_LT( angular, 1.0 + pair.a2 + pair.a4 );
+
   for( const double ad_g_cm2 : { 0.0, 5.0, 40.0 } )
   {
     RelActCalc::PhysModelShield<double> self;
@@ -1759,8 +1786,8 @@ BOOST_AUTO_TEST_CASE( sum_pair_in_a_slab_closed_form )
 
     // Nothing else is emitted with the pair, so its coincident survival is one.
     const double xa = (*mu)[pair.energy_a]*self.areal_density, xb = (*mu)[pair.energy_b]*self.areal_density;
-    BOOST_CHECK_CLOSE( value.b_given_a, fep[pair.energy_b]*slab( xa + xb )/slab( xa ), 0.05 );
-    BOOST_CHECK_CLOSE( value.a_given_b, fep[pair.energy_a]*slab( xa + xb )/slab( xb ), 0.05 );
+    BOOST_CHECK_CLOSE( value.b_given_a, angular*fep[pair.energy_b]*slab( xa + xb )/slab( xa ), 0.05 );
+    BOOST_CHECK_CLOSE( value.a_given_b, angular*fep[pair.energy_a]*slab( xa + xb )/slab( xb ), 0.05 );
     if( ad_g_cm2 > 1.0 )   //the two differ: swapping the members would show
       BOOST_CHECK_GT( fabs( slab( xa )/slab( xb ) - 1.0 ), 0.01 );
   }//for( loop over areal densities )
