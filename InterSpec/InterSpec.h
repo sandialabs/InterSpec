@@ -82,6 +82,7 @@ class UndoRedoManager;
 class UserPreferences;
 class GammaCountDialog;
 class PopupDivMenuItem;
+class SpecFileSummary;
 class SpectraFileHeader;
 class PopupWarningWidget;
 class UnitsConverterTool;
@@ -325,11 +326,6 @@ public:
                     std::set<int> sample_numbers,
                     const SpecUtils::SpectrumType spec_type,
                     const Wt::WFlags<SetSpectrumOptions> options = {} );
-
-  //reloadCurrentSpectrum(...): reloads the specified spectrum.  This function
-  //  is useful when you change teh SpecMeas object (e.x. live or real time),
-  //  and would like to propogate this to to the GUI componenets
-  void reloadCurrentSpectrum( SpecUtils::SpectrumType spec_type );
 
   /** Loads either the user-preferred DRF (e.g., they checked a box to always use a DRF for a
    specific serial number or model), or a DRF based on DetectorType/manufacturer/model from
@@ -806,6 +802,12 @@ public:
    */
   ShieldingSourceDisplay *shieldingSourceFit( const bool create_window = true );
   void closeShieldingSourceFit();
+
+  /** If the Activity/Shielding Fit tool is open and the user has changed its model since it was
+   last saved or loaded, saves the model to the foreground SpecMeas, keyed by the displayed
+   foreground sample numbers.  Tool states are only saved for sample numbers the user actually
+   did something for; other sample numbers inherit the most recently used state.
+   */
   void saveShieldingSourceModelToForegroundSpecMeas();
 
   /** Copies into the foreground SpecMeas the state that open tools keep outside of it - the
@@ -813,6 +815,22 @@ public:
    conversation - so a save or export of the foreground includes all of the user's work.
    */
   void syncAllToolStateToForegroundSpecMeas();
+
+  /** Same as #syncAllToolStateToForegroundSpecMeas, but only the analysis tools (Activity/Shielding,
+   Isotopics by nuclides and from peaks) - not the LLM conversation.
+   Only tools the user changed something in are saved; see #saveShieldingSourceModelToForegroundSpecMeas.
+   */
+  void syncToolStatesToForegroundSpecMeas();
+
+  /** For after the displayed foreground (file or sample numbers) changed: loads into each open
+   analysis tool the state saved for the displayed foreground sample numbers.  If there isnt one,
+   the tool keeps what it is showing, which the new samples inherit (and it will only be saved for
+   them if the user then changes something) - unless `new_file`, in which case the new files most
+   recently used state is loaded, if it has one.
+
+   Call #syncToolStatesToForegroundSpecMeas before the displayed foreground changes.
+   */
+  void reloadToolStatesForDisplayedForeground( const bool new_file );
   
   /** Shows the help window; if a preselect (ex., "energy-calibration", or "getting-started"), then that topic will be set to be selected.
    */
@@ -964,9 +982,24 @@ public:
   RelActManualGui *relActManualWidget( const bool createIfNotOpen = false );
   void handleRelActManualClose();
   
+  /** See #saveShieldingSourceModelToForegroundSpecMeas. */
   void saveRelActManualStateToForegroundSpecMeas();
   void saveRelActAutoStateToForegroundSpecMeas();
 #endif
+
+protected:
+  /** Loads into the open tool the state saved for the displayed foreground sample numbers, or if
+   there isnt one, the most recently used state of the foreground file (if `use_most_recent`).
+   Either way, the tool is then marked as not needing to be saved.
+   No undo/redo steps are added.  Returns if a state was loaded.
+   */
+  bool loadShieldingSourceModelFromForegroundSpecMeas( const bool use_most_recent );
+#if( USE_REL_ACT_TOOL )
+  bool loadRelActManualStateFromForegroundSpecMeas( const bool use_most_recent );
+  bool loadRelActAutoStateFromForegroundSpecMeas( const bool use_most_recent );
+#endif
+
+public:
   
 #if( USE_TERMINAL_WIDGET || USE_REL_ACT_TOOL )
   void handleToolTabClosed( const int tabnum );
@@ -1254,7 +1287,34 @@ public:
    */
   void checkEnableViewImageMenuItem();
   
-  void createFileParameterWindow( const SpecUtils::SpectrumType type );
+  /** Shows the "File Meta-Info" tool (View menu), creating it if necessary, set to display `type`. */
+  SpecFileSummary *showFileMetaInfoTool( const SpecUtils::SpectrumType type );
+
+  /** Closes the "File Meta-Info" tool, if open. */
+  void closeFileMetaInfoTool();
+
+  /** The "File Meta-Info" tool, if open, or nullptr; does not create it. */
+  SpecFileSummary *fileMetaInfoTool();
+
+  /** To be called after the meta-information (live/real time, start time, file name, remarks, ...)
+   of a loaded SpecMeas is edited - e.g., by the File Meta-Info tool, or its undo/redo - so the
+   displays reflect the change without a reload.
+
+   When `dataDisplayChanged` (live time, real time, start time, or source type changed), the
+   charts showing `meas` are re-summed (keeping the energy range, and any display scale factors the
+   user set), and the time chart re-rendered.  Always refreshes the files Spectrum Manager / Spectrum
+   Files entry, and the File Meta-Info tool, if open.
+
+   Does not emit #displayedSpectrumChanged.
+
+   TODO: tools whose results depend on live time, but only refresh on #displayedSpectrumChanged
+     (e.g., Quick MDA / DetectionLimitSimple, the Detection Confidence tool) are not updated by a
+     live/real-time edit until one of their own inputs changes; a lightweight "displayed data
+     changed" signal they could listen to would fix this.  (Emitting #displayedSpectrumChanged
+     instead is heavy, and makes listeners, like the File Meta-Info tool, reset their selections.)
+   */
+  void handleSpecMeasMetaInfoEdited( const std::shared_ptr<SpecMeas> &meas,
+                                     const bool dataDisplayChanged );
 protected:
 
   //doFinishupSetSpectrumWork(...): intended to do things like calculate the
@@ -1948,6 +2008,7 @@ protected:
   Wt::Core::observing_ptr<UnitsConverterTool> m_unitsConverter;
   Wt::Core::observing_ptr<FluxToolWindow> m_fluxTool;
   Wt::Core::observing_ptr<MakeDrfWindow> m_makeDrfTool;
+  Wt::Core::observing_ptr<SpecFileSummary> m_fileMetaInfoWindow;
   
   
 #if( USE_GOOGLE_MAP || USE_LEAFLET_MAP )
@@ -2137,7 +2198,7 @@ protected:
    The backstop for `~InterSpec`: those factories give ownership to `wApp`, so a dialog nobody
    explicitly tears down survives `root()->clear()` on "Clear Session..." and stays clickable with a
    dangling `InterSpec *`.  The members above are torn down by name; this catches the many dialogs
-   created *locally* with no member holding them (`SpecFileSummary`, the External RID warning, ...).
+   created *locally* with no member holding them (the External RID warning, ...).
 
    Non-owning `observing_ptr`s, so entries auto-null as dialogs are destroyed the normal way; the
    destructor only acts on survivors.  Compacted in #trackToolDialog so a long session does not

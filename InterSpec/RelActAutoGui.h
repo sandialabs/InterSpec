@@ -298,6 +298,26 @@ public:
   void deSerializeWithUndo( const RelActCalcAuto::RelActAutoGuiState &state,
                             const std::string &undo_description );
 
+  /** Returns if the user has changed the configuration (an edit, undo/redo of one, or a
+   user-initiated load like a preset or an LLM tool call) since #markStateSaved was last called -
+   including an edit whose render is still pending.  Re-calculating because other samples are
+   displayed does not count.
+
+   Used so the configuration is only saved to the foreground `SpecMeas`, for the displayed sample
+   numbers, when the user actually did something with it; see
+   `InterSpec::saveRelActAutoStateToForegroundSpecMeas()`.
+   */
+  bool stateNeedsSaving() const;
+
+  /** Marks the current configuration as saved to (or just loaded from) the foreground `SpecMeas`. */
+  void markStateSaved();
+
+  /** For after a state saved with the spectrum file was loaded with #deSerialize: makes the presets
+   selector show "Custom" (re-using that entry if it is already selected), rather than the name of a
+   preset the loaded state may have nothing to do with.
+   */
+  void showLoadedStateAsCustom();
+
   /** Sets the displayed energy range of this tools chart, keeping the undo/redo baseline in sync.
 
    Always use this instead of calling `m_spectrum->setXAxisRange(...)` directly: the chart does not
@@ -545,6 +565,14 @@ protected:
    a new config.
    */
   bool m_loading_preset;
+
+  /** See #stateNeedsSaving. */
+  bool m_state_needs_saving;
+
+  /** Set by #markStateSaved when an edit was still waiting to be rendered, so the next #render
+   doesnt flag that (already saved) edit as needing to be saved again.
+   */
+  bool m_pending_edit_saved;
   
   /** The currently selected preset index; we keep this around to compare the new index
    to when #m_preset gets changed.

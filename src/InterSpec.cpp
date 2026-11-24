@@ -1540,6 +1540,7 @@ InterSpec::~InterSpec() noexcept(true)
   AuxWindow::deleteAuxWindow( m_unitsConverter.get() );
   AuxWindow::deleteAuxWindow( m_fluxTool.get() );
   AuxWindow::deleteAuxWindow( m_makeDrfTool.get() );
+  AuxWindow::deleteAuxWindow( m_fileMetaInfoWindow.get() );
   AuxWindow::deleteAuxWindow( m_simpleActivityCalcWindow.get() );
   AuxWindow::deleteAuxWindow( m_helpWindow.get() );
   AuxWindow::deleteAuxWindow( m_useInfoWindow.get() );
@@ -1586,7 +1587,7 @@ InterSpec::~InterSpec() noexcept(true)
     m_fileManager->deleteSpectrumManager();
 
   // Backstop for every dialog the named teardowns above do not cover.  Most tool dialogs are
-  //  created *locally* with no member holding them (`SpecFileSummary`, the External RID warning,
+  //  created *locally* with no member holding them (the External RID warning, the Peak Editor,
   //  ...), yet their handlers capture an `InterSpec *` just the same - and since `AuxWindow::make`
   //  gives ownership to `wApp`, nothing else would ever destroy them.  Both factories register here
   //  via `WidgetUtils::trackSessionDialog`, so this catches those, and any window added in future.
@@ -1861,6 +1862,8 @@ void InterSpec::layoutSizeChanged( int w, int h )
         // The help window is kept open (it is often read alongside the app), just re-fit to the screen.
         if( m_helpWindow )
           m_helpWindow->refitPhoneFullScreen();
+        if( m_fileMetaInfoWindow )
+          m_fileMetaInfoWindow->refitPhoneFullScreen();
         if( m_licenseWindow )
           deleteLicenseAndDisclaimersWindow();
         if( m_useInfoWindow )
@@ -4478,7 +4481,7 @@ void InterSpec::loadStateFromDb( Wt::Dbo::ptr<UserState> entry )
     //  20250303: for a long time (10 years?) we've just stored the ShieldingSourceModel as part of
     //            `SpecMeas`, and we arent doing a great job of actually loading the associated
     //            model, so lets just not.  I guess we could/should set `fitmodel->xmlData` to
-    //            `foreground->setShieldingSourceModel(...)`, but this would require testing I dont
+    //            `foreground->setToolState(...)`, but this would require testing I dont
     //            think I can do easily, so we'll just ignore this.
     //Dbo::ptr<ShieldingSourceModel> fitmodel;
     //if( entry->shieldSourceModelId >= 0 )
@@ -8060,6 +8063,15 @@ void InterSpec::addViewMenu( WWidget *parent )
   m_showMultimedia->triggered().connect( this, [this](){ showMultimedia( SpecUtils::SpectrumType::Foreground ); } );
   HelpSystem::attachToolTipOn( m_showMultimedia, WString::tr("app-mi-tt-view-img"), showToolTips );
   m_showMultimedia->disable();
+
+  PopupDivMenuItem *fileMetaItem = m_displayOptionsPopupDiv->addMenuItem( WString::tr("app-mi-view-file-meta"), "" );
+  fileMetaItem->triggered().connect( this, [this](){ showFileMetaInfoTool( SpecUtils::SpectrumType::Foreground ); } );
+  HelpSystem::attachToolTipOn( fileMetaItem, WString::tr("app-mi-tt-view-file-meta"), showToolTips );
+  fileMetaItem->setDisabled( !m_dataMeasurement );
+  displayedSpectrumChanged().connect( fileMetaItem, [this,fileMetaItem]( SpecUtils::SpectrumType,
+                                     std::shared_ptr<SpecMeas>, std::set<int>, std::vector<std::string> ){
+    fileMetaItem->setDisabled( !m_dataMeasurement );
+  } );
   
   m_featureMarkerMenuItem = m_displayOptionsPopupDiv->addMenuItem( WString::tr("app-mi-view-feature-markers"), "", true );
   HelpSystem::attachToolTipOn( m_featureMarkerMenuItem, WString::tr("app-mi-tt-view-feature-markers"),
@@ -8607,7 +8619,19 @@ void InterSpec::finishHardBackgroundSub( std::shared_ptr<bool> truncate_neg, std
              << e.what() << endl;
       }//try / catch to fit peaks
     }//if( we need to refit peaks )
-    
+
+    // Carry over the analysis tool states the displayed foreground samples use (saving any changes
+    //  first), as the background subtracted spectrum continues the same analysis.
+    syncToolStatesToForegroundSpecMeas();
+    const set<int> &fore_samples = displayedSamples( SpecUtils::SpectrumType::Foreground );
+    for( int i = 0; i < static_cast<int>(SpecMeas::ToolState::NumToolStates); ++i )
+    {
+      const SpecMeas::ToolState type = static_cast<SpecMeas::ToolState>( i );
+      const shared_ptr<const rapidxml::xml_document<char>> state = m_dataMeasurement->toolState( type, fore_samples );
+      if( state && state->first_node() )
+        newmeas->setToolState( type, {newspec->sample_number()}, SampleKeyedToolStates::cloneToDoc( state->first_node() ) );
+    }//for( loop over tool types )
+
     // Get rid of the previously displayed background if there was one
     setSpectrum( nullptr, {}, SpecUtils::SpectrumType::Background, {} );
     
@@ -10527,11 +10551,76 @@ void InterSpec::deleteDecayBatchCalcWindow()
 }//void deleteDecayBatchCalcWindow()
 
 
-void InterSpec::createFileParameterWindow( const SpecUtils::SpectrumType type )
+SpecFileSummary *InterSpec::showFileMetaInfoTool( const SpecUtils::SpectrumType type )
 {
-  SpecFileSummary *window = AuxWindow::make<SpecFileSummary>( type, this );
-  window->addChild( std::make_unique<UndoRedoManager::BlockGuiUndoRedo>() ); // BlockGuiUndoRedo is WObject, so this `new` doesnt leak
-}//void createFileParameterWindow()
+  if( m_fileMetaInfoWindow )
+  {
+    m_fileMetaInfoWindow->setSpectrumType( type );
+    m_fileMetaInfoWindow->show();
+    m_fileMetaInfoWindow->centerWindowHeavyHanded();
+    return m_fileMetaInfoWindow.get();
+  }//if( m_fileMetaInfoWindow )
+
+  m_fileMetaInfoWindow = AuxWindow::make<SpecFileSummary>( type, this );
+  m_fileMetaInfoWindow->finished().connect( this, &InterSpec::closeFileMetaInfoTool );
+
+  if( m_undo && m_undo->canAddUndoRedoNow() )
+  {
+    auto undo = [](){
+      InterSpec *viewer = InterSpec::instance();
+      if( viewer )
+        viewer->closeFileMetaInfoTool();
+    };
+    auto redo = [type](){
+      InterSpec *viewer = InterSpec::instance();
+      if( viewer )
+        viewer->showFileMetaInfoTool( type );
+    };
+    m_undo->addUndoRedoStep( std::move(undo), std::move(redo), "Show File Meta-Info." );
+  }//if( m_undo && m_undo->canAddUndoRedoNow() )
+
+  return m_fileMetaInfoWindow.get();
+}//SpecFileSummary *showFileMetaInfoTool( const SpecUtils::SpectrumType type )
+
+
+void InterSpec::closeFileMetaInfoTool()
+{
+  if( !m_fileMetaInfoWindow )
+    return;
+
+  // Commit an edit the user may still have had focus in, so it isnt lost.
+  m_fileMetaInfoWindow->commitPendingEdits();
+
+  if( m_undo && m_undo->canAddUndoRedoNow() )
+  {
+    // Re-open showing the same measurement; the file is looked up when executed, and if it is no
+    //  longer displayed, the sample may not exist, in which case the tool shows its default.
+    const SpecUtils::SpectrumType type = m_fileMetaInfoWindow->spectrumType();
+    const int sampleNumber = m_fileMetaInfoWindow->sampleNumber();
+    const string detName = m_fileMetaInfoWindow->detectorName();
+    auto undo = [type, sampleNumber, detName](){
+      InterSpec *viewer = InterSpec::instance();
+      SpecFileSummary *tool = viewer ? viewer->showFileMetaInfoTool( type ) : nullptr;
+      if( tool )
+        tool->selectMeasurement( sampleNumber, detName );
+    };
+    auto redo = [](){
+      InterSpec *viewer = InterSpec::instance();
+      if( viewer )
+        viewer->closeFileMetaInfoTool();
+    };
+    m_undo->addUndoRedoStep( std::move(undo), std::move(redo), "Close File Meta-Info." );
+  }//if( m_undo && m_undo->canAddUndoRedoNow() )
+
+  AuxWindow::deleteAuxWindow( m_fileMetaInfoWindow.get() );
+  assert( !m_fileMetaInfoWindow );
+}//void closeFileMetaInfoTool()
+
+
+SpecFileSummary *InterSpec::fileMetaInfoTool()
+{
+  return m_fileMetaInfoWindow.get();
+}//SpecFileSummary *fileMetaInfoTool()
 
 
 #if( USE_GOOGLE_MAP )
@@ -11186,27 +11275,8 @@ RelActAutoGui *InterSpec::relActAutoWindow( const bool createIfNotOpen )
   
   m_relActAutoWindow->finished().connect( this, [this](){ handleRelActAutoClose(); } );
   
-  try
-  {
-    std::unique_ptr<RelActCalcAuto::RelActAutoGuiState> relActState = m_dataMeasurement
-    ? m_dataMeasurement->getRelActAutoGuiState()
-    : nullptr;
-    if( relActState )
-    {
-      m_relActAutoGui->deSerialize( *relActState );
-      m_relActAutoGui->checkIfInUserConfigOrCreateOne( true );
-    }
-  }catch( std::exception &e )
-  {
-    passMessage( "Error setting &quot;Isotopics from nuclides&quot; state to previously used state: "
-                + std::string(e.what()), WarningWidget::WarningMsgHigh );
-    
-#if( PERFORM_DEVELOPER_CHECKS )
-    log_developer_error( __func__, ("Error deserializing Rel. Act. GUI state: " + string(e.what())).c_str() );
-#endif
-    
-    //assert( 0 );
-  }//try / catch
+  // The state saved for the displayed samples, or else the one most recently used for this file.
+  loadRelActAutoStateFromForegroundSpecMeas( true );
   
   if( m_undo && m_undo->canAddUndoRedoNow() )
   {
@@ -11300,24 +11370,8 @@ RelActManualGui *InterSpec::createRelActManualWidget()
   assert( m_relActManualMenuItem );
   m_relActManualMenuItem->disable();
   
-  try
-  {
-    rapidxml::xml_document<char> *relActSate = m_dataMeasurement
-                                                 ? m_dataMeasurement->relActManualGuiState()
-                                                 : nullptr;
-    if( relActSate && relActSate->first_node() )
-      m_relActManualGui->deSerialize( relActSate->first_node() );
-  }catch( std::exception &e )
-  {
-    passMessage( "Error setting &quot;Isotopics from peaks&quot; state to previously used state: "
-                 + std::string(e.what()), WarningWidget::WarningMsgHigh );
-    
-#if( PERFORM_DEVELOPER_CHECKS )
-    log_developer_error( __func__, ("Error deserializing Rel. Act. GUI state: " + string(e.what())).c_str() );
-#endif
-    
-    assert( 0 );
-  }//try / catch
+  // The state saved for the displayed samples, or else the one most recently used for this file.
+  loadRelActManualStateFromForegroundSpecMeas( true );
   
   if( m_undo && m_undo->canAddUndoRedoNow() )
   {
@@ -11382,21 +11436,24 @@ void InterSpec::handleRelActManualClose()
 
 void InterSpec::saveRelActManualStateToForegroundSpecMeas()
 {
-  if( !m_relActManualGui || !m_dataMeasurement )
+  // Only save what the user changed, so other samples keep inheriting the most recently used state.
+  if( !m_relActManualGui || !m_dataMeasurement || !m_relActManualGui->stateNeedsSaving() )
     return;
   
-  string xml_data;
   std::unique_ptr<rapidxml::xml_document<char>> doc( new rapidxml::xml_document<char>() );
   
   m_relActManualGui->serialize( doc.get() );
   
-  m_dataMeasurement->setRelActManualGuiState( std::move(doc) );
+  m_dataMeasurement->setToolState( SpecMeas::ToolState::RelActManual,
+                                   displayedSamples(SpecUtils::SpectrumType::Foreground), std::move(doc) );
+  m_relActManualGui->markStateSaved();
 }//void saveRelActManualStateToForegroundSpecMeas()
 
 
 void InterSpec::saveRelActAutoStateToForegroundSpecMeas()
 {
-  if( !m_relActAutoGui || !m_dataMeasurement )
+  // Only save what the user changed, so other samples keep inheriting the most recently used state.
+  if( !m_relActAutoGui || !m_dataMeasurement || !m_relActAutoGui->stateNeedsSaving() )
     return;
 
   RelActCalcAuto::RelActAutoGuiState state;
@@ -11404,12 +11461,93 @@ void InterSpec::saveRelActAutoStateToForegroundSpecMeas()
   try
   {
     m_relActAutoGui->serialize( state );
-    m_dataMeasurement->setRelActAutoGuiState( &state );
+    m_dataMeasurement->setRelActAutoGuiState( displayedSamples(SpecUtils::SpectrumType::Foreground), &state );
+    m_relActAutoGui->markStateSaved();
   }catch( std::exception &e )
   {
     passMessage( "Error saving Rel. Act. Auto state: " + string(e.what()), WarningWidget::WarningMsgHigh );
   }
 }//void saveRelActAutoStateToForegroundSpecMeas()
+
+
+bool InterSpec::loadRelActManualStateFromForegroundSpecMeas( const bool use_most_recent )
+{
+  if( !m_relActManualGui )
+    return false;
+
+  bool loaded = false;
+  if( m_dataMeasurement )
+  {
+    const set<int> &samples = displayedSamples( SpecUtils::SpectrumType::Foreground );
+    bool is_exact = false;
+    const shared_ptr<const rapidxml::xml_document<char>> doc
+              = m_dataMeasurement->toolState( SpecMeas::ToolState::RelActManual, samples, &is_exact );
+
+    if( doc && doc->first_node() && (is_exact || use_most_recent) )
+    {
+      try
+      {
+        UndoRedoManager::BlockUndoRedoInserts undo_blocker;
+        m_relActManualGui->deSerialize( doc->first_node() );
+        loaded = true;
+
+        if( is_exact )
+          m_dataMeasurement->markToolStateUsed( SpecMeas::ToolState::RelActManual, samples );
+      }catch( std::exception &e )
+      {
+        passMessage( "Error setting &quot;Isotopics from peaks&quot; state to previously used state: "
+                     + std::string(e.what()), WarningWidget::WarningMsgHigh );
+#if( PERFORM_DEVELOPER_CHECKS )
+        log_developer_error( __func__, ("Error deserializing Rel. Act. GUI state: " + string(e.what())).c_str() );
+#endif
+      }//try / catch
+    }//if( we have a state to use )
+  }//if( m_dataMeasurement )
+
+  m_relActManualGui->markStateSaved();
+
+  return loaded;
+}//bool loadRelActManualStateFromForegroundSpecMeas( const bool use_most_recent )
+
+
+bool InterSpec::loadRelActAutoStateFromForegroundSpecMeas( const bool use_most_recent )
+{
+  if( !m_relActAutoGui )
+    return false;
+
+  bool loaded = false;
+  if( m_dataMeasurement )
+  {
+    try
+    {
+      const set<int> &samples = displayedSamples( SpecUtils::SpectrumType::Foreground );
+      bool is_exact = false;
+      const unique_ptr<RelActCalcAuto::RelActAutoGuiState> state
+                                   = m_dataMeasurement->getRelActAutoGuiState( samples, &is_exact );
+      if( state && (is_exact || use_most_recent) )
+      {
+        UndoRedoManager::BlockUndoRedoInserts undo_blocker;
+        m_relActAutoGui->deSerialize( *state );
+        m_relActAutoGui->showLoadedStateAsCustom();
+        loaded = true;
+
+        if( is_exact )
+          m_dataMeasurement->markToolStateUsed( SpecMeas::ToolState::RelActAuto, samples );
+      }//if( we have a state to use )
+    }catch( std::exception &e )
+    {
+      passMessage( "Error setting &quot;Isotopics from nuclides&quot; state to previously used state: "
+                  + std::string(e.what()), WarningWidget::WarningMsgHigh );
+#if( PERFORM_DEVELOPER_CHECKS )
+      log_developer_error( __func__, ("Error deserializing Rel. Act. GUI state: " + string(e.what())).c_str() );
+#endif
+    }//try / catch
+  }//if( m_dataMeasurement )
+
+  m_relActAutoGui->markStateSaved();
+
+  return loaded;
+}//bool loadRelActAutoStateFromForegroundSpecMeas( const bool use_most_recent )
 
 #endif //#if( USE_REL_ACT_TOOL )
 
@@ -11558,10 +11696,6 @@ void InterSpec::addToolsMenu( Wt::WWidget *parent )
     item->triggered().connect( this, [this](){ showMakeDrfWindow(); } );
   }
   
-  item = popup->addMenuItem( WString::tr("app-mi-tools-file-par") );
-  HelpSystem::attachToolTipOn( item, WString::tr("app-mi-tt-tools-file-par"), showToolTips );
-  item->triggered().connect( this, [this](){ createFileParameterWindow( SpecUtils::SpectrumType::Foreground ); } );
-
   item = popup->addMenuItem( WString::tr("app-mi-tools-en-sum") );
   HelpSystem::attachToolTipOn( item, WString::tr("app-mi-tt-tools-en-sum"), showToolTips );
   item->triggered().connect( this, [this](){ showGammaCountDialog(); } );
@@ -11983,29 +12117,92 @@ ShieldingSourceDisplay *InterSpec::shieldingSourceFit( const bool create_window 
 
 void InterSpec::saveShieldingSourceModelToForegroundSpecMeas()
 {
-  if( !m_shieldingSourceFitWindow || !m_shieldingSourceFit || !m_dataMeasurement )
+  // Only save what the user changed, so other samples keep inheriting the most recently used model.
+  if( !m_shieldingSourceFitWindow || !m_shieldingSourceFit || !m_dataMeasurement
+     || !m_shieldingSourceFit->stateNeedsSaving() )
     return;
   
-  string xml_data;
   std::unique_ptr<rapidxml::xml_document<char>> doc( new rapidxml::xml_document<char>() );
   
   m_shieldingSourceFit->serialize( doc.get() );
   
-  m_dataMeasurement->setShieldingSourceModel( std::move(doc) );
+  m_dataMeasurement->setToolState( SpecMeas::ToolState::ShieldingSourceFit,
+                                   displayedSamples(SpecUtils::SpectrumType::Foreground), std::move(doc) );
+  m_shieldingSourceFit->markStateSaved();
 }//void saveShieldingSourceModelToForegroundSpecMeas()
 
 
+bool InterSpec::loadShieldingSourceModelFromForegroundSpecMeas( const bool use_most_recent )
+{
+  if( !m_shieldingSourceFit )
+    return false;
+
+  // A fit of the previously displayed samples must not land on these ones.
+  m_shieldingSourceFit->cancelModelFitWithNoUpdate();
+
+  bool loaded = false;
+  if( m_dataMeasurement )
+  {
+    const set<int> &samples = displayedSamples( SpecUtils::SpectrumType::Foreground );
+    bool is_exact = false;
+    const shared_ptr<const rapidxml::xml_document<char>> doc
+                                  = m_dataMeasurement->shieldingSourceModel( samples, &is_exact );
+
+    if( doc && doc->first_node() && (is_exact || use_most_recent) )
+    {
+      try
+      {
+        UndoRedoManager::BlockUndoRedoInserts undo_blocker;
+        m_shieldingSourceFit->deSerialize( doc->first_node(),
+                                           Wt::WFlags<ShieldingSourceDisplay::DeserializeOptions>{} );
+        loaded = true;
+
+        if( is_exact )
+          m_dataMeasurement->markToolStateUsed( SpecMeas::ToolState::ShieldingSourceFit, samples );
+      }catch( std::exception &e )
+      {
+        passMessage( "There was an error loading the previous shielding/source model for these samples"
+                     " - model state is suspect: " + string(e.what()), WarningWidget::WarningMsgHigh );
+#if( PERFORM_DEVELOPER_CHECKS )
+        log_developer_error( __func__, ("Error deserializing Shielding/Source model: " + string(e.what())).c_str() );
+#endif
+      }//try / catch
+    }//if( we have a state to use )
+  }//if( m_dataMeasurement )
+
+  m_shieldingSourceFit->markStateSaved();
+
+  return loaded;
+}//bool loadShieldingSourceModelFromForegroundSpecMeas( const bool use_most_recent )
+
+
 void InterSpec::syncAllToolStateToForegroundSpecMeas()
+{
+  syncToolStatesToForegroundSpecMeas();
+#if( USE_LLM_INTERFACE )
+  syncLlmHistoryToSpecMeas();
+#endif
+}//void syncAllToolStateToForegroundSpecMeas()
+
+
+void InterSpec::syncToolStatesToForegroundSpecMeas()
 {
   saveShieldingSourceModelToForegroundSpecMeas();
 #if( USE_REL_ACT_TOOL )
   saveRelActManualStateToForegroundSpecMeas();
   saveRelActAutoStateToForegroundSpecMeas();
 #endif
-#if( USE_LLM_INTERFACE )
-  syncLlmHistoryToSpecMeas();
+}//void syncToolStatesToForegroundSpecMeas()
+
+
+void InterSpec::reloadToolStatesForDisplayedForeground( const bool new_file )
+{
+  loadShieldingSourceModelFromForegroundSpecMeas( new_file );
+#if( USE_REL_ACT_TOOL )
+  loadRelActAutoStateFromForegroundSpecMeas( new_file );
+  loadRelActManualStateFromForegroundSpecMeas( new_file );
 #endif
-}//void syncAllToolStateToForegroundSpecMeas()
+}//void reloadToolStatesForDisplayedForeground( const bool new_file )
 
 
 
@@ -12408,6 +12605,10 @@ void InterSpec::changeDisplayedSampleNums( const std::set<int> &samples,
   if( (*sampleset) == samples )
     return;
   
+  // Save tool states the user changed under the samples they were made for, before those change.
+  if( type == SpecUtils::SpectrumType::Foreground )
+    syncToolStatesToForegroundSpecMeas();
+  
   (*sampleset) = samples;
   
   
@@ -12429,6 +12630,10 @@ void InterSpec::changeDisplayedSampleNums( const std::set<int> &samples,
   const auto dets = detectorsToDisplay(type);
   m_displayedSpectrumChangedSignal.emit( type, meas, (*sampleset), dets );
   
+  // Show in the open analysis tools the states saved for the new samples (or keep what they are
+  //  showing, which the new samples then inherit).
+  if( type == SpecUtils::SpectrumType::Foreground )
+    reloadToolStatesForDisplayedForeground( false );
   
   switch( type )
   {
@@ -12892,6 +13097,10 @@ void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
     saveStateAtForegroundChange( true ); //This function will check "AutoSaveSpectraToDb" pref
 #endif //#if( USE_DB_TO_STORE_SPECTRA && !BUILD_AS_UNIT_TEST_SUITE )
     
+    // Save tool states the user changed to the file (and samples) they were made for.  The
+    //  "Isotopics from peaks" tool stays open, and gets the new files state at the end of this function.
+    syncToolStatesToForegroundSpecMeas();
+    
     // Close Shielding/Source fit Window
     if( m_shieldingSourceFitWindow )
     {
@@ -12920,6 +13129,11 @@ void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
   if( (spec_type == SpecUtils::SpectrumType::Foreground) && meas && (previous == meas) )
     syncLlmHistoryToSpecMeas();
 #endif
+  
+  // The same file again (e.g., other samples of it): save tool states the user changed for the samples
+  //  they were made for; the states for the new samples are loaded at the end of this function.
+  if( (spec_type == SpecUtils::SpectrumType::Foreground) && meas && (previous == meas) )
+    syncToolStatesToForegroundSpecMeas();
   
   if( !!meas && isMobile() && !toolTabsVisible()
       /* && options.test(SetSpectrumOptions::CheckToPreservePreviousEnergyCal) */
@@ -13615,6 +13829,13 @@ void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
   }//if( passthrough foreground )
    */
    
+  // Show in the open analysis tools the states saved for the new foreground samples.
+  if( (spec_type == SpecUtils::SpectrumType::Foreground)
+     && (!sameSpecFile || (prevsamples != displayedSamples(spec_type))) )
+  {
+    reloadToolStatesForDisplayedForeground( !sameSpecFile );
+  }
+   
 #if( USE_LLM_INTERFACE )
   // Load LLM conversation history from the new foreground SpecMeas.
   //  During benchmark SpectrumSequence steps, the conversation must be preserved across
@@ -13644,34 +13865,6 @@ void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
   }
 #endif
 }//void setSpectrum(...)
-
-
-void InterSpec::reloadCurrentSpectrum( SpecUtils::SpectrumType spec_type )
-{
-  std::shared_ptr<SpecMeas> meas;
-  std::set<int> sample_numbers;
-
-  switch( spec_type )
-  {
-    case SpecUtils::SpectrumType::Foreground:
-      meas = m_dataMeasurement;
-      sample_numbers = m_displayedSamples;
-    break;
-
-    case SpecUtils::SpectrumType::SecondForeground:
-      meas = m_secondDataMeasurement;
-      sample_numbers = m_sectondForgroundSampleNumbers;
-    break;
-
-    case SpecUtils::SpectrumType::Background:
-      meas = m_backgroundMeasurement;
-      sample_numbers = m_backgroundSampleNumbers;
-    break;
-  }//switch( spec_type )
-
-  setSpectrum( meas, sample_numbers, spec_type, {} );
-}//void reloadCurrentSpectrum( SpecUtils::SpectrumType spec_type )
-
 
 
 void InterSpec::finishLoadUserFilesystemOpenedFile(
@@ -15287,6 +15480,83 @@ void InterSpec::refreshDisplayedCharts()
     }//if( either min or max range is outside of the data )
   }//if( possible energy range is valid )
 }//void refreshDisplayedCharts()
+
+
+void InterSpec::handleSpecMeasMetaInfoEdited( const std::shared_ptr<SpecMeas> &meas,
+                                              const bool dataDisplayChanged )
+{
+  if( !meas )
+    return;
+
+  const bool isFore = (meas == m_dataMeasurement);
+  const bool isBack = (meas == m_backgroundMeasurement);
+  const bool isSecond = (meas == m_secondDataMeasurement);
+
+  if( dataDisplayChanged && (isFore || isBack || isSecond) )
+  {
+    // Re-summing resets the background/secondary display scale factors to the live-time ratio,
+    //  which is what we want, since live times may have changed - unless the user had set a
+    //  scale factor by hand, which we detect by it differing from the (previous) live-time ratio.
+    const shared_ptr<const SpecUtils::Measurement> foreSum = m_spectrum->data();
+    const auto userScaleFactor = [this,&foreSum]( const SpecUtils::SpectrumType type, float &sf ) -> bool {
+      const bool isBackType = (type == SpecUtils::SpectrumType::Background);
+      const shared_ptr<const SpecUtils::Measurement> other = isBackType ? m_spectrum->background()
+                                                                        : m_spectrum->secondData();
+      if( !other )
+        return false;
+
+      const bool validLt = (foreSum && (foreSum->live_time() > 0.0f) && (other->live_time() > 0.0f));
+      const float autoSf = validLt ? (foreSum->live_time() / other->live_time()) : 1.0f;
+      sf = m_spectrum->displayScaleFactor( type );
+      return (fabs(sf - autoSf) > 1.0E-5f * std::max( fabs(sf), fabs(autoSf) ));
+    };//userScaleFactor lambda
+
+    float backSf = 1.0f, secondSf = 1.0f;
+    const bool keepBackSf = userScaleFactor( SpecUtils::SpectrumType::Background, backSf );
+    const bool keepSecondSf = userScaleFactor( SpecUtils::SpectrumType::SecondForeground, secondSf );
+
+    if( isFore )
+      displayForegroundData( true );
+    if( isSecond )
+      displaySecondForegroundData();
+    if( isBack )
+      displayBackgroundData();
+
+    if( keepSecondSf && m_spectrum->secondData() )
+      m_spectrum->setDisplayScaleFactor( secondSf, SpecUtils::SpectrumType::SecondForeground );
+    if( keepBackSf && m_spectrum->background() )
+      m_spectrum->setDisplayScaleFactor( backSf, SpecUtils::SpectrumType::Background );
+
+    // Let tools showing scaled counts (e.g., Energy Range Sum) know of a changed scale factor
+    for( const SpecUtils::SpectrumType type : { SpecUtils::SpectrumType::SecondForeground,
+                                                SpecUtils::SpectrumType::Background } )
+    {
+      const bool isBackType = (type == SpecUtils::SpectrumType::Background);
+      if( !(isBackType ? m_spectrum->background() : m_spectrum->secondData()) )
+        continue;
+      const float oldSf = isBackType ? backSf : secondSf;
+      const float newSf = m_spectrum->displayScaleFactor( type );
+      if( newSf != oldSf )
+        m_spectrumScaleFactorChanged.emit( type, static_cast<double>(newSf) );
+    }//for( loop over secondary and background )
+
+    // D3TimeChart::setData(...) only re-sends data when the file changes, so force it.
+    if( isFore && m_timeSeries && !m_timeSeries->isHidden() )
+      m_timeSeries->scheduleRenderAll();
+  }//if( need to re-sum displayed spectra )
+
+  // Updates the cached file name, times, etc used by the Spectrum Manager and Spectrum Files tab.
+  if( m_fileManager && m_fileManager->model() )
+    m_fileManager->model()->refreshFileHeader( meas );
+
+#if( USE_GOOGLE_MAP || USE_LEAFLET_MAP )
+  if( isFore && m_mapMenuItem )
+    m_mapMenuItem->setDisabled( !meas->has_gps_info() );
+#endif
+
+  if( m_fileMetaInfoWindow )
+    m_fileMetaInfoWindow->handleMetaInfoEdited( meas );
+}//void handleSpecMeasMetaInfoEdited(...)
 
 
 void InterSpec::checkEnableViewImageMenuItem()

@@ -633,7 +633,7 @@ public:
     void deSerialize( const ::rapidxml::xml_node<char> *base_node );
 
     /** Creates the state representing the results of a model fit, so it can be serialized to XML,
-     and for example stored into a `SpecMeas` using `SpecMeas::setShieldingSourceModel(...)`, all
+     and for example stored into a `SpecMeas` using `SpecMeas::setToolState(...)`, all
      without needing a GUI (e.g., from batch analysis).
 
      The fitted values (activities, ages, shielding dimensions, mass fractions) become the models
@@ -755,16 +755,22 @@ public:
   //reset(): removes all shielding and sources; removes all peaks from fit
   void reset( const bool set_use_peaks_false );
 
-  //newForegroundSet(): call this function to reset the 'm_modifiedThisForeground'
-  //  variable, so we can kinda track if the current state of this model should
-  //  be associated with the current foregorund.
+  /** Resets per-foreground transient state (e.g., the background-peak check), for when a new
+   foreground file is loaded.
+   */
   void newForegroundSet();
   
-  //userChangedDuringCurrentForeground(): lets you know if the user has changed
-  //  this foreground at all by adding or removing shielding, fitting for
-  //  shielding, uploading a model, or if they modified a shielding since the
-  //  last time newForegroundSet() has been called.
-  bool userChangedDuringCurrentForeground() const;
+  /** Returns if the user has changed the model (an edit, an explicit fit, or loading a
+   model/preset) since #markStateSaved was last called.  Automatic fits, and peaks changing because
+   other sample numbers are displayed, do not count.
+
+   Used so the model is only saved to the foreground `SpecMeas`, for the displayed sample numbers,
+   when the user actually did something with it; see `InterSpec::saveShieldingSourceModelToForegroundSpecMeas()`.
+   */
+  bool stateNeedsSaving() const;
+
+  /** Marks the current model as saved to (or just loaded from) the foreground `SpecMeas`. */
+  void markStateSaved();
   
   //addSourceIsotopesToShieldings(): called _after_ an isotope is added to
   //  m_sourceModel
@@ -942,11 +948,10 @@ protected:
   
   int m_width, m_height, m_nResizeSinceHint;
 
-  //m_modifiedThisForeground: tracks if the user has modified this
-  //  ShieldingSourceDisplay for the current foreground.
-  //As of 20140706 it hasnt been tested that this state is actually properly
-  //  tracked.
-  bool m_modifiedThisForeground;
+  /** If the user has changed the model since it was last saved to, or loaded from, the foreground
+   `SpecMeas`; see #stateNeedsSaving.
+   */
+  bool m_stateNeedsSaving;
 
   std::shared_ptr<PeakModel> m_peakModel;       //the main model owned by m_specViewer; co-owned here
   InterSpec *m_specViewer;

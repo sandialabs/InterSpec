@@ -5329,9 +5329,10 @@ nlohmann::json ToolRegistry::executeLoadSpectrumFile( const nlohmann::json &para
     const shared_ptr<const std::deque<shared_ptr<const PeakDef>>> peaks = const_meas->peaks( now.samples );
     json restored;
     restored["peaks"] = peaks ? peaks->size() : size_t(0);
-    restored["activity_model"] = (meas->shieldingSourceModel() != nullptr);
+    // Tool setups saved for these samples, or that they inherit from other samples of the file.
+    restored["activity_model"] = (meas->shieldingSourceModel( now.samples ) != nullptr);
 #if( USE_REL_ACT_TOOL )
-    restored["isotopics_config"] = (meas->relActAutoGuiState() != nullptr);
+    restored["isotopics_config"] = (meas->toolState( SpecMeas::ToolState::RelActAuto, now.samples ) != nullptr);
 #endif
     if( is_foreground )
     {

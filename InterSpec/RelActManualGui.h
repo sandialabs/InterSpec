@@ -190,6 +190,19 @@ public:
   */
   void deSerialize( const ::rapidxml::xml_node<char> *parent_node );
   
+  /** Returns if the user has changed the options (an edit, or undo/redo of one) since
+   #markStateSaved was last called - including an edit whose render is still pending.
+   Re-calculating because other samples (so other peaks) are displayed does not count.
+
+   Used so the options are only saved to the foreground `SpecMeas`, for the displayed sample
+   numbers, when the user actually did something with them; see
+   `InterSpec::saveRelActManualStateToForegroundSpecMeas()`.
+   */
+  bool stateNeedsSaving() const;
+
+  /** Marks the current options as saved to (or just loaded from) the foreground `SpecMeas`. */
+  void markStateSaved();
+
 protected:
   virtual void render( Wt::WFlags<Wt::RenderFlag> flags );
   
@@ -315,6 +328,14 @@ protected:
    if the #RenderActions::AddUndoRedoStep flag is set.
    */
   std::shared_ptr<const GuiState> m_currentGuiState;
+
+  /** See #stateNeedsSaving. */
+  bool m_stateNeedsSaving;
+
+  /** Set by #markStateSaved when an edit was still waiting to be rendered, so the next #render
+   doesnt flag that (already saved) edit as needing to be saved again.
+   */
+  bool m_pendingEditSaved;
   
 public:
   /** A "lightweight" GUI state, for undo/redo steps, to keep in memory. */

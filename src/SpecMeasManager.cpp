@@ -25,6 +25,7 @@
 
 #include <map>
 #include <set>
+#include <array>
 #include <deque>
 #include <vector>
 #include <string>
@@ -5780,6 +5781,10 @@ std::shared_ptr<SpecMeas> SpecMeasManager::selectedToSpecMeas() const
   if( files_involved.empty() )
     throw runtime_error( "[logic error] Unable to determine contents to use." );
   
+  // Make sure changes in the open analysis tools are in the foreground file, so they come along.
+  if( m_viewer )
+    m_viewer->syncToolStatesToForegroundSpecMeas();
+  
   const string current_time = WDateTime::currentDateTime().toString("yyyyMMdd hh:mm:ss").toUTF8();
   
   // Check if we want samples from a single spectrum file, and if so, we'll clone that SpecMeas
@@ -5817,12 +5822,8 @@ std::shared_ptr<SpecMeas> SpecMeasManager::selectedToSpecMeas() const
     if( !parent_file->filename().empty() )
       newspec->set_filename( "Subset " + current_time + " " + parent_file->filename() );
     
+    // Removes peaks, tool states, etc. for sample numbers that werent all kept.
     newspec->cleanup_orphaned_info();
-    newspec->setShieldingSourceModel( nullptr );
-#if( USE_REL_ACT_TOOL )
-    newspec->setRelActManualGuiState( nullptr );
-    newspec->setRelActAutoGuiState( nullptr );
-#endif
     newspec->displayedSpectrumChangedCallback( SpecUtils::SpectrumType::Foreground, newspec, {}, {} );
     
     return newspec;
@@ -5832,7 +5833,7 @@ std::shared_ptr<SpecMeas> SpecMeasManager::selectedToSpecMeas() const
   // If we are here, we are combining multiple file.
   //  We could probably to a little better preserving the detection system level "meta-info", but
   //  for the moment it isnt clear what the best thing to do is, in general.
-  //  Also, we arent preserving any peaks, which maybe we could do.
+  //  Peaks and tool states for sample numbers whose records are all kept, are preserved.
   shared_ptr<SpecMeas> newspec = make_shared<SpecMeas>();
   
   
@@ -5841,6 +5842,16 @@ std::shared_ptr<SpecMeas> SpecMeasManager::selectedToSpecMeas() const
   //  after cleanup, and its sample numbers who peaks belong to)
   map<set<shared_ptr<SpecUtils::Measurement>>,
       shared_ptr<deque<shared_ptr<const PeakDef>>> > peaks_to_keep;
+  
+  // Similarly for tool states, most recently used first, for each tool.
+  typedef pair<set<shared_ptr<SpecUtils::Measurement>>,SampleKeyedToolStates::DocPtr> MeasToToolState;
+  const size_t num_tool_types = static_cast<size_t>( SpecMeas::ToolState::NumToolStates );
+  array<vector<MeasToToolState>,num_tool_types> tool_states_to_keep;
+
+  // For each tool: how many files have states, and the most recently used state of a file if it
+  //  wasnt for samples that are all kept - samples without a state of their own inherit it.
+  array<size_t,num_tool_types> num_files_with_states{};
+  array<SampleKeyedToolStates::DocPtr,num_tool_types> inherited_state{};
   
   // We'll try to preserve some of the file-level meta information, if it makes sense.
   //  Although using set<string> like below will re-order things, which maybe isnt what we want.
@@ -5888,30 +5899,51 @@ std::shared_ptr<SpecMeas> SpecMeasManager::selectedToSpecMeas() const
     }//for( const int sample : samples )
     
     
+    // The new Measurements for the given sample numbers of `meas`, or empty if not all of them were kept.
+    const auto new_meas_for_samples = [&meas, &old_to_new_meas]( const set<int> &orig_samples )
+                                                  -> set<shared_ptr<SpecUtils::Measurement>> {
+      set<shared_ptr<SpecUtils::Measurement>> new_meas_set;
+      for( const int sample : orig_samples )
+      {
+        for( const auto m : meas->sample_measurements(sample) )
+        {
+          const auto pos = old_to_new_meas.find( m );
+          if( pos == end(old_to_new_meas) )
+            return {};
+          new_meas_set.insert( pos->second );
+        }//for( const auto m : meas->sample_measurements(sample) )
+      }//for( const int sample : orig_samples )
+      return new_meas_set;
+    };//new_meas_for_samples lambda
+    
+    // Tool states saved for sample numbers that are all kept.
+    for( size_t type = 0; type < tool_states_to_keep.size(); ++type )
+    {
+      const vector<SampleKeyedToolStates::Entry> entries
+                       = meas->toolStates( static_cast<SpecMeas::ToolState>(type) ).entries();
+      for( size_t i = 0; i < entries.size(); ++i )
+      {
+        const SampleKeyedToolStates::Entry &entry = entries[i];
+        const set<shared_ptr<SpecUtils::Measurement>> new_meas_set = new_meas_for_samples( entry.samples );
+        const bool keep = (!entry.samples.empty() && !new_meas_set.empty());
+        if( keep )
+          tool_states_to_keep[type].emplace_back( new_meas_set, entry.doc );
+        else if( i == 0 )
+          inherited_state[type] = entry.doc;
+      }//for( size_t i = 0; i < entries.size(); ++i )
+      
+      if( !entries.empty() )
+        num_files_with_states[type] += 1;
+    }//for( loop over tool types )
+    
     for( const set<int> &peakssamples : meas->sampleNumsWithPeaks() )
     {
       shared_ptr<const deque<shared_ptr<const PeakDef>>> peaks = meas->peaks(peakssamples);
       if( !peaks || peaks->empty() )
         continue;
       
-      bool will_keep_all_meas = true;
-      set<shared_ptr<SpecUtils::Measurement>> new_meas_set;
-      
-      for( const int sample : peakssamples )
-      {
-        for( const auto m : meas->sample_measurements(sample) )
-        {
-          if( old_to_new_meas.count(m) )
-          {
-            new_meas_set.insert( old_to_new_meas[m] );
-          }else
-          {
-            will_keep_all_meas = false;
-          }
-        }//for( const auto m : meas->sample_measurements(sample) )
-      }//for( const int sample : peakssamples )
-      
-      if( !will_keep_all_meas )
+      const set<shared_ptr<SpecUtils::Measurement>> new_meas_set = new_meas_for_samples( peakssamples );
+      if( new_meas_set.empty() )
         continue;
       
       
@@ -6009,6 +6041,27 @@ std::shared_ptr<SpecMeas> SpecMeasManager::selectedToSpecMeas() const
       newspec->setPeaks( *peaks, sample_nums );
   }//for( auto meas_to_peaks : peaks_to_keep )
   
+  // Set the tool states least-recently used first, so the most recently used ends up first.
+  for( size_t type = 0; type < tool_states_to_keep.size(); ++type )
+  {
+    SampleKeyedToolStates states;
+    const vector<MeasToToolState> &to_keep = tool_states_to_keep[type];
+    for( auto iter = to_keep.rbegin(); iter != to_keep.rend(); ++iter )
+    {
+      set<int> sample_nums;
+      for( const shared_ptr<SpecUtils::Measurement> &m : iter->first )
+        sample_nums.insert( m->sample_number() );
+      states.set( sample_nums, iter->second );
+    }//for( loop over states to keep )
+    
+    // If only one of the files had states, its samples without a state of their own still inherit
+    //  its most recently used state.  (With several files, there is no "most recently used".)
+    if( (num_files_with_states[type] == 1) && inherited_state[type] )
+      states.set( set<int>{}, inherited_state[type] );
+    
+    if( !states.empty() )
+      newspec->setToolStates( static_cast<SpecMeas::ToolState>(type), states );
+  }//for( loop over tool types )
   
   return newspec;
 }//std::shared_ptr<SpecMeas> SpecMeasManager::selectedToSpecMeas()
@@ -6056,16 +6109,16 @@ void SpecMeasManager::sumSelectedSpectra()
       throw runtime_error( WString::tr("smm-nothing-to-sum").toUTF8() );
     spec->set_sample_number( 1 );
     
-    // We'll put the sum into a new SpecMeas that only gets the file-level information (via
-    //  `SpecFile::operator=`), and not the selections peaks, displayed samples, analysis tool
-    //  states, etc., which are keyed to the original sample numbers, and so dont apply to the sum.
+    // The selections peaks, displayed samples, analysis tool states, etc., are keyed to the original
+    //  sample numbers, so only those for exactly the summed samples apply to the sum.
     const shared_ptr<SpecMeas> meas = make_shared<SpecMeas>();
-    meas->SpecUtils::SpecFile::operator=( *selection );
+    meas->uniqueCopyContents( *selection );
+    meas->rekeySampleKeyedInfoForSum( selection->sample_numbers(), spec->sample_number() );
     meas->remove_measurements( meas->measurements() );
     meas->add_measurement( spec, true );
+    meas->cleanup_orphaned_info();
+    meas->set_uuid( "" );
     meas->set_filename( "summed" );
-    meas->setDetector( selection->detector() );
-    meas->setPeakFitDetPrefs( selection->peakFitDetPrefs() );
     
     shared_ptr<SpectraFileHeader> header = addFile( meas->filename(), meas );
     

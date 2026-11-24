@@ -157,7 +157,7 @@
   <message id="window-title-select-det-eff-fcn">Detector hatásfok függvény kiválasztása</message>
   <message id="window-title-add-fwhm">FWHM hozzáadása a detector hatásfok függvényhez</message>
   <message id="window-title-create-drf">Detector hatásfok függvény létrehozása</message>
-  <message id="window-title-file-parameters">Fájlparaméterek</message>
+  <message id="window-title-file-meta-info">Fájl meta-információk</message>
   <message id="window-title-energy-range-sum">Energiatartomány összegzés</message>
   <message id="window-title-external-rid">Külső RID</message>
   <message id="window-title-license-credit">Jogi nyilatkozatok, licencek, szerzők és kapcsolat</message>
@@ -278,6 +278,8 @@
   <message id="app-mi-tt-view-rid">A detektor beépített azonosítási eredményeinek megjelenítése a spektrumfájlból.</message>
   <message id="app-mi-view-img">Képek mutatása</message>
   <message id="app-mi-tt-view-img">A spektrumfájlba ágyazott képek megjelenítése.</message>
+  <message id="app-mi-view-file-meta">Fájl meta-információk</message>
+  <message id="app-mi-tt-view-file-meta">A spektrumfájl meta-információinak megtekintése (műszer, mérési idők, pozíciók, megjegyzések, beolvasási figyelmeztetések és a műszer azonosítási eredményei), és igény szerint szerkesztése.</message>
   <message id="app-mi-view-feature-markers">Jellemző-jelölők...</message>
   <message id="app-mi-view-hide-feature-markers">Jellemző-jelölők elrejtése</message>
   <message id="app-mi-view-enable-dynamic-ref-lines">Dinamikus referenciavonalak</message>
@@ -340,8 +342,6 @@
   <message id="app-mi-tt-tools-select-drf">Lehetővé teszi a detector hatásfok függvény megváltoztatását.</message>
   <message id="app-mi-tools-make-drf">Detector hatásfok létrehozása</message>
   <message id="app-mi-tt-tools-make-drf">Detector hatásfok függvény létrehozása jellemzési adatokból.</message>
-  <message id="app-mi-tools-file-par">Fájlparaméterek</message>
-  <message id="app-mi-tt-tools-file-par">Lehetővé teszi a fájlparaméterek megtekintését/szerkesztését. Ha az alkalmazás nem tudja elvégezni az aktivitásszámítást, használja ezt az eszközt az eredeti fájlból hiányzó paraméterek megadásához; az <code>InterSpec</code>-nek minden paraméterre szüksége van az aktivitásszámításhoz.</message>
   <message id="app-mi-tools-en-sum">Energiatartomány összegzés</message>
   <message id="app-mi-tt-tools-en-sum">Összegzi a gamma-sugarak számát a vizsgált tartományban (ROI). A ROI felett bal egérgombos húzással is elérhető, miközben az <kbd><b>ALT</b></kbd> és <kbd><b>SHIFT</b></kbd> billentyűket lenyomva tartja.</message>
   <message id="app-mi-tools-query">Fájl lekérdező eszköz</message>

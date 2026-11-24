@@ -448,8 +448,8 @@ BOOST_AUTO_TEST_CASE( gui_input_accepts_element_xray_peaks )
   BOOST_REQUIRE( file_peaks && !file_peaks->empty() );
 
   auto state = make_shared<RelActManualGui::GuiState>();
-  BOOST_REQUIRE( infile->relActManualGuiState() );
-  BOOST_REQUIRE_NO_THROW( state->deSerialize( infile->relActManualGuiState()->first_node() ) );
+  BOOST_REQUIRE( infile->toolState( SpecMeas::ToolState::RelActManual ) );
+  BOOST_REQUIRE_NO_THROW( state->deSerialize( infile->toolState( SpecMeas::ToolState::RelActManual )->first_node() ) );
   BOOST_REQUIRE( state->m_relEffEqnFormIndex == RelActCalc::RelEffEqnForm::FramPhysicalModel );
 
   const SandiaDecay::Element * const uranium = DecayDataBaseServer::database()->element( "U" );

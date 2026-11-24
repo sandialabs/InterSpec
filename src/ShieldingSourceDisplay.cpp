@@ -2931,10 +2931,16 @@ pair<ShieldingSourceDisplay *,AuxWindow *> ShieldingSourceDisplay::createWindow(
       
     //Should take lock on m_dataMeasurement->mutex_
     
+    // Load the model saved for the displayed foreground samples - or if none, the model most recently
+    //  used for another sample of this file, which these samples inherit (it is only saved for these
+    //  samples if the user then changes it; see InterSpec::saveShieldingSourceModelToForegroundSpecMeas).
     shared_ptr<SpecMeas> meas = viewer->measurment(SpecUtils::SpectrumType::Foreground);
-    rapidxml::xml_document<char> *shield_source = nullptr;
-    if( meas )
-      shield_source = meas->shieldingSourceModel();
+    const set<int> &samples = viewer->displayedSamples(SpecUtils::SpectrumType::Foreground);
+    bool is_exact_state = false;
+    const shared_ptr<const rapidxml::xml_document<char>> shield_source
+                                        = meas ? meas->shieldingSourceModel( samples, &is_exact_state ) : nullptr;
+    if( meas && is_exact_state )
+      meas->markToolStateUsed( SpecMeas::ToolState::ShieldingSourceFit, samples );
       
     if( shield_source && shield_source->first_node() )
     {
@@ -2965,6 +2971,9 @@ pair<ShieldingSourceDisplay *,AuxWindow *> ShieldingSourceDisplay::createWindow(
 #endif
       }
     }//if( shield_source )
+
+    // Nothing the user did yet - constructing and loading the model dont count as changes.
+    disp->markStateSaved();
     
   //    m_shieldingSourceFitWindow->resizeScaledWindow( 0.75, 0.75 );
       
@@ -3055,7 +3064,7 @@ ShieldingSourceDisplay::ShieldingSourceDisplay( std::shared_ptr<PeakModel> peakM
     m_width( 0 ),
     m_height( 0 ),
     m_nResizeSinceHint( 0 ),
-    m_modifiedThisForeground( false ),
+    m_stateNeedsSaving( false ),
     m_peakModel( peakModel ),
     m_specViewer( specViewer ),
     m_sourceModel( nullptr ),
@@ -6194,7 +6203,7 @@ void ShieldingSourceDisplay::randomSumInputChanged()
   {
     m_randomSumSpec = spec;
     m_randomSumLastResultTxt = WString();
-    m_modifiedThisForeground = true;
+    m_stateNeedsSaving = true;
 
     UndoRedoManager *undoRedo = UndoRedoManager::instance();
     if( undoRedo && !undoRedo->isInUndoOrRedo() )
@@ -6414,7 +6423,7 @@ void ShieldingSourceDisplay::backDecayInputChanged()
   if( spec != before )
   {
     m_backDecaySpec = spec;
-    m_modifiedThisForeground = true;
+    m_stateNeedsSaving = true;
 
     UndoRedoManager *undoRedo = UndoRedoManager::instance();
     if( undoRedo && !undoRedo->isInUndoOrRedo() )
@@ -8363,7 +8372,7 @@ bool ShieldingSourceDisplay::loadModelFromFile( const std::string &path, const s
     new_doc.parse<flags>( &data.front() );
     deSerialize( new_doc.first_node(), DeserializeOptions::UpdatePeaksUseForFittingFromState );
     
-    m_modifiedThisForeground = true;
+    m_stateNeedsSaving = true;
   }catch( std::exception &e )
   {
     passMessage( WString::tr("ssd-err-opening-import-model").arg( Wt::Utils::htmlEncode( string( e.what() ) ) ),
@@ -8478,7 +8487,7 @@ void ShieldingSourceDisplay::presetSelected()
 
     ShieldSourceChange change( this, "Load Activity/Shielding preset." );
     if( loadModelFromDb( model ) )
-      m_modifiedThisForeground = true;
+      m_stateNeedsSaving = true;
     else
       change.m_pre_state.reset();
   }//if( choice.dbId >= 0 )
@@ -9547,7 +9556,6 @@ void ShieldingSourceDisplay::deSerializeShieldings( const std::vector<ShieldingS
 
 void ShieldingSourceDisplay::reset( const bool set_use_peaks_false )
 {
-  m_modifiedThisForeground = false;
   m_prevDistStr = "100 cm";
   m_distanceEdit->setValueText( m_prevDistStr );
   m_prevOffset1Str = m_prevOffset2Str = "0 cm";
@@ -9576,15 +9584,20 @@ void ShieldingSourceDisplay::reset( const bool set_use_peaks_false )
 
 void ShieldingSourceDisplay::newForegroundSet()
 {
-  m_modifiedThisForeground = false;
   m_skipBackgroundPeakCheck = false;
 }//void newForegroundSet()
 
 
-bool ShieldingSourceDisplay::userChangedDuringCurrentForeground() const
+bool ShieldingSourceDisplay::stateNeedsSaving() const
 {
-  return m_modifiedThisForeground;
-}//bool userChangedDuringCurrentForeground() const;
+  return m_stateNeedsSaving;
+}//bool stateNeedsSaving() const
+
+
+void ShieldingSourceDisplay::markStateSaved()
+{
+  m_stateNeedsSaving = false;
+}//void markStateSaved()
 
 
 void ShieldingSourceDisplay::deSerialize( const rapidxml::xml_node<char> *base_node,
@@ -9684,7 +9697,7 @@ void ShieldingSourceDisplay::deSerialize( const ShieldingSourceDisplayState &sta
   deSerializeSourcesToFitFor( state.config->sources );
   deSerializeShieldings( state.config->shieldings );
   
-  m_modifiedThisForeground = true;
+  m_stateNeedsSaving = true;
 
   // The restored state is authoritative: don't let a previously displayed embedded scene be
   //  "restored" over it.  (If the DRF embeds a scene, handleDetectorChanged() drops the restored
@@ -9940,7 +9953,7 @@ ShieldingSelect *ShieldingSourceDisplay::addShielding( ShieldingSelect *before,
   if( addUndoRedo )
     state_undo_creator = make_unique<ShieldSourceChange>( this, "Add Shielding" );
   
-  m_modifiedThisForeground = true;
+  m_stateNeedsSaving = true;
   
   ShieldingSelect *select = new ShieldingSelect( m_sourceModel, this );
 
@@ -10007,7 +10020,7 @@ ShieldingSelect *ShieldingSourceDisplay::addShielding( ShieldingSelect *before,
 
 void ShieldingSourceDisplay::addSourceIsotopesToShieldings( Wt::WModelIndex, int firstRow, int lastRow )
 {
-//  m_modifiedThisForeground = true;
+//  m_stateNeedsSaving = true;
   
   firstRow = max( 0, firstRow );
   lastRow = min( lastRow, m_sourceModel->rowCount() );
@@ -10037,7 +10050,7 @@ void ShieldingSourceDisplay::addSourceIsotopesToShieldings( Wt::WModelIndex, int
 
 void ShieldingSourceDisplay::removeSourceIsotopesFromShieldings( Wt::WModelIndex, int firstRow, int lastRow )
 {
-//  m_modifiedThisForeground = true;
+//  m_stateNeedsSaving = true;
   
   const int nrow = m_sourceModel->rowCount();
   if( firstRow<0 || firstRow>lastRow || lastRow<0 || lastRow>=nrow )
@@ -10078,7 +10091,7 @@ void ShieldingSourceDisplay::materialModifiedCallback( ShieldingSelect *select )
   }//if( !select )
 
   
-  m_modifiedThisForeground = true;
+  m_stateNeedsSaving = true;
   
   //I meant to do some more work here, but dont recall what
 
@@ -10098,7 +10111,7 @@ void ShieldingSourceDisplay::materialChangedCallback( ShieldingSelect *select )
   //The select has already removed any isotopes as sources which arent in the
   //  current material, however, we have to add in all other candidate isotopes
 
-  m_modifiedThisForeground = true;
+  m_stateNeedsSaving = true;
   
   const int nrow = m_sourceModel->rowCount();
   for( int row = 0; row < nrow; ++row )
@@ -10454,7 +10467,7 @@ void ShieldingSourceDisplay::removeShielding( ShieldingSelect *select )
 
   ShieldSourceChange state_undo_creator( this, "Remove Shielding" );
   
-  m_modifiedThisForeground = true;
+  m_stateNeedsSaving = true;
   
   bool foundShielding = false;
   // Iterate a copy and pointer-compare (don't dynamic_cast every entry): we mutate the live
@@ -10548,6 +10561,11 @@ void ShieldingSourceDisplay::markModelChanged()
   //  ourselves while writing fit results back into the model (m_applyingFitResults).
   if( !m_autoFitArmed || m_applyingFitResults )
     return;
+
+  // The user changed a fit input, so the model should be saved for the displayed samples.  (Peaks
+  //  changing because other samples are displayed also land here, but InterSpec calls
+  //  markStateSaved() right after the swap; see InterSpec::reloadToolStatesForDisplayedForeground().)
+  m_stateNeedsSaving = true;
 
   if( autoFitEnabled() )
   {
@@ -11781,7 +11799,9 @@ std::shared_ptr<ShieldingSourceFitCalc::ModelFitResults> ShieldingSourceDisplay:
     return nullptr;
   }//try / catch
 
-  m_modifiedThisForeground = true;
+  // An explicit fit is a user action; automatic (live-mode) fits alone dont make the model need saving.
+  if( !autoTriggered )
+    m_stateNeedsSaving = true;
 
   try
   {
@@ -11855,7 +11875,7 @@ std::shared_ptr<ShieldingSourceFitCalc::ModelFitResults> ShieldingSourceDisplay:
       self->updateGuiWithModelFitProgress( progress );
   };
 
-  std::function<void()> gui_updater = [thisid, results, launch_epoch](){
+  std::function<void()> gui_updater = [thisid, results, launch_epoch, autoTriggered](){
     ShieldingSourceDisplay *self = dynamic_cast<ShieldingSourceDisplay *>( wApp->domRoot() ? wApp->domRoot()->findById(thisid) : nullptr );
     if( !self )
       return;
@@ -11865,6 +11885,11 @@ std::shared_ptr<ShieldingSourceFitCalc::ModelFitResults> ShieldingSourceDisplay:
     if( self->m_autoFitEpoch != launch_epoch )
       return;
     self->updateGuiWithModelFitResults( results );
+
+    // The results of a fit the user asked for need saving - even if the model was saved (e.g., for
+    //  an export) while the fit was running.
+    if( !autoTriggered )
+      self->m_stateNeedsSaving = true;
   };
   
   const string sessionid = wApp->sessionId();

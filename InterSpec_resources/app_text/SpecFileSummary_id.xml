@@ -2,25 +2,18 @@
 <messages>
   <!-- sfs- is short for SpecFileSummary
   -->
-  <message id="sfs-spectrum">Spektrum</message>
-  <message id="sfs-alow-edit-cb">Izinkan Edit</message>
-  <message id="sfs-update-display-btn">Perbarui Tampilan</message>
-  <message id="sfs-tt-update-display">Perubahan yang dibuat pada layar ini mungkin tidak disebarkan ke komponen GUI sampai Anda memuat ulang spektrum.</message>
   <message id="sfs-file-info-title">Informasi File</message>
   <message id="sfs-file-name-label">Nama File:</message>
   <message id="sfs-memory-size-label">Ukuran Memori:</message>
   <message id="sfs-inspection-label">Inspeksi:</message>
   <message id="sfs-lane-label">Jalur:</message>
   <message id="sfs-location-label">Lokasi:</message>
-  <message id="sfs-no-det-id-btn">Tidak Ada ID Det.</message>
-  <message id="sfs-show-det-id-btn">Tampilkan ID Det.</message>
   <message id="sfs-show-pics-btn">Tampilkan Gambar</message>
   <message id="sfs-instrument-type-label">Tipe Instrumen:</message>
   <message id="sfs-manufacturer-label">Produsen:</message>
   <message id="sfs-model-label">Model:</message>
   <message id="sfs-instrument-id-label">ID Instrumen:</message>
   <message id="sfs-uuid-label">UUID:</message>
-  <message id="sfs-file-label">File</message>
   <message id="sfs-remarks-label">Catatan:</message>
   <message id="sfs-measurement-info-label">Informasi Pengukuran</message>
   <message id="sfs-date-time-label">Tanggal/Waktu:</message>
@@ -28,7 +21,7 @@
   <message id="sfs-real-time-label">Waktu Nyata:</message>
   <message id="sfs-detector-name-label">Nama Det.:</message>
   <message id="sfs-sample-number-label">Nomor Sampel:</message>
-  <message id="sfs-energy-range-label">Energi(keV):</message>
+  <message id="sfs-energy-range-label">Energi:</message>
   <message id="sfs-number-channels-label">Juml Kanal:</message>
   <message id="sfs-sum-gammas-label">Juml Gamma:</message>
   <message id="sfs-gamma-cps-label">Gamma CPS:</message>
@@ -42,10 +35,42 @@
   <message id="sfs-show-map-btn">Tampilkan Peta</message>
   <message id="sfs-description-label">Deskripsi:</message>
   <message id="sfs-source-type-label">Tipe Sumber:</message>
-  <message id="sfs-spectra-label">Spektrum</message>
-  <message id="sfs-err-show-map">Kesalahan mencoba menampilkan koordinat: {1}</message>
   <message id="sfs-err-time-format">Kesalahan mengonversi '{1}' ke string tanggal/waktu</message>
   <message id="sfs-err-lat-lon">Kesalahan mengonversi Bujur/Lintang ke float yang valid</message>
-  <message id="sfs-no-spectrum-to-update">Tidak ada spektrum untuk diperbarui</message>
+  <message id="sfs-err-pos-time-no-gps">Waktu posisi hanya dapat diatur untuk pengukuran yang memiliki lintang dan bujur.</message>
+  <message id="sfs-edit">Edit</message>
+  <message id="sfs-tt-edit">Memungkinkan pengeditan meta-informasi. Perubahan diterapkan ke berkas saat Anda meninggalkan kolom (atau menekan Enter), dan dapat dibatalkan.</message>
+  <message id="sfs-no-spectrum">Tidak ada spektrum jenis ini yang dimuat.</message>
+  <message id="sfs-det-type-label">Jenis Det.:</message>
+  <message id="sfs-num-samples-label">Sampel:</message>
+  <message id="sfs-num-detectors-label">Detektor:</message>
+  <message id="sfs-remarks">Catatan</message>
+  <message id="sfs-tt-add-remark">Tambah catatan</message>
+  <message id="sfs-tt-del-remark">Hapus catatan ini</message>
+  <message id="sfs-no-remarks">Tidak ada catatan</message>
+  <message id="sfs-tt-parse-warning">Peringatan yang muncul saat membaca berkas</message>
+  <message id="sfs-of-n">dari {1}</message>
+  <message id="sfs-i-of-n">({1} dari {2})</message>
+  <message id="sfs-tt-prev-sample">Sampel sebelumnya</message>
+  <message id="sfs-tt-next-sample">Sampel berikutnya</message>
+  <message id="sfs-displayed">Ditampilkan</message>
+  <message id="sfs-displayed-of-dets">Ditampilkan: 1 dari {1} det.</message>
+  <message id="sfs-displayed-of-samples">Ditampilkan: 1 dari {1} sampel</message>
+  <message id="sfs-not-displayed">Tidak ditampilkan</message>
+  <message id="sfs-tt-displayed">Spektrum yang ditampilkan hanya pengukuran ini.</message>
+  <message id="sfs-tt-displayed-of-dets">Spektrum yang ditampilkan adalah jumlah dari {1} detektor untuk sampel ini; perubahan di sini hanya mengubah bagian detektor ini.</message>
+  <message id="sfs-tt-displayed-of-samples">Spektrum yang ditampilkan adalah jumlah dari {1} sampel, dari {2} detektor; perubahan di sini hanya mengubah bagian pengukuran ini.</message>
+  <message id="sfs-tt-not-displayed">Sampel dan detektor ini bukan bagian dari spektrum yang ditampilkan.</message>
+  <message id="sfs-no-record">Tidak ada pengukuran untuk sampel dan detektor ini</message>
+  <message id="sfs-no-gamma">Tidak ada spektrum gamma</message>
+  <message id="sfs-tt-preview">Klik untuk melihat grafik spektrum ini yang lebih besar dan interaktif.</message>
+  <message id="sfs-preview-title">Sampel {1}</message>
+  <message id="sfs-preview-title-det">Sampel {1}, detektor {2}</message>
+  <message id="sfs-dead-time-label">Waktu Mati:</message>
+  <message id="sfs-na">T/A</message>
+  <message id="sfs-rid-title">Hasil RID Instrumen</message>
+  <message id="sfs-undo-edit">Edit {1}</message>
+  <message id="sfs-err-duration">Durasi waktu tidak valid: '{1}'</message>
+  <message id="sfs-err-lane">Jalur harus berupa bilangan bulat non-negatif, bukan '{1}'</message>
 </messages>
 

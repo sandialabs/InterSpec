@@ -437,7 +437,10 @@ RelActCalcAuto::RelActAutoGuiState getOrCreateRelActState(
   if( !spec )
     throw std::runtime_error( "No foreground spectrum loaded" );
 
-  std::unique_ptr<RelActCalcAuto::RelActAutoGuiState> state_ptr = spec->getRelActAutoGuiState();
+  // The state saved for the displayed samples, or else the one these samples inherit (the most
+  //  recently used one for the file).
+  const std::set<int> &samples = interspec->displayedSamples( SpecUtils::SpectrumType::Foreground );
+  std::unique_ptr<RelActCalcAuto::RelActAutoGuiState> state_ptr = spec->getRelActAutoGuiState( samples );
 
   if( !state_ptr )
   {
@@ -470,8 +473,8 @@ void saveRelActState(
   if( !spec )
     throw std::runtime_error( "No foreground spectrum loaded" );
 
-  // Use new convenience setter
-  spec->setRelActAutoGuiState( &state );
+  // Saved for the displayed foreground samples.
+  spec->setRelActAutoGuiState( interspec->displayedSamples( SpecUtils::SpectrumType::Foreground ), &state );
 
   RelActAutoGui *gui = interspec->relActAutoWindow(false);
   if( gui )
@@ -1080,8 +1083,21 @@ nlohmann::json executeResetIsotopicsConfig(
   if( !spec )
     throw std::runtime_error( "No foreground spectrum loaded" );
 
-  // Clear the state
-  spec->setRelActAutoGuiState( nullptr );
+  // Remove the state for the displayed samples; if they would then inherit the state of other
+  //  samples of the file, save a blank state for them instead.
+  const std::set<int> &samples = interspec->displayedSamples( SpecUtils::SpectrumType::Foreground );
+  spec->setRelActAutoGuiState( samples, nullptr );
+  if( spec->toolState( SpecMeas::ToolState::RelActAuto, samples ) )
+  {
+    try
+    {
+      const RelActCalcAuto::RelActAutoGuiState blank_state;
+      spec->setRelActAutoGuiState( samples, &blank_state );
+    }catch( std::exception &e )
+    {
+      cerr << "Failed to serialize a blank Isotopics state: " << e.what() << endl;
+    }
+  }//if( the samples would inherit another samples state )
   
   RelActAutoGui *gui = interspec->relActAutoWindow(false);
   if( gui )
@@ -1184,7 +1200,7 @@ nlohmann::json executeLoadIsotopicsPreset(
   if( !spec )
     throw runtime_error( "No foreground spectrum loaded" );
 
-  spec->setRelActAutoGuiState( &state );
+  spec->setRelActAutoGuiState( interspec->displayedSamples( SpecUtils::SpectrumType::Foreground ), &state );
 
   RelActAutoGui *gui = interspec->relActAutoWindow(false);
   if( gui )

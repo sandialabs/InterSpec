@@ -1,0 +1,79 @@
+<div align="center">
+      <h1 id="file-meta-info-dialog">
+            <b>File Meta-Info</b>
+      </h1>
+      <hr />
+	  </div>
+
+<p>
+The <b>File Meta-Info</b> tool shows the meta-information of a loaded spectrum file - that is, everything about the
+file other than the spectrum counts themselves: instrument information, measurement times, positions, remarks,
+warnings from reading the file, and the instruments own nuclide identification (RID) results, if the file has them.
+You can open it from <b>View</b>&rarr;<b>File Meta-Info</b>, or with the <em>further info</em> link in the
+<b>Spectrum Files</b> tab.
+</p>
+
+<img src="InterSpec_resources/static_text/images/FileMetaInfo.png" class="imageBorder" style="max-width:95%; max-height:400px; display: block; margin-left: auto; margin-right: auto;"/>
+
+<p>
+At the top of the tool you choose which of the displayed spectra - <em>Foreground</em>, <em>Secondary</em>, or
+<em>Background</em> - to show the information for.  The tool can stay open while you work, and follows the displayed
+spectra: if you load a different file, or change which samples are displayed, the tool updates to match.
+</p>
+
+<h3>File Information</h3>
+<p>
+This section has the information that applies to the whole file, such as its name, UUID, instrument type,
+manufacturer, model, and instrument ID (often the serial number), as well as how many samples and detectors the
+file has.  The file-level remarks are listed below these, along with any warnings generated while reading the
+file (shown with a &#9888; symbol).  If the file contains images, the <b>Show Images</b> button will display them.
+</p>
+
+<h3>Measurement Information</h3>
+<p>
+Spectrum files can contain many individual measurements; for example, a portal monitor or search-mode file has one
+measurement for each detector, for every time interval (sample).  This section shows the information for a single
+measurement, selected by its <em>sample</em> number, and, for files with more than one detector, its
+<em>detector</em>.  Use the arrows (or type a sample number) to step through the samples.  When the tool opens, or
+the displayed spectrum changes, it selects the first displayed sample and detector.  The badge to the right shows if
+the selected measurement is the displayed spectrum (<em>Displayed</em>), is one of several measurements summed together
+for the displayed spectrum (e.g., <em>Displayed: 1 of 4 det.</em>, or <em>Displayed: 1 of 12 samples</em>), or is not
+displayed.
+</p>
+<p>
+A small preview of the selected measurements spectrum is shown; click it to open a larger, interactive chart (press
+<em>Escape</em>, or use <b>Edit</b>&rarr;<b>Undo</b>, to close it again).  Next to the preview are the live, real, and
+dead times, the number of channels and energy range, and the source type (foreground, background, etc.).  Below are
+the measurements start time, description, gamma and neutron counts, and GPS position (if available, the
+<b>Show Map</b> button will show it on a map), followed by the measurements remarks and any warnings from reading it.
+Values too long to fit their box are shortened with an ellipsis; hover over them to see the full value.
+</p>
+
+<h3>Instrument RID Results</h3>
+<p>
+If the spectrum file contains the instruments nuclide identification results, they are shown at the bottom of the
+tool.  These are the results the detection system itself reported, not results from <b>InterSpec</b>.
+</p>
+
+<h3>Editing</h3>
+<p>
+To prevent accidental changes, the information can only be edited after turning on the <b>Edit</b> switch.  Once
+on, a change you make to a field is applied to the spectrum file as soon as you leave the field (e.g., by pressing
+<em>Tab</em> or clicking elsewhere) or press <em>Enter</em>; the spectrum chart, time chart, and Spectrum Files
+tab update automatically, and each change can be reverted using <b>Edit</b>&rarr;<b>Undo</b>.
+Use the <b>+</b> and <b>&#8722;</b> buttons next to the remarks to add or remove remarks.
+</p>
+<p>
+Some things to keep in mind:
+</p>
+<ul>
+  <li>Changes to the measurement information apply only to the selected sample and detector.  If the displayed
+    spectrum is the sum of several samples or detectors, you may need to change each of them.</li>
+  <li>The live time affects activity and detection-limit calculations, so if a file is missing the live time, or
+    has an incorrect one, correcting it here will fix those calculations.</li>
+  <li>Times can be entered like <code>300</code>, <code>300 s</code>, or <code>5 min</code>; dates like
+    <code>2024-06-22T15:15:33</code>; and positions as either decimal degrees, or degrees, minutes, and seconds
+    (e.g., <code>35 7' 24.2" N</code>).</li>
+  <li>Changes are made to the copy of the file loaded into <b>InterSpec</b>; to keep them in a spectrum file, use
+    <b>File</b>&rarr;<b>Export Spectrum File</b>.</li>
+</ul>

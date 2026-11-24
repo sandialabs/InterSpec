@@ -164,7 +164,7 @@ private:
   Wt::WPushButton *m_showImage[3];
   
   /** Buttons, that look like links in lower right-hand corner that when clicked bring up the
-   "File Parameters" dialog for this file
+   "File Meta-Info" tool for this file
    */
   Wt::WPushButton *m_moreInfoBtn[3];
 

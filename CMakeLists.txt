@@ -449,6 +449,7 @@ set(sources
     src/InterSpecServer.cpp
     src/PopupDiv.cpp
     src/SpecMeas.cpp
+    src/SampleKeyedToolStates.cpp
     src/PeakFit.cpp
     src/PeakFitUtils.cpp
     src/PeakFitDetPrefs.cpp
@@ -621,6 +622,7 @@ set(headers
     InterSpec/InterSpecServer.h
     InterSpec/PopupDiv.h
     InterSpec/SpecMeas.h
+    InterSpec/SampleKeyedToolStates.h
     InterSpec/PeakFit.h
     InterSpec/PeakFit_imp.hpp
     InterSpec/PeakFitUtils.h

@@ -177,10 +177,14 @@
       the option to background-subtract your background peaks from the foreground peaks.
     </p>
     <p>
-      The &quot;Activity/Shielding Fit&quot;, detector response function, &quot;Isotopics from peaks&quot;, 
-      &quot;Isotopics by nuclides&quot;, and a few other tools states are associated with the foreground spectrum 
-      file in memory.  That is, if you change which sample numbers are displayed as foreground in a spectrum
-      file, these tools states will not be changed.
+      The detector response function is associated with the foreground spectrum file, so it does not change if
+      you change which sample numbers are displayed as foreground.<br />
+      The setups of the &quot;Activity/Shielding Fit&quot;, &quot;Isotopics from peaks&quot;, and
+      &quot;Isotopics by nuclides&quot; tools are associated with the foreground <em>sample numbers</em>, similar
+      to peaks: when you change or fit a setup, it is saved for the displayed foreground sample numbers.
+      Sample numbers you have not yet worked on start from the setup you most recently used in that file, and
+      only get a setup of their own once you change something, or perform a fit, for them - so going back to the
+      original sample numbers brings back the original setup.
     </p>
     <p>These peak associations with <em>sample numbers</em>, as well as energy calibrations, will be preserved
       if you export a spectrum file in the <code>N42-2012</code> format; the various tool states will also be

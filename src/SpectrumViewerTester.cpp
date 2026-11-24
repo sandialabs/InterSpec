@@ -1975,7 +1975,8 @@ SpectrumViewerTester::Score SpectrumViewerTester::testShieldSourceFit()
     return answer;
   }//if( !spec )
   
-  auto fitModel = spec->shieldingSourceModel();
+  const shared_ptr<const rapidxml::xml_document<char>> fitModel
+                       = spec->shieldingSourceModel( m_viewer->displayedSamples(SpecUtils::SpectrumType::Foreground) );
   if( !fitModel )
   {
     ScoreNote note;
