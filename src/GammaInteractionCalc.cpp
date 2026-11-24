@@ -2095,6 +2095,17 @@ std::pair<std::shared_ptr<ShieldingSourceChi2Fcn>, ShieldingSourceFitCalc::FitPa
     if( !(value_us >= 0.0) || IsInf(value_us) )
       value_us = 0.0;
 
+    // None entered: the detector's own, if it carries one (e.g., from Make Detector Response)
+    if( !(value_us > 0.0) && detector && detector->pileupResolvingTime() )
+    {
+      value_us = detector->pileupResolvingTime()->value / us;
+      char buffer[160];
+      snprintf( buffer, sizeof(buffer), "No resolving time was entered, so the detector response's,"
+                " %.4g us, was used%s.", value_us,
+                (options.random_sum.fit_time && answer->numSumPeaks()) ? " to start the fit from" : "" );
+      answer->m_randomSumNotes.push_back( buffer );
+    }
+
     // A resolving time longer than the dead time per count, or than the recorded rate allows, is
     //  impossible (most likely a unit mix-up), and would wipe out every peak; use the limit, and say so.
     if( value_us > upper_us )

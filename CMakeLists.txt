@@ -505,6 +505,7 @@ set(sources
     src/MakeDrfFit.cpp
     src/MakeDrfCalc.cpp
     src/MakeDrfWorkspace.cpp
+    src/MakeDrfSumming.cpp
     src/MakeFwhmForDrf.cpp
     src/CeeLoUtils.cpp
     src/CascadeSummingCalc.cpp
@@ -678,6 +679,7 @@ set(headers
     InterSpec/MakeDrfFit.h
     InterSpec/MakeDrfCalc.h
     InterSpec/MakeDrfWorkspace.h
+    InterSpec/MakeDrfSumming.h
     InterSpec/MakeFwhmForDrf.h
     InterSpec/CeeLoUtils.h
     InterSpec/CascadeSummingCalc.h

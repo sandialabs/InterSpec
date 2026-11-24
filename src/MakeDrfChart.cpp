@@ -254,7 +254,9 @@ namespace
          = (data.geometric_factor > 0.0) ? data.geometric_factor
          : ((data.distance < 0.0) ? 1.0
                                   : DetectorPeakResponse::fractionalSolidAngle( det_diameter, data.distance + det_setback ));
-    const double expected = data.source_count_rate * data.livetime * fracSolidAngle;
+    // With the points corrected for coincidence summing, the efficiency is that of the line alone
+    const double summing = (data.summing_factor > 0.0) ? data.summing_factor : 1.0;
+    const double expected = data.source_count_rate * data.livetime * fracSolidAngle * summing;
     eff = data.peak_area / expected;
 
     double fracUncert2 = 0.0;

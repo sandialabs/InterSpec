@@ -2353,6 +2353,23 @@ ceelo::GenerationOptions MakeMcResponseForDrf::generationOptions() const
     opts.n_anchor_angles = (m_anchorAngles->currentIndex() == 0) ? 1 : 3;
   }
 
+  // Over the energies of the measured points the response is corrected to (or of the curve, when the
+  //  detector has no points), as drf_generate_mc_response does - not just CeeLo's default range
+  if( m_seedDrf )
+  {
+    vector<double> energies;
+    const shared_ptr<const MeasuredDrfPoints> points = m_seedDrf->measuredPoints();
+    if( points && !points->empty() )
+    {
+      for( const MeasuredEffPoint &p : points->points() )
+        energies.push_back( p.energy );
+    }else if( m_seedDrf->upperEnergy() > m_seedDrf->lowerEnergy() )
+    {
+      energies = { m_seedDrf->lowerEnergy(), m_seedDrf->upperEnergy() };
+    }
+    CeeLoUtils::coverEnergiesInMonteCarlo( opts, energies );
+  }//if( m_seedDrf )
+
   if( (selectedMethod() == Method::ImportedGrid) && m_gridResponse )
   {
     // Only the total is wanted - the grid is the FEP - and attachTotalEfficiency takes it as the

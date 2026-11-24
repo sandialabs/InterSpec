@@ -28,6 +28,7 @@
 #include <regex>
 #include <deque>
 #include <limits>
+#include <cstdint>
 #include <fstream>
 #include <algorithm>
 
@@ -39,6 +40,7 @@
 #include <Wt/WLabel.h>
 #include <Wt/WTable.h>
 #include <Wt/WAnchor.h>
+#include <Wt/WTimer.h>
 #include <Wt/WServer.h>
 #include <Wt/WPainter.h>
 #include <Wt/WResource.h>
@@ -48,6 +50,7 @@
 #include <Wt/WSvgImage.h>
 
 #include <Wt/WTemplate.h>
+#include <Wt/WProgressBar.h>
 #include <Wt/WTextArea.h>
 #include <Wt/WTableCell.h>
 #include <Wt/WFormWidget.h>
@@ -61,6 +64,7 @@
 #include <Wt/WPopupWidget.h>
 #include <Wt/Http/Response.h>
 #include <Wt/WDoubleSpinBox.h>
+#include <Wt/WDoubleValidator.h>
 #include <Wt/WRegExpValidator.h>
 #include <Wt/WSuggestionPopup.h>
 
@@ -92,6 +96,7 @@
 #include "InterSpec/MakeDrfChart.h"
 #include "InterSpec/DrfChart.h"
 #include "InterSpec/CeeLoUtils.h"
+#include "InterSpec/SumPeakUtils.h"
 #include "InterSpec/MakeDrfCalc.h"
 #include "InterSpec/SimpleDialog.h"
 #include "InterSpec/SwitchCheckbox.h"
@@ -1813,6 +1818,29 @@ MakeDrf::MakeDrf( InterSpec *viewer )
   m_effEqnUnits( nullptr ),
   m_effOptionGroup( nullptr ),
   m_airAttenuate( nullptr ),
+  m_summingCb( nullptr ),
+  m_summingTauRow( nullptr ),
+  m_summingTauEdit( nullptr ),
+  m_summingTauFit( nullptr ),
+  m_summingTauEntered(),
+  m_summingStatus( nullptr ),
+  m_summingResult(),
+  m_summingError(),
+  m_summingPending( false ),
+  m_bgMcResponse(),
+  m_bgMcKey(),
+  m_bgMcRunKey(),
+  m_bgMcError(),
+  m_bgMcRunId( 0 ),
+  m_bgMcRunning( false ),
+  m_bgMcCancel(),
+  m_bgMcProgress(),
+  m_bgMcDelay( nullptr ),
+  m_bgMcRow( nullptr ),
+  m_bgMcProgressBar( nullptr ),
+  m_bgMcText( nullptr ),
+  m_mcCurveDrf(),
+  m_mcCurveKey(),
   m_fitNeedsDataTxt( nullptr ),
   m_pfpPanel( nullptr ),
   m_chartRangeSet( false ),
@@ -1826,6 +1854,7 @@ MakeDrf::MakeDrf( InterSpec *viewer )
   m_numPeaksUsed( 0 ),
   m_peaksResolutionType( PeakFitUtils::CoarseResolutionType::Unknown ),
   m_storeAfterGenerationId( -1 ),
+  m_storeAfterFit( false ),
   m_fwhmFitId( 0 ),
   m_effEqnFitId( 0 ),
   m_fwhmEqnChi2( -999.9 ),
@@ -1956,6 +1985,24 @@ MakeDrf::MakeDrf( InterSpec *viewer )
   m_detSectionBody->addWidget( std::move(mcToolOwned) );
   m_mcTool->hide();  //diameter mode to start
 
+  // The quick Monte Carlo of the geometry made in the background (see #m_bgMcResponse), and how it
+  //  is coming along
+  m_bgMcRow = m_detSectionBody->addNew<WContainerWidget>();
+  m_bgMcRow->addStyleClass( "MakeDrfBgMcRow" );
+  m_bgMcText = m_bgMcRow->addNew<WText>( WString(), TextFormat::Plain );
+  m_bgMcText->addStyleClass( "FainterTxt MakeDrfSectionNote" );
+  m_bgMcProgressBar = m_bgMcRow->addNew<WProgressBar>();
+  m_bgMcProgressBar->addStyleClass( "MakeDrfBgMcProgress" );
+  m_bgMcProgressBar->setRange( 0.0, 100.0 );
+  m_bgMcProgressBar->hide();
+  HelpSystem::attachToolTipOn( m_bgMcRow, WString::tr("md-tt-bgmc"), showToolTips );
+  m_bgMcRow->hide();
+
+  m_bgMcDelay = addChild( std::make_unique<WTimer>() );
+  m_bgMcDelay->setSingleShot( true );
+  m_bgMcDelay->setInterval( std::chrono::milliseconds( 1500 ) );
+  m_bgMcDelay->timeout().connect( this, &MakeDrf::startBackgroundMc );
+
   // A detector file's geometry can be imported from "Diameter only" mode too; doing so switches to
   //  the geometry form, since a full geometry is the point.
   WPushButton *importGeomBtn = m_diameterDiv->addNew<WPushButton>( WString::tr("mmr-import-geom-btn") );
@@ -2032,6 +2079,46 @@ MakeDrf::MakeDrf( InterSpec *viewer )
   m_airAttenuate->unChecked().connect( this, &MakeDrf::handleSourcesUpdates );
   HelpSystem::attachToolTipOn( m_airAttenuate, WString::tr("md-tt-atten-for-air"), showToolTips,
                               HelpSystem::ToolTipPrefOverride::AlwaysShow );
+
+  // Coincidence summing in the calibration spectra (MakeDrfSumming.h): off by default
+  m_summingCb = m_effOptionGroup->addNew<WCheckBox>( WString::tr("md-summing-cb") );
+  m_summingCb->setChecked( false );
+  m_summingCb->setInline( false );
+  m_summingCb->addStyleClass( "SummingCorrCb" );
+  m_summingCb->checked().connect( this, &MakeDrf::handleSummingOptionsChanged );
+  m_summingCb->unChecked().connect( this, &MakeDrf::handleSummingOptionsChanged );
+  HelpSystem::attachToolTipOn( m_summingCb, WString::tr("md-tt-summing"), showToolTips,
+                              HelpSystem::ToolTipPrefOverride::AlwaysShow );
+
+  // One pile-up resolving time for the detector, optional: entered, or - when the spectra have sum
+  //  peaks it can be fit to - fit to them
+  m_summingTauRow = m_effOptionGroup->addNew<WContainerWidget>();
+  m_summingTauRow->addStyleClass( "SummingTauRow" );
+  m_summingTauRow->addNew<WText>( WString::tr("md-summing-tau-label") )->addStyleClass( "SummingTauLabel" );
+  m_summingTauEdit = m_summingTauRow->addNew<WLineEdit>();
+  m_summingTauEdit->addStyleClass( "SummingTauEdit" );
+  m_summingTauEdit->setAutoComplete( false );
+  m_summingTauEdit->setPlaceholderText( WString::tr("md-summing-tau-placeholder") );
+  auto tau_validator = std::make_shared<WDoubleValidator>( 0.0, 50.0 );
+  tau_validator->setMandatory( false );
+  m_summingTauEdit->setValidator( tau_validator );
+  m_summingTauEdit->changed().connect( this, &MakeDrf::handleSummingTauEdited );
+  m_summingTauEdit->enterPressed().connect( this, &MakeDrf::handleSummingTauEdited );
+  m_summingTauRow->addNew<WText>( WString::tr("md-summing-tau-units") )->addStyleClass( "SummingTauUnits" );
+  m_summingTauFit = m_summingTauRow->addNew<WCheckBox>( WString::tr("md-summing-tau-fit-n").arg( 0 ) );
+  m_summingTauFit->addStyleClass( "SummingTauFit" );
+  m_summingTauFit->setChecked( true );  //as the Activity/Shielding fit: fit when there is something to fit to
+  m_summingTauFit->checked().connect( this, &MakeDrf::handleSummingOptionsChanged );
+  m_summingTauFit->unChecked().connect( this, &MakeDrf::handleSummingOptionsChanged );
+  m_summingTauFit->hide();  //until there are sum peaks to fit to
+  HelpSystem::attachToolTipOn( m_summingTauRow, WString::tr("md-tt-summing-tau"), showToolTips,
+                              HelpSystem::ToolTipPrefOverride::AlwaysShow );
+  m_summingTauRow->hide();
+
+  m_summingStatus = m_effOptionGroup->addNew<WText>( WString(), TextFormat::Plain );
+  m_summingStatus->addStyleClass( "FainterTxt MakeDrfSectionNote SummingStatus" );
+  m_summingStatus->setInline( false );
+  m_summingStatus->hide();
 
   m_fitNeedsDataTxt = m_effOptionGroup->addNew<WText>( WString::tr("md-fit-needs-data") );
   m_fitNeedsDataTxt->addStyleClass( "FainterTxt MakeDrfSectionNote" );
@@ -2249,6 +2336,9 @@ MakeDrf::MakeDrf( InterSpec *viewer )
 
 MakeDrf::~MakeDrf()
 {
+  if( m_bgMcCancel )
+    m_bgMcCancel->store( true );  //the run would otherwise go on for nothing
+
   if( m_saveAsWindow )
     AuxWindow::deleteAuxWindow( m_saveAsWindow.get() );
 }//~MakeDrf()
@@ -2614,9 +2704,417 @@ bool MakeDrf::isIntrinsicEfficiencyValid()
 }//bool MakeDrf::isDrfValid()
 
 
+/** How far the background Monte Carlo run has got; written by its worker, read on the session thread. */
+struct MakeDrf::BackgroundMcProgress
+{
+  std::atomic<int> nodesDone{ 0 };
+  std::atomic<int> nodesTotal{ 0 };
+
+  /** A progress update is posted to the session and not yet shown: no other is posted until it is,
+   so a run of many quick nodes does not queue an update for each. */
+  std::atomic<bool> updatePosted{ false };
+};//struct MakeDrf::BackgroundMcProgress
+
+
+std::string MakeDrf::mcGeometryKey( const MakeDrfCalc::GeometryChoice &geom )
+{
+  if( geom.fixedGeometry || !geom.geometry )
+    return string();
+  return geom.geometry->to_xml_string() + "|" + SpecUtils::printCompact( geom.efficiencyMultiple, 10 );
+}//mcGeometryKey(...)
+
+
+std::string MakeDrf::backgroundMcRunKey( const MakeDrfCalc::GeometryChoice &geom, double &eMin, double &eMax ) const
+{
+  ceelo::GenerationOptions range;
+  vector<double> energies;
+  for( const MeasuredEffPoint &p : m_measuredPoints.points() )
+    energies.push_back( p.energy );
+  CeeLoUtils::coverEnergiesInMonteCarlo( range, energies );
+  eMin = range.e_min_keV;
+  eMax = range.e_max_keV;
+
+  const string key = mcGeometryKey( geom );
+  if( key.empty() )
+    return key;
+  return key + "|" + SpecUtils::printCompact( eMin, 4 ) + "-" + SpecUtils::printCompact( eMax, 4 );
+}//backgroundMcRunKey(...)
+
+
+std::shared_ptr<const ceelo::DetectorResponse> MakeDrf::mcResponseFor( const MakeDrfCalc::GeometryChoice &geom ) const
+{
+  const string key = mcGeometryKey( geom );
+  if( key.empty() )
+    return nullptr;
+
+  // One generated with the geometry tool - whose result goes whenever the geometry changes - by any
+  //  Monte Carlo method
+  if( m_generatedMcResponse && (m_generatedMcResponse->provenance.method != ceelo::ProductionMethod::CurveTransfer) )
+    return m_generatedMcResponse;
+
+  if( m_bgMcResponse && (m_bgMcKey == key) )
+    return m_bgMcResponse;
+
+  return nullptr;
+}//mcResponseFor(...)
+
+
+void MakeDrf::updateBackgroundMc( const MakeDrfCalc::GeometryChoice &geom )
+{
+  const string key = mcGeometryKey( geom );
+  double e_min = 0.0, e_max = 0.0;
+  const string run_key = backgroundMcRunKey( geom, e_min, e_max );
+  const bool generated = m_generatedMcResponse
+                  && (m_generatedMcResponse->provenance.method != ceelo::ProductionMethod::CurveTransfer);
+  const bool tool_running = m_mcTool && m_mcTool->isGenerating();
+
+  // A response made for this geometry, over the energies of the points now there
+  const bool have_response = m_bgMcResponse && (m_bgMcKey == key)
+                    && (m_bgMcResponse->provenance.valid_e_min_keV <= 1.0001*e_min)
+                    && (m_bgMcResponse->provenance.valid_e_max_keV >= 0.9999*e_max);
+
+  if( key.empty() || generated || tool_running )
+  {
+    // Nothing to make one for, or the geometry tool's response (made, or being made) is the one
+    cancelBackgroundMc();
+  }else if( !have_response && (run_key != m_bgMcRunKey) )
+  {
+    // A geometry with no response yet (or points beyond the energies its response covers): wait for
+    //  it to stop changing, then make one.  A response of this geometry over fewer energies is used
+    //  meanwhile.
+    cancelBackgroundMc();
+    m_bgMcRunKey = run_key;
+    m_bgMcError.clear();
+    m_bgMcDelay->start();
+  }
+
+  updateBackgroundMcRow();
+  updateMcCurve( geom );
+}//updateBackgroundMc(...)
+
+
+void MakeDrf::startBackgroundMc()
+{
+  MakeDrfCalc::GeometryChoice geom;
+  try
+  {
+    geom = geometryChoice();
+  }catch( std::exception & )
+  {
+    return;
+  }
+
+  double e_min = 0.0, e_max = 0.0;
+  const string run_key = backgroundMcRunKey( geom, e_min, e_max );
+  if( run_key.empty() || (run_key != m_bgMcRunKey) || m_bgMcRunning )
+    return;
+
+  // Quick: the on-axis energy backbone only (the ray-traced kernel carries distance and angle), at
+  //  1% per node - enough for summing corrections, and to compare with the points
+  ceelo::GenerationOptions opts;
+  opts.transfer_mode = true;
+  opts.n_anchor_angles = 1;
+  opts.node_fep_precision = 0.01;
+  opts.num_threads = CeeLoUtils::monteCarloThreadCount();
+  opts.efficiency_scale = geom.efficiencyMultiple;
+  opts.detector_name = "Make Detector Response geometry";
+  opts.base_seed = 1;
+  opts.e_min_keV = e_min;  //over the energies of the points (backgroundMcRunKey)
+  opts.e_max_keV = e_max;
+
+  if( m_bgMcCancel )
+    m_bgMcCancel->store( true );
+  m_bgMcCancel = make_shared<std::atomic<bool>>( false );
+  opts.cancel = m_bgMcCancel;
+
+  m_bgMcProgress = make_shared<BackgroundMcProgress>();
+  const shared_ptr<BackgroundMcProgress> progress = m_bgMcProgress;
+  ++m_bgMcRunId;
+  const int run_id = m_bgMcRunId;
+  const string sessionId = wApp->sessionId();
+  const string widgetId = id();
+
+  opts.node_progress = [progress, sessionId, widgetId, run_id]( const ceelo::NodeProgress &p ){
+    progress->nodesDone = p.nodes_done;
+    progress->nodesTotal = p.nodes_total;
+    if( progress->updatePosted.exchange( true ) )
+      return;  //the one already posted will show this node too
+    WServer::instance()->post( sessionId, [progress, widgetId, run_id](){
+      progress->updatePosted = false;
+      MakeDrf * const tool = dynamic_cast<MakeDrf *>( wApp->domRoot()->findById( widgetId ) );
+      if( tool )
+        tool->backgroundMcProgressed( run_id );
+      wApp->triggerUpdate();
+    } );
+  };
+
+  const ceelo::GeometryDescriptor gd = *geom.geometry;
+  auto worker = [gd, opts, sessionId, widgetId, run_id](){
+    shared_ptr<ceelo::DetectorResponse> response;
+    string error;
+    try
+    {
+      response = ceelo::ResponseGenerator::generate( gd, opts );
+    }catch( ceelo::GenerationCancelled & )
+    {
+      error = "cancelled";
+    }catch( std::exception &e )
+    {
+      error = e.what();
+    }
+
+    WServer::instance()->post( sessionId, [widgetId, run_id, response, error](){
+      MakeDrf * const tool = dynamic_cast<MakeDrf *>( wApp->domRoot()->findById( widgetId ) );
+      if( tool )
+        tool->backgroundMcFinished( run_id, response, error );
+      wApp->enableUpdates( false );  //balances startBackgroundMc's enableUpdates(true)
+      wApp->triggerUpdate();
+    } );
+  };//worker
+
+  m_bgMcRunning = true;
+  wApp->enableUpdates( true );
+  WServer::instance()->ioService().boost::asio::io_service::post( worker );
+  updateBackgroundMcRow();
+}//startBackgroundMc()
+
+
+void MakeDrf::backgroundMcProgressed( const int runId )
+{
+  if( runId == m_bgMcRunId )
+    updateBackgroundMcRow();
+}//backgroundMcProgressed(...)
+
+
+void MakeDrf::backgroundMcFinished( const int runId, std::shared_ptr<ceelo::DetectorResponse> response,
+                                    const std::string &error )
+{
+  if( runId != m_bgMcRunId )
+    return;  //cancelled, or superseded
+
+  m_bgMcRunning = false;
+  if( !response || !error.empty() )
+  {
+    m_bgMcError = error.empty() ? string("no response") : error;
+    updateBackgroundMcRow();
+    if( summingOptions().enabled )
+      handleSourcesUpdates();  //says why there is no correction
+    return;
+  }
+
+  m_bgMcResponse = response;
+  m_bgMcKey = m_bgMcRunKey.substr( 0, m_bgMcRunKey.rfind( '|' ) );  //the geometry part (backgroundMcRunKey)
+  m_bgMcRunKey.clear();
+  m_bgMcError.clear();
+
+  // The summing correction was waiting for it; the dashed curve can be drawn now either way
+  if( summingOptions().enabled )
+  {
+    handleSourcesUpdates();
+  }else
+  {
+    updateBackgroundMcRow();
+    try
+    {
+      updateMcCurve( geometryChoice() );
+    }catch( std::exception & )
+    {
+    }
+  }
+}//backgroundMcFinished(...)
+
+
+void MakeDrf::cancelBackgroundMc()
+{
+  if( m_bgMcDelay )
+    m_bgMcDelay->stop();
+  if( m_bgMcCancel )
+    m_bgMcCancel->store( true );
+  m_bgMcCancel.reset();
+  if( m_bgMcRunning )
+    ++m_bgMcRunId;  //its result, if it still comes, is not wanted
+  m_bgMcRunning = false;
+  m_bgMcRunKey.clear();
+}//cancelBackgroundMc()
+
+
+void MakeDrf::updateBackgroundMcRow()
+{
+  if( !m_bgMcRow )
+    return;
+
+  MakeDrfCalc::GeometryChoice geom;
+  try
+  {
+    geom = geometryChoice();
+  }catch( std::exception & )
+  {
+  }
+  const string key = mcGeometryKey( geom );
+  const bool generated = m_generatedMcResponse
+                  && (m_generatedMcResponse->provenance.method != ceelo::ProductionMethod::CurveTransfer);
+
+  // Only for a full geometry, and not once the geometry tool has made its own response
+  if( key.empty() || generated || (m_mcTool && m_mcTool->isGenerating()) )
+  {
+    m_bgMcRow->hide();
+    return;
+  }
+
+  m_bgMcRow->show();
+  if( m_bgMcRunning && m_bgMcProgress )
+  {
+    const int total = m_bgMcProgress->nodesTotal.load();
+    const int done = m_bgMcProgress->nodesDone.load();
+    m_bgMcProgressBar->setValue( (total > 0) ? (100.0 * done / total) : 0.0 );
+    m_bgMcProgressBar->show();
+    m_bgMcText->setText( WString::tr("md-bgmc-running") );
+  }else if( !m_bgMcRunKey.empty() && !m_bgMcError.empty() )
+  {
+    m_bgMcProgressBar->hide();
+    m_bgMcText->setText( WString::tr("md-bgmc-failed").arg( m_bgMcError ) );
+  }else if( !m_bgMcRunKey.empty() )
+  {
+    m_bgMcProgressBar->setValue( 0.0 );
+    m_bgMcProgressBar->show();
+    m_bgMcText->setText( WString::tr("md-bgmc-waiting") );
+  }else
+  {
+    // Done (the dashed curve says so), or nothing to do
+    m_bgMcRow->hide();
+  }
+}//updateBackgroundMcRow()
+
+
+void MakeDrf::updateMcCurve( const MakeDrfCalc::GeometryChoice &geom )
+{
+  if( !m_chart )
+    return;
+
+  const shared_ptr<const ceelo::DetectorResponse> response = mcResponseFor( geom );
+
+  // The curve is the response's absolute efficiency at the points' typical distance, through the
+  //  points' geometry, so it is redrawn when any of them changes
+  vector<float> distances;
+  for( const MeasuredEffPoint &p : m_measuredPoints.points() )
+  {
+    if( p.distance > 0.0f )
+      distances.push_back( p.distance );
+  }
+  std::sort( begin(distances), end(distances) );
+  const float distance = distances.empty() ? static_cast<float>( 25.0*PhysicalUnits::cm )
+                                           : distances[distances.size()/2];
+  const string curve_key = response
+              ? (std::to_string( reinterpret_cast<std::uintptr_t>(response.get()) ) + "|" + mcGeometryKey( geom )
+                 + "|" + SpecUtils::printCompact( distance, 8 ) + "|" + SpecUtils::printCompact( geom.diameter, 8 ))
+              : string();
+  if( response && (curve_key == m_mcCurveKey) && m_mcCurveDrf )
+    return;  //already drawn
+
+  shared_ptr<const DetectorPeakResponse> drf;
+  if( response )
+  {
+    try
+    {
+      // The simulation as it is: not corrected to the points
+      const shared_ptr<const ceelo::DetectorResponse> bare
+                  = response->grounding.empty() ? response : CeeLoUtils::withoutGrounding( *response );
+
+      // A DRF of it, to ask its efficiency at a distance; the curve is a placeholder, as the attached
+      //  response answers every efficiency query
+      MakeDrfCalc::FitResults fit;
+      fit.eff.coefs = m_effEqnCoefs.empty() ? vector<float>{ -2.0f } : m_effEqnCoefs;
+      fit.effInMeV = isEffEqnInMeV();
+      const double e_lo = (bare->provenance.valid_e_min_keV > 0.0) ? bare->provenance.valid_e_min_keV : 35.0;
+      const double e_hi = std::min( 3000.0, (bare->provenance.valid_e_max_keV > e_lo) ? bare->provenance.valid_e_max_keV : 3000.0 );
+      fit.lowerEnergy = static_cast<float>( e_lo );
+      fit.upperEnergy = static_cast<float>( e_hi );
+      fit.geometryType = DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic;
+      const shared_ptr<const DetectorPeakResponse> sim_drf
+            = MakeDrfCalc::assembleDrf( "simulation", "", MeasuredDrfPoints(), geom, fit,
+                                        std::const_pointer_cast<ceelo::DetectorResponse>( bare ) );  //only read
+
+      // The chart's curve is the stored efficiency (an attached response is not drawn), so the
+      //  simulation goes to it as energy/efficiency pairs - put on the footing the points are drawn
+      //  on, the same way they are: its absolute efficiency at the points' typical distance, through
+      //  MakeDrfCalc::intrinsicFitPoints, times the efficiency multiple (the chart is the whole
+      //  detector's).
+      const size_t num_energies = 150;
+      vector<MeasuredEffPoint> sim_points;
+      for( size_t i = 0; i < num_energies; ++i )
+      {
+        const double energy = e_lo * std::pow( e_hi / e_lo, double(i) / (num_energies - 1) );
+        MeasuredEffPoint p;
+        p.energy = static_cast<float>( energy );
+        p.efficiency = static_cast<float>( sim_drf->efficiency( static_cast<float>(energy), distance ) );
+        p.fracStatUncert = 0.01f;
+        p.distance = distance;
+        p.sourceKey = "simulation";
+        if( (p.efficiency > 0.0f) && std::isfinite( p.efficiency ) )
+          sim_points.push_back( p );
+      }//for( loop over energies )
+
+      MeasuredDrfPoints sim_measured;
+      sim_measured.setPoints( sim_points );
+      const vector<MakeDrfFit::EffFitPoint> intrinsic
+                        = MakeDrfCalc::intrinsicFitPoints( sim_measured, geom, /*inMeV=*/false );
+
+      vector<DetectorPeakResponse::EnergyEffPoint> pairs;
+      for( const MakeDrfFit::EffFitPoint &fp : intrinsic )
+      {
+        DetectorPeakResponse::EnergyEffPoint pair;
+        pair.energy = fp.energy;
+        pair.efficiency = static_cast<float>( geom.efficiencyMultiple * fp.efficiency );
+        pairs.push_back( pair );
+      }
+
+      if( pairs.size() < 2 )
+        throw runtime_error( "the simulation gave no efficiencies" );
+
+      auto curve = make_shared<DetectorPeakResponse>( WString::tr("md-mc-curve-label").toUTF8(), "" );
+      curve->setEfficiencyPoints( pairs, static_cast<float>( geom.diameter ), -1.0,
+                                  DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic );
+      drf = curve;
+    }catch( std::exception &e )
+    {
+      cerr << "MakeDrf::updateMcCurve: " << e.what() << endl;
+      drf.reset();
+    }
+  }//if( response )
+
+  if( !drf && !m_mcCurveDrf )
+    return;
+
+  m_mcCurveDrf = drf;
+  m_mcCurveKey = drf ? curve_key : string();
+  m_chart->setReferenceDetector( drf, drf ? WString::tr("md-mc-curve-label") : WString() );
+}//updateMcCurve(...)
+
+
 void MakeDrf::setGeneratedMcResponse( std::shared_ptr<ceelo::DetectorResponse> response )
 {
+  // The summing factors are computed with a Monte Carlo response's total efficiency
+  const bool refit_for_summing = summingOptions().enabled && (response != m_generatedMcResponse)
+       && ((response && (response->provenance.method != ceelo::ProductionMethod::CurveTransfer))
+           || (m_generatedMcResponse && (m_generatedMcResponse->provenance.method != ceelo::ProductionMethod::CurveTransfer)));
+
   m_generatedMcResponse = response;
+
+  // A response the geometry tool made is the one used: the background run is not needed (and the
+  //  dashed curve follows); without one, the background run may be wanted again
+  if( refit_for_summing )
+  {
+    handleSourcesUpdates();  //updates the background run and the curve too
+  }else
+  {
+    try
+    {
+      updateBackgroundMc( geometryChoice() );
+    }catch( std::exception & )
+    {
+      updateBackgroundMc( MakeDrfCalc::GeometryChoice() );
+    }
+  }
 
   // Only the run "Generate, then store" (or "Store when done") armed: a run the user started
   //  themselves, or the instant transfer rebuilding itself, must not pop up the dialog.
@@ -2624,13 +3122,20 @@ void MakeDrf::setGeneratedMcResponse( std::shared_ptr<ceelo::DetectorResponse> r
                      && (m_storeAfterGenerationId == m_mcTool->generationId());
   m_storeAfterGenerationId = -1;
   if( armed && response )
-    startSaveAs();
+  {
+    // The re-fit for summing just started has cleared the equation; store what it gives
+    if( refit_for_summing && m_summingPending )
+      m_storeAfterFit = true;
+    else
+      startSaveAs();
+  }
 }//setGeneratedMcResponse(...)
 
 
 void MakeDrf::requestStoreExport()
 {
   m_storeAfterGenerationId = -1;  //this request replaces any earlier one
+  m_storeAfterFit = false;
 
   // Only a Monte-Carlo method has to be generated first; the instant transfer from the measured
   //  curve (the default) is built as the DRF is assembled.
@@ -2701,6 +3206,44 @@ void MakeDrf::requestStoreExport()
   without->clicked().connect( this, &MakeDrf::startSaveAs );
   dialog->addButton( WString::tr("Cancel"), WidgetUtils::ButtonRole::Dismiss );
 }//void requestStoreExport()
+
+
+/** What #fitEffEqn needs to correct the points for coincidence summing; copies, so it can be done on
+ a worker thread. */
+struct MakeDrf::SummingJob
+{
+  MakeDrfCalc::SummingOptions options;
+  bool airAttenuation = true;
+  MakeDrfCalc::GeometryChoice geometry;
+
+  /** Everything the DRF the factors are computed with needs, but the efficiency fit. */
+  MakeDrfCalc::FitResults fitTemplate;
+  std::shared_ptr<const ceelo::DetectorResponse> mcResponse;
+
+  /** The points as measured (in the order made, not sorted), their sources, and for each point the
+   index of its spectrum in #spectra and of its peak in that spectrum's SampleInput::peaks. */
+  std::vector<MeasuredEffPoint> rawPoints;
+  std::vector<MeasuredSourceInfo> sources;
+  std::vector<std::pair<size_t,size_t>> rawKeys;
+  std::vector<MakeDrfCalc::SummingSpectrum> spectra;
+};//struct MakeDrf::SummingJob
+
+
+/** What the summing correction of a fit gave. */
+struct MakeDrf::SummingOutcome
+{
+  /** Empty if the correction was made; else why not (the fit is then to the points as measured). */
+  std::string error;
+
+  MakeDrfCalc::SummingResult result;
+
+  /** Parallel to SummingJob::rawPoints: each point's factor. */
+  std::vector<MakeDrfCalc::SummingFactor> pointFactors;
+
+  /** The corrected points (sorted, with their sources), and what the equation was fit to. */
+  MeasuredDrfPoints measured;
+  std::vector<MakeDrfFit::EffFitPoint> effPoints;
+};//struct MakeDrf::SummingOutcome
 
 
 void MakeDrf::handleSourcesUpdates()
@@ -2807,6 +3350,13 @@ void MakeDrf::handleSourcesUpdates()
   float minenergy = 999999.0f, maxenergy = -9999999.0f;
   vector<MakeDrfCalc::EffDataPoint> datapoints;
   vector<pair<string,float>> datapoint_fit_keys;  //source key and energy of a used point; parallel to `datapoints`
+  vector<int> datapoint_raw_index;  //index into `measured_points`, or -1; parallel to `datapoints`
+
+  // For the summing correction: each sample's sources, peaks, and spectrum, and for each of
+  //  `measured_points` the sample and peak it is of
+  const MakeDrfCalc::SummingOptions summing_options = summingOptions();
+  vector<MakeDrfCalc::SummingSpectrum> summing_spectra;
+  vector<pair<size_t,size_t>> raw_summing_keys;  //parallel to `measured_points`
   for( auto w : m_files->children()  )
   {
     auto fileWidget = dynamic_cast<DrfSpecFile *>( w );
@@ -2926,6 +3476,18 @@ void MakeDrf::handleSourcesUpdates()
 
       const MakeDrfCalc::SampleResult result = MakeDrfCalc::samplePoints( input, backgroundpeaks, doAirAtten );
 
+      const size_t summing_index = summing_spectra.size();
+      if( summing_options.enabled )
+      {
+        MakeDrfCalc::SummingSpectrum spec;
+        spec.input = input;
+        spec.spectrum = sample->summedMeasurement();
+        spec.label = sample->locationLabel();
+        if( spec.label.empty() )
+          spec.label = SpecUtils::filename( fileWidget->measurement()->filename() );
+        summing_spectra.push_back( std::move(spec) );
+      }//if( summing_options.enabled )
+
       for( const pair<size_t,string> &err : result.sourceErrors )
         problems.push_back( source_item( src_widgets[err.first], sample, WString::fromUTF8(err.second), nullptr, true ) );
 
@@ -2944,6 +3506,7 @@ void MakeDrf::handleSourcesUpdates()
         snprintf( energy_str, sizeof(energy_str), "%.1f", pt.energy );
 
         pair<string,float> fit_key;  //set for a peak that gives an efficiency point
+        int raw_index = -1;          //likewise, its index in `measured_points`
         switch( pt.status )
         {
           case MakeDrfCalc::PeakPoint::Status::NoUserBranchRatio:
@@ -2987,7 +3550,9 @@ void MakeDrf::handleSourcesUpdates()
             raw.fileName = SpecUtils::filename( fileWidget->measurement()->filename() );
             raw.sampleNumbers = SpecUtils::sequencesToBriefString( sample->samples() );
             fit_key = { raw.sourceKey, raw.energy };
+            raw_index = static_cast<int>( measured_points.size() );
             measured_points.push_back( std::move(raw) );
+            raw_summing_keys.push_back( { summing_index, pt.peak } );
             break;
           }
         }//switch( pt.status )
@@ -3019,6 +3584,7 @@ void MakeDrf::handleSourcesUpdates()
         peaks.push_back( peak );
         datapoints.push_back( point );
         datapoint_fit_keys.push_back( fit_key );
+        datapoint_raw_index.push_back( raw_index );
       }//for( const MakeDrfCalc::PeakPoint &pt : result.points )
 
       for( const auto &interfered : interfered_peaks )
@@ -3126,28 +3692,96 @@ void MakeDrf::handleSourcesUpdates()
   m_dataPoints = datapoints;
   m_dataDiameter = diameter;
   m_dataEfficiencyMultiple = geom_choice.efficiencyMultiple;
+  m_dataFitKeys = datapoint_fit_keys;
+  m_dataRawPointIndex = datapoint_raw_index;
+  assert( m_dataFitKeys.size() == m_dataPoints.size() );
+  assert( m_dataRawPointIndex.size() == m_dataPoints.size() );
 
-  // The fit point each peak gave, found by its source key and energy (converted exactly as
-  //  intrinsicFitPoints does); points sharing both keep their order through the fit.
-  m_dataFitPoints.assign( datapoints.size(), std::nullopt );
+  // The fit point each peak gave (corrected for summing, later, if it is to be)
+  assignDataFitPoints( effpoints );
+
+  // The summing correction is made with the fit, on its worker thread; until then there is none
+  m_summingResult.reset();
+  m_summingError.clear();
+  m_summingPending = false;
+  shared_ptr<SummingJob> summing_job;
+  if( summing_options.enabled && !effpoints.empty() && (m_effEqnOrder->currentIndex() >= 0) )
   {
-    assert( datapoint_fit_keys.size() == datapoints.size() );
-    map<pair<string,float>,deque<const MakeDrfFit::EffFitPoint *>> fit_points;
-    for( const MakeDrfFit::EffFitPoint &fp : effpoints )
-      fit_points[{fp.sourceKey, fp.energy}].push_back( &fp );
-
-    for( size_t index = 0; index < datapoints.size(); ++index )
+    if( is_fixed_geometry )
     {
-      const pair<string,float> &key = datapoint_fit_keys[index];
-      const auto pos = key.first.empty() ? end(fit_points)
-                         : fit_points.find( {key.first, inMeV ? (key.second / 1000.0f) : key.second} );
-      if( (pos != end(fit_points)) && !pos->second.empty() )
+      m_summingError = WString::tr("md-summing-err-fixed-geom").toUTF8();
+    }else if( !geom_choice.geometry )
+    {
+      m_summingError = WString::tr("md-summing-err-need-geom").toUTF8();
+    }else if( !mcResponseFor( geom_choice ) )
+    {
+      // The background Monte Carlo of the geometry is on its way (updateBackgroundMc, below), and
+      //  this is all done again when it is in
+      m_summingError = m_bgMcError.empty() ? WString::tr("md-summing-err-mc-pending").toUTF8()
+                                           : WString::tr("md-summing-err-mc-failed").arg( m_bgMcError ).toUTF8();
+    }else
+    {
+      summing_job = make_shared<SummingJob>();
+      summing_job->options = summing_options;
+      summing_job->airAttenuation = doAirAtten;
+      summing_job->geometry = geom_choice;
+      summing_job->fitTemplate = currentFitResults();
+      summing_job->fitTemplate.pileupResolvingTime.reset();
+      summing_job->mcResponse = mcResponseFor( geom_choice );
+      summing_job->rawPoints = measured_points;
+      summing_job->sources = sources;
+      summing_job->rawKeys = raw_summing_keys;
+      summing_job->spectra = std::move( summing_spectra );
+
+      // The random sum-in is a fraction of the area the point came from, after any background subtraction
+      for( size_t i = 0; (i < raw_summing_keys.size()) && (i < measured_points.size()); ++i )
       {
-        m_dataFitPoints[index] = *pos->second.front();
-        pos->second.pop_front();
+        const pair<size_t,size_t> &key = raw_summing_keys[i];
+        if( key.first >= summing_job->spectra.size() )
+          continue;
+        MakeDrfCalc::SummingSpectrum &spec = summing_job->spectra[key.first];
+        spec.netAreas.resize( spec.input.peaks.size(), 0.0 );
+        if( key.second < spec.netAreas.size() )
+          spec.netAreas[key.second] = measured_points[i].peakArea;
       }
-    }//for( size_t index = 0; index < datapoints.size(); ++index )
-  }
+
+      m_summingPending = true;
+    }
+  }//if( the points are to be corrected for summing )
+
+  // The resolving time can be fit only to sum peaks of the spectra whose two peaks are there too (the
+  //  Activity/Shielding fit's first test of one); only then is the choice offered
+  size_t num_sum_peaks = 0;
+  for( const MakeDrfCalc::SummingSpectrum &spec : (summing_job ? summing_job->spectra : summing_spectra) )
+  {
+    vector<shared_ptr<const PeakDef>> spec_peaks;
+    bool has_source_peak = false;
+    for( const MakeDrfCalc::SamplePeak &sp : spec.input.peaks )
+    {
+      if( sp.peak )
+        spec_peaks.push_back( sp.peak );
+      has_source_peak = has_source_peak || (sp.peak && (sp.source >= 0));
+    }
+    if( !has_source_peak )
+      continue;
+    for( const shared_ptr<const PeakDef> &p : spec_peaks )
+    {
+      if( p->isSumPeak() && SumPeakUtils::resolve_constituents( *p, spec_peaks, spec.input.liveTime ) )
+        ++num_sum_peaks;
+    }
+  }//for( loop over the spectra )
+  m_summingTauFit->setText( WString::tr("md-summing-tau-fit-n").arg( static_cast<int>(num_sum_peaks) ) );
+  m_summingTauFit->setHidden( !num_sum_peaks );
+  updateSummingTauBox();
+
+  // With nothing to fit the resolving time to (the box is then hidden), the entered one is used
+  if( summing_job && !num_sum_peaks )
+    summing_job->options.fitResolvingTime = false;
+
+  updateSummingStatus();
+
+  // The quick Monte Carlo of the geometry, and the chart's dashed curve of it
+  updateBackgroundMc( (geomErrMsg.empty() && !is_fixed_geometry) ? geom_choice : MakeDrfCalc::GeometryChoice() );
 
   // fitEffEqn() starts a fit (whose residuals follow) when there are points and terms to fit
   updateChartPoints( !effpoints.empty() && (m_effEqnOrder->currentIndex() >= 0) );
@@ -3157,7 +3791,7 @@ void MakeDrf::handleSourcesUpdates()
   m_sqrtEqnOrder->setDisabled( datapoints.empty() );
   m_fitNeedsDataTxt->setHidden( !datapoints.empty() );
   
-  fitEffEqn( effpoints );
+  fitEffEqn( effpoints, summing_job );
   fitFwhmEqn( fwhm_peaks );
 
   updateStatusDisplay();
@@ -3252,6 +3886,7 @@ void MakeDrf::applyFixedGeometryChoice()
   m_detSectionBody->setHidden( is_fixed_geom );
   m_detNotUsedTxt->setHidden( !is_fixed_geom );
   m_airAttenuate->setDisabled( is_fixed_geom );
+  m_summingCb->setDisabled( is_fixed_geom );  //only made for sources at a distance
   updateSidebarWidth();
   
   DetectorPeakResponse::EffGeometryType geom_type = DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic;
@@ -3395,6 +4030,20 @@ void MakeDrf::seedFromCharacterization( const SpecMeas &file )
 
     // (the records say only when the air was not corrected for)
     m_airAttenuate->setChecked( contents.airAttenuation.value_or( true ) );
+
+    // The coincidence-summing correction, if its points had one, with its resolving time
+    const bool summing = std::any_of( begin(measured_points->points()), end(measured_points->points()),
+                                      []( const MeasuredEffPoint &p ){ return p.summingCorrected(); } );
+    m_summingCb->setChecked( summing );
+    if( summing )
+    {
+      const optional<DetectorPeakResponse::PileupResolvingTime> &tau = drf->pileupResolvingTime();
+      m_summingTauFit->setChecked( !tau || tau->fromSumPeaks );
+      m_summingTauEntered = (tau && !tau->fromSumPeaks)
+                             ? SpecUtils::printCompact( tau->value / (1.0E-6*PhysicalUnits::second), 4 ) : string();
+      updateSummingTauBox();
+    }
+    m_summingTauRow->setHidden( !summing );
   }catch( std::exception &e )
   {
     cerr << "MakeDrf::seedFromCharacterization: " << e.what() << endl;
@@ -3837,7 +4486,9 @@ void MakeDrf::updateFwhmEqn( std::vector<float> coefs,
 }//void updateFwhmEqn(...)
 
 
-void MakeDrf::fitEffEqn( std::vector<MakeDrfFit::EffFitPoint> data )
+
+
+void MakeDrf::fitEffEqn( std::vector<MakeDrfFit::EffFitPoint> data, std::shared_ptr<const SummingJob> summing )
 {
   ++m_effEqnFitId;
   
@@ -3870,7 +4521,14 @@ void MakeDrf::fitEffEqn( std::vector<MakeDrfFit::EffFitPoint> data )
   
   const int eqnOrderIndex = m_effEqnOrder->currentIndex();
   if( data.empty() || (eqnOrderIndex < 0) )
+  {
+    if( m_storeAfterFit )  //no fit to wait for; the dialog says what is missing
+    {
+      m_storeAfterFit = false;
+      startSaveAs();
+    }
     return;
+  }
   
   const int nfitpars = std::min( eqnOrderIndex+1, 8 );
   const bool inMeV = isEffEqnInMeV();
@@ -3878,13 +4536,31 @@ void MakeDrf::fitEffEqn( std::vector<MakeDrfFit::EffFitPoint> data )
   // Re-resolve by DOM id rather than capturing `this`: the fit runs on a worker thread and the
   //  user may have closed the window before it finishes.
   auto updater = [this, fitid]( MakeDrfFit::EffFitResult result, float lowestEnergy,
-                                float highestEnergy, std::string errmsg ){
+                                float highestEnergy, std::string errmsg,
+                                std::shared_ptr<const SummingOutcome> outcome ){
+    if( fitid != m_effEqnFitId )
+      return;
+    if( outcome )
+    {
+      applySummingOutcome( *outcome );
+    }else if( m_summingPending )
+    {
+      m_summingPending = false;  //the fit to the points as measured failed, so there was none
+      updateSummingStatus();
+    }
     updateEffEqn( result, lowestEnergy, highestEnergy, fitid, errmsg );
+
+    // A "Generate, then store" waiting on this fit (see setGeneratedMcResponse)
+    if( m_storeAfterFit )
+    {
+      m_storeAfterFit = false;
+      startSaveAs();
+    }
   };
   const string thisid = id();
   MakeDrf * const self = this;
   
-  auto worker = [sessionId,thisid,data,nfitpars,updater,inMeV,self]() {
+  auto worker = [sessionId,thisid,data,nfitpars,updater,inMeV,self,summing]() {
     MakeDrfFit::EffFitResult result;
     string errmsg;
     try
@@ -3901,11 +4577,68 @@ void MakeDrf::fitEffEqn( std::vector<MakeDrfFit::EffFitPoint> data )
       lowestEnergy = std::min( lowestEnergy, (inMeV ? 1000.0f : 1.0f) * p.energy );
       highestEnergy = std::max( highestEnergy, (inMeV ? 1000.0f : 1.0f) * p.energy );
     }
+
+    // The summing correction: the factors from the DRF of this fit, then the fit again to the points
+    //  with them divided out
+    shared_ptr<SummingOutcome> outcome;
+    if( summing && errmsg.empty() )
+    {
+      outcome = make_shared<SummingOutcome>();
+      try
+      {
+        MakeDrfCalc::FitResults fit_results = summing->fitTemplate;
+        fit_results.eff = result;
+        fit_results.lowerEnergy = lowestEnergy;
+        fit_results.upperEnergy = highestEnergy;
+
+        MeasuredDrfPoints measured;
+        measured.setPoints( summing->rawPoints );
+        measured.setSources( summing->sources );
+
+        // The factors from the DRF of the fit to the points as measured - and, when the correction
+        //  is large enough to change the efficiency they go by, once more from the corrected fit's
+        for( int pass = 0; pass < 2; ++pass )
+        {
+          const shared_ptr<const DetectorPeakResponse> drf
+                 = MakeDrfCalc::summingDrf( (pass ? outcome->measured : measured), summing->geometry,
+                                            fit_results, summing->mcResponse );
+
+          outcome->result = MakeDrfCalc::summingFactors( summing->spectra, drf, summing->options,
+                                                         summing->airAttenuation );
+
+          vector<MeasuredEffPoint> corrected = summing->rawPoints;
+          outcome->pointFactors.assign( corrected.size(), MakeDrfCalc::SummingFactor() );
+          assert( summing->rawKeys.size() == corrected.size() );
+          for( size_t i = 0; (i < corrected.size()) && (i < summing->rawKeys.size()); ++i )
+          {
+            const pair<size_t,size_t> &key = summing->rawKeys[i];
+            if( (key.first < outcome->result.factors.size()) && (key.second < outcome->result.factors[key.first].size()) )
+            {
+              outcome->pointFactors[i] = outcome->result.factors[key.first][key.second];
+              MakeDrfCalc::applySummingFactor( corrected[i], outcome->pointFactors[i] );
+            }
+          }//for( size_t i = 0; i < corrected.size(); ++i )
+
+          outcome->measured.setPoints( corrected );
+          outcome->measured.setSources( summing->sources );
+          outcome->effPoints = MakeDrfCalc::intrinsicFitPoints( outcome->measured, summing->geometry, inMeV );
+          fit_results.eff = MakeDrfFit::performEfficiencyFit( outcome->effPoints, nfitpars );
+
+          if( !MakeDrfCalc::summingSecondPassWanted( outcome->result ) )
+            break;
+        }//for( int pass = 0; pass < 2; ++pass )
+
+        result = fit_results.eff;
+      }catch( std::exception &e )
+      {
+        outcome->error = e.what();  //the fit is then to the points as measured (`result`, unchanged)
+      }
+    }//if( summing && errmsg.empty() )
     
-    WServer::instance()->post( sessionId, std::bind( [updater,thisid,result,lowestEnergy,highestEnergy,errmsg,self](){
+    WServer::instance()->post( sessionId, std::bind( [updater,thisid,result,lowestEnergy,highestEnergy,errmsg,self,outcome](){
       //Make sure *this is still in the widget tree (incase user closed window while computation was being done)
       if( wApp->domRoot() && (dynamic_cast<MakeDrf *>(wApp->domRoot()->findById(thisid)) == self) )
-        updater( result, lowestEnergy, highestEnergy, errmsg );
+        updater( result, lowestEnergy, highestEnergy, errmsg, outcome );
       else
         cerr << "MakeDrf widget was deleted while efficiency was being calculated" << endl;
     } ) );
@@ -3913,6 +4646,191 @@ void MakeDrf::fitEffEqn( std::vector<MakeDrfFit::EffFitPoint> data )
   
   WServer::instance()->ioService().boost::asio::io_service::post( worker );
 }//void fitEffEqn(...)
+
+
+void MakeDrf::applySummingOutcome( const SummingOutcome &outcome )
+{
+  m_summingPending = false;
+  if( !outcome.error.empty() )
+  {
+    m_summingResult.reset();
+    m_summingError = outcome.error;
+    updateSummingStatus();
+    return;
+  }
+
+  m_summingError.clear();
+  m_summingResult = outcome.result;
+  m_measuredPoints = outcome.measured;
+
+  // Each peak's point now has its factor: the chart divides it out, and its tooltip says what it was
+  assert( m_dataRawPointIndex.size() == m_dataPoints.size() );
+  for( size_t i = 0; (i < m_dataPoints.size()) && (i < m_dataRawPointIndex.size()); ++i )
+  {
+    const int raw_index = m_dataRawPointIndex[i];
+    if( (raw_index < 0) || (static_cast<size_t>(raw_index) >= outcome.pointFactors.size()) )
+      continue;
+
+    const MakeDrfCalc::SummingFactor &f = outcome.pointFactors[static_cast<size_t>(raw_index)];
+    if( !f.computed )
+      continue;
+
+    MakeDrfCalc::EffDataPoint &d = m_dataPoints[i];
+    d.summing_factor = f.factor;
+    d.cascade_factor = f.cascadeFactor();
+    d.pileup_loss = f.pileupLoss;
+    d.source_information += " " + WString::tr( f.cascadeComputed ? "md-summing-point-tt" : "md-summing-point-tt-no-cascade" )
+                                    .arg( SpecUtils::printCompact( f.factor, 5 ) )
+                                    .arg( SpecUtils::printCompact( f.cascadeFactor(), 5 ) )
+                                    .arg( SpecUtils::printCompact( f.pileupLoss, 5 ) ).toUTF8();
+  }//for( loop over data points )
+
+  assignDataFitPoints( outcome.effPoints );
+  updateSummingStatus();
+  updateSummingTauBox();  //the time fit, if it was
+}//applySummingOutcome(...)
+
+
+void MakeDrf::assignDataFitPoints( const std::vector<MakeDrfFit::EffFitPoint> &effpoints )
+{
+  // Found by source key and energy (converted exactly as intrinsicFitPoints does); points sharing
+  //  both keep their order through the fit.
+  const bool inMeV = isEffEqnInMeV();
+  m_dataFitPoints.assign( m_dataPoints.size(), std::nullopt );
+  assert( m_dataFitKeys.size() == m_dataPoints.size() );
+
+  map<pair<string,float>,deque<const MakeDrfFit::EffFitPoint *>> fit_points;
+  for( const MakeDrfFit::EffFitPoint &fp : effpoints )
+    fit_points[{fp.sourceKey, fp.energy}].push_back( &fp );
+
+  for( size_t index = 0; (index < m_dataPoints.size()) && (index < m_dataFitKeys.size()); ++index )
+  {
+    const pair<string,float> &key = m_dataFitKeys[index];
+    const auto pos = key.first.empty() ? end(fit_points)
+                       : fit_points.find( {key.first, inMeV ? (key.second / 1000.0f) : key.second} );
+    if( (pos != end(fit_points)) && !pos->second.empty() )
+    {
+      m_dataFitPoints[index] = *pos->second.front();
+      pos->second.pop_front();
+    }
+  }//for( size_t index = 0; index < m_dataPoints.size(); ++index )
+}//assignDataFitPoints(...)
+
+
+MakeDrfCalc::SummingOptions MakeDrf::summingOptions() const
+{
+  MakeDrfCalc::SummingOptions options;
+  if( !m_summingCb || !m_summingTauFit || !m_summingTauEdit )
+    return options;
+
+  options.enabled = m_summingCb->isChecked() && !m_summingCb->isDisabled();
+  // Fit when asked to - which, with no sum peaks that can be fit to (the box is then hidden), the
+  //  correction does not (see handleSourcesUpdates)
+  options.fitResolvingTime = m_summingTauFit->isChecked();
+
+  double value_us = 0.0;
+  const string txt = SpecUtils::trim_copy( m_summingTauEntered );
+  if( !txt.empty() && SpecUtils::parse_double( txt.c_str(), txt.size(), value_us )
+      && (value_us > 0.0) && (value_us <= 50.0) )
+    options.resolvingTime = value_us * 1.0E-6 * PhysicalUnits::second;
+
+  return options;
+}//summingOptions()
+
+
+void MakeDrf::handleSummingOptionsChanged()
+{
+  m_summingTauRow->setHidden( !m_summingCb->isChecked() );
+  updateSummingTauBox();
+  handleSourcesUpdates();
+}//handleSummingOptionsChanged()
+
+
+void MakeDrf::handleSummingTauEdited()
+{
+  if( !summingTauIsFit() )  //(the box can not be edited while the time is fit)
+    m_summingTauEntered = m_summingTauEdit->text().toUTF8();
+  handleSummingOptionsChanged();
+}//handleSummingTauEdited()
+
+
+bool MakeDrf::summingTauIsFit() const
+{
+  return m_summingTauFit && !m_summingTauFit->isHidden() && m_summingTauFit->isChecked();
+}//summingTauIsFit()
+
+
+void MakeDrf::updateSummingTauBox()
+{
+  if( !m_summingTauEdit )
+    return;
+
+  const bool fit = summingTauIsFit();
+  m_summingTauEdit->setDisabled( fit );
+  if( fit )
+  {
+    const bool have_fit = m_summingResult && m_summingResult->resolvingTimeFit && (m_summingResult->resolvingTime > 0.0);
+    m_summingTauEdit->setText( have_fit
+                  ? WString::fromUTF8( SpecUtils::printCompact( m_summingResult->resolvingTime / (1.0E-6*PhysicalUnits::second), 3 ) )
+                  : WString() );
+    m_summingTauEdit->setPlaceholderText( WString::tr("md-summing-tau-fit-placeholder") );
+  }else
+  {
+    m_summingTauEdit->setText( WString::fromUTF8( m_summingTauEntered ) );
+    m_summingTauEdit->setPlaceholderText( WString::tr("md-summing-tau-placeholder") );
+  }
+}//updateSummingTauBox()
+
+
+void MakeDrf::updateSummingStatus()
+{
+  if( !m_summingStatus || !m_summingCb )
+    return;
+
+  const MakeDrfCalc::SummingOptions options = summingOptions();
+  m_summingTauRow->setHidden( !m_summingCb->isChecked() );
+
+  WString status;
+  WString tooltip;
+  if( !options.enabled )
+  {
+    status = WString();
+  }else if( !m_summingError.empty() )
+  {
+    status = WString::tr("md-summing-status-error").arg( m_summingError );
+  }else if( !m_summingResult )
+  {
+    status = m_summingPending ? WString::tr("md-summing-status-pending") : WString();
+  }else
+  {
+    const MakeDrfCalc::SummingResult &r = *m_summingResult;
+    const double us = 1.0E-6 * PhysicalUnits::second;
+    const string range = SpecUtils::printCompact( r.minFactor, 4 ) + " - " + SpecUtils::printCompact( r.maxFactor, 4 );
+    if( !(r.resolvingTime > 0.0) )
+      status = WString::tr("md-summing-status-no-tau").arg( range );
+    else if( r.resolvingTimeFit )
+      status = WString::tr("md-summing-status-fit")
+                  .arg( PhysicalUnits::printValueWithUncertainty( r.resolvingTime / us, r.resolvingTimeUncert / us, 3 ) )
+                  .arg( static_cast<int>(r.numSumPeaks) )
+                  .arg( static_cast<int>(r.numSumPeakSpectra) )
+                  .arg( range );
+    else
+      status = WString::tr("md-summing-status-entered").arg( SpecUtils::printCompact( r.resolvingTime / us, 4 ) ).arg( range );
+
+    if( !r.warnings.empty() )
+    {
+      string notes;
+      for( const string &w : r.warnings )
+        notes += (notes.empty() ? "" : "\n") + w;
+      tooltip = WString::fromUTF8( notes );
+      status = WString::tr("md-summing-status-with-notes").arg( status ).arg( static_cast<int>(r.warnings.size()) );
+    }
+  }//if( off ) / else if( error ) / ...
+
+  m_summingStatus->setText( status );
+  m_summingStatus->setToolTip( tooltip );
+  m_summingStatus->setHidden( status.empty() );
+}//updateSummingStatus()
 
 
 void MakeDrf::updateEffEqn( MakeDrfFit::EffFitResult result,
@@ -4119,6 +5037,21 @@ MakeDrfCalc::FitResults MakeDrf::currentFitResults() const
 
   if( m_peakFitDetPrefsGui )
     fit.peakFitPrefs = m_peakFitDetPrefsGui->currentPrefs();
+
+  // The resolving time the points were corrected for summing with travels with the DRF
+  if( m_summingResult && (m_summingResult->resolvingTime > 0.0) && summingOptions().enabled )
+  {
+    DetectorPeakResponse::PileupResolvingTime tau;
+    tau.value = m_summingResult->resolvingTime;
+    tau.uncert = m_summingResult->resolvingTimeUncert;
+    tau.fromSumPeaks = m_summingResult->resolvingTimeFit;
+    if( tau.fromSumPeaks )
+    {
+      tau.fitValue = tau.value;
+      tau.fitUncert = tau.uncert;
+    }
+    fit.pileupResolvingTime = tau;
+  }
 
   return fit;
 }//currentFitResults()

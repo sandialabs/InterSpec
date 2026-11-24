@@ -6239,6 +6239,16 @@ void ShieldingSourceDisplay::updateRandomSumDisplay()
   const bool enabled = m_randomSumSpec.enabled;
   m_randomSumTimeEdit->setDisabled( !enabled );
 
+  // With no time entered, the detector's own (DetectorPeakResponse::pileupResolvingTime) is used - and
+  //  shown in place of one, so it can be seen, and typed over
+  const shared_ptr<const DetectorPeakResponse> det = m_detectorDisplay ? m_detectorDisplay->detector() : nullptr;
+  const double det_tau_us = (det && det->pileupResolvingTime())
+                            ? (det->pileupResolvingTime()->value / (1.0E-6 * PhysicalUnits::second)) : 0.0;
+  const bool use_det_tau = (det_tau_us > 0.0) && !(m_randomSumSpec.resolving_time > 0.0);
+  m_randomSumTimeEdit->setPlaceholderText( (det_tau_us > 0.0)
+                                           ? WString::fromUTF8( SpecUtils::printCompact( det_tau_us, 4 ) )
+                                           : WString::tr("ssd-random-sum-time-placeholder") );
+
   if( !enabled )
   {
     m_randomSumStatus->setText( WString() );
@@ -6305,6 +6315,9 @@ void ShieldingSourceDisplay::updateRandomSumDisplay()
   }else if( m_randomSumSpec.resolving_time > 0.0 )
   {
     status = WString::tr( "ssd-random-sum-none-marked" );
+  }else if( use_det_tau )
+  {
+    status = WString::tr( "ssd-random-sum-detector-time" ).arg( SpecUtils::printCompact( det_tau_us, 4 ) );
   }else
   {
     status = WString::tr( "ssd-random-sum-need-time" );
@@ -7697,6 +7710,7 @@ void ShieldingSourceDisplay::handleDetectorChanged( std::shared_ptr<DetectorPeak
 
   updateChi2Chart();  //also updates the efficiency-uncertainty controls
   updateCascadeAvailability();
+  updateRandomSumDisplay();  //the detector's resolving time stands in for an entered one
 }//void handleDetectorChanged()
 
 

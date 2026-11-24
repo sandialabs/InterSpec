@@ -37,6 +37,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <algorithm>
 
 #include <Wt/WApplication.h>
 #include <Wt/Test/WTestEnvironment.h>
@@ -60,6 +61,7 @@
 #include "InterSpec/PeakModel.h"
 #include "InterSpec/LlmDrfTool.h"
 #include "InterSpec/MaterialDB.h"
+#include "InterSpec/MakeDrfCalc.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/LlmToolRegistry.h"
@@ -1262,6 +1264,12 @@ BOOST_AUTO_TEST_CASE( monte_carlo_response )
   BOOST_REQUIRE_MESSAGE( !fit.contains( "error" ), fit.dump().substr( 0, 400 ) );
   BOOST_CHECK( fit.at( "efficiency" ).at( "drf_response" ).get<string>().find( "instant" ) != string::npos );
 
+  // The summing correction needs a total efficiency, which only a Monte Carlo response has
+  BOOST_CHECK( session.error_of( "drf_fit", { {"summing_correction", true}, {"resolving_time_us", 1.0} } )
+                 .find( "Monte Carlo" ) != string::npos );
+  BOOST_CHECK( !session.call( "drf_list" ).at( "fit_options" ).value( "summing_correction", true ) );
+  BOOST_CHECK( !session.error_of( "drf_fit", { {"resolving_time_us", 100.0} } ).empty() );
+
   // What is, and is not, an option of what
   BOOST_CHECK( !session.error_of( "drf_generate_mc_response", { {"method", "slow"} } ).empty() );
   BOOST_CHECK( !session.error_of( "drf_generate_mc_response", { {"method", "quick"}, {"precision", "sloppy"} } ).empty() );
@@ -1306,6 +1314,52 @@ BOOST_AUTO_TEST_CASE( monte_carlo_response )
   for( const json &row : fit.at( "by_source" ) )
     BOOST_CHECK_CLOSE( row.at( "weighted_mean_measured_over_drf" ).get<double>(), 1.0, 5.0 );
 
+  // Corrected for summing: each point's factor, the resolving time (entered), and the DRF carries it
+  const string summing_n42_path = SpecUtils::temp_file_name( "drf_summing_cal", SpecUtils::temp_dir() ) + ".n42";
+  {
+    const json summed = session.call( "drf_fit", { {"efficiency_terms", 3}, {"summing_correction", true},
+                                                   {"fit_resolving_time", false}, {"resolving_time_us", 1.0} } );
+    BOOST_REQUIRE_MESSAGE( !summed.contains( "error" ), summed.dump().substr( 0, 400 ) );
+    BOOST_REQUIRE( summed.contains( "summing_correction" ) );
+    const json &sc = summed.at( "summing_correction" );
+    BOOST_CHECK_CLOSE( sc.at( "resolving_time_us" ).get<double>(), 1.0, 1.0E-6 );
+    BOOST_CHECK_EQUAL( sc.at( "resolving_time_from" ).get<string>(), "entered" );
+    BOOST_CHECK( summed.at( "fit_options" ).at( "summing_correction" ).get<bool>() );
+    BOOST_CHECK( !summed.at( "fit_options" ).at( "fit_resolving_time" ).get<bool>() );
+
+    const json &columns = summed.at( "points" ).at( "columns" );
+    const auto col = std::find( begin(columns), end(columns), json("summing_factor") );
+    BOOST_REQUIRE( col != end(columns) );
+    const size_t factor_index = static_cast<size_t>( col - begin(columns) );
+    size_t num_factors = 0;
+    for( const json &row : summed.at( "points" ).at( "rows" ) )
+    {
+      if( !row.at( factor_index ).is_number() )
+        continue;
+      ++num_factors;
+      BOOST_CHECK_GT( row.at( factor_index ).get<double>(), 0.8 );
+      BOOST_CHECK_LT( row.at( factor_index ).get<double>(), 1.1 );
+    }
+    BOOST_CHECK_GT( num_factors, 0u );
+
+    const string xml_path = SpecUtils::temp_file_name( "drf_summing_test", SpecUtils::temp_dir() ) + ".xml";
+    const json saved_xml = session.call( "drf_save", { {"name", "summing test"}, {"drf_xml_path", xml_path} } );
+    BOOST_REQUIRE_MESSAGE( !saved_xml.contains( "error" ), saved_xml.dump().substr( 0, 400 ) );
+    std::ifstream xml_file( xml_path );
+    const string xml( (std::istreambuf_iterator<char>( xml_file )), std::istreambuf_iterator<char>() );
+    BOOST_CHECK( xml.find( "<PileupResolvingTime" ) != string::npos );
+    BOOST_CHECK( xml.find( "sumF=" ) != string::npos );
+    SpecUtils::remove_file( xml_path );
+
+    // The characterization file, for the loads at the end
+    const json saved_sum = session.call( "drf_save", { {"name", "summing test"}, {"n42_path", summing_n42_path} } );
+    BOOST_REQUIRE_MESSAGE( !saved_sum.contains( "error" ), saved_sum.dump().substr( 0, 400 ) );
+
+    // Off again, for what follows
+    const json off = session.call( "drf_fit", { {"efficiency_terms", 3}, {"summing_correction", false} } );
+    BOOST_CHECK( !off.contains( "summing_correction" ) );
+  }
+
   // Kept with the DRF, and by the file that records the characterization
   const string out_base = SpecUtils::temp_file_name( "drf_mc_test", SpecUtils::temp_dir() );
   const string n42_path = out_base + ".n42";
@@ -1347,4 +1401,42 @@ BOOST_AUTO_TEST_CASE( monte_carlo_response )
                        loaded.at( "compared_with_file" ).dump() );
 
   SpecUtils::remove_file( n42_path );
+
+  // A characterization file whose points were corrected for summing loads with the correction on,
+  //  and its Monte Carlo response; the same file with only the curve transfer Make Detector Response
+  //  attaches without one loads with the correction off - rather than unable to fit
+  {
+    const json with_mc = session.call( "drf_workspace_load", { {"n42_path", summing_n42_path} } );
+    BOOST_REQUIRE_MESSAGE( !with_mc.contains( "error" ), with_mc.dump().substr( 0, 400 ) );
+    const MakeDrfWorkspace * const sum_ws = LlmTools::DrfTool::workspace( session.m_interspec, false );
+    BOOST_REQUIRE( sum_ws );
+    BOOST_CHECK( sum_ws->mcResponse() );
+    BOOST_CHECK( sum_ws->fitOptions().summing.enabled );
+
+    SpecMeas file;
+    BOOST_REQUIRE( file.load_file( summing_n42_path, SpecUtils::ParserType::Auto ) );
+    BOOST_REQUIRE( file.detector() && file.detector()->ceeloResponse() );
+    auto drf = make_shared<DetectorPeakResponse>( *file.detector() );
+    const ceelo::GeometryDescriptor geom = drf->ceeloResponse()->descriptor;
+    drf->setCeeloResponse( nullptr );
+    drf->setCeeloResponse( MakeDrfCalc::curveTransferResponse( drf, geom ) );
+    file.setDetector( drf );
+    const string transfer_path = SpecUtils::temp_file_name( "drf_summing_transfer", SpecUtils::temp_dir() ) + ".n42";
+    BOOST_REQUIRE( file.save2012N42File( transfer_path ) );
+
+    const json no_mc = session.call( "drf_workspace_load", { {"n42_path", transfer_path} } );
+    BOOST_REQUIRE_MESSAGE( !no_mc.contains( "error" ), no_mc.dump().substr( 0, 400 ) );
+    const MakeDrfWorkspace * const transfer_ws = LlmTools::DrfTool::workspace( session.m_interspec, false );
+    BOOST_REQUIRE( transfer_ws );
+    BOOST_CHECK( !transfer_ws->mcResponse() );
+    BOOST_CHECK( !transfer_ws->fitOptions().summing.enabled );
+    BOOST_CHECK_MESSAGE( no_mc.value( "warnings", json::array() ).dump().find( "coincidence summing" ) != string::npos,
+                         no_mc.dump().substr( 0, 600 ) );
+    BOOST_CHECK( no_mc.contains( "compared_with_file" ) );
+    const json refit = session.call( "drf_fit", json::object() );
+    BOOST_CHECK_MESSAGE( !refit.contains( "error" ), refit.dump().substr( 0, 400 ) );
+
+    SpecUtils::remove_file( transfer_path );
+  }
+  SpecUtils::remove_file( summing_n42_path );
 }//BOOST_AUTO_TEST_CASE( monte_carlo_response )

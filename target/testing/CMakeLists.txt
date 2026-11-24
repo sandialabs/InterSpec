@@ -879,6 +879,16 @@ add_test( NAME TMakeDrfWorkspace
   WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
 )
 
+# Make Detector Response's optional coincidence-summing correction of its efficiency points
+#  (MakeDrfSumming): the factors divided out, the resolving time fit or entered, and kept with the DRF
+#  (which the Activity/Shielding fit then uses); no Wt session needed.
+add_executable( test_MakeDrfSumming test_MakeDrfSumming.cpp )
+target_link_libraries( test_MakeDrfSumming PRIVATE InterSpecLib )
+add_test( NAME TMakeDrfSumming
+  COMMAND $<TARGET_FILE:test_MakeDrfSumming> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
+
 # Create-DRF: each source peak to an absolute-efficiency point (line clustering, decay during the
 #  measurement, shielding/air, background subtraction, unusable-source guard).
 add_executable( test_MakeDrfSamplePoints test_MakeDrfSamplePoints.cpp )

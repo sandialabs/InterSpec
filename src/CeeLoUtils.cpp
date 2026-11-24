@@ -825,6 +825,18 @@ unsigned monteCarloThreadCount()
 }//monteCarloThreadCount()
 
 
+void coverEnergiesInMonteCarlo( ceelo::GenerationOptions &opts, const std::vector<double> &energies_keV )
+{
+  for( const double energy : energies_keV )
+  {
+    if( !(energy > 0.0) || !std::isfinite(energy) )
+      continue;
+    opts.e_min_keV = std::min( opts.e_min_keV, std::max( 0.9*energy, 20.0 ) );
+    opts.e_max_keV = std::max( opts.e_max_keV, 1.05*energy );
+  }
+}//coverEnergiesInMonteCarlo(...)
+
+
 Eigen::Vector3d farFieldSourcePosition( const ceelo::GeometryDescriptor &gd )
 {
   return sourcePositionFromFace( gd, 0.0, 0.0, farFieldDistanceCm( gd ) );

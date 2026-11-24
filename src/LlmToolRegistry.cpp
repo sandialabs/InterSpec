@@ -9499,6 +9499,21 @@ nlohmann::json ToolRegistry::buildDrfInfoJson( const std::shared_ptr<DetectorPea
     result["efficiencyModelDescription"] = "Geometry-modeled: near-field and off-axis efficiencies"
                                            " come from the detector response, not ~1/r\xC2\xB2 scaling";
   result["hasTotalEfficiency"] = drf->hasAnyTotalEfficiencyInfo();
+  if( drf->pileupResolvingTime() )
+  {
+    // What the Activity/Shielding fit uses for random summing when no time is given it
+    const DetectorPeakResponse::PileupResolvingTime &tau = *drf->pileupResolvingTime();
+    const double us = 1.0E-6 * PhysicalUnits::second;
+    nlohmann::json tau_json;
+    tau_json["value_us"] = SpecUtils::printCompact( tau.value / us, 4 );
+    if( tau.uncert > 0.0 )
+      tau_json["uncert_us"] = SpecUtils::printCompact( tau.uncert / us, 3 );
+    tau_json["from"] = tau.fromSumPeaks ? "fit to the sum peaks of its calibration spectra" : "entered";
+    if( !tau.fromSumPeaks && (tau.fitValue > 0.0) )
+      tau_json["sum_peak_fit_us"] = SpecUtils::printCompact( tau.fitValue / us, 4 ) + " +- "
+                                    + SpecUtils::printCompact( tau.fitUncert / us, 2 );
+    result["pileupResolvingTime"] = std::move( tau_json );
+  }
   if( drf->hasImportedGrid() )
     result["geometryModifiedFromImport"] = drf->geometryModifiedFromImport();
 

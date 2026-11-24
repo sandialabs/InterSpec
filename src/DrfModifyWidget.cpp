@@ -196,6 +196,8 @@ DrfModifyWidget::DrfModifyWidget( InterSpec *viewer,
     m_tabStack( nullptr ),
     m_name( nullptr ),
     m_description( nullptr ),
+    m_pileupTau( nullptr ),
+    m_pileupTauNote( nullptr ),
     m_appearance( drf ? drf->appearance() : nullptr ),
     m_appearanceIcon( nullptr ),
     m_appearanceSummary( nullptr ),
@@ -381,6 +383,57 @@ DrfModifyWidget::DrfModifyWidget( InterSpec *viewer,
     m_description->setText( WString::fromUTF8( m_orig ? m_orig->description() : string() ) );
     m_description->changed().connect( this, &DrfModifyWidget::markEditedNoRegen );
     descLabel->setBuddy( m_description );
+
+    // The pile-up resolving time: like the name, it never makes a Monte-Carlo response stale
+    WLabel *tauLabel = idGrid->addNew<WLabel>( WString::tr("dmw-pileup-tau") );
+    WContainerWidget *tauRow = idGrid->addNew<WContainerWidget>();
+    tauRow->addStyleClass( "DrfModifyPileupTau" );
+    m_pileupTau = tauRow->addNew<WLineEdit>();
+    m_pileupTau->setTextSize( 8 );
+    m_pileupTau->setAutoComplete( false );
+    m_pileupTau->setPlaceholderText( WString::tr("dmw-pileup-tau-none") );
+    tauRow->addNew<WText>( WString::tr("dmw-pileup-tau-units") );
+    m_pileupTauNote = tauRow->addNew<WText>( "", TextFormat::Plain );
+    m_pileupTauNote->addStyleClass( "FainterTxt" );
+    // How the time was found, and its uncertainty, are of the value as it was: an edited value is
+    //  entered, with none (see buildWorkingDrf).  What the sum peaks gave is kept, and said.  An edit
+    //  redoes the summing correction of characterization points corrected with the old time, and
+    //  changes nothing else (see DrfModifyCalc::applyResolvingTimeChange) - say which.
+    const optional<DetectorPeakResponse::PileupResolvingTime> &orig_tau
+                                       = m_orig ? m_orig->pileupResolvingTime() : optional<DetectorPeakResponse::PileupResolvingTime>();
+    const shared_ptr<const MeasuredDrfPoints> orig_points = m_orig ? m_orig->measuredPoints() : nullptr;
+    const bool points_corrected = orig_points
+              && std::any_of( begin(orig_points->points()), end(orig_points->points()),
+                              []( const MeasuredEffPoint &p ){ return p.summingCorrected(); } );
+    const double us = 1.0E-6 * PhysicalUnits::second;
+    const bool kept_fit = orig_tau && (orig_tau->fitValue > 0.0);
+    const string fit_value = kept_fit ? SpecUtils::printCompact( orig_tau->fitValue / us, 4 ) : string();
+    const string fit_uncert = kept_fit ? SpecUtils::printCompact( orig_tau->fitUncert / us, 2 ) : string();
+
+    if( orig_tau )
+    {
+      m_pileupTauOrigText = SpecUtils::printCompact( orig_tau->value / us, 4 );
+      m_pileupTau->setText( WString::fromUTF8( m_pileupTauOrigText ) );
+      if( orig_tau->fromSumPeaks || (orig_tau->uncert > 0.0) )
+        m_pileupTauOrigNote = WString::tr( orig_tau->fromSumPeaks ? "dmw-pileup-tau-fit-note" : "dmw-pileup-tau-uncert-note" )
+                                         .arg( SpecUtils::printCompact( orig_tau->uncert / us, 2 ) );
+      else if( kept_fit )
+        m_pileupTauOrigNote = WString::tr( "dmw-pileup-tau-kept-fit-note" ).arg( fit_value ).arg( fit_uncert );
+    }//if( orig_tau )
+
+    if( !points_corrected )
+      m_pileupTauEditedNote = WString::tr( "dmw-pileup-tau-no-correct-note" );
+    else if( kept_fit )
+      m_pileupTauEditedNote = WString::tr( "dmw-pileup-tau-recorrect-fit-note" ).arg( fit_value ).arg( fit_uncert );
+    else
+      m_pileupTauEditedNote = WString::tr( "dmw-pileup-tau-recorrect-note" );
+
+    updatePileupTauNote();
+    m_pileupTau->textInput().connect( this, &DrfModifyWidget::updatePileupTauNote );
+    m_pileupTau->changed().connect( this, &DrfModifyWidget::updatePileupTauNote );
+    m_pileupTau->changed().connect( this, &DrfModifyWidget::markEditedNoRegen );
+    tauLabel->setBuddy( m_pileupTau );
+    HelpSystem::attachToolTipOn( tauRow, WString::tr("dmw-tt-pileup-tau"), true );
 
     // The instrument's icon and exterior 3D model (see DrfAppearance): cosmetic, so like the name
     //  they never make a Monte-Carlo response stale.
@@ -1306,6 +1359,7 @@ bool DrfModifyWidget::ToolState::operator==( const ToolState &rhs ) const
 {
   if( (drfHash != rhs.drfHash)
      || (name != rhs.name) || (description != rhs.description) || (tabIndex != rhs.tabIndex)
+     || (pileupTau != rhs.pileupTau)
      || ((!appearance) != (!rhs.appearance)) || (appearance && !(*appearance == *rhs.appearance))
      || (geometryModeled != rhs.geometryModeled)
      || (anchorRemoved != rhs.anchorRemoved)
@@ -1338,6 +1392,7 @@ std::shared_ptr<DrfModifyWidget::ToolState> DrfModifyWidget::currentState() cons
   state->generatedFromFingerprint = m_generatedFromFingerprint;
   state->name = m_name->text().toUTF8();
   state->description = m_description->text().toUTF8();
+  state->pileupTau = m_pileupTau ? m_pileupTau->text().toUTF8() : string();
   state->appearance = m_appearance;
   state->tabIndex = m_tabMenu->currentIndex();
   state->geometryModeled = m_geometryModeled;
@@ -1397,6 +1452,11 @@ void DrfModifyWidget::setState( const std::shared_ptr<const ToolState> &state )
 
   m_name->setText( WString::fromUTF8(state->name) );
   m_description->setText( WString::fromUTF8(state->description) );
+  if( m_pileupTau )
+  {
+    m_pileupTau->setText( WString::fromUTF8(state->pileupTau) );
+    updatePileupTauNote();
+  }
   m_appearance = state->appearance;
   updateAppearanceDisplay();
 
@@ -1506,6 +1566,19 @@ void DrfModifyWidget::markEdited()
   markGeneralStale();
   scheduleUndoRedoStep();
 }//void markEdited()
+
+
+void DrfModifyWidget::updatePileupTauNote()
+{
+  if( !m_pileupTau || !m_pileupTauNote )
+    return;
+
+  const string txt = SpecUtils::trim_copy( m_pileupTau->text().toUTF8() );
+  if( txt == m_pileupTauOrigText )
+    m_pileupTauNote->setText( m_pileupTauOrigNote );
+  else
+    m_pileupTauNote->setText( txt.empty() ? WString() : m_pileupTauEditedNote );
+}//void updatePileupTauNote()
 
 
 void DrfModifyWidget::markEditedNoRegen()
@@ -2222,6 +2295,38 @@ std::shared_ptr<DetectorPeakResponse> DrfModifyWidget::buildWorkingDrf( const bo
   working->setDescription( m_description->text().toUTF8() );
   working->setAppearance( m_appearance );
 
+  // The pile-up resolving time: kept as it was (uncertainty and all) if its text is unchanged
+  if( m_pileupTau )
+  {
+    const double us = 1.0E-6 * PhysicalUnits::second;
+    const optional<DetectorPeakResponse::PileupResolvingTime> &orig_tau
+                                       = m_orig ? m_orig->pileupResolvingTime() : optional<DetectorPeakResponse::PileupResolvingTime>();
+    const string orig_txt = orig_tau ? SpecUtils::printCompact( orig_tau->value / us, 4 ) : string();
+    const string txt = SpecUtils::trim_copy( m_pileupTau->text().toUTF8() );
+    double value_us = 0.0;
+    if( txt == orig_txt )
+    {
+      working->setPileupResolvingTime( orig_tau );
+    }else if( txt.empty() )
+    {
+      working->setPileupResolvingTime( std::nullopt );
+    }else if( SpecUtils::parse_double( txt.c_str(), txt.size(), value_us ) && (value_us > 0.0) && (value_us <= 50.0) )
+    {
+      // An entered value, with no uncertainty; what the sum peaks gave, if they did, is kept as the record
+      DetectorPeakResponse::PileupResolvingTime tau;
+      tau.value = value_us * us;
+      if( orig_tau )
+      {
+        tau.fitValue = orig_tau->fitValue;
+        tau.fitUncert = orig_tau->fitUncert;
+      }
+      working->setPileupResolvingTime( tau );
+    }else
+    {
+      problems.push_back( DrfModifyCalc::Problem( "dmw-err-pileup-tau", txt ) );
+    }
+  }//if( m_pileupTau )
+
   // Anchor tab: apply whichever editor this DRF gets - which follows how it represents its
   //  efficiency, not the mode toggle, so there is no longer an editor the user could have typed
   //  into that the apply skips.  Done before the MC step so a grounding sees the edited points.
@@ -2371,6 +2476,20 @@ std::shared_ptr<DetectorPeakResponse> DrfModifyWidget::buildWorkingDrf( const bo
       //generationReady() implies the form converts; nothing sensible to do if it somehow does not.
     }
   }//if( Geometry Modeled with no response )
+
+  // A changed pile-up time redoes the summing correction of points corrected with the old one: the
+  //  points, the equation re-fit to them, and the response re-grounded to them.  Only on the DRF
+  //  itself, not a regeneration seed - so the edit does not make the response stale (it is
+  //  re-grounded here, whichever response is attached), and a regeneration grounds on the points as
+  //  they were, which this then re-grounds.  The curve of a removed anchor is the bare Monte Carlo,
+  //  so there only the points are redone.
+  if( includeMcResponse && m_pileupTau )
+  {
+    const optional<DetectorPeakResponse::PileupResolvingTime> &orig_tau
+                                = m_orig ? m_orig->pileupResolvingTime() : optional<DetectorPeakResponse::PileupResolvingTime>();
+    DrfModifyCalc::applyResolvingTimeChange( *working, orig_tau ? orig_tau->value : 0.0,
+                                             !anchor_removed, problems );
+  }
 
   return working;
 }//buildWorkingDrf(...)

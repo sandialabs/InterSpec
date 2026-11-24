@@ -181,6 +181,73 @@ namespace
   }//append_ceelo_geometry_node(...)
 
 
+  /** Writes a <PileupResolvingTime> node (microseconds) under `parent`. */
+  void append_pileup_node( ::rapidxml::xml_node<char> *parent, ::rapidxml::xml_document<char> *doc,
+                           const DetectorPeakResponse::PileupResolvingTime &tau )
+  {
+    const double us = 1.0E-6 * PhysicalUnits::second;
+    char buffer[64];
+    snprintf( buffer, sizeof(buffer), "%.8g", tau.value / us );
+    ::rapidxml::xml_node<char> * const node
+              = doc->allocate_node( ::rapidxml::node_element, "PileupResolvingTime", doc->allocate_string( buffer ) );
+    parent->append_node( node );
+    node->append_attribute( doc->allocate_attribute( "unit", "us" ) );
+    if( tau.uncert > 0.0 )
+    {
+      snprintf( buffer, sizeof(buffer), "%.6g", tau.uncert / us );
+      node->append_attribute( doc->allocate_attribute( "uncert", doc->allocate_string( buffer ) ) );
+    }
+    node->append_attribute( doc->allocate_attribute( "fromSumPeaks", tau.fromSumPeaks ? "1" : "0" ) );
+    if( tau.fitValue > 0.0 )
+    {
+      snprintf( buffer, sizeof(buffer), "%.8g", tau.fitValue / us );
+      node->append_attribute( doc->allocate_attribute( "fitValue", doc->allocate_string( buffer ) ) );
+      snprintf( buffer, sizeof(buffer), "%.6g", tau.fitUncert / us );
+      node->append_attribute( doc->allocate_attribute( "fitUncert", doc->allocate_string( buffer ) ) );
+    }
+  }//append_pileup_node(...)
+
+
+  /** Reads the <PileupResolvingTime> node under `parent`; nothing if there is none, or it is not valid
+   (it is never worth losing the rest of the DRF over). */
+  std::optional<DetectorPeakResponse::PileupResolvingTime> parse_pileup_node( const ::rapidxml::xml_node<char> *parent )
+  {
+    const ::rapidxml::xml_node<char> * const node = parent ? parent->first_node( "PileupResolvingTime" ) : nullptr;
+    if( !node )
+      return std::nullopt;
+
+    const double us = 1.0E-6 * PhysicalUnits::second;
+    DetectorPeakResponse::PileupResolvingTime tau;
+    double value = 0.0, uncert = 0.0, fit_value = 0.0, fit_uncert = 0.0;
+    const ::rapidxml::xml_attribute<char> * const fit_attr = node->first_attribute( "fromSumPeaks" );
+
+    // An optional non-negative attribute: false if present but not a number that can be one
+    const auto optional_attr = [node]( const char *name, double &val ) -> bool {
+      const ::rapidxml::xml_attribute<char> * const attr = node->first_attribute( name );
+      return !attr || (SpecUtils::parse_double( attr->value(), attr->value_size(), val )
+                       && (val >= 0.0) && std::isfinite(val));
+    };
+
+    if( !SpecUtils::parse_double( node->value(), node->value_size(), value )
+       || !(value > 0.0) || !std::isfinite(value)
+       || !optional_attr( "uncert", uncert )
+       || !optional_attr( "fitValue", fit_value )
+       || !optional_attr( "fitUncert", fit_uncert ) )
+    {
+      std::cerr << "DetectorPeakResponse: ignoring invalid PileupResolvingTime '"
+                << std::string( node->value(), node->value_size() ) << "'" << std::endl;
+      return std::nullopt;
+    }
+
+    tau.value = value * us;
+    tau.uncert = uncert * us;
+    tau.fromSumPeaks = fit_attr && (fit_attr->value_size() == 1) && (fit_attr->value()[0] == '1');
+    tau.fitValue = fit_value * us;
+    tau.fitUncert = fit_uncert * us;
+    return tau;
+  }//parse_pileup_node(...)
+
+
   /** Re-prints a "CeeLoGeometry" element and hands it to the CeeLo codec. */
   std::shared_ptr<const ceelo::GeometryDescriptor> parse_ceelo_geometry_node(
                                         const ::rapidxml::xml_node<char> *node )
@@ -1082,6 +1149,7 @@ void DetectorPeakResponse::reset()
   m_geometryDisabled = false;
   m_measuredPoints.reset();
   m_appearance.reset();
+  m_pileupResolvingTime.reset();
 }//void reset()
 
 
@@ -1109,6 +1177,7 @@ bool DetectorPeakResponse::operator==( const DetectorPeakResponse &rhs ) const
                   && (*m_peakFitDetPrefs == *rhs.m_peakFitDetPrefs)))
           && ((!m_appearance && !rhs.m_appearance)
               || (m_appearance && rhs.m_appearance && (*m_appearance == *rhs.m_appearance)))
+          && (m_pileupResolvingTime == rhs.m_pileupResolvingTime)
           && ((!m_totalEfficiency && !rhs.m_totalEfficiency)
               || (m_totalEfficiency && rhs.m_totalEfficiency
                   && (*m_totalEfficiency == *rhs.m_totalEfficiency)))
@@ -1157,6 +1226,31 @@ void DetectorPeakResponse::setAppearance( shared_ptr<const DrfAppearance> appear
     appearance.reset();
   m_appearance = appearance;
 }//setAppearance(...)
+
+
+bool DetectorPeakResponse::PileupResolvingTime::operator==( const PileupResolvingTime &rhs ) const
+{
+  return (value == rhs.value) && (uncert == rhs.uncert) && (fromSumPeaks == rhs.fromSumPeaks)
+         && (fitValue == rhs.fitValue) && (fitUncert == rhs.fitUncert);
+}
+
+
+const std::optional<DetectorPeakResponse::PileupResolvingTime> &DetectorPeakResponse::pileupResolvingTime() const
+{
+  return m_pileupResolvingTime;
+}//pileupResolvingTime()
+
+
+void DetectorPeakResponse::setPileupResolvingTime( const std::optional<PileupResolvingTime> &tau )
+{
+  if( tau && (!(tau->value > 0.0) || !std::isfinite(tau->value)
+              || !(tau->uncert >= 0.0) || !std::isfinite(tau->uncert)
+              || !(tau->fitValue >= 0.0) || !std::isfinite(tau->fitValue)
+              || !(tau->fitUncert >= 0.0) || !std::isfinite(tau->fitUncert)) )
+    throw runtime_error( "DetectorPeakResponse::setPileupResolvingTime: invalid resolving time" );
+
+  m_pileupResolvingTime = tau;
+}//setPileupResolvingTime(...)
 
 
 shared_ptr<const DetectorEfficiencyUncert> DetectorPeakResponse::efficiencyUncert() const
@@ -1672,7 +1766,7 @@ string DetectorPeakResponse::drfExtraToXmlString() const
   const bool have_points = (m_measuredPoints && !m_measuredPoints->empty());
   if( !have_uncert && !m_totalEfficiency && !have_points && !m_ceeloResponse
       && !m_geometry && m_fixedGeomSetupXml.empty() && !m_peakFitDetPrefs && !m_appearance
-      && !m_efficiencyMultiple )
+      && !m_efficiencyMultiple && !m_pileupResolvingTime )
     return "";
 
   rapidxml::xml_document<char> doc;
@@ -1730,6 +1824,9 @@ string DetectorPeakResponse::drfExtraToXmlString() const
   if( m_appearance )
     m_appearance->toXml( base_node, &doc );
 
+  if( m_pileupResolvingTime )
+    append_pileup_node( base_node, &doc, *m_pileupResolvingTime );
+
   string answer;
   rapidxml::print( std::back_inserter(answer), doc, rapidxml::print_no_indenting );
 
@@ -1756,6 +1853,7 @@ void DetectorPeakResponse::setDrfExtraFromXmlString( const std::string &xml )
   m_fixedGeomSetupXml.clear();
   m_peakFitDetPrefs.reset();
   m_appearance.reset();
+  m_pileupResolvingTime.reset();
 
   // Cleared above, before this early-out: an extras column that no longer carries a geometry (or
   //  a response) must not leave the previous one in place - `persist()` calls this on every read
@@ -1866,6 +1964,8 @@ void DetectorPeakResponse::setDrfExtraFromXmlString( const std::string &xml )
       cerr << "DetectorPeakResponse::setDrfExtraFromXmlString: failed to parse appearance ('"
            << e.what() << "') - ignoring it." << endl;
     }
+
+    m_pileupResolvingTime = parse_pileup_node( base_node );
   }catch( std::exception &e )
   {
     m_totalEfficiency.reset();
@@ -1876,6 +1976,7 @@ void DetectorPeakResponse::setDrfExtraFromXmlString( const std::string &xml )
     m_geometryDisabled = false;
     m_peakFitDetPrefs.reset();
     m_appearance.reset();
+    m_pileupResolvingTime.reset();
     cerr << "DetectorPeakResponse::setDrfExtraFromXmlString: failed to parse"
             " extras ('" << e.what() << "') - ignoring." << endl;
   }//try / catch
@@ -5917,6 +6018,9 @@ void DetectorPeakResponse::toXml( ::rapidxml::xml_node<char> *parent,
   // Doesnt change the version written: older readers look nodes up by name, and skip it.
   if( m_appearance )
     m_appearance->toXml( base_node, doc );
+
+  if( m_pileupResolvingTime )  //as the appearance: no version change
+    append_pileup_node( base_node, doc, *m_pileupResolvingTime );
 }//toXml(...)
 
 
@@ -6405,6 +6509,8 @@ void DetectorPeakResponse::fromXml( const ::rapidxml::xml_node<char> *parent )
   {
     cerr << "DetectorPeakResponse::fromXml: ignoring the appearance: " << e.what() << endl;
   }
+
+  m_pileupResolvingTime = parse_pileup_node( parent );
 }//void fromXml( ::rapidxml::xml_node<char> *parent )
 
 
@@ -6641,6 +6747,19 @@ void DetectorPeakResponse::equalEnough( const DetectorPeakResponse &lhs,
   if( lhs.m_appearance && rhs.m_appearance
       && (lhs.m_appearance->model_gltf != rhs.m_appearance->model_gltf) )
     throw runtime_error( "DetectorPeakResponse: the exterior model doesnt match" );
+
+  // Also not in the hash; the XML keeps ~8 significant figures.
+  if( (!lhs.m_pileupResolvingTime) != (!rhs.m_pileupResolvingTime) )
+    throw runtime_error( "DetectorPeakResponse: availability of the pile-up resolving time doesnt match" );
+
+  if( lhs.m_pileupResolvingTime && rhs.m_pileupResolvingTime )
+  {
+    const PileupResolvingTime &l = *lhs.m_pileupResolvingTime, &r = *rhs.m_pileupResolvingTime;
+    if( (fabs(l.value - r.value) > 1.0E-6*l.value) || (fabs(l.uncert - r.uncert) > 1.0E-5*l.value)
+        || (l.fromSumPeaks != r.fromSumPeaks)
+        || (fabs(l.fitValue - r.fitValue) > 1.0E-6*l.value) || (fabs(l.fitUncert - r.fitUncert) > 1.0E-5*l.value) )
+      throw runtime_error( "DetectorPeakResponse: the pile-up resolving time doesnt match" );
+  }
 }//void equalEnough(...)
 #endif //PERFORM_DEVELOPER_CHECKS
 

@@ -1387,6 +1387,12 @@ bool DrfSelect::updateLastUsedTimeOrAddToDb( std::shared_ptr<DetectorPeakRespons
       if( !same_look && (new_look || appearance_is_authoritative) )
         (*iter).modify()->setAppearance( new_look );
 
+      // Nor the pile-up resolving time, which Make Detector Response or the detector editor may have
+      //  set - on the same terms as the appearance.
+      const optional<DetectorPeakResponse::PileupResolvingTime> &new_tau = drf->pileupResolvingTime();
+      if( ((*iter)->pileupResolvingTime() != new_tau) && (new_tau || appearance_is_authoritative) )
+        (*iter).modify()->setPileupResolvingTime( new_tau );
+
       (*iter).modify()->updateLastUsedTimeToNow();
       ++nupdated;
     }//

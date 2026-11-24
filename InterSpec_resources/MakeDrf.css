@@ -214,6 +214,41 @@
   padding-top: 2px;
 }
 
+/* The coincidence-summing correction: its checkbox, and under it the resolving-time choice */
+.SummingCorrCb {
+  padding-top: 2px;
+}
+
+.SummingTauRow {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 0 0 20px;
+}
+
+.SummingTauEdit {
+  width: 4.5em;
+}
+
+.SummingTauEdit:disabled {
+  opacity: 0.5;
+}
+
+.SummingTauFit {
+  margin-left: 6px;
+}
+
+/* The quick Monte Carlo of the geometry made in the background, and its progress */
+.MakeDrfBgMcRow {
+  padding-top: 4px;
+}
+
+.MakeDrfBgMcProgress {
+  display: block;
+  width: 100%;
+  margin-top: 2px;
+}
+
 .MakeDrfFiles {
   /* border: 1px solid blue; */
   border-radius: 3px;

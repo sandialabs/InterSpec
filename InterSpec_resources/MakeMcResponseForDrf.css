@@ -196,6 +196,7 @@
 .DrfModifyFieldGrid > textarea { width: 100%; box-sizing: border-box; }
 /* The instrument's icon and 3D model (DrfAppearance), in the same grid. */
 .DrfModifyAppearance { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
+.DrfModifyPileupTau { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
 .DrfModifyAppearanceBtns { display: flex; flex-wrap: wrap; gap: 0px 10px; }
 .DrfModifyAppearanceError { flex-basis: 100%; color: var(--interspec-error-color); }
 .DrfModifyAppearanceNote { margin-bottom: 8px; max-width: 480px; }

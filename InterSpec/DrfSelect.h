@@ -175,6 +175,7 @@ public:
       The appearance (icon / 3D model) is not in the hash, so a matching row is given the DRF's
       appearance if it differs; one is only ever removed from a row when `appearance_is_authoritative`
       is true (the user just edited the DRF), since a DRF without one may simply be an older copy.
+      The pile-up resolving time (DetectorPeakResponse::pileupResolvingTime) is treated the same way.
 
       Returns false, having told the user, if the database could not be written (or there is no
       response or database).

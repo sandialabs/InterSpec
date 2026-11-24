@@ -94,8 +94,10 @@ protected:
 
   std::shared_ptr<const DetectorPeakResponse> m_detector;
 
-  /** A second detector drawn dashed for comparison (#setReferenceDetector), or null. */
+  /** A second detector drawn dashed for comparison (#setReferenceDetector), or null; and its legend
+   label (empty for none). */
   std::shared_ptr<const DetectorPeakResponse> m_reference;
+  Wt::WString m_referenceLabel;
 
   /** Whether to draw the per-angle response curves (only meaningful when the
    detector has a Monte-Carlo / transfer parameterized response). */
@@ -217,8 +219,10 @@ public:
 
   /** Sets (or, with nullptr, clears) a second detector to draw dashed under the first, e.g. the
    detector in use while another is previewed.  Only its efficiency and FWHM curves are drawn.
+   With a `label`, the dashed efficiency curve gets a legend entry saying what it is.
    */
-  void setReferenceDetector( std::shared_ptr<const DetectorPeakResponse> det );
+  void setReferenceDetector( std::shared_ptr<const DetectorPeakResponse> det,
+                             const Wt::WString &label = Wt::WString() );
 
   /** Sets (or, with an empty vector, clears) measured data points to draw over the curves - the
    efficiency points the Create DRF tool fits, with error bars, and their FWHM markers - and, for
