@@ -81,6 +81,17 @@ target_compile_options(CeeLo PRIVATE
     $<$<CXX_COMPILER_ID:MSVC>:/W4>
 )
 
+# -fno-math-errno: nothing here reads errno, and without it GCC must branch to libm on
+#  every sqrt that could set it and treat calls like log/exp as side effects (no CSE or
+#  hoisting).  Apple clang already defaults to it.  It changes no result - errno is all
+#  it affects.  `NOT MSVC` (true for clang-cl too, which ignores the GCC spelling).
+if(NOT MSVC)
+    target_compile_options(CeeLo PRIVATE -fno-math-errno)
+    if(CEELO_OPTIMIZE_IN_DEBUG)
+        target_compile_options(CeeLo PRIVATE $<$<CONFIG:Debug>:-O2>)
+    endif()
+endif()
+
 # MSVC portability: NOMINMAX stops <windows.h> from defining function-like min/max
 #  macros that turn std::min/std::max/std::clamp into errors (C2589/C2143); and
 #  _USE_MATH_DEFINES makes <cmath> declare M_PI et al. used in EfficiencyCalculator.cpp
@@ -101,6 +112,12 @@ if(CEELO_WITH_SANDIADECAY)
         $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra>
         $<$<CXX_COMPILER_ID:MSVC>:/W4>
     )
+    if(NOT MSVC)
+        target_compile_options(CeeLoCascade PRIVATE -fno-math-errno)
+        if(CEELO_OPTIMIZE_IN_DEBUG)
+            target_compile_options(CeeLoCascade PRIVATE $<$<CONFIG:Debug>:-O2>)
+        endif()
+    endif()
     target_compile_definitions(CeeLoCascade PRIVATE
         $<$<CXX_COMPILER_ID:MSVC>:NOMINMAX _USE_MATH_DEFINES>
     )

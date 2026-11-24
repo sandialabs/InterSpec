@@ -32,6 +32,13 @@ escape peaks and x-ray lines have to be right too, not just the two efficiencies
 Build commands, dependencies and the CMake options are in [README.md](README.md#build).
 Use `-DCMAKE_BUILD_TYPE=Debug` only for assert checking: it is several times slower,
 and the MC test suite (~15–30 min in the default `RelWithDebInfo`) grows with it.
+`RelWithDebInfo` adds `-DNDEBUG`; for optimized code WITH asserts, configure with
+`-DCMAKE_CXX_FLAGS_RELWITHDEBINFO="-O2 -g"`.  A host's Debug build (InterSpec's, say) can
+keep CeeLo optimized - asserts still on - with `-DCEELO_OPTIMIZE_IN_DEBUG=ON` (GCC/Clang;
+MSVC's `/O2` conflicts with its Debug `/RTC1`).  The library compiles with
+`-fno-math-errno` on GCC/Clang (Apple clang's default anyway): nothing reads `errno`, and
+without it GCC branches to libm on every `sqrt` that could set it and must treat calls such
+as `log`/`exp` as side effects; results are unchanged.
 
 **Portability** (both learned getting the vendored copy to build with GCC 12 on Linux —
 neither shows up on macOS/libc++, so do not "clean them up" without a Linux build):
@@ -518,7 +525,9 @@ its last lookup; and S(x,Z) node values are decoded once at start-up. CPU time f
 1.02–1.06× for HPGe and NaI and ~1.19× for multi-element materials at low energy (1 cm
 CZT at 60 keV, a cellulose box at 122 keV), bit-identical. A contiguous copy of the energy
 grids (one load per bisection step instead of two) cut instructions 0.4% but ran 3–7%
-slower, so it, and bucketing the search, were not kept.
+slower, so it, and bucketing the search, were not kept. The source-side electron walks
+reuse their range table the same way (the contained-electron brems sampler per scatter
+interval, the source walk per substep): 1.03–1.05× on box sources and source-escape cells.
 
 ### The full-energy window
 

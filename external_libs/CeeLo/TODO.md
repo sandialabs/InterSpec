@@ -1039,6 +1039,23 @@ Found by review on 2026-11-03 and measured there with direct Monte Carlo; not ye
 
 ## Source geometry
 
+### The source-electron walk traces at every substep
+`[low — performance]`
+- **Effect:** `ElectronCsda::walk_in_source_geometry` re-traces the source stack
+  (`trace_source_segments(..., max_segments = 1)`) at each of its 20-60 substeps to learn the
+  material and the distance to the next interface.  On a cellulose box source with source
+  electrons (cfg 12, 356 keV) that geometry is ~20% of the run; in a bake source-escape cell
+  ~10%.
+- **Implementation:** first, for a particle in the SOURCE material:
+  `SourceGeometry::min_distance_within_material` already returns a conservative clearance to
+  the source material's boundary there (bores and cores included; the delta-ray bulk shortcut
+  relies on it), so a substep shorter than it - carried across substeps as the detector walks
+  carry `Geometry::safety_distance` - can skip the trace with the same arithmetic and draws.
+  It returns 0 for a particle in a shield layer; covering those needs a proven lower bound on
+  the distance to every surface of every shape (rotations included).
+- **Shows up:** full-mode volume/box sources with source-electron transport; the bake's
+  source-escape stage.
+
 ### Extended-source totals: a small coherent offset
 `[low — fidelity]`
 - **Effect:** with source-electron transport on and both sides at high precision, extended
@@ -1149,6 +1166,17 @@ Found by review on 2026-11-03 and measured there with direct Monte Carlo; not ye
 
 ## Electron / CSDA physics
 
+### The Detailed walk is most of a spectrum-fidelity bake cell
+`[low — performance]`
+- **Effect:** in a `micro_detective` detector cell with `--detector-spectrum-fidelity`,
+  `deposited_in_scoring_detailed` itself is 35-45% of the run, plus its `log`/`exp`/`expm1`
+  and Poisson draws (~20%).  The ray-trace shortcuts cut the Fast walk 1.7-2.3x but the
+  Detailed walk only 1.13-1.21x, so spectrum fidelity now costs 2.2-5.7x the default path.
+- **Implementation:** profile the walk by line (elastic step set-up, soft-loss and Moller
+  sampling, the per-flight `std::poisson_distribution` construction) before changing it; most
+  savings there change the random sequence (class C) and need the GEANT4 electron-beam gate.
+- **Shows up:** bake detector cells; `enable_spectrum_fidelity` runs.
+
 ### Impact ionization is K-shell only, and low against option4 at 100 keV in CdZnTe / NaI
 `[low — spectrum fidelity]`
 - **Effect:** the Detailed and source walks ionize the K shell only (EEDL MF=23 MT=534); an
@@ -1256,6 +1284,19 @@ Found by review on 2026-11-03 and measured there with direct Monte Carlo; not ye
 ---
 
 ## Error estimation
+
+### Precision-targeted runs overshoot their target
+`[medium — performance]`
+- **Effect:** when one worker thread's merge meets the precision target, the others still
+  finish their in-flight batches (up to 10k events each).  DRF generation ran 24% more events
+  than its targets needed (`bench_generator`, quick profile, bulleted HPGe, 8 threads) and
+  10% more in the general profile; short nodes overshoot most (mean per node 2.4× / 1.7×).
+- **Implementation:** size each batch from the events still projected to be needed - no
+  thread takes more than its share of N((rel/target)^2 - 1) - so the last batches are small.
+  Measured as a switch-gated experiment (patch in `studies/perf/patches/batch_projection.patch`):
+  quick profile 27.8 -> 21.6 CPU s (1.29x), 4.2 -> 3.0 s wall, overshoot 24% -> 10%; general
+  profile 1.07x CPU.  Results change only statistically (fewer events, same stopping rule).
+- **Shows up:** InterSpec DRF generation; any multi-threaded precision-targeted compute().
 
 ### No systematic-error budget
 `[low]`

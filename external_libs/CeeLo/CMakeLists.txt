@@ -144,6 +144,14 @@ if(CEELO_NATIVE_ARCH AND NOT CMAKE_CROSSCOMPILING)
     endif()
 endif()
 
+# Compile CeeLo optimized inside a Debug host build (an InterSpec Debug build, say), where
+# an unoptimized Monte Carlo makes DRF generation crawl.  Asserts stay on.  GCC/Clang only:
+# MSVC's /O2 conflicts with the /RTC1 its Debug configuration sets.
+option(CEELO_OPTIMIZE_IN_DEBUG "Compile CeeLo with -O2 in Debug builds (GCC/Clang)" OFF)
+if(CEELO_OPTIMIZE_IN_DEBUG AND MSVC)
+    message(STATUS "CEELO_OPTIMIZE_IN_DEBUG is ignored for MSVC-style compilers (/O2 conflicts with /RTC1)")
+endif()
+
 # Optional SandiaDecay adapter: pull in the SandiaDecay static library so the
 # adapter (src/cascade/SandiaDecayCascade.cpp) can be built. Must precede src/.
 # Guarded: a host project (e.g. InterSpec) may already provide the target.

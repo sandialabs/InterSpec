@@ -1727,6 +1727,14 @@ double ElectronCsda::source_escape_survival_exit(double exit_KE_keV,
 // CSDA energy deposition in scoring volume
 // ============================================================
 
+/// The Fast walk's ray-trace buffer: one per thread, fetched only by a walk that
+/// traces (most low-energy walks never do).  Nothing inside a walk re-enters it:
+/// its brems photons are transported by the caller, after it returns.
+static std::vector<PathSegment>& fast_walk_segments() {
+    thread_local std::vector<PathSegment> segments;
+    return segments;
+}
+
 ElectronDepositResult ElectronCsda::deposited_in_scoring(
                                            const Eigen::Vector3d& position,
                                            const Eigen::Vector3d& direction,
@@ -1741,7 +1749,6 @@ ElectronDepositResult ElectronCsda::deposited_in_scoring(
     ElectronDepositResult result;
     result.stop_position = position;   // default: no walk → annihilate at vertex
     if (KE_keV < 0.01) return result;  // < 10 eV: negligible
-    std::vector<PathSegment> segments;   // allocates only if a trace is needed
 
     // Region shortcuts.  A ray trace here only answers "which region is the
     // particle in, and how far along its direction is the boundary".  When the
@@ -1777,6 +1784,7 @@ ElectronDepositResult ElectronCsda::deposited_in_scoring(
             }
         }
 
+        std::vector<PathSegment>& segments = fast_walk_segments();
         geometry.trace_ray(position, direction, segments);
         if (segments.empty()) return result;
 
@@ -1908,6 +1916,7 @@ ElectronDepositResult ElectronCsda::deposited_in_scoring(
             const Material* const range_mat = region_mat;   // range_g is for this one
             region_mat = nullptr;   // re-established below once the step is taken
 
+            std::vector<PathSegment>& segments = fast_walk_segments();
             geometry.trace_ray(pos, dir, segments);
             if (segments.empty()) { left_geometry = true; break; }
 
@@ -3086,18 +3095,18 @@ std::vector<BremsEmission> ElectronCsda::sample_brems_emissions_in_material(
         if (!(interaction_KE > kBremsThreshold_keV))
             break;
 
+        const double range_at_KE = interpolate_log_grid(range_table, KE);
         const double path_gcm2 =
             std::max(
                 0.0,
-                interpolate_log_grid(range_table, KE)
+                range_at_KE
                 - interpolate_log_grid(range_table, interaction_KE));
 
         // Direction only affects emitted photons for a contained track. Apply
         // the same adaptive Highland diffusion as the old stepper, but only
         // over path intervals preceding an interaction.
         if (path_gcm2 > 0.0) {
-            const double starting_range =
-                interpolate_log_grid(range_table, KE);
+            const double starting_range = range_at_KE;
             const int full_track_steps =
                 std::max(
                     20,
@@ -3126,9 +3135,10 @@ std::vector<BremsEmission> ElectronCsda::sample_brems_emissions_in_material(
                 const double exit_KE =
                     interval + 1 == scatter_intervals
                         ? interaction_KE
-                        : residual_energy_keV(
-                              mat, interval_KE, interval_gcm2,
-                              is_positron);
+                        : residual_energy_keV(   // what residual_energy_keV(mat, ...) computes
+                              range_table, interval_KE,
+                              interpolate_log_grid(range_table, interval_KE),
+                              interval_gcm2);
                 const double bcp =
                     std::sqrt(
                         std::max(
@@ -3430,8 +3440,10 @@ ElectronSourceWalkResult ElectronCsda::walk_in_source_geometry(
         last_material = &mat;
         double density   = mat.density();
         double seg_gcm2  = seg_buf[0].length * density;
-        double range_g =
-            range_gcm2_material(mat, KE, is_positron);
+        // The range table serves this substep's range and, below, its residual
+        // energy (KE does not change in between).
+        const std::array<double, kNGrid>& range_tbl = compound_range_table(mat, is_positron);
+        double range_g = interpolate_log_grid(range_tbl, KE);   // = range_gcm2_material()
 
         double planned_step_gcm2 = range_g / static_cast<double>(steps_remaining);
         double step_gcm2 = planned_step_gcm2;
@@ -3597,7 +3609,7 @@ ElectronSourceWalkResult ElectronCsda::walk_in_source_geometry(
 
         // CSDA collision loss; conserve energy with the emitted brems photon.
         double KE_exit =
-            residual_energy_keV(mat, KE, step_gcm2, is_positron);
+            residual_energy_keV(range_tbl, KE, range_g, step_gcm2);
         double delta_KE = KE - KE_exit;
         if (delta_KE < 0.0) delta_KE = 0.0;
         // Phase D1: per-step Gaussian energy-loss straggling (Bohr variance
