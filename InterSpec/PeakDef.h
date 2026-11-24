@@ -710,6 +710,13 @@ public:
      - SkewPar1: `n_low` - Lower power-law exponent (range: 0.1-50)
      - SkewPar2: `alpha_high` - Upper threshold (range: 0.1-10)
      - SkewPar3: `n_high` - Upper power-law exponent (range: 0.1-50)
+
+     OPEN ISSUE (2026-11, CrystalBall too): fits can take `n` down to its 1.05 bound, where the tail
+     has no finite mean and most of its area is extrapolated beyond the ROI.  On high-dead-time HPGe
+     (JRC point sources) that inflated areas up to ~7%, and their uncertainties; a bound of n >= 2
+     fixed it.  But on GADRAS-simulated CZT, n >= 2 read the H3D M400 at ~0.55x truth (n >= 1.05:
+     ~1.0x median, +-40% per peak; yet 1.2-7x on other CZT models).  A GadrasCZT shape fit once per
+     detector and held fixed gave ~0.96x on the M400.  The bound was left at 1.05 for now.
      */
     DoubleSidedCrystalBall,
 
