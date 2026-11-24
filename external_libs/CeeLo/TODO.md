@@ -687,6 +687,29 @@ Found by review on 2026-11-03 and measured there with direct Monte Carlo; not ye
   x-ray spectrum in both codes; regenerate the config-21 reference at 64M to halve its σ.
 - **Shows up:** totals behind tungsten collimators and boxes.
 
+### A negative dead layer overlaps two regions, and the transport resolves them differently
+`[low — modelling]`
+- **Effect:** a negative dead layer grows the active volume past the crystal, into whatever
+  surrounds it (the vacuum layer, or the housing when there is none). The trace then reports
+  two overlapping segments there. A photon step takes the overlap as whichever segment it is
+  walking (entering from outside: the housing; leaving: germanium), while an electron walk
+  locates itself by ray trace and usually finds the active volume. So the same point counts
+  as housing for a photon and as crystal for its recoil electron, depending on direction.
+  FEP-only and forced first interaction now defer to analog full transport there, so the
+  modes agree, but the physics of the overlap is not defined.
+- **Implementation:** decide what a negative dead layer means (the active volume replaces
+  what it overlaps, probably) and have the tracer report one material per point.
+- **Shows up:** responses fitted with a negative dead layer and no vacuum gap.
+
+### Null-material attenuator shells are outside for some code and void for other
+`[low — consistency]`
+- **Effect:** `add_attenuator` accepts a null material. The photon step and FEP-only's entry
+  walk treat a null segment as the outside (the photon escapes), while forced first
+  interaction gives it zero optical depth and carries on past it.
+- **Implementation:** reject null attenuators (InterSpec writes vacuum as a 1e-25 g/cm³
+  material), or treat a null segment as void everywhere.
+- **Shows up:** only for a caller that passes a null attenuator material.
+
 ### Air between source and detector
 `[medium — coverage]`
 - **Effect:** air between the outermost source layer and the detector is not transported.

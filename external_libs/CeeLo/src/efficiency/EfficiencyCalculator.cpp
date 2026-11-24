@@ -1406,6 +1406,77 @@ EfficiencyCalculator::ThreadTally EfficiencyCalculator::simulate_thread(
     }
 
     std::vector<PathSegment> event_segments;
+
+    // TEMP(perf): the starting commit's FEP-only transport, for A/B.
+    static const bool kLegacyFepOnly = std::getenv("CEELO_PERF_LEGACY_FEP_ONLY") != nullptr;
+
+    // FEP-only with source effects splits the events between two strata (see
+    // below): the direct one in `kFepDirectSlots` of every `kFepStrataSlots`
+    // events, the scattered one in the rest, each weighted by the inverse of
+    // its share.  The scattered stratum emits isotropically with probability
+    // kFepScatterAlpha, else into the detector cone.  Both settings only trade
+    // precision per CPU second; tuned on iron and lead shields at 59.5-662 keV
+    // and water and soil volume sources (within 15% of each case's best).
+    const bool fep_source_strata =
+        fep_only_mode_ && !kLegacyFepOnly && source_geometry_.has_source_effects();
+    constexpr int kFepStrataSlots = 20;
+    constexpr int kFepDirectSlots = 10;
+    constexpr double kFepScatterAlpha = 0.75;
+
+    // FEP-only detector side: carry a photon that has left the source at
+    // `photon_energy_keV` -- along `dir` from `start`, event_segments holding
+    // the trace of that ray and `t_entry` its first material -- into the
+    // crystal, and score it if it ends in the full-energy peak of the line.
+    auto score_fep_only = [&](const Eigen::Vector3d& start, const Eigen::Vector3d& dir,
+                              double photon_energy_keV, double t_entry, double weight) {
+        if (!geometry_.regions_disjoint()) {
+            // Overlapping regions (a negative dead layer) have no single
+            // material per point, and full transport resolves the overlap
+            // differently for a photon step and an electron walk; the
+            // shortcuts below cannot reproduce that, so these histories get
+            // full transport.
+            const TransportResult tr = transport_photon(
+                start + dir * t_entry, dir, photon_energy_keV, geometry_,
+                transport_config_, rng, TracedRay{&event_segments, t_entry});
+            weight *= tr.weight;
+            if (std::abs(tr.energy_deposited_scoring - energy_keV) < fep_window_keV_) {
+                tally.num_fep++;
+                tally.sum_fep_weights += weight;
+                tally.sum_fep_w_sq += weight * weight;
+            }
+            return;
+        }
+
+        // Carry the photon to the scoring volume (absorption on the way as a
+        // weight, scatters sampled -- see fep_only_entry), then transport it
+        // like any other, ending the history as soon as it can no longer be
+        // full-energy.  What it has lost outside the crystal is spent from the
+        // window: first in the source, then on the way in.
+        TransportConfig fep_config = transport_config_;
+        fep_config.fep_only_mode = true;
+        fep_config.force_first_interaction = force_interaction;
+        fep_config.fep_window_keV = fep_window_keV_ - (energy_keV - photon_energy_keV);
+
+        // event_segments comes back as the trace of the flight the photon
+        // enters the crystal on.
+        const FepOnlyEntry entry = fep_only_entry(
+            start, dir, photon_energy_keV, geometry_, fep_config, rng, &event_segments);
+        if (!entry.reached_scoring) return;
+        weight *= entry.weight;
+        fep_config.fep_window_keV -= (photon_energy_keV - entry.energy_keV);
+
+        const TransportResult tr = transport_photon(
+            entry.position, entry.direction, entry.energy_keV, geometry_, fep_config, rng,
+            TracedRay{&event_segments, entry.ray_t});
+        weight *= tr.weight;
+        if (tr.forced_absorption) tally.num_forced_absorption++;
+        if (std::abs(tr.energy_deposited_scoring - energy_keV) < fep_window_keV_) {
+            tally.num_fep++;
+            tally.sum_fep_weights += weight;
+            tally.sum_fep_w_sq += weight * weight;
+        }
+    };
+
     for (uint64_t event = 0; event < num_events; ++event) {
         double position_weight = 1.0;
         Eigen::Vector3d src_pos;
@@ -2051,6 +2122,75 @@ EfficiencyCalculator::ThreadTally EfficiencyCalculator::simulate_thread(
         }
 
         // ================================================================
+        // FEP-only with source effects: two strata.
+        //
+        // The photons that leave the source still in the full-energy window
+        // either crossed it without interacting -- the direct stratum, below:
+        // emitted toward the detector like any FEP-only photon, weighted by
+        // the probability of crossing untouched -- or scattered on the way
+        // out without leaving the window (Rayleigh, small-angle Compton) and
+        // left in a new direction -- the scattered stratum, here.  A scattered
+        // photon can reach the detector from any emission direction, so this
+        // stratum emits from the mixture
+        //   q(dir) = alpha/(4 pi) + (1 - alpha) 1[dir in cone]/Omega_c
+        // (weight (1/4pi)/q), and SourceGeometry::fep_only_scattered_walk
+        // forces a scatter on the emission ray and follows the photon out.
+        // ================================================================
+        double w_stratum = 1.0;
+        if (fep_source_strata) {
+            const bool direct = (event % kFepStrataSlots) < static_cast<uint64_t>(kFepDirectSlots);
+            if (direct) {
+                w_stratum = static_cast<double>(kFepStrataSlots) / kFepDirectSlots;
+            } else {
+                tally.sum_weights += 1.0;
+                const double w_scatter_stratum =
+                    static_cast<double>(kFepStrataSlots) / (kFepStrataSlots - kFepDirectSlots);
+
+                auto isotropic = [&]() {
+                    const double ct = 2.0 * uniform(rng) - 1.0;
+                    const double st = std::sqrt(1.0 - ct * ct);
+                    const double ph = kTwoPi * uniform(rng);
+                    return Eigen::Vector3d(st * std::cos(ph), st * std::sin(ph), ct);
+                };
+                Eigen::Vector3d direction;
+                double w_mix = 1.0;
+                const SamplingCone cone = use_cone_sampling_ ? sampling_cone(src_pos) : SamplingCone{};
+                if (use_cone_sampling_ && cone.half_angle < kPi - 0.01) {
+                    const double alpha = kFepScatterAlpha;
+                    bool in_cone = true;
+                    if (uniform(rng) < alpha) {
+                        direction = isotropic();
+                        in_cone = direction.dot(cone.axis) >= cone.cos_max;
+                    } else {
+                        direction = sample_cone_about(cone.axis, cone.cos_max, rng);
+                    }
+                    const double omega_c = kTwoPi * (1.0 - cone.cos_max);
+                    w_mix = in_cone ? omega_c / (alpha * omega_c + (1.0 - alpha) * kFourPi)
+                                    : 1.0 / alpha;
+                } else {
+                    direction = isotropic();
+                }
+
+                const SourceGeometry::FepSourceWalk walk = source_geometry_.fep_only_scattered_walk(
+                    src_pos, direction, energy_keV, fep_window_keV_, rng);
+                if (!(walk.weight > 0.0)) continue;
+
+                geometry_.trace_ray(walk.position, walk.direction, event_segments);
+                const PathSegment* first_seg = nullptr;
+                for (const auto& seg : event_segments) {
+                    if (seg.material) { first_seg = &seg; break; }
+                }
+                if (!first_seg) continue;
+
+                const double t_entry = std::max(first_seg->t_start, 0.0);
+                double weight = position_weight * w_mix * w_scatter_stratum * walk.weight;
+                if (mu_air_removal > 0.0) weight *= std::exp(-mu_air_removal * t_entry);
+                score_fep_only(walk.position, walk.direction, walk.energy_keV, t_entry, weight);
+                continue;
+            }
+        }
+
+        // ================================================================
         // Standard path: direction sampling (surface, cone, or isotropic).
         // ================================================================
         double event_weight = 1.0;
@@ -2134,7 +2274,24 @@ EfficiencyCalculator::ThreadTally EfficiencyCalculator::simulate_thread(
 
         double total_weight = event_weight * position_weight;
 
+        if (fep_source_strata) {
+            // FEP-only direct stratum: the photons that cross the source
+            // geometry without interacting, weighted by the probability of that.
+            double src_path_cm = 0.0;
+            total_weight *= w_stratum * source_geometry_.no_interaction_probability(
+                src_pos, direction, energy_keV, &src_path_cm);
+            if (!(total_weight > 0.0)) continue;
+            if (mu_air_removal > 0.0) {
+                const double air_dist = std::max(first_seg->t_start, 0.0) - src_path_cm;
+                if (air_dist > 0.0) total_weight *= std::exp(-mu_air_removal * air_dist);
+            }
+            score_fep_only(src_pos, direction, energy_keV,
+                           std::max(first_seg->t_start, 0.0), total_weight);
+            continue;
+        }
+
         // FEP-only mode with source effects: stochastic Rayleigh
+        //  (TEMP(perf): only the starting commit's FEP-only path gets here).
         if (source_geometry_.has_source_effects()) {
             auto src_result = source_geometry_.compute_transmission_fep_only(
                 src_pos, direction, energy_keV * 1e-3, rng);
@@ -2165,9 +2322,7 @@ EfficiencyCalculator::ThreadTally EfficiencyCalculator::simulate_thread(
 
         Eigen::Vector3d entry_point = src_pos + direction * std::max(first_seg->t_start, 0.0);
 
-        if (fep_only_mode_) {
-            // FEP-only: stochastic Rayleigh in detector non-scoring segments,
-            // then full MC in scoring volume with boundary-exit kill.
+        if (fep_only_mode_ && kLegacyFepOnly) {
             auto rayleigh_result = compute_transmission_stochastic_rayleigh(
                 src_pos, direction, energy_keV, geometry_, rng);
 
@@ -2190,12 +2345,16 @@ EfficiencyCalculator::ThreadTally EfficiencyCalculator::simulate_thread(
                 tally.sum_fep_weights += total_weight;
                 tally.sum_fep_w_sq += total_weight * total_weight;
             }
+        } else if (fep_only_mode_) {
+            score_fep_only(src_pos, direction, energy_keV,
+                           std::max(first_seg->t_start, 0.0), total_weight);
         } else {
-            // Full mode without source effects
+            // Full mode without source effects.  event_segments is the trace of
+            // this very ray from the source, so the transport starts from it.
             auto transport_result = transport_photon(
                 entry_point, direction, energy_keV, geometry_,
                 force_interaction ? forced_transport_config : transport_config_,
-                rng);
+                rng, TracedRay{&event_segments, std::max(first_seg->t_start, 0.0)});
             total_weight *= transport_result.weight;
             if (transport_result.forced_absorption) tally.num_forced_absorption++;
 

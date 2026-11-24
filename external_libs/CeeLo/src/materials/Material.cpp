@@ -141,8 +141,10 @@ MacroscopicXS Material::macroscopic_xs(double energy_MeV) const {
     // the locally-stable current energy.
     struct Entry { uint64_t id; double e; MacroscopicXS xs; };
     static constexpr int kN = 8;
-    static thread_local std::array<Entry, kN> cache{};
-    static thread_local int n_filled = 0;
+    struct Cache { std::array<Entry, kN> entries{}; int n_filled = 0; };
+    static thread_local Cache tls;   // one thread-local lookup for both
+    std::array<Entry, kN>& cache = tls.entries;
+    int& n_filled = tls.n_filled;
 
     for (int i = 0; i < n_filled; ++i) {
         if (cache[i].id == cache_id_ && cache[i].e == energy_MeV) {

@@ -65,7 +65,7 @@ const ElementData& CrossSectionData::element(int Z) const {
 double CrossSectionData::sample_rayleigh_x(int Z, double x_max,
                                            std::mt19937_64& rng) const {
     assert(Z >= 1 && Z <= kMaxZ);
-    thread_local std::uniform_real_distribution<double> uniform(0.0, 1.0);
+    std::uniform_real_distribution<double> uniform(0.0, 1.0);
 
     // Below the grid (very low energy / pure forward): F≈const ⇒ G ∝ x^2,
     // so x = x_max * sqrt(U).
@@ -332,8 +332,10 @@ CrossSectionData::all_cross_sections(int Z, double energy_MeV) const {
     // set fits; secondaries at many distinct energies are handled by LRU eviction.
     struct CacheEntry { int Z; double e; PartialCrossSections xs; };
     static constexpr int kCacheN = 16;
-    static thread_local std::array<CacheEntry, kCacheN> cache{};
-    static thread_local int n_filled = 0;
+    struct Cache { std::array<CacheEntry, kCacheN> entries{}; int n_filled = 0; };
+    static thread_local Cache tls;   // one thread-local lookup for both
+    std::array<CacheEntry, kCacheN>& cache = tls.entries;
+    int& n_filled = tls.n_filled;
     for (int i = 0; i < n_filled; ++i) {
         if (cache[i].Z == Z && cache[i].e == energy_MeV) {
             PartialCrossSections hit = cache[i].xs;      // copy out, never a reference

@@ -1578,6 +1578,97 @@ double SourceGeometry::no_interaction_probability(
     return std::exp(-tau);
 }
 
+SourceGeometry::FepSourceWalk SourceGeometry::fep_only_scattered_walk(
+    const Eigen::Vector3d& position,
+    const Eigen::Vector3d& direction,
+    double energy_keV,
+    double fep_window_keV,
+    std::mt19937_64& rng) const
+{
+    constexpr int kMaxScatters = 64;
+    constexpr double kTwoPi = 2.0 * 3.14159265358979323846;
+    std::uniform_real_distribution<double> uniform(0.0, 1.0);
+
+    struct Mu { double absorb, scatter, compton; };
+    auto mu_of = [&](const Material& mat, double e_keV) {
+        const MacroscopicXS xs = mat.macroscopic_xs(e_keV * 1e-3);
+        const double mu_rs = rayleigh_enabled_ ? xs.mu_rs : 0.0;
+        return Mu{xs.mu_pe + xs.mu_pp, xs.mu_cs + mu_rs, xs.mu_cs};
+    };
+
+    FepSourceWalk out;
+    Eigen::Vector3d pos = position, dir = direction;
+    double energy = energy_keV;
+    double weight = 1.0;
+    std::vector<SourcePathSegment> segments;
+
+    for (int n_scatters = 0; n_scatters <= kMaxScatters; ++n_scatters) {
+        trace_source_segments(pos, dir, energy, segments);
+
+        // Scatter optical depth to the next scatter along this flight.  On the
+        // emission ray it is drawn from the exponential truncated to the ray's
+        // whole scatter depth, so that there is one.
+        double tau_next;
+        if (n_scatters == 0) {
+            double tau_ray = 0.0;
+            for (const SourcePathSegment& seg : segments) {
+                if (seg.material && seg.length > 0.0)
+                    tau_ray += mu_of(*seg.material, energy).scatter * seg.length;
+            }
+            if (!(tau_ray > 0.0)) return out;   // nothing to scatter on
+            const double p_scatter = -std::expm1(-tau_ray);
+            weight *= p_scatter;
+            tau_next = std::min(-std::log1p(-uniform(rng) * p_scatter), tau_ray);
+        } else {
+            tau_next = -std::log1p(-uniform(rng));
+        }
+
+        double along = 0.0, tau_cum = 0.0;
+        bool scattered = false;
+        for (const SourcePathSegment& seg : segments) {
+            if (!seg.material || seg.length <= 0.0) {   // a void: cross it
+                along += seg.length;
+                continue;
+            }
+            const Mu mu = mu_of(*seg.material, energy);
+            const double tau_seg = mu.scatter * seg.length;
+            if (mu.scatter > 0.0 && tau_cum + tau_seg >= tau_next) {
+                const double d = std::min((tau_next - tau_cum) / mu.scatter, seg.length);
+                weight *= std::exp(-mu.absorb * d);
+                pos += dir * (along + d);
+                const double energy_MeV = energy * 1e-3;
+                if (uniform(rng) * mu.scatter < mu.compton) {
+                    const int Z = seg.material->select_element(energy_MeV, 1 /*CS*/, uniform(rng));
+                    const ComptonScatterResult s = sample_compton_scatter(
+                        energy, dir, rng, Z, compton_doppler_enabled_);
+                    if (energy_keV - s.scattered_energy_keV >= fep_window_keV)
+                        return out;   // out of the full-energy peak
+                    energy = s.scattered_energy_keV;
+                    dir = s.new_direction;
+                } else {
+                    const int Z = seg.material->select_element(energy_MeV, 2 /*RS*/, uniform(rng));
+                    const double cos_theta = sample_rayleigh_cos_theta(Z, energy, rng);
+                    dir = rotate_direction(dir, cos_theta, kTwoPi * uniform(rng));
+                }
+                scattered = true;
+                break;
+            }
+            tau_cum += tau_seg;
+            weight *= std::exp(-mu.absorb * seg.length);
+            along += seg.length;
+        }
+
+        if (!scattered) {   // out of the source geometry
+            out.weight = weight;
+            out.position = pos + dir * along;
+            out.direction = dir;
+            out.energy_keV = energy;
+            return out;
+        }
+    }
+    return out;   // scatter cap: dropped (a 64-scatter in-window history is vanishingly rare)
+}
+
 SourceGeometry::SourceFullTransportResult SourceGeometry::transport_source_photon(
     const Eigen::Vector3d& position,
     const Eigen::Vector3d& direction,

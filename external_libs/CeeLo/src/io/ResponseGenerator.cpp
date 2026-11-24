@@ -262,8 +262,8 @@ struct Runner {
     }
 
     // fep_only: FEP-only transport (skips the eps_tot tally) for nodes whose
-    // total efficiency is never consumed. Currently unused pending the
-    // bore-hole kill-on-exit fix (see the stage-3 call site).
+    // total efficiency is never consumed. Currently unused: every node's total
+    // is consumed (see the stage-3 call site).
     EfficiencyResult run_node(double energy_keV, const Eigen::Vector3d& src,
                               uint32_t stage, uint32_t node,
                               bool fep_only = false) {
@@ -1709,13 +1709,10 @@ std::shared_ptr<DetectorResponse> ResponseGenerator::generate(
                     const double d = nf.dists_cm[id];
                     const Eigen::Vector3d src = source_position(d, ct);
                     // fep_only transport would skip the eps_tot tally this node's total
-                    // feeds (the near-field total table, step 5) -- and it is DISABLED
-                    // regardless: bench_fep_only_stage3 (2026-07)
-                    // measured a -5..-11% eps_fep bias on bore-hole detectors
-                    // (kill-on-scoring-exit kills photons crossing the vacuum
-                    // bore that re-enter with full energy). Re-enable per
-                    // detector class only after that kill rule handles
-                    // void-gap re-entry.
+                    // feeds (the near-field total table, step 5), so it stays off here.
+                    // (Its eps_fep now agrees with full transport on bore-hole
+                    // detectors too - DESIGN.md "Simulation Modes" - so that is the
+                    // only reason.)
                     const EfficiencyResult r =
                         run.run_node(E, src, /*stage=*/3, near_id++,
                                      /*fep_only=*/false);
