@@ -1974,16 +1974,23 @@ json runShippedPreset( const ShippedPresetCase &c, string detail = "" )
 
 /** Mass fractions (first rel. eff. curve) each shipped preset gives on its test spectrum.  Changing the
  shape of the tool result must not change these - update them only when the calculation (or nuclear
- data) intentionally changes; run with INTERSPEC_ISOTOPICS_DUMP_DIR set to get the new values. */
+ data) intentionally changes; run with INTERSPEC_ISOTOPICS_DUMP_DIR set to get the new values.
+
+ Re-recorded 2026-11-23 for the RelActAuto solver changes of the cascade-summing merge (smooth weighting of
+ lines just outside a ROI, exact energy-calibration inverses): mostly 1e-5 to 1e-4 relative shifts.  "HPGe
+ multiple U objects" moved basin: its two-disk spectrum (a 1 mm DU disk in front of 93% HEU) now fits as Obj 1
+ pure U-238 and Obj 2 pure U-235 - chi2 1142 for 582 dof, against 2260 for 580 for the old 31%-enriched Obj 1,
+ whose uncertainty spanned the whole feasible range.  The CZT value had already moved before (0.106 at
+ upgrade/Wt4 35a261b1, against 0.038 recorded). */
 const map<string,vector<pair<string,double>>> sm_expected_mass_fractions = {
-  { "CZT-std U (130-1010 keV)", { {"U235", 0.038040538811882733}, {"U238", 0.96195946118811715} } },
-  { "HPGe Pu (120-420 keV)", { {"Pu238", 9.2978725461821289e-05}, {"Pu239", 0.92319361167979197}, {"Pu240", 0.063532972022621106}, {"Pu241", 0.00049092807454104853} } },
-  { "HPGe Pu (120-780 keV)", { {"Pu239", 0.92248332340556316}, {"Pu240", 0.064228242040764105}, {"Pu241", 0.00049038489666640244}, {"Pu238", 7.552428048979734e-05} } },
-  { "HPGe Pu (610-775 keV)", { {"Pu239", 0.92260244967133309}, {"Pu240", 0.061434416605802809}, {"Pu241", 0.0031718811151357504}, {"Pu238", 9.6131794541988726e-05} } },
-  { "HPGe U (120-1001 keV)", { {"U235", 0.20456741747686627}, {"U238", 0.79527989283126144}, {"U234", 0.00015268969123616039}, {"U232", 6.3612170988574767e-13} } },
-  { "HPGe U (63-205 keV)", { {"U235", 0.044589539300246429}, {"U238", 0.95504163320694813}, {"U234", 0.00036882749280547678} } },
-  { "HPGe multiple U objects", { {"U234", 0.01499995223830561}, {"U235", 0.31177798233687704}, {"U238", 0.67321944693432501}, {"U232", 2.6184904923416976e-06} } },
-  { "Multi-enrich U - back higher", { {"U234", 1.377700370986073e-06}, {"U235", 0.92882540606861941}, {"U238", 0.07117321582874625}, {"U232", 4.0226338714177998e-10} } },
+  { "CZT-std U (130-1010 keV)", { {"U235", 0.040570397920796204}, {"U238", 0.9594296020792038} } },
+  { "HPGe Pu (120-420 keV)", { {"Pu238", 9.293840998526055e-05}, {"Pu239", 0.923192306971821}, {"Pu240", 0.06353425238470363}, {"Pu241", 0.0004909319216582095} } },
+  { "HPGe Pu (120-780 keV)", { {"Pu239", 0.9224852766592837}, {"Pu240", 0.06422638546895362}, {"Pu241", 0.0004903886706477549}, {"Pu238", 7.552428048979734e-05} } },
+  { "HPGe Pu (610-775 keV)", { {"Pu239", 0.92260244967133309}, {"Pu240", 0.061435132320896806}, {"Pu241", 0.0031719900850912435}, {"Pu238", 9.613327189927968e-05} } },
+  { "HPGe U (120-1001 keV)", { {"U235", 0.2045732836938218}, {"U238", 0.7952742626965813}, {"U234", 0.00015245360898460345}, {"U232", 6.3612170988574767e-13} } },
+  { "HPGe U (63-205 keV)", { {"U235", 0.044590382732383596}, {"U238", 0.95504163320694813}, {"U234", 0.0003688347720086629} } },
+  { "HPGe multiple U objects", { {"U234", 4.4908503033973505e-07}, {"U235", 0.0}, {"U238", 0.999999549999834}, {"U232", 9.151356392481412e-10} } },
+  { "Multi-enrich U - back higher", { {"U234", 7.080531009154019e-07}, {"U235", 0.9300627844779203}, {"U238", 0.06993650706861979}, {"U232", 4.0226338714177998e-10} } },
   { "Multi-enrich U - front higher", { {"U234", 0}, {"U235", 1}, {"U238", 0} } }
 };
 
