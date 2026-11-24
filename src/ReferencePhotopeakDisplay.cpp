@@ -111,6 +111,7 @@ const int DecayParticleModel::RowData::XRayDecayMode = 1000;
 const int DecayParticleModel::RowData::ReactionToGammaMode = 1001;
 const int DecayParticleModel::RowData::NormGammaDecayMode = 1002;
 const int DecayParticleModel::RowData::CascadeSumMode = 1003;
+const int DecayParticleModel::RowData::RandomSumMode = 1004;
 
 //See: https://sashat.me/2017/01/11/list-of-20-simple-distinct-colors/
   //  for a pallet of distint colors
@@ -179,48 +180,13 @@ namespace
     ~UpdateGuard(){ m_guard = false; }
   };
 
-  /** An example full-response detector (HPGe Monte-Carlo response with total
-   efficiency + angular response), used as a fallback for cascade summing when
-   the current DRF lacks total-efficiency info (borrow its total efficiency,
-   scaled by the FEP ratio) or when there is no current DRF at all (use it
-   wholesale).  Loaded once and cached.
+  /** The example full-response detector used as a fallback for cascade summing when the current DRF
+   lacks total-efficiency info (borrow its total efficiency, scaled by the FEP ratio) or when there
+   is no current DRF at all (use it wholesale).
    */
   std::shared_ptr<const DetectorPeakResponse> example_summing_detector()
   {
-    static std::mutex s_mutex;
-    static std::shared_ptr<const DetectorPeakResponse> s_det;
-    static bool s_tried = false;
-
-    std::lock_guard<std::mutex> lock( s_mutex );
-    if( s_tried )
-      return s_det;
-    s_tried = true;
-
-    try
-    {
-      const string path = SpecUtils::append_path( InterSpec::staticDataDirectory(),
-                                                  "cascade_summing_example_response.xml" );
-      std::ifstream input( path.c_str(), std::ios::in | std::ios::binary );
-      if( !input.is_open() )
-        throw std::runtime_error( "could not open '" + path + "'" );
-
-      std::stringstream strm;
-      strm << input.rdbuf();
-
-      auto drf = std::make_shared<DetectorPeakResponse>( "CascadeSummingExample",
-                                                         "cascade summing example detector" );
-      drf->setIntrinsicEfficiencyFormula( "1.0", 5.0*PhysicalUnits::cm, PhysicalUnits::keV,
-                                          0.0f, 0.0f,
-                                          DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic );
-      drf->setCeeloResponse( ceelo::DetectorResponse::from_xml_string( strm.str() ) );
-      s_det = drf;
-    }catch( std::exception &e )
-    {
-      cerr << "Failed to load cascade-summing example detector: " << e.what() << endl;
-      s_det = nullptr;
-    }//try / catch
-
-    return s_det;
+    return ReferenceLineInfo::exampleDetector();
   }//example_summing_detector()
 
   class RefGammaCsvResource : public Wt::WResource
@@ -717,6 +683,8 @@ Wt::cpp17::any DecayParticleModel::data( const WModelIndex &index, Wt::ItemDataR
       return WString( buffer );
       
     case kBranchingRatio:
+      if( dataRow.decayMode == RowData::RandomSumMode )
+        return WString();  //a random sum has no per-decay intensity; its size depends on the count rate
       snprintf( buffer, sizeof(buffer), "%.4g", dataRow.branchRatio );
       return WString( buffer );
 
@@ -749,6 +717,7 @@ Wt::cpp17::any DecayParticleModel::data( const WModelIndex &index, Wt::ItemDataR
         case RowData::ReactionToGammaMode:          return WString::tr( "rpd-tbl-reaction" );
         case RowData::NormGammaDecayMode:           return WString::tr( "rpd-tbl-norm" );
         case RowData::CascadeSumMode:               return WString::tr( "rpd-tbl-cascade-sum" );
+        case RowData::RandomSumMode:                return WString::tr( "rpd-tbl-random-sum" );
       }//switch( dataRow.decayMode )
 
       return Wt::cpp17::any();
@@ -949,6 +918,7 @@ ReferencePhotopeakDisplay::ReferencePhotopeakDisplay(
     m_showAlphas( NULL ),
     m_showBetas( NULL ),
     m_showCascadeSums( NULL ),
+    m_showRandomSums( NULL ),
     m_cascadeDistanceRow( NULL ),
     m_cascadeDistance( NULL ),
     m_cascadeWarn( NULL ),
@@ -1286,6 +1256,10 @@ ReferencePhotopeakDisplay::ReferencePhotopeakDisplay(
     m_cascadeWarn->setInline( false );
     m_cascadeWarn->hide();
 
+    m_showRandomSums = m_optionsContent->addNew<WCheckBox>( WString::tr("rpd-opt-random-sums") );
+    HelpSystem::attachToolTipOn( m_showRandomSums, WString::tr("rpd-opt-tt-random-sums"), showToolTips );
+    m_showRandomSums->hide();
+
     m_showEscapes = m_optionsContent->addNew<WCheckBox>( WString::tr("rpd-opt-escapes") );
 
     m_showPrevNucs = m_optionsContent->addNew<WCheckBox>( WString::tr("rpd-prev-nucs") );
@@ -1303,6 +1277,8 @@ ReferencePhotopeakDisplay::ReferencePhotopeakDisplay(
   m_showBetas->addStyleClass( "CbNoLineBreak" );
   m_showCascadeSums->setWordWrap( false );
   m_showCascadeSums->addStyleClass( "CbNoLineBreak" );
+  m_showRandomSums->setWordWrap( false );
+  m_showRandomSums->addStyleClass( "CbNoLineBreak" );
   m_showEscapes->setWordWrap( false );
   m_showEscapes->addStyleClass( "CbNoLineBreak" );
   m_showPrevNucs->setWordWrap( false );
@@ -1384,6 +1360,8 @@ ReferencePhotopeakDisplay::ReferencePhotopeakDisplay(
   
   m_showCascadeSums->checked().connect(this, &ReferencePhotopeakDisplay::updateDisplayChange);
   m_showCascadeSums->unChecked().connect(this, &ReferencePhotopeakDisplay::updateDisplayChange);
+  m_showRandomSums->checked().connect( this, &ReferencePhotopeakDisplay::updateDisplayChange );
+  m_showRandomSums->unChecked().connect( this, &ReferencePhotopeakDisplay::updateDisplayChange );
   m_cascadeDistance->changed().connect(this, &ReferencePhotopeakDisplay::updateDisplayChange);
   m_cascadeDistance->enterPressed().connect(this, &ReferencePhotopeakDisplay::updateDisplayChange);
   
@@ -2607,6 +2585,9 @@ void ReferencePhotopeakDisplay::setCascadeSummingFcns( RefLineInput &input ) con
               dist/PhysicalUnits::cm );
     input.m_summing_fep_eff = CascadeSummingCalc::interpolatedEff( keybuf, std::move(fep_fcn) );
 
+    //The angular correlation over the same detector and distance as the efficiencies.
+    input.m_summing_direction_moments = CascadeSummingCalc::detectorDirectionMoments( fep_src, 0.0, 0.0, dist );
+
     if( tot_src )
     {
       snprintf( keybuf, sizeof(keybuf), "tot-%llu-%llu-%d-%.6f",
@@ -2639,6 +2620,7 @@ RefLineInput ReferencePhotopeakDisplay::userInput() const
   input.m_showBetas = (m_showBetas && m_showBetas->isChecked());
   input.m_showCascades = (m_showCascadeSums && m_showCascadeSums->isChecked());
   input.m_showEscapes = (m_showEscapes && m_showEscapes->isChecked());
+  input.m_showRandomSums = (m_showRandomSums && m_showRandomSums->isChecked());
   
   if( m_detectorDisplay->detector() )
   {
@@ -2822,8 +2804,11 @@ std::vector<DecayParticleModel::RowData> ReferencePhotopeakDisplay::createTableR
         break;
 
       case ReferenceLineInfo::RefLine::RefGammaType::CoincidenceSumPeak:
-      case ReferenceLineInfo::RefLine::RefGammaType::SumGammaPeak:
         row.decayMode = DecayParticleModel::RowData::CascadeSumMode;
+        break;
+
+      case ReferenceLineInfo::RefLine::RefGammaType::SumGammaPeak:
+        row.decayMode = DecayParticleModel::RowData::RandomSumMode;
         break;
 
       case ReferenceLineInfo::RefLine::RefGammaType::SingleEscape:
@@ -3289,6 +3274,7 @@ void ReferencePhotopeakDisplay::updateDisplayFromInput( RefLineInput user_input 
   const bool cascadeAvailable = (ref_lines && ref_lines->m_has_coincidences);
   m_showCascadeSums->setHidden( !cascadeAvailable );
   m_showEscapes->setHidden( !showEscapeCb );
+  m_showRandomSums->setHidden( src_type != ReferenceLineInfo::SourceType::Nuclide );
 
   // The distance input + example-detector warning only apply while cascade sums
   //  are actually being shown.
@@ -3328,6 +3314,7 @@ void ReferencePhotopeakDisplay::updateDisplayFromInput( RefLineInput user_input 
     m_showBetas->setChecked( ref_lines->m_input.m_showBetas );
     m_showCascadeSums->setChecked( ref_lines->m_input.m_showCascades );
     m_showEscapes->setChecked( ref_lines->m_input.m_showEscapes );
+    m_showRandomSums->setChecked( ref_lines->m_input.m_showRandomSums );
   }
   
   
@@ -3445,6 +3432,7 @@ void ReferencePhotopeakDisplay::updateDisplayFromInput( RefLineInput user_input 
         nonDefaultOpts |= !ref_lines->m_input.m_showXrays;
         nonDefaultOpts |= !ref_lines->m_input.m_showGammas;
         nonDefaultOpts |= ref_lines->m_input.m_showCascades;
+        nonDefaultOpts |= ref_lines->m_input.m_showRandomSums;
         break;
         
       case ReferenceLineInfo::SourceType::FluorescenceXray:
@@ -3689,6 +3677,12 @@ void ReferencePhotopeakDisplay::serialize(
     value = (m_showEscapes->isChecked() ? "1" : "0");
     element = doc->allocate_node(rapidxml::node_element, name, value);
     node->append_node(element);
+
+    if( m_showRandomSums->isChecked() )
+    {
+      element = doc->allocate_node( rapidxml::node_element, "ShowRandomSums", "1" );
+      node->append_node( element );
+    }
   }else
   {
     node = doc->allocate_node( rapidxml::node_element, "CurrentLines" );
@@ -3868,6 +3862,9 @@ void ReferencePhotopeakDisplay::deSerialize( std::string &xml_data  )
       node = gui_node->first_node("ShowEscapes", 11);
       if (node && node->value() && strlen(node->value()))
         m_showEscapes->setChecked((node->value()[0] == '1'));
+
+      node = gui_node->first_node( "ShowRandomSums", 14 );
+      m_showRandomSums->setChecked( node && node->value() && (node->value()[0] == '1') );
     }//if( gui_node )
     
     if( showing_node )

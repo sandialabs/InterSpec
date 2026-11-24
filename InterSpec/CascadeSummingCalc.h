@@ -40,6 +40,7 @@
 class DetectorPeakResponse;
 class GadrasShieldScatter;
 namespace SandiaDecay{ struct Nuclide; }
+namespace ceelo{ class DetectorResponse; struct ApertureQuadrature; }
 
 namespace GammaInteractionCalc
 {
@@ -89,6 +90,14 @@ public:
               const double fracH,
               const std::string &data_directory );
 
+  /** Builds the grid for `energies` from a table already built for other energies, by interpolating (in
+   the log of the energy) between `other`s: for a caller with many sets of energies for one detector, for
+   which building each from the scatter database would cost too much.  An energy below `other`s lowest
+   gets zero, one above its highest the highest's values.  Features sharper than `other`s energy spacing -
+   the K edges of the heavier atomic numbers - are smoothed over that spacing.
+   */
+  void buildFrom( const ShieldScatterAugment &other, const std::vector<double> &energies );
+
   bool valid() const { return !m_energies.empty(); }
 
   /** A at (energy, AN, AD).  T is double or an AD dual number (e.g.
@@ -119,6 +128,51 @@ public:
     if( ei >= m_energies.size() )
       return T(0.0);
 
+    size_t ai = 0, di = 0;
+    T u(0.0), v(0.0);
+    gridCell( atomic_number, areal_density_gcm2, ai, di, u, v );
+
+    const double a00 = valueAt( ei, ai, di );
+    const double a10 = valueAt( ei, ai+1, di );
+    const double a01 = valueAt( ei, ai, di+1 );
+    const double a11 = valueAt( ei, ai+1, di+1 );
+
+    return (1.0 - u)*(1.0 - v)*a00 + u*(1.0 - v)*a10
+           + (1.0 - u)*v*a01 + u*v*a11;
+  }//evaluate(...)
+
+
+  /** A at (AN, AD) for every energy the table was built for, in ascending order of energy (so matching a
+   sorted, duplicate-free `energies` given to build()); `values` is sized to it.  The same as evaluate() at
+   each of them, with the (AN, AD) grid cell found once.  `values` is emptied for an un-built table.
+   */
+  template <class T>
+  void evaluateAll( const T &atomic_number, const T &areal_density_gcm2, std::vector<T> &values ) const
+  {
+    values.clear();
+    if( m_energies.empty() )
+      return;
+
+    size_t ai = 0, di = 0;
+    T u(0.0), v(0.0);
+    gridCell( atomic_number, areal_density_gcm2, ai, di, u, v );
+
+    const T w00 = (1.0 - u)*(1.0 - v), w10 = u*(1.0 - v), w01 = (1.0 - u)*v, w11 = u*v;
+    values.reserve( m_energies.size() );
+    for( size_t ei = 0; ei < m_energies.size(); ++ei )
+      values.push_back( w00*valueAt( ei, ai, di ) + w10*valueAt( ei, ai+1, di )
+                        + w01*valueAt( ei, ai, di+1 ) + w11*valueAt( ei, ai+1, di+1 ) );
+  }//evaluateAll(...)
+
+  /** The energies (keV, ascending) the table was built for. */
+  const std::vector<double> &energies() const { return m_energies; }
+
+private:
+  /** The (AN, AD) grid cell holding the point, and the point's fractional position in it. */
+  template <class T>
+  void gridCell( const T &atomic_number, const T &areal_density_gcm2,
+                 size_t &ai, size_t &di, T &u, T &v ) const
+  {
     // Clamp into the grid; constants zero the derivative lanes (hard clamp).
     T an = atomic_number;
     if( an < m_an_grid.front() )
@@ -132,26 +186,17 @@ public:
     if( ad > m_ad_grid.back() )
       ad = T( m_ad_grid.back() );
 
-    size_t ai = 0;
+    ai = 0;
     while( (ai + 2) < m_an_grid.size() && !(an < m_an_grid[ai+1]) )
       ++ai;
-    size_t di = 0;
+    di = 0;
     while( (di + 2) < m_ad_grid.size() && !(ad < m_ad_grid[di+1]) )
       ++di;
 
-    const T u = (an - m_an_grid[ai]) / (m_an_grid[ai+1] - m_an_grid[ai]);
-    const T v = (ad - m_ad_grid[di]) / (m_ad_grid[di+1] - m_ad_grid[di]);
+    u = (an - m_an_grid[ai]) / (m_an_grid[ai+1] - m_an_grid[ai]);
+    v = (ad - m_ad_grid[di]) / (m_ad_grid[di+1] - m_ad_grid[di]);
+  }//gridCell(...)
 
-    const double a00 = valueAt( ei, ai, di );
-    const double a10 = valueAt( ei, ai+1, di );
-    const double a01 = valueAt( ei, ai, di+1 );
-    const double a11 = valueAt( ei, ai+1, di+1 );
-
-    return (1.0 - u)*(1.0 - v)*a00 + u*(1.0 - v)*a10
-           + (1.0 - u)*v*a01 + u*v*a11;
-  }//evaluate(...)
-
-private:
   double valueAt( const size_t ei, const size_t ai, const size_t di ) const
   {
     return m_table[ (ei*m_an_grid.size() + ai)*m_ad_grid.size() + di ];
@@ -303,6 +348,42 @@ public:
                                    const double energy, const double theta,
                                    const double phi, const double distance );
 
+  /** The acceptance-weighted direction moments of photons of `energy` from the source: `fep`
+   selects full-energy detection, else any deposit.  They set the finite-solid-angle gamma-gamma
+   angular correlation of the summing corrections (ceelo::EfficiencyProviderT::direction_moments);
+   false means the geometry is unknown, and the correlation then takes its collinear limit W(0).
+   */
+  typedef std::function<bool(double energy, bool fep, ceelo::DirectionMoments &moments)> DirectionMomentsFcn;
+
+  /** Direction moments over a CeeLo response's aperture rays at one source position, each ray
+   weighted by its FEP (`fep`) or any-deposit interaction probability - the kernel the response's
+   efficiencies are built on (the position-only prefactors do not change the direction shape).  A
+   response with no characterized total gives its FEP moments for any-deposit: far closer than the
+   collinear fallback.  False if no ray carries weight.
+   */
+  static bool responseDirectionMoments( const ceelo::DetectorResponse &response,
+                                        const ceelo::ApertureQuadrature &quadrature,
+                                        const double energy, const bool fep,
+                                        ceelo::DirectionMoments &moments );
+
+  /** #DirectionMomentsFcn for a point source at (`theta`, `phi`, `distance` from the face) seen by
+   `drf`, matching #detectorFepEffAbs: its CeeLo response's rays when it has one (traced here once),
+   else the uniform cone of its stated diameter at `distance` + setback (the flat-disk model).  An
+   empty function for a fixed-geometry or invalid DRF, whose geometry is unknown.  Memoises per
+   energy; thread-safe.
+   */
+  static DirectionMomentsFcn detectorDirectionMoments( const std::shared_ptr<const DetectorPeakResponse> &drf,
+                                                       const double theta, const double phi,
+                                                       const double distance );
+
+  /** An example full-response detector (an HPGe Monte-Carlo response with total efficiency and
+   angular response; data/cascade_summing_example_response.xml), for callers whose own detector
+   response lacks total-efficiency info: they borrow its total efficiency, scaled by the ratio of
+   the full-energy efficiencies.  Loaded once from InterSpec's static data directory and cached;
+   nullptr if it can not be loaded.  Thread-safe.
+   */
+  static std::shared_ptr<const DetectorPeakResponse> exampleDetector();
+
   /** Wraps an absolute-efficiency function in a cached, log-spaced interpolation
    table, for callers that need an efficiency at many energies.
 
@@ -329,6 +410,14 @@ public:
   std::shared_ptr<const std::vector<ceelo::DecayCascade>> cascades(
                     const SandiaDecay::Nuclide *nuc, const double age ) const;
 
+  /** The age (PhysicalUnits) the cascades #cascades gives for (`nuc`, `age`) were enumerated at -
+   the first age asked for in its age bucket.  A cascade's branch weight is its emitter's activity at
+   this age, for a parent of unit activity at age zero; so a per-decay rate the engine gives (e.g.
+   `ceelo::AnalyticPeakResultT::pure_sum_rate`) is per decay of the parent at this age divided by
+   the parent's surviving fraction, exp(-lambda * age).
+   */
+  double enumerationAge( const SandiaDecay::Nuclide *nuc, const double age ) const;
+
   /** The prepared engine model of #cascades (level-scheme DAGs, occurrence lists, ...), cached
    alongside them, so evaluations do not re-prepare it.
    */
@@ -337,7 +426,9 @@ public:
 
   /** Per-window summing results for one nuclide, given the absolute
    efficiencies at the fit geometry.  T = double, or ceres::Jet on the Ceres
-   path (the functors then carry the parameter derivatives).
+   path (the functors then carry the parameter derivatives).  `moments` gives
+   the direction moments at that geometry for the angular correlation; empty
+   (or false for an energy) means the collinear limit W(0).
 
    Windows with no emitted line of this nuclide come back `found == false`
    (c_net == 1) - skip those.  Throws if the engine reports unmatched
@@ -348,9 +439,10 @@ public:
                       const SandiaDecay::Nuclide *nuc,
                       const double age,
                       const std::function<T(double)> &eps_fep_abs,
-                      const std::function<T(double)> &eps_tot_abs ) const
+                      const std::function<T(double)> &eps_tot_abs,
+                      const DirectionMomentsFcn &moments = {} ) const
   {
-    return evaluateWindows( nuc, age, m_windows, eps_fep_abs, eps_tot_abs );
+    return evaluateWindows( nuc, age, m_windows, eps_fep_abs, eps_tot_abs, false, moments );
   }
 
   /** Same as #evaluate, but for an explicit window subset - e.g. the volume
@@ -366,15 +458,21 @@ public:
                       const std::vector<ceelo::PeakWindow> &windows,
                       const std::function<T(double)> &eps_fep_abs,
                       const std::function<T(double)> &eps_tot_abs,
-                      const bool report_pure_sums = false ) const
+                      const bool report_pure_sums = false,
+                      const DirectionMomentsFcn &moments = {} ) const
   {
     struct FunctorProv final : public ceelo::EfficiencyProviderT<T>
     {
       const std::function<T(double)> *fep_f = nullptr;
       const std::function<T(double)> *tot_f = nullptr;
+      const DirectionMomentsFcn *moments_f = nullptr;
       T fep( double e ) const override { return (*fep_f)( e ); }
       T total( double e ) const override { return (*tot_f)( e ); }
       bool has( double ) const override { return true; }
+      bool direction_moments( double e, bool fep, ceelo::DirectionMoments &out ) const override
+      {
+        return moments_f && (*moments_f) && (*moments_f)( e, fep, out );
+      }
     };
 
     const std::shared_ptr<const ceelo::AnalyticCascadeModel> model = cascadeModel( nuc, age );
@@ -382,9 +480,13 @@ public:
     FunctorProv prov;
     prov.fep_f = &eps_fep_abs;
     prov.tot_f = &eps_tot_abs;
+    prov.moments_f = &moments;
 
-    ceelo::AnalyticCascadeOptions opts;  //defaults: triples + W(0) angular on
+    ceelo::AnalyticCascadeOptions opts;  //defaults: triples + finite-solid-angle angular correlation on
     opts.report_pure_sums = report_pure_sums;
+    // A pure sum is an absolute rate, compared against lines whose expected counts (and so the
+    //  fitted activity) use SandiaDecay's tabulated intensities - put it on that same scale.
+    opts.anchor_pure_sums_to_line_intensities = true;
 
     std::vector<ceelo::AnalyticPeakResultT<T>> results
               = ceelo::compute_cascade_analytic( *model, windows, prov, opts );
@@ -415,6 +517,7 @@ private:
   {
     std::shared_ptr<const std::vector<ceelo::DecayCascade>> cascades;
     std::shared_ptr<const ceelo::AnalyticCascadeModel> model;  //owns a reference to `cascades`
+    double age = 0.0;  //the age (PhysicalUnits) they were enumerated at
   };
 
   /** The cache entry for (nuc, bucket of age), enumerating and preparing it on first use. */

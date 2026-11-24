@@ -25,11 +25,14 @@
 
 #include "InterSpec_config.h"
 
+#include <memory>
 #include <string>
 #include <vector>
 
 #include <Wt/WColor.h>
 #include <Wt/Chart/WCartesianChart.h>
+
+#include "InterSpec/MakeDrfCalc.h"
 
 
 struct ColorTheme;
@@ -46,67 +49,45 @@ public:
    */
   enum class FwhmCoefType{ Gadras, SqrtEnergyPlusInverse, SqrtEqn, ConstantPlusSqrtEnergy };
   
-  /** Information from the calibration data for a specific peak.  Used to draw
-     data points on the chart.
+  /** A peak's efficiency point, as drawn on the chart (see MakeDrfCalc::EffDataPoint). */
+  using DataPoint = MakeDrfCalc::EffDataPoint;
+
+  /** Everything #paintFitImage draws: the efficiency curve and the points it was fit to (with the
+   residual strip under them, when the points have residuals), and the FWHM.
    */
-  struct DataPoint
+  struct FitImageInput
   {
-    /** Energy, in keV, of peak. */
-    float energy;
-    
-    /** Live time, in seconds, of spectrum peak belongs to. */
-    float livetime;
-    
-    /** Fit counts in the peak; does not include continuum area. */
-    float peak_area;
-    
-    /** Uncertainty in peak counts; e.g. usually ~sqrt(counts_in_peak).
-        If you background subtracted, make sure to include background error to.
-     */
-    float peak_area_uncertainty;
-    
-    /** Full width at half maximum (eg 2.35*gaus_sigma), in keV, of the peak. */
-    float peak_fwhm;
-    
-    /** Uncertainty, in keV, of FWHM.  Zero or less means dont use. */
-    float peak_fwhm_uncertainty;
-    
-    /** The gammas emmitted into 4pi by the source at the energy (or at least
-        that contribute to the peak).
-     */
-    float source_count_rate;
-    
-    /** Source assay uncert, in CPS. Zero or less means dont use. */
-    float source_count_rate_uncertainty;
-    
-    /** Distance from source to detector face. */
-    float distance;
-    
-    /** Tooltip for data point about the source, ex. "22 uCi Cs137 @ 1.2m" */
-    std::string source_information;
-    
-    /** Color of the peak for this data point. */
-    Wt::WColor peak_color;
-    
-    /** If zero or negative, then background subtraction was not done.
-       Otherwise the background peak area is indicated here.
-     */
-    float background_peak_area;
-    
-    /** Must be >0 for background peak subtraction to be done. */
-    float background_peak_live_time;
+    /** The efficiency fit (the coefficients are one element's - #geometry's multiple is folded
+     back in to draw the whole detector), the FWHM fit, and the measured energy range. */
+    MakeDrfCalc::FitResults fit;
 
-    /** What divides this point's absolute efficiency to give the intrinsic efficiency the curve
-     describes; zero or negative for the flat-disk solid angle of the chart's detector diameter and
-     setback.  A full-geometry fit divides by CeeLoUtils::GeometryKernel::intrinsicFactor instead
-     (see MakeDrfCalc::intrinsicFitPoints), and its points belong under the curve on that footing.
-     */
-    double geometric_factor = -1.0;
+    /** How the detector was described: puts the points on the curve's footing (the flat disk, or a
+     full geometry's kernel factor), and gives the efficiency multiple. */
+    MakeDrfCalc::GeometryChoice geometry;
 
-    /** Whether the FWHM fit uses this point's peak: false for a data-defined peak, which has no
-     width, and for 511 keV annihilation photons, which are Doppler broadened. */
-    bool use_for_fwhm_fit = true;
-  };//struct DataPoint
+    /** The points, with their residuals (MakeDrfCalc::efficiencyResiduals) filled in. */
+    std::vector<MakeDrfCalc::EffDataPoint> points;
+
+    bool showFwhm = true;
+
+    /** Whether the points the curve was not fit to (EffDataPoint::used_in_fit false) are drawn;
+     see PLOT_UNUSED_EFF_POINTS (DrfChart.h). */
+    bool showUnusedPoints = true;
+
+    /** Colors; InterSpec's default (light) colors when null. */
+    std::shared_ptr<const ColorTheme> theme;
+
+    /** Pixels left clear around the chart, for an image that stands on its own: the outermost
+     axis labels reach a little past the chart's own rectangle. */
+    double margin = 0.0;
+  };//struct FitImageInput
+
+  /** Paints the efficiency chart of a fit (curve, points, residual strip, and the FWHM if asked
+   for) filling `device`; for the Make Detector Response reference sheet, and for chart images made
+   on the server (see SpectrumChartImage::renderImage).  Needs a `Wt::WApplication` only for
+   translated text.
+   */
+  static void paintFitImage( Wt::WPaintDevice &device, const FitImageInput &input );
   
 public:
   MakeDrfChart();
@@ -154,6 +135,16 @@ public:
   
   /** Set the displayed x-range, in keV. */
   void setXRange( double lower, double upper );
+
+  /** Colors to draw with; InterSpec's default (light) colors when null.  A chart in a session
+   follows the session's color theme on its own; this is for charts drawn off-screen.
+   */
+  void setColorTheme( std::shared_ptr<const ColorTheme> theme );
+
+  /** Sets the plot-area padding (and so the residual strip's room under the plot) for a chart of
+   the given size, in pixels.  Called on resize, and by #paintFitImage before painting.
+   */
+  void prepareLayout( const double width, const double height );
   
   /** Emitted when the x-range changes due to data; not emitted when setXRange
      called.
@@ -168,6 +159,24 @@ protected:
   void updateFwhmEquationToModel();
   
   void updateColorTheme( std::shared_ptr<const ColorTheme> theme );
+
+  /** If any point has a residual to show (and efficiency is shown). */
+  bool haveResiduals() const;
+
+  /** Draws the residual strip under `plotArea`, its axes, and the energy labels under it;
+   returns whether any point was off its scale. */
+  bool paintResidualStrip( Wt::WPainter &painter, const Wt::WRectF &plotArea ) const;
+
+  /** Draws the points not used in the fit (hollow), and any off-scale point at the plot's edge. */
+  void paintUnusedAndOffScale( Wt::WPainter &painter, const Wt::WRectF &plotArea, bool &anyUnused,
+                               bool &anyOffScale ) const;
+
+  /** Draws the key explaining hollow and off-scale markers, at the right of `area`'s top. */
+  void paintMarkerKey( Wt::WPainter &painter, const Wt::WRectF &area, const bool anyUnused,
+                       const bool anyOffScale ) const;
+
+  /** The plot area for a chart `width` x `height` pixels, from the padding. */
+  Wt::WRectF plotAreaFor( const double width, const double height ) const;
 
   float m_det_diameter;
   float m_det_setback;
@@ -204,7 +213,23 @@ protected:
   
   Wt::WBrush m_chartMarginBrush;
   Wt::WPen m_textPen;
-};//class WCartesianChart
+
+  /** The color of the axes (and of the residual strip's frame, zero line, and band). */
+  Wt::WColor m_axisColor;
+
+  /** Height, in pixels, of the residual strip under the plot area; zero when not shown. */
+  double m_stripHeight;
+
+  /** Whether the efficiency curve and points are shown (see #showEfficiencyPoints). */
+  bool m_showEfficiency;
+
+  /** Whether the FWHM is shown (see #showFwhmPoints). */
+  bool m_showFwhm;
+
+  /** Drawn only as an image (#paintFitImage): no tooltips, which the chart would otherwise make
+   into areas of the widget - needing a `WApplication`, and of no use in an image. */
+  bool m_imageOnly;
+};//class MakeDrfChart
 
 /** MakeDrfChart need resize() explicitly called when its size changes, and
    its not happening when placed directly into the WGridLayout, so this class

@@ -428,6 +428,7 @@ PhotopeakDelegate::EditWidget::EditWidget( const Wt::WModelIndex& index,
             case PeakDef::SingleEscapeGamma:          prefix = "S.E. "; break;
             case PeakDef::DoubleEscapeGamma:          prefix = "D.E. "; break;
             case PeakDef::XrayGamma:                  postfix = " xray"; break;
+            case PeakDef::SumPeak:                    break;
           }//switch( info.gamma_type )
               
           snprintf( value, sizeof(value), "%s%.2f keV%s", prefix, energy, postfix );
@@ -724,6 +725,9 @@ WString PeakIsotopeNameFilterModel::displayText( const SandiaDecay::Nuclide *nuc
     case PeakDef::XrayGamma:
       typePostFix = " xray";
       break;
+
+    case PeakDef::SumPeak:
+      break;
   }//switch( type )
   
   
@@ -755,6 +759,7 @@ WString PeakIsotopeNameFilterModel::displayText( const SandiaDecay::Nuclide *nuc
           break;
         case PeakDef::SingleEscapeGamma:       descript += "S.E. "; break;
         case PeakDef::DoubleEscapeGamma:       descript += "D.E. "; break;
+        case PeakDef::SumPeak:                 break;
       }//switch( energies[line].gamma_type )
       
       const double rounded = (floor(10.0*info.gamma_energy+0.5)/10.0);
@@ -1316,6 +1321,7 @@ void PeakIsotopeNameFilterModel::filter( const Wt::WString &text )
       break;
     case PeakDef::SingleEscapeGamma: typePrefix = "S.E. ";    break;
     case PeakDef::DoubleEscapeGamma: typePrefix = "D.E. ";    break;
+    case PeakDef::SumPeak:           break;
   }//switch( srcType )
   
   for( size_t i = 0; i < suggest_reactions.size(); ++i )

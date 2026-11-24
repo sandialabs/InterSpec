@@ -60,7 +60,7 @@ namespace LlmTools {
   class ToolRegistry;
 }
 
-class LlmSessionTimer;
+class SessionTimer;
 class LlmToolRequest;
 class LlmToolResults;
 
@@ -489,7 +489,7 @@ private:
    disarm it.  Must exceed the JS-side fetch timeout (300 s) so normal stalls report through the
    existing error path first.
    */
-  std::unique_ptr<LlmSessionTimer> m_watchdogTimer;
+  std::unique_ptr<SessionTimer> m_watchdogTimer;
   static constexpr int sm_watchdog_timeout_ms = 600000; // 10 minutes
 
   const std::string m_instanceId; // Unique ID for JavaScript bridge routing of responses to this instance
@@ -567,7 +567,7 @@ private:
 
   /** Timers backing the native path's retry delays.  Kept per request id so a retry that is
    pending when the interface is torn down does not fire into a destroyed object. */
-  std::map<int, std::unique_ptr<LlmSessionTimer>> m_nativeRetryTimers;
+  std::map<int, std::unique_ptr<SessionTimer>> m_nativeRetryTimers;
 #endif //USE_NATIVE_HTTP_CLIENT
 
   // Track current conversation being processed (for tool execution context)
@@ -648,7 +648,7 @@ private:
    user to Retry or Continue Anyway, and the turn stays in flight (Stop and the watchdog still apply)
    until they do.  When unattended, the failure is instead handed to the parent; see setUnattended().
    */
-  std::unique_ptr<LlmSessionTimer> m_deferredSweepTimer;
+  std::unique_ptr<SessionTimer> m_deferredSweepTimer;
 
   /** True if `callId` is still an outstanding async call of the tool round `parentRequestId`.
 

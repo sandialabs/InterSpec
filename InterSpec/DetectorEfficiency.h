@@ -482,7 +482,9 @@ public:
   /** Builds the rich efficiency uncertainty implied by these points: node
    covariance C[i][j] = delta_ij*stat_i^2 + cert_i*cert_j*[same sourceKey].
    Points with (nearly) duplicate energies are merged (inverse-variance
-   weighted stat part; largest cert kept).
+   weighted stat part; largest cert kept) - as are, when there are more
+   energies than DetectorEfficiencyUncert::sm_maxCovarianceNodes, those nearest
+   each other, until there are not.
 
    Returns nullptr if there are fewer than two distinct energies.
    */

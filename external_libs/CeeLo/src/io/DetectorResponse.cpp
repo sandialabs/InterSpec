@@ -2123,6 +2123,9 @@ std::string DetectorResponse::serialize_xml(bool include_certificate) const {
     if (!grounding.empty()) {
         XmlNode* g = append_node(doc, root, "Grounding");
         append_attrib(doc, g, "curveDerived", grounding.curve_derived ? "1" : "0");
+        // Only when one was added, so every response without one keeps its bytes and content_hash.
+        if (grounding.line_frac_sigma > 0.0)
+            append_attrib(doc, g, "lineSigma", fmt_double(grounding.line_frac_sigma));
         append_value_node(doc, g, "KnotLnEnergies",
                           join_doubles(grounding.knot_ln_energies));
         append_value_node(doc, g, "LnK", join_doubles(grounding.ln_k));
@@ -2152,6 +2155,8 @@ std::string DetectorResponse::serialize_xml(bool include_certificate) const {
                 append_attrib(doc, pn, "d", fmt_double(p.distance_cm));
                 append_attrib(doc, pn, "ct", fmt_double(p.cos_theta));
                 append_attrib(doc, pn, "phi", fmt_double(p.phi_deg));
+                if (p.scatter_outlier)
+                    append_attrib(doc, pn, "scatterOutlier", "1");
             }
         }
     }
@@ -2340,6 +2345,7 @@ std::shared_ptr<DetectorResponse> DetectorResponse::from_xml_string(
         GroundingBlock& gb = resp->grounding;
         const char* cd = attrib_value(g, "curveDerived");
         gb.curve_derived = cd && std::strcmp(cd, "1") == 0;
+        gb.line_frac_sigma = attrib_double(g, "lineSigma", 0.0);  // absent in older files: none added
         gb.knot_ln_energies = parse_doubles(child_value(g, "KnotLnEnergies"));
         gb.ln_k = parse_doubles(child_value(g, "LnK"));
         gb.cov = parse_doubles(child_value(g, "Cov"));
@@ -2368,6 +2374,8 @@ std::shared_ptr<DetectorResponse> DetectorResponse::from_xml_string(
                 p.distance_cm = attrib_double(pn, "d", 0.0);
                 p.cos_theta = attrib_double(pn, "ct", 1.0);
                 p.phi_deg = attrib_double(pn, "phi", 0.0);
+                const char* so = attrib_value(pn, "scatterOutlier");
+                p.scatter_outlier = so && std::strcmp(so, "1") == 0;
                 gb.points.push_back(std::move(p));
             }
         }
@@ -2554,6 +2562,12 @@ uint64_t DetectorResponse::content_hash() const {
             h.number(p.distance_cm);
             h.number(p.cos_theta);
             h.number(p.phi_deg);
+            if (p.scatter_outlier)
+                h.tag("ScatterOutlier");
+        }
+        if (grounding.line_frac_sigma > 0.0) {
+            h.tag("LineSigma");
+            h.number(grounding.line_frac_sigma);
         }
     }
 

@@ -423,15 +423,19 @@ public:
     /// curve rather than raw peak fits (lower quality; flagged in the block);
     /// it also selects the knot scheme, since such points carry no statistical
     /// scatter to smooth: one knot per distinct energy (exact interpolation)
-    /// for curve-derived points, versus <=6 quantile-placed knots for raw
-    /// measured points, where over-fitting scatter would cost more than the
-    /// extra flexibility gains.
+    /// for curve-derived points, versus <=6 knots spread evenly in ln-E (each on
+    /// a measured energy) for raw measured points, where over-fitting scatter
+    /// would cost more than the extra flexibility gains.
     /// The points are the WHOLE detector's efficiency, and the model includes
     /// response.efficiency_scale, so set the scale before grounding: k(E) is
     /// then the physics correction to the one modeled element.
+    /// `options` sets how the points are weighted (ignored for curve-derived points); the tau used
+    /// is response.grounding.line_frac_sigma, and points that did not count toward an estimated
+    /// tau are flagged `scatter_outlier`.
     static void ground_to_points(DetectorResponse& response,
                                  std::vector<GroundingPoint> points,
-                                 bool curve_derived);
+                                 bool curve_derived,
+                                 const GroundingOptions& options = GroundingOptions());
 
     /// Fresh quasi-random MC validation bank (never used in any fit; Halton
     /// offset start_index picks a disjoint set -- never split by parity).
@@ -525,6 +529,26 @@ public:
     static void configure_calculator(
         EfficiencyCalculator& calc, const GeometryDescriptor& descriptor,
         std::vector<std::unique_ptr<Material>>& owned_materials);
+
+    /// Adds the near-field TOTAL table (TotEffPayload::near_field) to a response made before
+    /// generate() filled it (before 2026-10-02): an MC total at every node of the response's own
+    /// FEP near-field lattice, ln N_tot = ln(MC total / the far-field model), as generate() builds
+    /// it.  Without it a close-in total is the far-field value the kernel carries inward - for the
+    /// Detective-X coax 2.6-5.5% low at 0.5 cm (53-384 keV), which under-states cascade
+    /// summing-out there.  The far-field model is taken without grounding or efficiency_scale (as
+    /// generate() has it when it builds the table), so a grounded response keeps its k(E) on top.
+    ///
+    /// From `options`: each node's total precision (the stage-3 node precision, as generate()'s
+    /// near-field nodes), max_events_per_node / max_cpu_seconds_per_node / min_events_per_node,
+    /// base_seed, num_threads, cancel (polled between nodes; throws GenerationCancelled) and
+    /// progress / node_progress (stage 3).  The rest is ignored.
+    /// Does nothing, and returns false, when #near_field_total_node_count is 0 - no FEP near-field
+    /// table, no characterized total, or a total near-field table already.
+    static bool add_near_field_total(DetectorResponse& response,
+                                     const GenerationOptions& options = GenerationOptions());
+
+    /// The MC nodes #add_near_field_total would run for `response` (0 = nothing to add).
+    static int near_field_total_node_count(const DetectorResponse& response);
 };
 
 } // namespace ceelo

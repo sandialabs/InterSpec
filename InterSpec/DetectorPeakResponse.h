@@ -29,6 +29,7 @@
 #include <cmath>
 #include <cstdint>
 #include <tuple>
+#include <limits>
 #include <thread>
 #include <memory>
 #include <cctype>
@@ -1907,7 +1908,10 @@ public:
   {
     try
     {
+      // Enough digits that each float is read back as the one it is: the default six leave a
+      //  curve whose terms cancel a few hundredths of a percent from the one that was stored.
       std::stringstream ssv;
+      ssv.precision( std::numeric_limits<float>::max_digits10 );
       for( size_t i = 0; i < vFloat.size(); ++i )
         ssv << (i?" ":"") << vFloat[i];
       std::string result = ssv.str();
@@ -1939,6 +1943,7 @@ public:
     try
     {
       std::stringstream ssv;
+      ssv.precision( std::numeric_limits<float>::max_digits10 );
       for( size_t i = 0; i < effPair.size(); ++i )
         ssv << (i?" ":"") << effPair[i].energy << " " << effPair[i].efficiency;
       std::string result = ssv.str();

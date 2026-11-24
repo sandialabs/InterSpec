@@ -437,6 +437,9 @@ vector<GenieLibrarySource> build_genie_library(
     //  that energy into a library would attribute a real yield to an energy the source has no
     //  line at, so skip them rather than let the energy match find some unrelated neighbour.
     const PeakDef::SourceGammaType src_type = peak->sourceGammaType();
+    if( src_type == PeakDef::SourceGammaType::SumPeak )
+      continue;   //A sum of two lines is not a line of any nuclide; nothing to put in a library
+
     if( (src_type == PeakDef::SourceGammaType::SingleEscapeGamma)
        || (src_type == PeakDef::SourceGammaType::DoubleEscapeGamma) )
     {

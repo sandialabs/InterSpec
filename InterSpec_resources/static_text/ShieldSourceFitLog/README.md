@@ -387,6 +387,8 @@ it does not exist in the payload.
 | `RawFitParameter.Values`       | array[number] | Raw parameter vector from the fitter (implementation-defined ordering — for diagnostics). |
 | `RawFitParameter.Errors`       | array[number] | Raw parameter uncertainties (paired with `.Values`). |
 | `BackDecay`                    | object  | The time the activities were back-decayed to, see §5.20. Only present when the "Back decay" option is used. |
+| `HasRandomSumming`             | bool    | The fit corrected for random (pile-up) summing, and `RandomSumming` (§5.21) is present. |
+| `RandomSumming`                | object  | The random-summing correction: resolving time, loss, and sum peaks; see §5.21. Only present when that option is used. |
 
 ### 5.2 `Detector`
 
@@ -472,6 +474,9 @@ it does not exist in the payload.
 | `FitOptions.AccountForDrfUncert`      | bool   |  | Legacy field, kept so older report templates keep working: true whenever `DrfUncertaintyMethod` is not `0`.  It does **not** distinguish the two non-zero states — prefer `DrfUncertaintyMethod`. |
 | `FitOptions.DrfUncertIncludeAssumed`  | bool   |  | Whether the method above also used an *assumed* efficiency uncertainty: one reported for a detector that states none of its own (e.g. every GADRAS detector).  When false only the geometry-model part of such a detector's uncertainty is used.  See `DetectorEff.UncertUsed` for what the fit actually used. |
 | `FitOptions.CorrectForCascadeSumming` | bool   |  | Cascade (true-coincidence) summing corrections applied to predicted counts. |
+| `FitOptions.CorrectForRandomSumming`  | bool   |  | Random (pile-up) summing corrections applied to predicted counts (see §5.21). |
+| `FitOptions.FitRandomSumTime`         | bool   |  | The resolving time was asked to be fit from sum peaks.  Only present when `CorrectForRandomSumming`. |
+| `FitOptions.RandomSumTime_us`         | number | µs | The entered (or last fit) resolving time; the starting value when fit.  Only present when `CorrectForRandomSumming`. |
 | `FitOptions.BackDecayEnabled`         | bool   |  | The "Back decay" option is used (see §5.20). Only present (as `true`) when it is. |
 | `FitOptions.BackDecayDescription`     | string |  | What the back-decay time was entered as, e.g. `"3.5000 d before the measurement start"` or `"to 2019-12-28 12:00:00"`. Only present when `BackDecayEnabled`. |
 
@@ -832,6 +837,11 @@ Each element describes one fitted peak that the source contributes gammas to. Bu
 | `DrfEffFracUncertPercentStr` | string | %     | `DrfEffFracUncert` as a percent, for display. |
 | `DrfEffFracUncertModel`      | number | 0–1   | The part of `DrfEffFracUncert` that is the response's ad hoc model envelope (regime floor, geometry-transfer envelope, near-field penalty) rather than uncertainty the DRF's own data supports.  Always ≤ `DrfEffFracUncert`; 0 for a measured-curve DRF used in its measured regime.  A value close to `DrfEffFracUncert` means the uncertainty is a statement about the model, not about the measurement. |
 | `DrfEffFracUncertModelPercentStr` | string | % | `DrfEffFracUncertModel` as a percent, for display. |
+| `RandomSumCorrection.LossMult` / `LossMultStr` | number / string | 0–1 | Fraction of the peak's predicted line counts not lost to random summing, `exp(-2 tau n)`.  Present only with `FitOptions.CorrectForRandomSumming`. |
+| `RandomSumCorrection.SumInCounts` / `SumInCountsStr` | number / string | cnt | Random-sum counts summed into the peak from pairs of other peaks' photons (`tau*K`). |
+| `IsSumPeak`                  | bool   |       | The peak is a sum peak (two photons recorded together); `DecayParticleEnergy` is then the sum of the two. |
+| `SumEnergies` / `SumEnergiesStr` | array[number] / string | keV | The two summing energies; only for a sum peak. |
+| `SumCascadeCounts`, `SumLineCounts` | number | cnt | Of a sum peak's `PredictedCounts`: from the fit nuclides' decay cascades, and from their real lines at its energy (the rest is `RandomSumCorrection.SumInCounts`). |
 | `DrfEffFlag`                 | string |       | Detector-efficiency validity at this energy and geometry: `ok`, `out-of-range-clamped`, `near-field-unmodeled`, `shadowed`, or `needs-mc`.  Present only when not `ok`; non-`ok` values also appear as fit warnings. |
 | `ShieldAttenuations`         | array[number] | | One factor per shielding layer (`Shieldings.Shields[]` order).  For a material layer these are the full-energy-peak survival factors the fit uses - photons Compton-scattered by small enough angles to stay in the peak are credited, and Rayleigh deflection out of the beam is charged - so they are somewhat larger than the narrow-beam `exp(-mu*x)` (most noticeably for wide, low-resolution peaks).  Generic (AN/AD) layers use the plain attenuation. |
 | `AttenuationByShieldingFactor` | number |     | Product of `ShieldAttenuations[]`. |
@@ -1403,6 +1413,47 @@ run with a date/time, each file is back-decayed by its own time from its start t
 | `HasWarnings` / `Warnings` | bool / array[string] | Caveats on the result as a whole, e.g. that uncertainties of coupled nuclides neglect correlations. |
 | `AnyCoupled` | bool | Some fitted nuclide is fed by another fitted nuclide. |
 | `AnyUndetermined` | bool | Some nuclide's activity at the reference time could not be determined. |
+
+### 5.21 `RandomSumming`
+
+The random (pile-up) summing correction, when the "Random summing" option is used; absent otherwise.
+With a resolving time `tau` and a true (input) pulse rate `n`, every peak keeps `exp(-2 tau n)` of
+its line counts; `n` comes from the recorded rate `R = n exp(-tau n)` (`TotalRate_cps`), since pulses
+that pile up are recorded as one.  A pair of lines of observed rates `R1`, `R2` sums into a peak at
+`E1+E2` at `2 tau R1 R2` (`tau R1^2` for a line with itself), times
+`exp(2 tau n) (1 - exp(-tau n)) / (tau n)`, which is 1 at low rates and 1.17 at `tau n = 0.1`.  `tau` is fit from the sum peaks marked for the fit, or else
+the entered value is used.
+
+```json
+"RandomSumming": {
+  "TimeWasFit": true, "Time_us": 0.62, "TimeUncert_us": 0.01, "HasTimeUncert": true,
+  "TimeStr": "0.620 ± 0.010 us", "TimeUpperBound_us": 23.7,
+  "TotalRate_cps": 8440.1, "TotalRateStr": "8440.1",
+  "LossFraction": 0.0104, "LossFractionUncert": 0.0002, "LossPercentStr": "1.04 ± 0.02",
+  "NumSumPeaks": 1, "HasSumPeaks": true, "HasNotes": false, "Notes": [],
+  "SumPeaks": [
+    { "Energy": 1323.62, "EnergyStr": "1323.62", "SumEnergies": [661.66, 661.66],
+      "SumEnergiesStr": "661.66 + 661.66", "Label": "Cs137",
+      "ObservedCounts": 12258.6, "ObservedUncert": 140.2, "ObservedCountsStr": "12259", "ObservedUncertStr": "140",
+      "PredictedCounts": 12258.6, "PredictedCountsStr": "12259",
+      "RandomCounts": 12258.6, "RandomCountsStr": "12259", "CascadeCounts": 0, "CascadeCountsStr": "0",
+      "LineCounts": 0, "LineCountsStr": "0", "NumSigmaOff": 0.0, "NumSigmaOffStr": "0.00",
+      "HasImpliedTime": true, "ImpliedTime_us": 0.62, "ImpliedTimeStr": "0.62" }
+  ]
+}
+```
+
+| Field | Type | Notes |
+|---|---|---|
+| `TimeWasFit` | bool | The resolving time was fit (there was at least one usable sum peak, and fitting was asked for). |
+| `Time_us`, `TimeUncert_us`, `HasTimeUncert`, `TimeStr` | number / number / bool / string | The resolving time used, and its fit uncertainty (only when fit). |
+| `TimeUpperBound_us` | number | The limit the fit held the time under: the dead time per recorded count, or 50 µs. |
+| `TotalRate_cps`, `TotalRateStr` | number / string | Recorded counts per live-time second of the foreground spectrum. |
+| `LossFraction`, `LossFractionUncert`, `LossPercentStr` | number / number / string | `1 - exp(-2 tau n)`: the fraction of each peak's events lost to random summing. |
+| `NumSumPeaks`, `HasSumPeaks` | number / bool | Sum peaks used in the fit. |
+| `SumPeaks[]` | array[object] | Each sum peak used: `Energy`, `SumEnergies`, `Label` (its source label, may be empty), `ObservedCounts` and `ObservedUncert` (after any background subtraction), `PredictedCounts` = `RandomCounts` + `CascadeCounts` + `LineCounts`, `NumSigmaOff`, and `ImpliedTime_us` - the resolving time that would make random summing account for what the peak has beyond its cascade and line counts. All counts have `...Str` versions; `NumSigmaOffStr` has two decimals. |
+| `Notes`, `HasNotes` | array[string] / bool | Notes on the sum peaks: those marked for the fit that could not be used (their expected counts can not be computed, e.g. a peak they sum from is not fitted), cautions about those used that may not be modelled well (a decay-cascade part that is not computed, not smaller than the peaks they sum from, an implied resolving time past the limit), and, after the fit, those that disagree with the others or are mostly cascade summing. |
+
 
 ## 6. JSON data model — batch peak-fit
 

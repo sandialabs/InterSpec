@@ -24,6 +24,15 @@ Not allowing multiple nuclides being fit for to contribute to the same photopeak
 ## if ActShieldFitSetup.FitOptions.DecayDuringMeasurement
 Branching ratios are being corrected for nuclide decay during measurement
 ## endif
+## if existsIn(ActShieldFitSetup.FitOptions,"CorrectForRandomSumming") and ActShieldFitSetup.FitOptions.CorrectForRandomSumming and exists("RandomSumming")
+Random (pile-up) summing corrected for: resolving time {{ RandomSumming.TimeStr }}{% if RandomSumming.TimeWasFit %}{{ " (fit)" }}{% else %}{{ " (as entered)" }}{% endif %}, recorded rate {{ RandomSumming.TotalRateStr }} cps, loss {{ RandomSumming.LossPercentStr }}%
+## for sp in RandomSumming.SumPeaks
+    Sum peak {{ sp.EnergyStr }} keV ({{ sp.SumEnergiesStr }}{% if sp.Label != "" %}{{ ", " }}{{ sp.Label }}{% endif %}): observed {{ sp.ObservedCountsStr }} +- {{ sp.ObservedUncertStr }}, predicted {{ sp.PredictedCountsStr }} = random {{ sp.RandomCountsStr }} + cascade {{ sp.CascadeCountsStr }} + lines {{ sp.LineCountsStr }}, {{ sp.NumSigmaOffStr }} sigma off{% if sp.HasImpliedTime %}{{ ", implied resolving time " }}{{ sp.ImpliedTimeStr }} us{% endif %}
+## endfor
+## for msg in RandomSumming.Notes
+    {{ msg }}
+## endfor
+## endif
 ## endif
 ## if HasErrorMessage
 
@@ -82,6 +91,9 @@ Detector Efficiency Effects:
     {{ peak.Energy }} keV photopeak reduced by {{ printCompact(peak.DetectorSolidAngleFraction,4) }} * {{ printCompact(peak.DetectorIntrinsicEff,4) }} = {{ printCompact(peak.DetectorEff,4) }} ((solid angle)*(det intrinsic eff)=eff)
 ## if existsIn(peak,"CascadeCorrection")
     {{ peak.Energy }} keV cascade summing multiplier {{ peak.CascadeCorrection.NetMultStr }} (summing-out {{ peak.CascadeCorrection.SummingOutStr }}, summing-in +{{ peak.CascadeCorrection.SummingInStr }})
+## endif
+## if existsIn(peak,"RandomSumCorrection")
+    {{ peak.Energy }} keV random summing multiplier {{ peak.RandomSumCorrection.LossMultStr }}, plus {{ peak.RandomSumCorrection.SumInCountsStr }} counts summed in
 ## endif
 ## endfor
 

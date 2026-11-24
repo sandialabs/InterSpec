@@ -78,6 +78,7 @@
 #include "InterSpec/ReactionGamma.h"
 
 #include "InterSpec/FitPeaksForNuclides.h"
+#include "InterSpec/SumPeakUtils.h"
 
 #include "SpecUtils/SpecFile.h"
 #include "SpecUtils/Filesystem.h"
@@ -518,6 +519,10 @@ namespace
         case PeakDef::XrayGamma:
         case PeakDef::SingleEscapeGamma:
         case PeakDef::DoubleEscapeGamma:
+          break;
+
+        case PeakDef::SumPeak:   //used by the Act/Shield fit only when correcting for random summing
+          useShield = true;
           break;
       }//switch( peak.sourceGammaType() )
 
@@ -21967,6 +21972,25 @@ PeakFitResult fit_peaks_for_nuclide_relactauto(
     assign_escape_peak_relationships( result.observable_peaks, det_type, config.escape_peaks_non_hpge );
     assign_escape_peak_relationships( result.uncombined_fit_peaks, det_type, config.escape_peaks_non_hpge );
 
+    // Label peaks the fit left unattributed that are the sum of two larger peaks - a cascade of an
+    //  assigned nuclide, or a random sum the dead time allows - as sum peaks.
+    if( orig_foreground )
+    {
+      const double live_time = orig_foreground->live_time(), real_time = orig_foreground->real_time();
+      const double total_counts = orig_foreground->gamma_count_sum();
+      for( std::vector<PeakDef> *peaks : { &result.fit_peaks, &result.observable_peaks, &result.uncombined_fit_peaks } )
+      {
+        // Only labelling: a failure here must not fail the fit
+        try
+        {
+          SumPeakUtils::assign_sum_peak_relationships( *peaks, live_time, real_time, total_counts );
+        }catch( std::exception &e )
+        {
+          cerr << "fit_peaks_for_nuclides: labelling sum peaks failed: " << e.what() << endl;
+        }
+      }
+    }//if( orig_foreground )
+
     // Mirror the use-flag defaults that PeakModel::setNuclide applies on the manual
     // double-click path, so "Fit Source" peaks are pre-selected for shielding/source
     // and manual rel-eff fits where appropriate.
@@ -23199,9 +23223,11 @@ PeakFitResult fit_peaks_for_nuclides(
   static_cast<void>( detail::take_automatic_roi_diagnostics() );
   static_cast<void>( detail::take_roi_plan_trace() );
   clear_dev_check_failures();
-  const PeakFitUtils::CoarseResolutionType det_type = peak_fit_prefs
-    ? peak_fit_prefs->m_det_type
-    : PeakFitUtils::coarse_det_type( foreground, nullptr );
+  // Callers normally pass prefs with a resolved type (`prefs_with_effective_det_type`); if they did
+  //  not, classify from the data here rather than use the Unknown (NaI-like) settings.  The functions
+  //  `peak_fit_prefs` is passed on to resolve an Unknown type themselves, the same way.
+  const PeakFitUtils::CoarseResolutionType det_type
+                           = PeakFitUtils::effective_det_type( peak_fit_prefs, foreground, nullptr );
 
   const std::vector<std::shared_ptr<const PeakDef>> auto_search_peaks
                                     = detection_evidence_peaks( input_auto_search_peaks, foreground );

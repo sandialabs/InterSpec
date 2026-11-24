@@ -769,9 +769,11 @@
 
   <message id="how-sum-peaks-handled" title="How are sum-peaks handled?">
     <p>
-    When fitting for activity, random sum peaks are not accounted for; true-coincidence (a.k.a. cascade)
-    summing is corrected for when the &quot;Cascade summing corr.&quot; option of the Activity/Shielding fit
-    is checked (see the &quot;Cascade summing&quot; FAQ).
+    When fitting for activity, true-coincidence (a.k.a. cascade) summing is corrected for when the
+    &quot;Cascade summing corr.&quot; option of the Activity/Shielding fit is checked (see the
+    &quot;Cascade summing&quot; FAQ), and random (pile-up) summing when the &quot;Random summing corr.&quot;
+    option is; the resolving time random summing needs is fit from peaks marked as sum peaks in the
+    Peak Manager (e.g., &quot;Cs137 661.66+661.66 keV&quot;), or entered.
     </p>
     <p> If summing might be a problem, moving the sample 10 cm or greater from the detector makes
       cascade summing negligible, and reducing dead-time reduces random summing.

@@ -25,6 +25,7 @@
 
 #include "InterSpec_config.h"
 
+#include <memory>
 #include <string>
 #include <vector>
 #include <istream>
@@ -57,6 +58,11 @@ namespace SandiaDecay
 {
   struct Nuclide;
 }//namespace SandiaDecay
+
+namespace MakeDrfCalc
+{
+  struct SourceSpec;
+}//namespace MakeDrfCalc
 
 
 /** The user can have a Source.lib file in their data directory that contains
@@ -267,6 +273,28 @@ public:
   void setIsEffGeometryType( const int drf_eff_geom_type );
   
   
+  /** The source as entered: what a characterization file records of it (see
+   MakeDrfCalc::assembleCalFile), and #setFromSourceSpec puts back.  The activity is the one
+   entered - at the assay date, when aging is used.
+
+   Throws exception if any input widgets are invalid.
+   */
+  MakeDrfCalc::SourceSpec toSourceSpec() const;
+
+  /** The date of the spectrum the source is decayed to, as "yyyy-mm-dd"; empty when aging is not
+   used, or the date is not valid.  It is the spectrum's own date unless that has none, or the
+   user changed it. */
+  std::string measurementDateIso() const;
+
+  /** Fills the inputs from a source a characterization file recorded: activity and its uncertainty
+   (1-sigma, the stated coverage factor divided out), assay date and age, distance and its
+   uncertainty, and shielding.  Aging here is by whole days; what the inputs cannot show - the note,
+   the reference time of day, the uncertainty as stated with its coverage factor, the exact activity -
+   #toSourceSpec gives back as it was, while the inputs it would come from are left as they were set.
+   Does not cause the updated() signal to be emitted.
+   */
+  void setFromSourceSpec( const MakeDrfCalc::SourceSpec &spec );
+
   /** Returns a GADRAS style source string.
       May include source age, if it will matter.
       Will not include source distance.
@@ -325,6 +353,9 @@ protected:
 
   /** The problems #validate found, shown at the bottom of the widget; hidden when there are none. */
   Wt::WText *m_problemsTxt;
+
+  /** The source as #setFromSourceSpec was given it, if it was; see there. */
+  std::shared_ptr<const MakeDrfCalc::SourceSpec> m_loadedSpec;
   
   /** The name of the nuclide this source represents. */
   const SandiaDecay::Nuclide *m_nuclide;

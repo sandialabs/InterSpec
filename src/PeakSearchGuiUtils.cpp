@@ -446,7 +446,11 @@ protected:
                                 || (oldpeak->xrayElement() != newpeak->xrayElement())
                                 || (oldpeak->xrayElement() && (oldpeak->xrayEnergy() != newpeak->xrayEnergy()))
                                 || (oldpeak->reaction() != newpeak->reaction())
-                                || (oldpeak->reaction() && (oldpeak->reactionEnergy() != newpeak->reactionEnergy())) );
+                                || (oldpeak->reaction() && (oldpeak->reactionEnergy() != newpeak->reactionEnergy()))
+                                || (oldpeak->isSumPeak() != newpeak->isSumPeak())
+                                || (newpeak->isSumPeak()
+                                    && ((oldpeak->sumPeakEnergies() != newpeak->sumPeakEnergies())
+                                        || (oldpeak->sourceName() != newpeak->sourceName()))) );
       return has_changed;
     };//nucs_changed();
     
@@ -1255,6 +1259,7 @@ public:
       case PeakDef::AnnihilationGamma: gamtype = " Annih."; break;
       case PeakDef::DoubleEscapeGamma: gamtype = " D.E.";   break;
       case PeakDef::SingleEscapeGamma: gamtype = " S.E.";   break;
+      case PeakDef::SumPeak:           gamtype = " sum";    break;
     }//switch( type )
 
     // Annihilation photons may come from several decays in the chain, so we wont name an emitter
@@ -1411,6 +1416,7 @@ public:
       case PeakDef::AnnihilationGamma: gamtype = " Annih."; break;
       case PeakDef::DoubleEscapeGamma: gamtype = " D.E.";   break;
       case PeakDef::SingleEscapeGamma: gamtype = " S.E.";   break;
+      case PeakDef::SumPeak:           gamtype = " sum";    break;
     }//switch( displayPeak->sourceGammaType() )
     
     
@@ -1432,6 +1438,16 @@ public:
     
     if( !p )
       return "---";
+
+    // As the sum-peak grammar reads it back (PeakDef::sumPeakFromUserInput)
+    if( p->isSumPeak() )
+    {
+      const std::array<float,2> e = p->sumPeakEnergies();
+      char buffer[128];
+      snprintf( buffer, sizeof(buffer), "%s%s %.2f+%.2f keV", p->sourceName().c_str(),
+                p->sourceName().empty() ? "Sum" : " sum", e[0], e[1] );
+      return buffer;
+    }//if( p->isSumPeak() )
     
     if( p->parentNuclide()
        && (p->decayParticle() || (p->sourceGammaType() == PeakDef::AnnihilationGamma)) )
@@ -1935,6 +1951,21 @@ public:
       //  actual assignment first.
       const bool is_escape = ((p->sourceGammaType() == PeakDef::SingleEscapeGamma)
                               || (p->sourceGammaType() == PeakDef::DoubleEscapeGamma));
+      // Likewise a sum peak: there is no sum choice among the lines, so list its assignment (which
+      //  `assignSource` sets back through the sum-peak grammar), else accepting would clear it.
+      if( p->isSumPeak() )
+      {
+        SourceChoice assigned;
+        assigned.type = PeakDef::SumPeak;
+        assigned.energy = p->gammaParticleEnergy();
+        assigned.label = makeSourceDesciption( p );
+
+        m_nuc_select_combos[i]->addItem( assigned.label );
+        choices.push_back( assigned );
+        currentitem = m_nuc_select_combos[i]->count() - 1;
+        currentstr.clear();
+      }//if( p->isSumPeak() )
+
       if( is_escape && (current_rank < 4)
          && ((p->parentNuclide() && p->decayParticle()) || p->reaction()) )
       {
@@ -2827,7 +2858,7 @@ namespace
     if( !fitPrefs && back_meas->detector() )
       fitPrefs = back_meas->detector()->peakFitDetPrefs();
     const PeakFitUtils::CoarseResolutionType det_type
-      = fitPrefs ? fitPrefs->m_det_type : PeakFitUtils::coarse_det_type( back_hist, nullptr );
+      = PeakFitUtils::effective_det_type( fitPrefs, back_hist, back_meas );  //classifies if prefs say Unknown
 
     // Shows `msg_key` as a simple acknowledgement, then reports that nothing was added.
     const auto nothing_added = [tracker, on_done]( const char *msg_key ){
@@ -3304,6 +3335,7 @@ std::unique_ptr<std::pair<PeakModel::PeakShrdPtr,std::string>>
     const SandiaDecay::Nuclide *nuclide = NULL;
     const SandiaDecay::Element *element = NULL;
     const ReactionGamma::Reaction *reaction = NULL;
+    float sumEnergies[2] = { 0.0f, 0.0f };   //when the closest line is a sum line
 
     const double mean = peak.mean();
     const double sigma = peak.gausPeak() ? peak.sigma() : peak.roiWidth();
@@ -3353,15 +3385,40 @@ std::unique_ptr<std::pair<PeakModel::PeakShrdPtr,std::string>>
             break;
 
           case ReferenceLineInfo::RefLine::RefGammaType::Normal:
-          case ReferenceLineInfo::RefLine::RefGammaType::SumGammaPeak:
-          case ReferenceLineInfo::RefLine::RefGammaType::CoincidenceSumPeak:
             gammaType = PeakDef::SourceGammaType::NormalGamma;
             break;
+
+          // A peak at a sum line of two photons is marked as their sum peak (a sum of three can not
+          //  be), unless a peak already is.
+          case ReferenceLineInfo::RefLine::RefGammaType::SumGammaPeak:
+          case ReferenceLineInfo::RefLine::RefGammaType::CoincidenceSumPeak:
+          {
+            if( !(line.m_sum_energies[0] > 0.0f) || !(line.m_sum_energies[1] > 0.0f) )
+              continue;
+
+            bool already_assigned = false;
+            for( const PeakModel::PeakShrdPtr &pp : *previouspeaks )
+            {
+              const std::array<float,2> pe = pp ? pp->sumPeakEnergies() : std::array<float,2>{0.0f,0.0f};
+              already_assigned = already_assigned || ((fabs(pe[0] - line.m_sum_energies[0]) < 0.01f)
+                                                      && (fabs(pe[1] - line.m_sum_energies[1]) < 0.01f));
+            }
+            if( already_assigned )
+              continue;
+
+            gammaType = PeakDef::SourceGammaType::SumPeak;
+            break;
+          }//case a sum line
         }//switch( line.m_source_type )
 
 
         double expectedPhotoPeakEnergy = energy;
         double intensity = line.m_normalized_intensity;
+
+        // A "Random Sums" line's height is only relative to the other random sums (its real size
+        //  depends on the count rate), so it should not out-rank a real line nearby.
+        if( line.m_source_type == ReferenceLineInfo::RefLine::RefGammaType::SumGammaPeak )
+          intensity *= xray_suppression_factor;
 
         switch( line.m_particle_type )
         {
@@ -3458,13 +3515,25 @@ std::unique_ptr<std::pair<PeakModel::PeakShrdPtr,std::string>>
             nearestEnergy = energy;
             thisIntensity = intensity;
             thisGammaType = gammaType;
+            sumEnergies[0] = line.m_sum_energies[0];
+            sumEnergies[1] = line.m_sum_energies[1];
           }//if( !currentlyused )
         }//if( we should possible associate this peak with this line )
       }//for( const double energy : nuc.energies )
     }//if( nuc.nuclide )
 
 
-    if( nuclide || reaction || element )
+    if( thisGammaType == PeakDef::SumPeak )
+    {
+      // The sum of two photons; a random sum line of two different sources has no source
+      char sum_label[128];
+      snprintf( sum_label, sizeof(sum_label), "%s %.4f+%.4f keV",
+                (nuclide ? nuclide->symbol.c_str() : "Sum"), sumEnergies[0], sumEnergies[1] );
+      PeakModel::setNuclideXrayReaction( peak, sum_label, -1.0 );
+
+      if( colorPeaksBasedOnReferenceLines )
+        peak.setLineColor( color );
+    }else if( nuclide || reaction || element )
     {
       assert( mindist >= 0.0 );
 
@@ -3479,6 +3548,7 @@ std::unique_ptr<std::pair<PeakModel::PeakShrdPtr,std::string>>
         case PeakDef::SingleEscapeGamma: prefix  = "S.E. "; break;
         case PeakDef::DoubleEscapeGamma: prefix  = "D.E. "; break;
         case PeakDef::XrayGamma:         postfix = " xray"; break;
+        case PeakDef::SumPeak:           break;
       }//switch( thisGammaType )
 
 

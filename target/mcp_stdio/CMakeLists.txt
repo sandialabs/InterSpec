@@ -68,20 +68,13 @@ if( UNIX AND NOT APPLE )
   set( M_LIBRARY "m" CACHE STRING "The C math library; linked dynamically, as glibc is" FORCE )
 endif()
 
+# Raster images of the charts (PNG/JPEG, for the image tools) are drawn by InterSpecLib with the
+#  backend INTERSPEC_RASTER_BACKEND selects - by default plutovg (cmake/Plutovg.cmake), on every
+#  platform, so this server draws the same images wherever it runs; `Native` (CoreGraphics on macOS,
+#  Direct2D on Windows) can be chosen instead.
 add_subdirectory( ${CMAKE_CURRENT_SOURCE_DIR}/../.. ${CMAKE_CURRENT_BINARY_DIR}/LibInterSpec )
 
-# Raster images of the charts (PNG/JPEG, for the image tools) are drawn with plutovg (MIT; plain C,
-#  no dependencies), using DejaVu Sans (Bitstream Vera license) compiled into the executable.
 include( FetchContent )
-FetchContent_Declare( plutovg
-  GIT_REPOSITORY https://github.com/sammycage/plutovg.git
-  GIT_TAG        bbd91f0d06a71491691b36330f29dffa4af87ccf  # v1.3.3
-)
-FetchContent_Declare( dejavu_fonts
-  URL      https://github.com/dejavu-fonts/dejavu-fonts/releases/download/version_2_37/dejavu-fonts-ttf-2.37.zip
-  URL_HASH SHA256=7576310b219e04159d35ff61dd4a4ec4cdba4f35c00e002a136f00e96a908b0a
-  DOWNLOAD_EXTRACT_TIMESTAMP TRUE
-)
 # The assistant's run_javascript tool runs in QuickJS (quickjs-ng; MIT): just the engine - not its
 #  std/os modules, so the code has no file, network, or process access.
 FetchContent_Declare( quickjs
@@ -92,25 +85,13 @@ set( BUILD_SHARED_LIBS OFF )
 set( QJS_BUILD_LIBC OFF CACHE BOOL "" FORCE )
 set( QJS_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE )
 set( QJS_ENABLE_INSTALL OFF CACHE BOOL "" FORCE )
-FetchContent_MakeAvailable( plutovg dejavu_fonts quickjs )
-
-set( EMBEDDED_FONT_CPP "${CMAKE_CURRENT_BINARY_DIR}/EmbeddedFont.cpp" )
-add_custom_command(
-  OUTPUT  "${EMBEDDED_FONT_CPP}"
-  COMMAND ${CMAKE_COMMAND} -DINPUT_FILE=${dejavu_fonts_SOURCE_DIR}/ttf/DejaVuSans.ttf
-                           -DOUTPUT_FILE=${EMBEDDED_FONT_CPP} -DSYMBOL=g_embedded_font_ttf
-                           -P ${CMAKE_CURRENT_SOURCE_DIR}/embed_file.cmake
-  DEPENDS "${dejavu_fonts_SOURCE_DIR}/ttf/DejaVuSans.ttf" "${CMAKE_CURRENT_SOURCE_DIR}/embed_file.cmake"
-  COMMENT "Embedding DejaVuSans.ttf"
-)
+FetchContent_MakeAvailable( quickjs )
 
 add_executable( InterSpecMcpStdio
   mcp_stdio_main.cpp
-  PlutoPaintDevice.cpp PlutoPaintDevice.h
   QuickJsSandbox.cpp QuickJsSandbox.h
-  "${EMBEDDED_FONT_CPP}"
 )
-target_link_libraries( InterSpecMcpStdio PUBLIC InterSpecLib plutovg::plutovg qjs )
+target_link_libraries( InterSpecMcpStdio PUBLIC InterSpecLib qjs )
 set_target_properties( InterSpecMcpStdio PROPERTIES
   CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO
   OUTPUT_NAME "InterSpec-mcp-stdio"
@@ -134,6 +115,12 @@ target_link_libraries( test_quickjs_sandbox PRIVATE InterSpecLib qjs )
 target_include_directories( test_quickjs_sandbox PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} )
 set_target_properties( test_quickjs_sandbox PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES )
 add_test( NAME quickjs_sandbox COMMAND test_quickjs_sandbox )
+
+# Chart images with this build's raster backend (plutovg by default); shared with target/testing.
+add_executable( test_chart_image_render ../testing/test_ChartImageRender.cpp )
+target_link_libraries( test_chart_image_render PRIVATE InterSpecLib )
+set_target_properties( test_chart_image_render PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES )
+add_test( NAME chart_image_render COMMAND test_chart_image_render )
 
 # Drives one request with the native HTTP client; run by tests/native_http_test.py.
 add_executable( test_native_http tests/test_native_http.cpp )
@@ -172,8 +159,15 @@ install( FILES "${CMAKE_CURRENT_SOURCE_DIR}/README.md" "${INTERSPEC_SRC_DIR}/LIC
 
 # Licenses of the code compiled into the executable that NOTICE.html does not reproduce in full.
 set( LICENSE_DEST "${SHARE_DEST}/licenses" )
-install( FILES "${dejavu_fonts_SOURCE_DIR}/LICENSE" DESTINATION "${LICENSE_DEST}" RENAME DejaVuFonts-LICENSE.txt )
-install( FILES "${plutovg_SOURCE_DIR}/LICENSE" DESTINATION "${LICENSE_DEST}" RENAME plutovg-LICENSE.txt )
+# (plutovg and DejaVu are fetched by cmake/Plutovg.cmake, only with the Plutovg raster backend.)
+FetchContent_GetProperties( plutovg )
+FetchContent_GetProperties( dejavu_fonts )
+if( plutovg_POPULATED )
+  install( FILES "${plutovg_SOURCE_DIR}/LICENSE" DESTINATION "${LICENSE_DEST}" RENAME plutovg-LICENSE.txt )
+endif()
+if( dejavu_fonts_POPULATED )
+  install( FILES "${dejavu_fonts_SOURCE_DIR}/LICENSE" DESTINATION "${LICENSE_DEST}" RENAME DejaVuFonts-LICENSE.txt )
+endif()
 install( FILES "${quickjs_SOURCE_DIR}/LICENSE" DESTINATION "${LICENSE_DEST}" RENAME quickjs-ng-LICENSE.txt )
 install( FILES "${INTERSPEC_SRC_DIR}/external_libs/SandiaDecay/LICENSE.txt" DESTINATION "${LICENSE_DEST}" RENAME SandiaDecay-LICENSE.txt )
 install( FILES "${INTERSPEC_SRC_DIR}/external_libs/SpecUtils/LICENSE.txt" DESTINATION "${LICENSE_DEST}" RENAME SpecUtils-LICENSE.txt )

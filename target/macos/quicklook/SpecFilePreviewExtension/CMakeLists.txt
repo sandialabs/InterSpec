@@ -11,8 +11,6 @@ add_executable( SpecFilePreview
   PreviewViewController.mm
   SpecPreviewCommon.mm
   SpecPreviewCommon.h
-  CGPaintDevice.mm
-  CGPaintDevice.h
 )
 
 set_target_properties( SpecFilePreview PROPERTIES
@@ -45,8 +43,6 @@ add_executable( SpecFileThumbnail
   ThumbnailProvider.mm
   SpecPreviewCommon.mm
   SpecPreviewCommon.h
-  CGPaintDevice.mm
-  CGPaintDevice.h
 )
 
 set_target_properties( SpecFileThumbnail PROPERTIES

@@ -35,6 +35,7 @@
 #include <vector>
 #include <string>
 #include <limits>
+#include <cstdlib>
 #include <sstream>
 #include <fstream>
 #include <iostream>
@@ -163,9 +164,8 @@
 #include "InterSpec/EnergyCalPreserveWindow.h"
 #include "InterSpec/ReferencePhotopeakDisplay.h"
 
-#if( BUILD_AS_MCP_STDIO_SERVER )
 #include "InterSpec/SpectrumChartImage.h"
-#endif
+#include "InterSpec/ClientImageRasterizer.h"
 #include "InterSpec/LicenseAndDisclaimersWindow.h"
 
 
@@ -435,9 +435,14 @@ static const string LlmAssistantTabTitleKey(   "app-tab-llm-assistant" );
   /** Updates the spectrum's peak-fit prefs for a change of its DRF (unless the user set them in the
    GUI): the DRF's prefs are used, or if the DRF has none, prefs that came from the previous DRF are
    replaced by the defaults - so, e.g., a GADRAS detector's peak shape doesnt stay with the spectrum.
+   If the new prefs leave the detector type Unknown, the spectrum's current type is kept (unless a
+   previous DRF brought it), or else classified from the cached hint peaks of `samples` (fit to
+   `data`); with neither, it stays Unknown for the hint-peak search to classify when it finishes.
    Returns if the spectrum's prefs changed.
    */
-  bool update_peak_fit_prefs_for_drf( SpecMeas &meas, const DetectorPeakResponse *drf )
+  bool update_peak_fit_prefs_for_drf( SpecMeas &meas, const DetectorPeakResponse *drf,
+                                      const set<int> &samples,
+                                      const shared_ptr<const SpecUtils::Measurement> &data )
   {
     const shared_ptr<const PeakFitDetPrefs> meas_prefs = meas.peakFitDetPrefs();
     if( meas_prefs && (meas_prefs->m_source == PeakFitDetPrefs::LoadingSource::UserInputInGui) )
@@ -455,6 +460,35 @@ static const string LlmAssistantTabTitleKey(   "app-tab-llm-assistant" );
       prefs = default_peak_fit_prefs( meas );
     }
 
+    if( prefs && (prefs->m_det_type == PeakFitUtils::CoarseResolutionType::Unknown) )
+    {
+      // Keep the spectrum's type unless a previous DRF brought it; but re-applying the same DRF prefs
+      //  (the DRF-changed signal can fire more than once) keeps the type found for them before.
+      PeakFitUtils::CoarseResolutionType det_type = PeakFitUtils::CoarseResolutionType::Unknown;
+      if( meas_prefs )
+      {
+        PeakFitDetPrefs untyped_meas_prefs = *meas_prefs;
+        untyped_meas_prefs.m_det_type = PeakFitUtils::CoarseResolutionType::Unknown;
+        if( (meas_prefs->m_source != PeakFitDetPrefs::LoadingSource::FromDetectorPeakResponse)
+           || (untyped_meas_prefs == *prefs) )
+          det_type = meas_prefs->m_det_type;
+      }//if( meas_prefs )
+
+      const shared_ptr<const SpecMeas::PeakDeque> hint_peaks = meas.automatedSearchPeaks( samples );
+      if( (det_type == PeakFitUtils::CoarseResolutionType::Unknown) && hint_peaks && !hint_peaks->empty() )
+        det_type = PeakFitUtils::coarse_resolution_from_peaks( *hint_peaks, data );
+
+      if( det_type != PeakFitUtils::CoarseResolutionType::Unknown )
+      {
+        const shared_ptr<PeakFitDetPrefs> classified = make_shared<PeakFitDetPrefs>( *prefs );
+        classified->m_det_type = det_type;
+        // Prefs from a DRF keep their source, so a later DRF without prefs still replaces them.
+        if( classified->m_source != PeakFitDetPrefs::LoadingSource::FromDetectorPeakResponse )
+          classified->m_source = PeakFitDetPrefs::LoadingSource::FromSpectralData;
+        prefs = classified;
+      }
+    }//if( new prefs leave the detector type Unknown )
+
     if( !prefs || (meas_prefs && (*meas_prefs == *prefs)) )
       return false;
 
@@ -471,6 +505,8 @@ InterSpec::InterSpec()
     m_peakModel( nullptr ),
     m_spectrum( 0 ),
     m_timeSeries( 0 ),
+    m_clientImageRasterizer( nullptr ),
+    m_beingDestructed( false ),
     m_detectorToShowMenu( 0 ),
     m_mobileMenuButton(0),
     m_mobileBackButton(0),
@@ -1395,6 +1431,11 @@ InterSpec::~InterSpec() noexcept(true)
 #if( !BUILD_AS_UNIT_TEST_SUITE )
   Wt::log("info") << "Destructing InterSpec from session '" << (wApp ? wApp->sessionId() : string("")) << "'";
 #endif
+
+  // Fail any image requests in progress now, while the charts, LLM interface, etc. still exist, and
+  //  make sure no new rasterizer gets created by anything torn down below.
+  m_beingDestructed = true;
+  m_clientImageRasterizer.reset();
 
   // Signal any in-flight automated peak search workers to abort.  The SpecMeas
   //  objects may outlive this InterSpec (they're owned by SpecMeasManager and
@@ -9210,50 +9251,163 @@ void InterSpec::saveChartToImg( const bool spectrum, const bool asPng )
 }//saveSpectrumToPng()
 
 
-#if( BUILD_AS_MCP_STDIO_SERVER )
 namespace
 {
-  /** Renders a chart image server-side, and gives it to `callback` as the browser capture would:
-   (base64 data, mime type, width, height), or empty data on failure.
-   */
-  void render_chart_image( const std::string &format, const int maxLongestSide,
-                           std::function<void(std::string, std::string, int, int)> callback,
-                           const std::function<void( Wt::WPaintDevice & )> &paint )
+  /** The developer switch documented at InterSpec::renderPaintedImage: "", "server", or "browser". */
+  std::string dev_chart_image_path()
   {
-    // About the size of the chart in a desktop window; scaled down to `maxLongestSide`.
+    const char * const value = std::getenv( "INTERSPEC_CHART_IMAGE_PATH" );
+    return value ? std::string( value ) : std::string();
+  }
+
+
+  /** If the chart captures should be drawn on the server rather than captured from the D3 charts:
+   always in builds with no browser, else only by the developer switch.
+   */
+  bool paint_chart_images()
+  {
+#if( NO_WT_HTTP_SERVER )
+    return true;
+#else
+    const std::string path = dev_chart_image_path();
+    return (path == "server") || (path == "browser");
+#endif
+  }//paint_chart_images()
+
+
+  /** The size of a server-drawn chart: about that of the chart in a desktop window, scaled down to
+   `maxLongestSide` (if positive).
+   */
+  std::pair<int,int> painted_chart_size( const int maxLongestSide )
+  {
     int width = 1200, height = 600;
     if( (maxLongestSide > 0) && (maxLongestSide < width) )
     {
       height = std::max( 1, (height * maxLongestSide) / width );
       width = maxLongestSide;
     }
+    return { width, height };
+  }//painted_chart_size(...)
 
-    const std::string mime = (format == "jpeg") ? "image/jpeg" : "image/png";
+
+  /** The color around a server-drawn chart: the theme's chart margin color, else its chart
+   background, else white.
+   */
+  WColor chart_image_background( const ColorTheme *theme )
+  {
+    if( theme && !theme->spectrumChartMargins.isDefault() )
+      return theme->spectrumChartMargins;
+    if( theme && !theme->spectrumChartBackground.isDefault() )
+      return theme->spectrumChartBackground;
+    return WColor( 255, 255, 255 );
+  }//chart_image_background(...)
+}//namespace
+
+
+ClientImageRasterizer *InterSpec::clientImageRasterizer()
+{
+  if( m_beingDestructed )
+    return nullptr;
+
+  if( !m_clientImageRasterizer )
+    m_clientImageRasterizer = std::make_unique<ClientImageRasterizer>();
+  return m_clientImageRasterizer.get();
+}//clientImageRasterizer()
+
+
+void InterSpec::renderPaintedImage( const int width, const int height, const std::string &format,
+                                    const Wt::WColor &background,
+                                    std::function<void( Wt::WPaintDevice & )> paint,
+                                    SpectrumChartImage::ImageCallback callback )
+{
+  if( !callback )
+    throw std::logic_error( "renderPaintedImage: no callback" );
+
+  const auto fail = [&callback]( const std::string &message ){
+    SpectrumChartImage::ImageResult result;
+    result.error = message;
+    callback( std::move( result ) );
+  };
+
+  if( !paint || (width <= 0) || (height <= 0) )
+  {
+    fail( "Invalid image request." );
+    return;
+  }
+
+  // A raster renderer draws on the server, right here.  (The callback is called outside the try, so
+  //  an exception from it can not lead to a second call.)
+  const bool skip_renderer = (dev_chart_image_path() == "browser");
+  if( (format != "svg") && SpectrumChartImage::canRenderRaster() && !skip_renderer )
+  {
+    std::optional<SpectrumChartImage::ImageResult> rendered;
     try
     {
-      const std::string image = SpectrumChartImage::renderImage( width, height, format, paint );
-      callback( Wt::Utils::base64Encode( image, false ), mime, width, height );
+      const std::string image = SpectrumChartImage::renderImage( width, height, format, paint, background );
+
+      rendered.emplace();
+      rendered->base64 = Wt::Utils::base64Encode( image, false );
+      rendered->mime_type = (format == "jpeg") ? "image/jpeg" : "image/png";
+      rendered->width = width;
+      rendered->height = height;
     }catch( std::exception &e )
     {
-      Wt::log("error") << "Rendering a chart image failed: " << e.what();
-      callback( std::string(), std::string(), 0, 0 );
+      // E.g., Direct2D refusing to start on this thread; the browser may still be able to.
+      Wt::log("error") << "Rendering a " << format << " image on the server failed: " << e.what();
+      if( !ClientImageRasterizer::clientUnavailableReason().empty() )
+      {
+        fail( std::string( "Rendering the image failed: " ) + e.what() );
+        return;
+      }
+    }//try / catch
+
+    if( rendered )
+    {
+      callback( std::move( *rendered ) );
+      return;
     }
-  }//render_chart_image(...)
-}//namespace
-#endif //BUILD_AS_MCP_STDIO_SERVER
+  }//if( the server can draw this )
+
+  // SVG, either as requested, or for the browser to rasterize; both go through the rasterizer, so
+  //  they get the same checks and font default (an "svg" result needs no browser).
+  ClientImageRasterizer * const rasterizer = clientImageRasterizer();
+  if( !rasterizer )
+  {
+    fail( "The session is ending." );
+    return;
+  }
+
+  std::string svg;
+  try
+  {
+    svg = SpectrumChartImage::renderImage( width, height, "svg", paint );
+  }catch( std::exception &e )
+  {
+    fail( std::string( "Drawing the image failed: " ) + e.what() );
+    return;
+  }
+
+  rasterizer->rasterizeSvg( std::move( svg ), format, width, height, background, std::move( callback ) );
+}//renderPaintedImage(...)
 
 
 void InterSpec::captureSpectrumImage( const std::string &format, int maxLongestSide,
                                        std::optional<std::pair<double,double>> energyRange,
                                        std::optional<bool> yAxisLog,
                                        std::optional<bool> backgroundSubtract,
-                                       std::function<void(std::string, std::string, int, int)> callback )
+                                       SpectrumChartImage::ImageCallback callback )
 {
   if( !m_spectrum )
     throw std::runtime_error( "captureSpectrumImage: no spectrum display available" );
 
-#if( BUILD_AS_MCP_STDIO_SERVER )
-  // No browser draws the chart, so draw what it would show here.
+  if( !paint_chart_images() )
+  {
+    m_spectrum->captureChartImage( format, maxLongestSide, energyRange, yAxisLog,
+                                   backgroundSubtract, std::move( callback ) );
+    return;
+  }
+
+  // Draw what the browser's chart would show.
   SpectrumChartImage::SpectrumOptions options;
   options.foreground = displayedHistogram( SpecUtils::SpectrumType::Foreground );
   options.background = displayedHistogram( SpecUtils::SpectrumType::Background );
@@ -9282,17 +9436,15 @@ void InterSpec::captureSpectrumImage( const std::string &format, int maxLongestS
   options.background_subtract = backgroundSubtract.value_or( m_spectrum->backgroundSubtract() );
   options.theme = getColorTheme();
 
-  render_chart_image( format, maxLongestSide, std::move( callback ),
-    [options]( Wt::WPaintDevice &device ){ SpectrumChartImage::paintSpectrum( device, options ); } );
-#else
-  m_spectrum->captureChartImage( format, maxLongestSide, energyRange, yAxisLog,
-                                 backgroundSubtract, std::move( callback ) );
-#endif
+  const std::pair<int,int> size = painted_chart_size( maxLongestSide );
+  renderPaintedImage( size.first, size.second, format, chart_image_background( options.theme.get() ),
+                      [options]( Wt::WPaintDevice &device ){ SpectrumChartImage::paintSpectrum( device, options ); },
+                      std::move( callback ) );
 }//captureSpectrumImage(...)
 
 
 void InterSpec::captureTimeChartImage( const std::string &format, int maxLongestSide,
-                                       std::function<void(std::string, std::string, int, int)> callback )
+                                       SpectrumChartImage::ImageCallback callback )
 {
   if( !m_timeSeries )
     throw std::runtime_error( "captureTimeChartImage: no time chart available" );
@@ -9300,8 +9452,13 @@ void InterSpec::captureTimeChartImage( const std::string &format, int maxLongest
   if( m_timeSeries->isHidden() )
     throw std::runtime_error( "captureTimeChartImage: time chart is not visible" );
 
-#if( BUILD_AS_MCP_STDIO_SERVER )
-  // No browser draws the chart, so draw what it would show here.
+  if( !paint_chart_images() )
+  {
+    m_timeSeries->captureChartImage( format, maxLongestSide, std::move( callback ) );
+    return;
+  }
+
+  // Draw what the browser's chart would show.
   SpectrumChartImage::TimeSeriesOptions options;
   options.meas = measurment( SpecUtils::SpectrumType::Foreground );
   if( !options.meas )
@@ -9314,11 +9471,10 @@ void InterSpec::captureTimeChartImage( const std::string &format, int maxLongest
     options.secondary_samples = displayedSamples( SpecUtils::SpectrumType::SecondForeground );
   options.theme = getColorTheme();
 
-  render_chart_image( format, maxLongestSide, std::move( callback ),
-    [options]( Wt::WPaintDevice &device ){ SpectrumChartImage::paintTimeSeries( device, options ); } );
-#else
-  m_timeSeries->captureChartImage( format, maxLongestSide, std::move( callback ) );
-#endif
+  const std::pair<int,int> size = painted_chart_size( maxLongestSide );
+  renderPaintedImage( size.first, size.second, format, chart_image_background( options.theme.get() ),
+                      [options]( Wt::WPaintDevice &device ){ SpectrumChartImage::paintTimeSeries( device, options ); },
+                      std::move( callback ) );
 }//captureTimeChartImage(...)
 
 
@@ -12642,7 +12798,8 @@ void InterSpec::loadDetectorResponseFunction( std::shared_ptr<SpecMeas> meas,
     meas->setDetector( det );
 
     // Update PeakFitDetPrefs from DRF if the user hasnt explicitly set them
-    if( update_peak_fit_prefs_for_drf( *meas, det.get() ) )
+    if( update_peak_fit_prefs_for_drf( *meas, det.get(), viewer->m_displayedSamples,
+                                       viewer->displayedHistogram( SpecUtils::SpectrumType::Foreground ) ) )
       viewer->m_peakFitDetPrefsChanged.emit();
 
     if( !wasModified )
@@ -12873,7 +13030,9 @@ void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
 
           // A DRF the user picks brings its peak-fit prefs (e.g., a GADRAS detector's peak shape),
           //  unless the user has set the spectrum's prefs themselves.
-          if( update_peak_fit_prefs_for_drf( *measPtr, drf.get() ) )
+          const bool is_fg = (measPtr == m_dataMeasurement.get());
+          if( update_peak_fit_prefs_for_drf( *measPtr, drf.get(), is_fg ? m_displayedSamples : set<int>{},
+                          is_fg ? displayedHistogram( SpecUtils::SpectrumType::Foreground ) : nullptr ) )
             m_peakFitDetPrefsChanged.emit();
         } );
         m_detectorModifiedConnection = m_detectorModified.connect( this, [measPtr]( std::shared_ptr<DetectorPeakResponse> drf ){
@@ -14503,7 +14662,9 @@ void InterSpec::setHintPeaks( std::weak_ptr<SpecMeas> weak_spectrum,
         shared_ptr<PeakFitDetPrefs> prefs = hintFitPrefs ? make_shared<PeakFitDetPrefs>( *hintFitPrefs )
                                                          : make_shared<PeakFitDetPrefs>();
         prefs->m_det_type = peak_fwhm_type;
-        if( prefs->m_source != PeakFitDetPrefs::LoadingSource::UserInputInGui )
+        // Prefs from a DRF stay marked as such, so a later DRF without prefs still replaces them.
+        if( (prefs->m_source != PeakFitDetPrefs::LoadingSource::UserInputInGui)
+           && (prefs->m_source != PeakFitDetPrefs::LoadingSource::FromDetectorPeakResponse) )
           prefs->m_source = PeakFitDetPrefs::LoadingSource::FromSpectralData;
         m_dataMeasurement->setPeakFitDetPrefs( prefs );
         m_peakFitDetPrefsChanged.emit();
@@ -14694,7 +14855,7 @@ void InterSpec::excludePeaksFromRange( double x0, double x1, const SpecUtils::Sp
     erasePrefs = detector->peakFitDetPrefs();
   assert( erasePrefs );
   const PeakFitUtils::CoarseResolutionType eraseDetType
-    = erasePrefs ? erasePrefs->m_det_type : PeakFitUtils::coarse_det_type( data, eraseMeas );
+    = PeakFitUtils::effective_det_type( erasePrefs, data, eraseMeas );  //classifies if prefs say Unknown
 
   map<std::shared_ptr<const PeakContinuum>, PeakShrdVec >::const_iterator iter;
   for( iter = peaksinroi.begin(); iter != peaksinroi.end(); ++iter )

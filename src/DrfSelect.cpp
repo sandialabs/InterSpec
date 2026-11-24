@@ -1355,13 +1355,13 @@ std::shared_ptr<DetectorPeakResponse> DrfSelect::parseInterSpecRelEffCsvFile( co
 
 
 
-void DrfSelect::updateLastUsedTimeOrAddToDb( std::shared_ptr<DetectorPeakResponse> drf,
+bool DrfSelect::updateLastUsedTimeOrAddToDb( std::shared_ptr<DetectorPeakResponse> drf,
                                                 long long db_user_id,
                                                 std::shared_ptr<DataBaseUtils::DbSession> sql,
                                                 const bool appearance_is_authoritative )
 {
   if( !drf || !sql )
-    return;
+    return false;
   
   try
   {
@@ -1408,8 +1408,11 @@ void DrfSelect::updateLastUsedTimeOrAddToDb( std::shared_ptr<DetectorPeakRespons
   }catch( std::exception &e )
   {
     passMessage( "Error writing DetectorPeakResponse to DB: " + std::string(e.what()), WarningWidget::WarningMsgHigh );
+    return false;
   }//try / catch
-}//void updateLastUsedTimeOrAddToDb(...)
+
+  return true;
+}//bool updateLastUsedTimeOrAddToDb(...)
 
 
 

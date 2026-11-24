@@ -47,6 +47,7 @@
 #include "InterSpec/ColorTheme.h"
 #include "InterSpec/D3TimeChart.h"
 #include "InterSpec/D3SpectrumDisplayDiv.h"
+#include "InterSpec/ClientImageRasterizer.h"
 #include "InterSpec/LlmConfig.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/LlmPromptTemplate.h"
@@ -91,6 +92,7 @@
 #include "InterSpec/RelActCalc.h"
 #include "InterSpec/RelActCalcAuto.h"
 #include "InterSpec/ReferenceLineInfo.h"
+#include "InterSpec/LlmDrfTool.h"
 #include "InterSpec/LlmIsotopicsTool.h"
 #include "InterSpec/LlmActivityFitTool.h"
 #include "InterSpec/LlmRelActManualTool.h"
@@ -128,22 +130,15 @@ namespace {
   /** Deadline for the chart-image tools (SharedTool::asyncTimeoutMs).
 
    These are browser round-trips rather than computation, so a capture that has actually started resolves
-   in well under a second.  What this must cover is *queueing*: D3SpectrumDisplayDiv serializes captures,
-   so a request can wait behind up to sm_max_queued_captures others before its own capture even starts,
-   each bounded by sm_image_capture_timeout_ms.  Derived from those constants (rather than hard-coded) so
-   a capture is never falsely reported as timed out merely for having waited its turn.
+   in well under a second.  What this must cover is *queueing*: ClientImageRasterizer makes the captures
+   of both charts one at a time, so a request can wait behind up to sm_max_queued others before its own
+   capture even starts, each bounded by its timeout (plus the grace a timed-out capture gets).  Derived
+   from those constants (rather than hard-coded) so a capture is never falsely reported as timed out
+   merely for having waited its turn.  (Server-drawn charts, in builds without a browser, take no time.)
    */
-  const int sm_spectrum_image_tool_timeout_ms
-      = static_cast<int>( D3SpectrumDisplayDiv::sm_max_queued_captures + 1 )
-        * (D3SpectrumDisplayDiv::sm_image_capture_timeout_ms      // each capture's own window, plus
-           + D3SpectrumDisplayDiv::sm_image_capture_poll_ms)      //  the granularity it is polled at
+  const int sm_chart_image_tool_timeout_ms
+      = ClientImageRasterizer::sm_worst_case_latency_ms
         + 5000;  // slack for the round-trips either side of the capture itself
-
-  /** The time chart does not queue captures - a second request supersedes the first - so its bound is
-   just one capture window, not the spectrum chart's (queue depth + 1).
-   */
-  const int sm_time_chart_image_tool_timeout_ms
-      = D3TimeChart::sm_image_capture_timeout_ms + 5000;
 
   /** Deadline for assistant_submit_prompt (SharedTool::asyncTimeoutMs).
 
@@ -617,6 +612,8 @@ namespace {
           return "D.E.";
         case PeakDef::XrayGamma:
           return "x-ray";
+        case PeakDef::SumPeak:
+          return "sum";
       }//
       assert( 0 );
       return nullptr;
@@ -657,6 +654,17 @@ namespace {
       const char * const gamma_type = source_type_str( peak->sourceGammaType() );
       if( gamma_type )
         peak_json["source"]["photonType"] = gamma_type;
+    }else if( peak->isSumPeak() )
+    {
+      // A cascade and/or random sum of two photons; "label" is where both came from, if one source.
+      const std::array<float,2> energies = peak->sumPeakEnergies();
+      auto &src = peak_json["source"];
+      src["photonType"] = "sum";
+      src["sumOfEnergies"] = nlohmann::json::array( { round_to_decimal_places( energies[0], 2 ),
+                                                      round_to_decimal_places( energies[1], 2 ) } );
+      src["energy"] = round_to_decimal_places( energies[0] + energies[1], 2 );
+      if( !peak->sourceName().empty() )
+        src["label"] = peak->sourceName();
     }
 
     // Add boolean flags for peak usage - use raw user preferences, not computed values
@@ -2368,6 +2376,10 @@ SharedTool ToolRegistry::createToolWithExecutor( const std::string &toolName )
   SharedTool tool;
   tool.name = toolName;
 
+  // The detector-response-building tools have their own file
+  if( DrfTool::bindExecutor( toolName, tool ) )
+    return tool;
+
   // Assign executor based on tool name
 #if( CONSOLIDATED_PEAK_READOUT_TOOLS )
   if( toolName == "get_peaks" )
@@ -2913,10 +2925,10 @@ SharedTool ToolRegistry::createToolWithExecutor( const std::string &toolName )
       };
     }else if( toolName == "get_spectrum_image" )
     {
-      // A chart capture is a single browser round-trip, not computation, so it should never take long.
-      // Captures are serialized behind at most sm_max_queued_captures others, and each of those is
-      // itself bounded by the chart's own capture timer, so this covers the worst-case queued wait.
-      tool.asyncTimeoutMs = sm_spectrum_image_tool_timeout_ms;
+      // A chart capture is a single browser round-trip, not computation, so it should never take long;
+      //  this covers the worst-case queued wait (see sm_chart_image_tool_timeout_ms).
+      tool.asyncTimeoutMs = sm_chart_image_tool_timeout_ms;
+      tool.returnsImage = true;
       tool.requiresBrowser = !BUILD_AS_MCP_STDIO_SERVER;  // the stdio server draws charts itself
       tool.asyncExecutor = [](const json& params, InterSpec* interspec,
           shared_ptr<LlmInteraction> convo, LlmConversationHistory* history,
@@ -2940,7 +2952,8 @@ SharedTool ToolRegistry::createToolWithExecutor( const std::string &toolName )
       };
     }else if( toolName == "get_time_chart_image" )
     {
-      tool.asyncTimeoutMs = sm_time_chart_image_tool_timeout_ms;  // browser round-trip, never queued
+      tool.asyncTimeoutMs = sm_chart_image_tool_timeout_ms;
+      tool.returnsImage = true;
       tool.requiresBrowser = !BUILD_AS_MCP_STDIO_SERVER;  // the stdio server draws charts itself
       tool.asyncExecutor = [](const json& params, InterSpec* interspec,
           shared_ptr<LlmInteraction> convo, LlmConversationHistory* history,
@@ -3397,6 +3410,7 @@ void ToolRegistry::registerDefaultTools( const LlmConfig &config )
     "get_time_chart_image",
     "run_javascript"
   };
+  expectedTools.insert( end(expectedTools), begin(DrfTool::toolNames()), end(DrfTool::toolNames()) );
 
   if( have_rag_endpoint )
     expectedTools.push_back( "query_rag_endpoint" );
@@ -3479,13 +3493,12 @@ void ToolRegistry::registerDefaultTools( const LlmConfig &config )
       const AgentStateMachine::StateDefinition &state = state_entry.second;
       for( const std::string &tool_name : state.suggested_tools )
       {
-        // get_spectrum_image / get_time_chart_image are config-available to all agents, but are
-        // gated out of getToolsForAgent() when the active model lacks image support; accept them
-        // as long as they exist in the registry so this check does not depend on the model.
-        const bool image_tool = (tool_name == "get_spectrum_image")
-                                 || (tool_name == "get_time_chart_image");
-        const bool available = (agentTools.find(tool_name) != end(agentTools))
-                               || (image_tool && (m_tools.find(tool_name) != end(m_tools)));
+        // Image tools (e.g. get_spectrum_image) may be config-available to an agent, but are gated
+        // out of getToolsForAgent() when the active model lacks image support; accept them as long
+        // as they exist in the registry so this check does not depend on the model.
+        const auto tool_pos = m_tools.find( tool_name );
+        const bool image_tool = (tool_pos != end(m_tools)) && tool_pos->second.returnsImage;
+        const bool available = (agentTools.find(tool_name) != end(agentTools)) || image_tool;
         if( !available )
         {
           cerr << "Error: agent '" << agentTypeToString(agent.type) << "' state '" << state.name
@@ -3516,7 +3529,7 @@ std::map<std::string, const SharedTool*> ToolRegistry::getToolsForAgent( AgentTy
   for( const auto &[toolName, tool] : m_tools )
   {
     // Hide image-producing tools from agents when the LLM doesnt support images
-    if( !m_supportsImages && ((toolName == "get_spectrum_image") || (toolName == "get_time_chart_image")) )
+    if( !m_supportsImages && tool.returnsImage )
       continue;
 
     if( (agentType == AgentType::KnowledgeBase) && (toolName.find("invoke_") == 0) )
@@ -5449,17 +5462,16 @@ void ToolRegistry::executeGetSpectrumImageAsync( const nlohmann::json &params, I
   const bool didBgSub = backgroundSubtract.has_value() && *backgroundSubtract;
 
   interspec->captureSpectrumImage( format, maxSize, energyRange, yAxisLog, backgroundSubtract,
-    [callback, format, descMinE, descMaxE, didBgSub]( std::string base64Data, std::string mimeType,
-                                             int widthPx, int heightPx )
+    [callback, format, descMinE, descMaxE, didBgSub]( SpectrumChartImage::ImageResult image )
     {
-      // A chart with no size (e.g., never laid out) gives an "image" with no content; so does a
-      //  capture refused because others are already queued (see D3SpectrumDisplayDiv).
-      if( base64Data.empty() || (widthPx <= 0) || (heightPx <= 0) )
+      if( !image.ok() )
       {
-        callback( string( "Error: Failed to capture spectrum image (other image captures may still"
-                          " be running; try again once they finish)." ) );
+        callback( string( "Error: Failed to capture spectrum image: " )
+                  + (image.error.empty() ? string( "no image was made." ) : image.error) );
         return;
       }
+
+      const int widthPx = image.width, heightPx = image.height;
 
       // Build description text
       ostringstream desc;
@@ -5472,8 +5484,8 @@ void ToolRegistry::executeGetSpectrumImageAsync( const nlohmann::json &params, I
       json result;
       result["description"] = desc.str();
       result["_image"] = {
-        {"base64Data", std::move( base64Data )},
-        {"mimeType", mimeType},
+        {"base64Data", std::move( image.base64 )},
+        {"mimeType", image.mime_type},
         {"widthPx", widthPx},
         {"heightPx", heightPx}
       };
@@ -5891,15 +5903,16 @@ void ToolRegistry::executeGetTimeChartImageAsync( const nlohmann::json &params, 
   }
 
   interspec->captureTimeChartImage( format, maxSize,
-    [callback, format, fgHighlightColor, bgHighlightColor]( std::string base64Data, std::string mimeType,
-                         int widthPx, int heightPx )
+    [callback, format, fgHighlightColor, bgHighlightColor]( SpectrumChartImage::ImageResult image )
     {
-      // A chart with no size (e.g., never laid out) gives an "image" with no content.
-      if( base64Data.empty() || (widthPx <= 0) || (heightPx <= 0) )
+      if( !image.ok() )
       {
-        callback( string( "Error: Failed to capture time chart image." ) );
+        callback( string( "Error: Failed to capture time chart image: " )
+                  + (image.error.empty() ? string( "no image was made." ) : image.error) );
         return;
       }
+
+      const int widthPx = image.width, heightPx = image.height;
 
       // Build description text with actual theme colors
       ostringstream desc;
@@ -5912,8 +5925,8 @@ void ToolRegistry::executeGetTimeChartImageAsync( const nlohmann::json &params, 
       json result;
       result["description"] = desc.str();
       result["_image"] = {
-        {"base64Data", std::move( base64Data )},
-        {"mimeType", mimeType},
+        {"base64Data", std::move( image.base64 )},
+        {"mimeType", image.mime_type},
         {"widthPx", widthPx},
         {"heightPx", heightPx}
       };
@@ -10711,7 +10724,12 @@ json ToolRegistry::executeFitEnergyCalibration( const json& params, InterSpec* i
 
     // Get the photopeak energy from the source assignment
     double photopeak_energy = target_energy; // fallback
-    if( best_peak->hasSourceGammaAssigned() )
+    if( best_peak->isSumPeak() )
+    {
+      throw runtime_error( "Analysis peak at " + to_string( best_peak->mean() )
+        + " keV is a sum peak; a random sum may be shifted from the sum of its energies, so it can"
+          " not be used for energy calibration." );
+    }else if( best_peak->hasSourceGammaAssigned() )
     {
       photopeak_energy = best_peak->gammaParticleEnergy();
     }else

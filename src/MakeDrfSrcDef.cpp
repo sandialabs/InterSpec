@@ -25,6 +25,8 @@
 
 #include <set>
 #include <regex>
+#include <optional>
+#include <algorithm>
 
 #include <boost/algorithm/string/regex.hpp>
 
@@ -60,6 +62,7 @@
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/MaterialDB.h"
 #include "InterSpec/HelpSystem.h"
+#include "InterSpec/MakeDrfCalc.h"
 #include "InterSpec/UserLibrary.h"
 #include "InterSpec/WidgetUtils.h"
 #include "InterSpec/MakeDrfSrcDef.h"
@@ -494,11 +497,7 @@ void MakeDrfSrcDef::setNuclide( const SandiaDecay::Nuclide *nuc )
     m_sourceAgeAtAssay->setText( "0s" );
   }else
   {
-    double ageval = 5.0*nuc->halfLife;
-    if( nuc->canObtainPromptEquilibrium() )
-      ageval = log(10000.0)/log(2.0) * nuc->promptEquilibriumHalfLife();
-    if( ageval > 20*PhysicalUnits::year )
-      ageval = 20*PhysicalUnits::year;
+    const double ageval = MakeDrfCalc::typicalAgeAtAssay( nuc );
     m_sourceAgeAtAssay->setText( PhysicalUnitsLocalized::printToBestTimeUnits(ageval) );
   }
   
@@ -1107,10 +1106,7 @@ double MakeDrfSrcDef::activityAtSpectrumTime() const
   
   const int numDays = assayDate.daysTo( measDate );
   
-  SandiaDecay::NuclideMixture mix;
-  mix.addNuclideByActivity( m_nuclide, userActivity );
-  
-  return mix.activity( 24.0*3600.0*numDays, m_nuclide );
+  return MakeDrfCalc::decayedActivity( m_nuclide, userActivity, 24.0*3600.0*numDays );
 }//double activityAtSpectrumTime() const
 
 
@@ -1374,79 +1370,243 @@ void MakeDrfSrcDef::setIsEffGeometryType( const int drf_eff_geom_type )
 }//void setIsEffGeometryType( const bool is_fixed )
 
 
-std::string MakeDrfSrcDef::toGadrasLikeSourceString() const
+MakeDrfCalc::SourceSpec MakeDrfSrcDef::toSourceSpec() const
 {
-  string answer;
-  if( m_nuclide )
+  MakeDrfCalc::SourceSpec spec;
+  spec.nuclide = m_nuclide;
+  spec.activity = enteredActivity();
+
+  const double frac_uncert = fractionalActivityUncertainty();
+  if( frac_uncert > 0.0 )
   {
-    //m_nuclide->symbol == 'U235m2'
-    const size_t numpos = m_nuclide->symbol.find_first_of("0123456789");
-    assert( numpos != string::npos );
-    string numbers = m_nuclide->symbol.substr(numpos);  //235m2
-    string meta;
-    const size_t metapos = numbers.find_first_not_of("0123456789");
-    if( metapos != string::npos )
+    spec.activityUncert = frac_uncert;
+    spec.activityUncertIsFraction = true;
+    spec.coverageFactor = 1.0;
+  }
+
+  if( m_nuclide && m_useAgeInfo->isChecked() )
+  {
+    const WDate assayDate = m_assayDate->date();
+    if( !assayDate.isValid() )
+      throw runtime_error( "Assay date invalid" );
+
+    spec.referenceTime = SpecUtils::time_from_string( assayDate.toString("yyyy-MM-dd").toUTF8().c_str() );
+    spec.referenceHasTimeOfDay = false;
+
+    // As #ageAtSpectrumTime reads the age at assay: blank is zero
+    if( !PeakDef::ageFitNotAllowed( m_nuclide ) )
     {
-      meta = numbers.substr(metapos);  //m2
-      numbers = numbers.substr(0,metapos); //235
+      string age = m_sourceAgeAtAssay->text().toUTF8();
+      SpecUtils::trim( age );
+      spec.ageAtReference = 0.0;
+      if( !age.empty() && (age.find_first_not_of("+-0.") != string::npos) )
+        spec.ageAtReference = PhysicalUnitsLocalized::stringToTimeDurationPossibleHalfLife( age, m_nuclide->halfLife );
     }
-    
-    answer = numbers + m_nuclide->symbol.substr(0,numpos) + meta;
-  }//if( m_nuclide )
-  
-  if( !answer.empty() )
-    answer += ",";
-  
-  const double activity = activityAtSpectrumTime();
-  const bool useCi = !UserPreferences::preferenceValue<bool>( "DisplayBecquerel", InterSpec::instance() );
-  answer += PhysicalUnits::printToBestActivityUnits(activity,5,useCi);
-  
+  }//if( aging is used )
+
+  if( !m_distanceEdit->isHidden() )
+  {
+    spec.distance = distance();
+    spec.distanceUncert = distanceUncertainty();
+  }
+
   if( m_shieldingSelect && m_useShielding->isChecked() )
   {
-    double an = 14, ad = 0.0;
     if( m_shieldingSelect->isGenericMaterial() )
     {
       if( !m_shieldingSelect->atomicNumberEdit()->text().empty()
          && !m_shieldingSelect->arealDensityEdit()->text().empty() )
       {
-        an = m_shieldingSelect->atomicNumber();
-        ad = m_shieldingSelect->arealDensity();
+        spec.shieldAtomicNumber = m_shieldingSelect->atomicNumber();
+        spec.shieldArealDensity = m_shieldingSelect->arealDensity();
+      }
+    }else if( const std::shared_ptr<const Material> mat = m_shieldingSelect->material() )
+    {
+      spec.shieldMaterial = mat->name;
+      spec.shieldThickness = m_shieldingSelect->thickness();
+    }
+  }//if( user is using shielding )
+
+  // What the inputs cannot show of a source read from a file, kept while the inputs it would come
+  //  from are as they were set: a re-saved file then says what the original did.  Another activity or
+  //  reference date is another certificate, so its note (a certificate number, say) goes too.
+  if( m_loadedSpec && (m_loadedSpec->nuclide == spec.nuclide) )
+  {
+    const MakeDrfCalc::SourceSpec &loaded = *m_loadedSpec;
+    const auto day_of = []( const std::optional<SpecUtils::time_point_t> &t ) -> string {
+      return t ? SpecUtils::to_extended_iso_string( *t ).substr( 0, 10 ) : string();
+    };
+
+    // The activity input shows 8 digits, and the percentage three decimals at most
+    const bool same_activity = (fabs( spec.activity - loaded.activity )
+                                <= 1.0E-6 * std::max( fabs( spec.activity ), fabs( loaded.activity ) ));
+    const bool same_day = (day_of( spec.referenceTime ) == day_of( loaded.referenceTime ));
+
+    if( same_activity && same_day )
+    {
+      spec.activity = loaded.activity;
+      spec.note = loaded.note;
+
+      if( fabs( 100.0*(spec.fracActivityUncert() - loaded.fracActivityUncert()) ) < 6.0E-4 )
+      {
+        spec.activityUncert = loaded.activityUncert;
+        spec.activityUncertIsFraction = loaded.activityUncertIsFraction;
+        spec.coverageFactor = loaded.coverageFactor;
+      }
+
+      if( spec.referenceTime && loaded.referenceHasTimeOfDay )
+      {
+        spec.referenceTime = loaded.referenceTime;
+        spec.referenceHasTimeOfDay = true;
+      }
+    }//if( the same certificate )
+  }//if( the source was read from a file )
+
+  return spec;
+}//toSourceSpec()
+
+
+std::string MakeDrfSrcDef::measurementDateIso() const
+{
+  if( !m_nuclide || !m_useAgeInfo->isChecked() )
+    return "";
+
+  const WDate date = m_drfMeasurementDate->date();
+  return date.isValid() ? date.toString( "yyyy-MM-dd" ).toUTF8() : string();
+}//measurementDateIso()
+
+
+void MakeDrfSrcDef::setFromSourceSpec( const MakeDrfCalc::SourceSpec &spec )
+{
+  m_loadedSpec = std::make_shared<const MakeDrfCalc::SourceSpec>( spec );
+
+  // As many digits as it takes for the fit to be as it was - more than a person would type, when
+  //  the value is not a round one - but no zeros that say nothing: "20.500000 cm" is "20.5 cm".
+  const auto no_trailing_zeros = []( const string &text ) -> string {
+    const string trimmed = std::regex_replace( text, std::regex( "(\\.\\d*?)0+(?=\\D|$)" ), "$1" );
+    return std::regex_replace( trimmed, std::regex( "\\.(?=\\D|$)" ), "" );
+  };//no_trailing_zeros lambda
+
+  if( spec.distance > 0.0 )
+  {
+    m_distanceEdit->setText( PhysicalUnits::printToBestLengthUnitsCompact( spec.distance, 9 ) );
+    m_distanceUncertEdit->setText( (spec.distanceUncert > 0.0)
+                                   ? PhysicalUnits::printToBestLengthUnitsCompact( spec.distanceUncert, 9 ) : string() );
+  }
+
+  if( spec.activity > 0.0 )
+  {
+    // In the units it is the rounder number in: 390.2 kBq is not better read as 10.5459459 uCi
+    const bool useCi = !UserPreferences::preferenceValue<bool>( "DisplayBecquerel", InterSpec::instance() );
+    const string preferred = no_trailing_zeros( PhysicalUnits::printToBestActivityUnits( spec.activity, 8, useCi ) );
+    const string other = no_trailing_zeros( PhysicalUnits::printToBestActivityUnits( spec.activity, 8, !useCi ) );
+    m_activityEdit->setText( (other.size() < preferred.size()) ? other : preferred );
+  }
+
+  const double percent_uncert = 100.0 * spec.fracActivityUncert();
+  if( fabs( 10.0*percent_uncert - std::round( 10.0*percent_uncert ) ) > 1.0E-6 )
+    m_activityUncertainty->setDecimals( 3 );
+  m_activityUncertainty->setValue( percent_uncert );
+
+  const bool ages = (m_nuclide && !PeakDef::ageFitNotAllowed( m_nuclide ));
+  if( m_nuclide && spec.referenceTime )
+  {
+    const string when = SpecUtils::to_extended_iso_string( *spec.referenceTime ).substr( 0, 10 );
+    m_useAgeInfo->setChecked( true );
+    m_assayDate->setDate( WDate::fromString( WString::fromUTF8(when), "yyyy-MM-dd" ) );
+    // An age that was not given is left as this tool starts it: the typical age, as it is assumed
+    //  wherever else it is not given (MakeDrfCalc::typicalAgeAtAssay) - it matters: the U x-rays
+    //  an Am-241 source grows in a percent of in a decade sit in peaks of its own lines.
+    if( ages && (spec.ageAtReference >= 0.0) )
+      m_sourceAgeAtAssay->setText( no_trailing_zeros(
+                                PhysicalUnitsLocalized::printToBestTimeUnits( spec.ageAtReference, 6 ) ) );
+
+    // As #useAgeInfoUserToggled, but for telling anyone
+    m_table->rowAt(sm_assay_date_row)->setHidden( false );
+    m_table->rowAt(sm_spec_date_row)->setHidden( false );
+    m_table->rowAt(sm_age_at_assay_row)->setHidden( !ages );
+    m_table->rowAt(sm_decayed_info_row)->setHidden( false );
+    m_assayDate->setDisabled( false );
+    m_drfMeasurementDate->setDisabled( false );
+    m_sourceInfoAtMeasurement->setDisabled( false );
+    m_sourceAgeAtAssay->setDisabled( false );
+    m_assayDate->dateValidator()->setMandatory( true );
+    m_drfMeasurementDate->dateValidator()->setMandatory( true );
+    updateActivityLabel();
+  }else if( ages && (spec.ageAtReference >= 0.0) )
+  {
+    setAgeAtMeas( spec.ageAtReference );
+  }
+
+  try
+  {
+    if( !spec.shieldMaterial.empty() )
+    {
+      m_shieldingSelect->setMaterialNameAndThickness( spec.shieldMaterial,
+                                PhysicalUnits::printToBestLengthUnitsCompact( spec.shieldThickness, 9 ) );
+      m_useShielding->setChecked();
+      m_shieldingSelect->setHidden( false );
+    }else if( (spec.shieldAtomicNumber >= 1.0) && (spec.shieldArealDensity > 0.0) )
+    {
+      m_useShielding->setChecked();
+      m_shieldingSelect->setHidden( false );
+      m_shieldingSelect->setAtomicNumberAndArealDensity( spec.shieldAtomicNumber, spec.shieldArealDensity );
+    }
+  }catch( std::exception &e )
+  {
+    cerr << "MakeDrfSrcDef::setFromSourceSpec: could not set shielding: " << e.what() << endl;
+  }
+
+  validate();
+  updateAgedText();
+}//setFromSourceSpec(...)
+
+
+std::string MakeDrfSrcDef::toGadrasLikeSourceString() const
+{
+  MakeDrfCalc::SourceRemarkInput src;
+  src.nuclide = m_nuclide;
+  src.activity = activityAtSpectrumTime();
+  src.useCurie = !UserPreferences::preferenceValue<bool>( "DisplayBecquerel", InterSpec::instance() );
+  
+  if( m_shieldingSelect && m_useShielding->isChecked() )
+  {
+    src.hasShielding = true;
+    if( m_shieldingSelect->isGenericMaterial() )
+    {
+      if( !m_shieldingSelect->atomicNumberEdit()->text().empty()
+         && !m_shieldingSelect->arealDensityEdit()->text().empty() )
+      {
+        src.shieldAtomicNumber = m_shieldingSelect->atomicNumber();
+        src.shieldArealDensity = m_shieldingSelect->arealDensity();
       }
     }else
     {
       std::shared_ptr<const Material> mat = m_shieldingSelect->material();
       if( mat )
       {
-        an = mat->massWeightedAtomicNumber();
-        ad = mat->density * m_shieldingSelect->thickness();
+        src.shieldAtomicNumber = mat->massWeightedAtomicNumber();
+        src.shieldArealDensity = mat->density * m_shieldingSelect->thickness();
       }//if( mat )
     }//if( shield->isGenericMaterial() ) / else
-    
-    // GADRAS convention, and what MakeDrf reads back: {atomic number, areal density in g/cm2}
-    const double ad_g_cm2 = ad / (PhysicalUnits::gram / PhysicalUnits::cm2);
-    answer += "{" + std::to_string(an) + "," + std::to_string(ad_g_cm2) + "}";
   }//if( user is using shielding )
   
   const bool mayEvolve = (m_nuclide && !PeakDef::ageFitNotAllowed(m_nuclide));
   const double age = ageAtSpectrumTime();
   if( mayEvolve && age >= 0.0 )
-    answer += " Age=" + PhysicalUnitsLocalized::printToBestTimeUnits(age);
+    src.ageText = PhysicalUnits::printToBestTimeUnits( age );  //English units: GADRAS, and the file's readers, read them
   
   try
   {
     // A fixed geometry has no distance (and distance() asserts against being asked)
-    const double dist = m_distanceEdit->isHidden() ? 0.0 : distance();
-    if( dist > 0.0 )
-      answer += " Distance=" + PhysicalUnits::printToBestLengthUnits( dist, 6 );
-    const double dist_uncert = distanceUncertainty();
-    if( (dist > 0.0) && (dist_uncert > 0.0) )
-      answer += " DistanceUncert=" + PhysicalUnits::printToBestLengthUnits( dist_uncert, 6 );
+    src.distance = m_distanceEdit->isHidden() ? 0.0 : distance();
+    src.distanceUncert = distanceUncertainty();
   }catch( std::exception &e )
   {
     // Fixed geometry or something
   }
   
-  return answer;
+  return MakeDrfCalc::gadrasLikeSourceString( src );
 }//std::string toGadrasLikeSourceString() const
 
 

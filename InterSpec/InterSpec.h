@@ -41,6 +41,7 @@
 //Without including InterSpecUser.h here, we get some weird issues with the
 //  DB optimistic versioning...
 #include "InterSpec/InterSpecUser.h"
+#include "InterSpec/SpectrumChartImage.h"
 
 class PeakDef;
 class PopupDiv;
@@ -62,6 +63,7 @@ class AddNewPeakDialog;
 class MakeDrfWindow;
 class OneOverR2Calc;
 class SpectrumChart;
+class ClientImageRasterizer;
 class UseInfoWindow;
 class WarningWidget;
 class DoseCalcWindow;
@@ -598,23 +600,44 @@ public:
    */
   void saveChartToImg( const bool spectrum, const bool asPng );
 
-  /** Capture the spectrum chart as a base64-encoded image via JavaScript round-trip.
-   Delegates to D3SpectrumDisplayDiv::captureChartImage().
-   Callback receives: (base64Data, mimeType, widthPx, heightPx).
+  /** An image of the spectrum chart, as it is showing: captured from the browser's D3 chart
+   (`D3SpectrumDisplayDiv::captureChartImage()`) - or, in builds with no browser (the stdio MCP
+   server), drawn on the server (`SpectrumChartImage::paintSpectrum`, via `renderPaintedImage`).
+   `callback` is called exactly once, on the session thread, possibly before this returns.
    */
   void captureSpectrumImage( const std::string &format, int maxLongestSide,
                              std::optional<std::pair<double,double>> energyRange,
                              std::optional<bool> yAxisLog,
                              std::optional<bool> backgroundSubtract,
-                             std::function<void(std::string, std::string, int, int)> callback );
+                             SpectrumChartImage::ImageCallback callback );
 
-  /** Capture the time history chart as a base64-encoded image via JavaScript round-trip.
-   Delegates to D3TimeChart::captureChartImage().
-   Callback receives: (base64Data, mimeType, widthPx, heightPx).
+  /** As `captureSpectrumImage`, for the time history chart (`D3TimeChart::captureChartImage()`, or
+   `SpectrumChartImage::paintTimeSeries`).
    @throws std::runtime_error if time chart is not available or not visible.
    */
   void captureTimeChartImage( const std::string &format, int maxLongestSide,
-                              std::function<void(std::string, std::string, int, int)> callback );
+                              SpectrumChartImage::ImageCallback callback );
+
+  /** Renders `paint` (which paints onto the device it is given) to a `width` x `height` pixel image
+   of `format` ("png", "jpeg", or "svg"), on a `background` fill, in any build: with this build's
+   raster renderer if it has one (`SpectrumChartImage::setDefaultRasterRenderer()`), or else as SVG
+   that the connected browser rasterizes (`ClientImageRasterizer`).  Follow the painter rules in
+   SpectrumChartImage.h.  `callback` is called exactly once, on the session thread, possibly before
+   this returns.
+
+   Developer switch: the environment variable INTERSPEC_CHART_IMAGE_PATH=browser skips the raster
+   renderer (so the browser rasterizes), and =server (or =browser) makes `captureSpectrumImage` and
+   `captureTimeChartImage` use this function instead of the D3 charts.
+   */
+  void renderPaintedImage( int width, int height, const std::string &format,
+                           const Wt::WColor &background,
+                           std::function<void( Wt::WPaintDevice & )> paint,
+                           SpectrumChartImage::ImageCallback callback );
+
+  /** The session's browser-side image maker (created on first use); nullptr once this InterSpec is
+   being destroyed.
+   */
+  ClientImageRasterizer *clientImageRasterizer();
 
   //displayScaleFactor(...): the live time scale factor used by to display
   //  the histogram returned by displayedHistogram( spectrum_type ).
@@ -1690,6 +1713,12 @@ protected:
   std::shared_ptr<PeakModel> m_peakModel;
   D3SpectrumDisplayDiv *m_spectrum;
   D3TimeChart *m_timeSeries;
+
+  /** See clientImageRasterizer(); destroyed early in ~InterSpec (failing any requests in progress). */
+  std::unique_ptr<ClientImageRasterizer> m_clientImageRasterizer;
+
+  /** Set at the start of ~InterSpec, so nothing new (e.g., m_clientImageRasterizer) gets created. */
+  bool m_beingDestructed;
   
   PopupDivMenu *m_detectorToShowMenu;
   Wt::Core::observing_ptr<Wt::WPushButton> m_mobileMenuButton;

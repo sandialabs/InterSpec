@@ -25,8 +25,10 @@
 
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <string>
 #include <vector>
+#include <cstddef>
 #include <sstream>
 #include <iostream>
 #include <algorithm>
@@ -93,7 +95,11 @@ namespace
     stringstream valstrm;
     for( size_t i = 0; i < values.size(); ++i )
     {
-      snprintf( buffer, sizeof(buffer), "%1.8E", values[i] );
+      // A covariance is mostly exact zeros (uncorrelated nodes): "0" reads back the same
+      if( values[i] == 0.0f )
+        snprintf( buffer, sizeof(buffer), "0" );
+      else
+        snprintf( buffer, sizeof(buffer), "%1.8E", values[i] );
       valstrm << (i ? " " : "") << buffer;
     }
 
@@ -1179,6 +1185,39 @@ std::shared_ptr<DetectorEfficiencyUncert> MeasuredDrfPoints::toEfficiencyUncert(
 
   if( merged.size() < 2 )
     return nullptr;
+
+  // More points than the covariance may have nodes (a detector characterized with many-line
+  //  sources - Eu-152 alone can give seventy): the two nodes nearest in log-energy are merged, as
+  //  duplicates are above, until they fit.  The points themselves are all kept, and the curve fit
+  //  to them has its own covariance; this one is the fallback for other representations.
+  while( merged.size() > DetectorEfficiencyUncert::sm_maxCovarianceNodes )
+  {
+    size_t closest = 0;
+    double closest_dist = std::numeric_limits<double>::max();
+    for( size_t i = 0; (i + 1) < merged.size(); ++i )
+    {
+      const double dist = std::log( static_cast<double>(merged[i+1].energy) / merged[i].energy );
+      if( dist < closest_dist )
+      {
+        closest_dist = dist;
+        closest = i;
+      }
+    }//for( loop over adjacent nodes )
+
+    MergedPt &keep = merged[closest];
+    const MergedPt &drop = merged[closest + 1];
+    
+    // The merged node is of the source that weighs the more in it, so it stays correlated with
+    //  that source's other nodes
+    if( (drop.invStatVar * drop.cert) > (keep.invStatVar * keep.cert) )
+      keep.sourceKey = drop.sourceKey;
+    
+    keep.energy = static_cast<float>( (keep.energy*keep.invStatVar + drop.energy*drop.invStatVar)
+                                      / (keep.invStatVar + drop.invStatVar) );
+    keep.invStatVar += drop.invStatVar;
+    keep.cert = std::max( keep.cert, drop.cert );
+    merged.erase( begin(merged) + static_cast<std::ptrdiff_t>( closest + 1 ) );
+  }//while( there are more nodes than the covariance may have )
 
   const size_t n = merged.size();
   vector<float> energies( n );

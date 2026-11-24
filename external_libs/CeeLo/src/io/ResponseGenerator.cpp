@@ -2134,23 +2134,10 @@ std::shared_ptr<DetectorResponse> ResponseGenerator::generate(
 
 // ---------------------------------------------------------------------------
 
-void ResponseGenerator::ground_to_points(DetectorResponse& resp,
-                                         std::vector<GroundingPoint> points,
-                                         bool curve_derived) {
-    if (points.empty())
-        throw std::runtime_error("ground_to_points: no points");
+namespace {
 
-    // Model efficiencies with any existing grounding REMOVED (k is a ratio
-    // to the ungrounded model).
-    resp.grounding = GroundingBlock();
-    for (GroundingPoint& p : points) {
-        if (p.model_eff > 0.0) continue;
-        const double theta = std::acos(std::min(std::max(p.cos_theta, -1.0), 1.0));
-        const EffResult r = resp.eps_fep(p.energy_keV, theta,
-                                         p.phi_deg * kPi / 180.0, p.distance_cm);
-        p.model_eff = r.value;
-    }
-
+/// The grounding fit's knots (ln keV) for points at the ln-energies `ln_es` (any order).
+std::vector<double> grounding_knots(std::vector<double> ln_es, bool curve_derived) {
     // Knot selection.  The right number of hats depends on whether the points
     // carry statistical scatter, so the two regimes are handled separately:
     //
@@ -2165,15 +2152,20 @@ void ResponseGenerator::ground_to_points(DetectorResponse& resp,
     //
     //  - raw measured points DO carry scatter, and there more hats hurt: with
     //    5% scatter, leave-one-out against the noiseless truth favours ~6 hats
-    //    over a saturated fit (2.7% vs 3.2% rms).  So cap at 6, and place the
-    //    knots at data quantiles rather than uniformly in ln-E, which keeps
-    //    ~2 points per interval and avoids the unsupported-knot degeneracy
-    //    that uniform placement produces on clustered energies.
+    //    over a saturated fit (2.7% vs 3.2% rms).  So cap at 6, and spread the
+    //    knots evenly in ln-E over the measured range, each moved onto the
+    //    nearest measured energy (so every knot is supported, and clustered
+    //    energies leave no knot without data).  Not at quantiles of the points:
+    //    one source with many lines then pulls most knots into its own range.
+    //    On a real HPGe calibration (JRC point sources, 31-1769 keV) Eu-152's
+    //    ~65 of ~90 points left a single 35-245 keV interval, which had to
+    //    straddle the model's low-energy shape error; the grounded response
+    //    missed 245-303 keV lines by 3-6%, and synthetic truths with
+    //    low-energy structure were recovered to 4.5-5% rms against 2.3-3%
+    //    with log-spaced knots (no loss on flat or linear truths).
     //
     // Sorted point ln-energies; knots are chosen from these, so every knot is
     // supported by data by construction.
-    std::vector<double> ln_es;
-    for (const GroundingPoint& p : points) ln_es.push_back(std::log(p.energy_keV));
     std::sort(ln_es.begin(), ln_es.end());
 
     // Distinct energies, merging any within ~1% of each other (a hat pair that
@@ -2191,60 +2183,235 @@ void ResponseGenerator::ground_to_points(DetectorResponse& resp,
         // intervals need 2*(n_knots-1) points, i.e. n_knots <= N/2 + 1.  Always
         // allow the 2 needed to express a slope, since a linear ln-k trend is
         // the dominant real structure and a constant would miss it entirely.
-        const int n_support = std::max(2, static_cast<int>(points.size()) / 2 + 1);
+        const int n_support = std::max(2, static_cast<int>(ln_es.size()) / 2 + 1);
         const int n_knots = std::max(1, std::min({6, static_cast<int>(ln_distinct.size()),
                                                   n_support}));
         if (n_knots == 1) {
             knots.push_back(ln_es.front());
         } else {
-            // Quantiles of the point energies, so intervals hold roughly equal
-            // numbers of points.
-            const size_t last = ln_es.size() - 1;
+            // Evenly spaced targets in ln-E, each moved to the nearest distinct
+            // measured energy (the lower one on a tie).
+            const double lo = ln_es.front(), hi = ln_es.back();
             for (int i = 0; i < n_knots; ++i) {
-                const size_t idx = static_cast<size_t>(
-                    std::llround(double(i) * double(last) / double(n_knots - 1)));
-                knots.push_back(ln_es[idx]);
+                const double target = lo + (hi - lo) * double(i) / double(n_knots - 1);
+                double nearest = ln_distinct.front();
+                for (const double x : ln_distinct)
+                    if (std::fabs(x - target) < std::fabs(nearest - target)) nearest = x;
+                knots.push_back(nearest);
             }
-            // Quantiles can coincide when energies are clustered; a repeated
+            // Targets in a sparse stretch can land on the same energy; a repeated
             // knot would make the basis singular.
             knots.erase(std::unique(knots.begin(), knots.end(),
                                     [](double x, double y) { return y - x < 0.01; }),
                         knots.end());
+
+            // Make up any knots so lost: split the widest interval that has a
+            // measured energy inside it, at the energy nearest its middle.
+            while (static_cast<int>(knots.size()) < n_knots) {
+                double best_width = -1.0, best_x = 0.0;
+                for (size_t i = 0; i + 1 < knots.size(); ++i) {
+                    const double a = knots[i], b = knots[i + 1], mid = 0.5 * (a + b);
+                    bool found = false;
+                    double x_mid = 0.0;
+                    for (const double x : ln_distinct) {
+                        if (x < a + 0.01 || x > b - 0.01) continue;
+                        if (!found || std::fabs(x - mid) < std::fabs(x_mid - mid)) x_mid = x;
+                        found = true;
+                    }
+                    if (found && (b - a > best_width)) {
+                        best_width = b - a;
+                        best_x = x_mid;
+                    }
+                }
+                if (best_width < 0.0) break;
+                knots.insert(std::upper_bound(knots.begin(), knots.end(), best_x), best_x);
+            }
         }
     }
-    const int n_knots = static_cast<int>(knots.size());
+    return knots;
+}
 
-    const size_t n = points.size();
+/// GLS of ln(measured/model) on the hat basis at `knots`, over the points `idx` of `pts`, with
+/// `tau`^2 added to each point's variance (see GroundingOptions).  `source_ids` (parallel to `pts`;
+/// negative for none) groups the points whose certificate uncertainty is shared.
+struct GroundingGls {
+    double tau = 0.0;
+    Eigen::VectorXd c;      ///< ln k at the knots
+    Eigen::MatrixXd C;      ///< their covariance
+    double reml_nll = 0.0;  ///< restricted negative log-likelihood of tau, up to a constant
+};
+
+GroundingGls grounding_gls(const std::vector<GroundingPoint>& pts, const std::vector<int>& source_ids,
+                           const std::vector<size_t>& idx, const std::vector<double>& knots, double tau) {
+    const size_t n = idx.size();
+    const int n_knots = static_cast<int>(knots.size());
     Eigen::MatrixXd X(n, n_knots);
     Eigen::VectorXd y(n);
     Eigen::MatrixXd V = Eigen::MatrixXd::Zero(n, n);
     for (size_t i = 0; i < n; ++i) {
-        const GroundingPoint& p = points[i];
-        if (p.model_eff <= 0.0 || p.measured_eff <= 0.0)
-            throw std::runtime_error("ground_to_points: non-positive efficiency");
+        const GroundingPoint& p = pts[idx[i]];
         const std::vector<double> B = hat_basis(std::log(p.energy_keV), knots);
         for (int j = 0; j < n_knots; ++j) X(i, j) = B[j];
         y(i) = std::log(p.measured_eff / p.model_eff);
-        V(i, i) = p.frac_stat_sigma * p.frac_stat_sigma + 1e-8;
+        V(i, i) = p.frac_stat_sigma * p.frac_stat_sigma + 1e-8 + tau * tau;
     }
     // Per-source certificate blocks: fully correlated within a source.
-    for (size_t i = 0; i < n; ++i)
+    for (size_t i = 0; i < n; ++i) {
+        const int src = source_ids[idx[i]];
+        if (src < 0) continue;
         for (size_t j = 0; j < n; ++j)
-            if (!points[i].source_key.empty() &&
-                points[i].source_key == points[j].source_key)
-                V(i, j) += points[i].frac_cert_sigma * points[j].frac_cert_sigma;
+            if (source_ids[idx[j]] == src)
+                V(i, j) += pts[idx[i]].frac_cert_sigma * pts[idx[j]].frac_cert_sigma;
+    }
 
-    const Eigen::MatrixXd Vinv = V.llt().solve(Eigen::MatrixXd::Identity(n, n));
-    const Eigen::MatrixXd XtVi = X.transpose() * Vinv;
-    const Eigen::MatrixXd C = (XtVi * X).ldlt().solve(
-        Eigen::MatrixXd::Identity(n_knots, n_knots));
-    const Eigen::VectorXd c = C * (XtVi * y);
+    // Solves against the Cholesky factor rather than forming V^-1: it runs for every trial tau
+    const Eigen::LLT<Eigen::MatrixXd> v_llt(V);
+    const Eigen::MatrixXd ViX = v_llt.solve(X);
+    const Eigen::VectorXd Viy = v_llt.solve(y);
+    const Eigen::MatrixXd A = X.transpose() * ViX;
+    const Eigen::VectorXd b = X.transpose() * Viy;
+    const Eigen::LDLT<Eigen::MatrixXd> a_ldlt(A);
+
+    GroundingGls answer;
+    answer.tau = tau;
+    answer.C = a_ldlt.solve(Eigen::MatrixXd::Identity(n_knots, n_knots));
+    answer.c = answer.C * b;
+
+    double log_det_v = 0.0, log_det_a = 0.0;
+    for (size_t i = 0; i < n; ++i)
+        log_det_v += 2.0 * std::log(v_llt.matrixL()(static_cast<Eigen::Index>(i), static_cast<Eigen::Index>(i)));
+    for (int i = 0; i < n_knots; ++i) log_det_a += std::log(std::max(a_ldlt.vectorD()(i), 1e-300));
+    const double chi2 = y.dot(Viy) - answer.c.dot(b);  // r' V^-1 r, as A c = b
+    answer.reml_nll = 0.5 * (log_det_v + log_det_a + chi2);
+    return answer;
+}
+
+/// The REML estimate of tau within [lo, hi], with the fit at it: a log-spaced scan (the objective
+/// need not be unimodal), then golden-section refinement within the best scan point's neighbours.
+GroundingGls reml_tau(const std::vector<GroundingPoint>& pts, const std::vector<int>& source_ids,
+                      const std::vector<size_t>& idx, const std::vector<double>& knots, double lo,
+                      double hi) {
+    const auto at = [&](double t) { return grounding_gls(pts, source_ids, idx, knots, t); };
+    GroundingGls best = at(lo);
+    if (!(hi > lo)) return best;
+
+    const double a = std::min(std::max(lo, 1e-4), hi);  // a log scale needs a positive start
+    std::vector<double> grid;
+    if (lo < a) grid.push_back(lo);
+    const int n_steps = 24;
+    for (int i = 0; i <= n_steps; ++i) grid.push_back(a * std::pow(hi / a, double(i) / n_steps));
+
+    size_t best_index = 0;
+    for (size_t i = 1; i < grid.size(); ++i) {
+        GroundingGls trial = at(grid[i]);
+        if (trial.reml_nll < best.reml_nll) { best = std::move(trial); best_index = i; }
+    }
+
+    // The bracket is two scan steps; 15 golden steps leave 1e-3 of it
+    double l = grid[best_index > 0 ? best_index - 1 : 0];
+    double u = grid[std::min(best_index + 1, grid.size() - 1)];
+    const double g = 0.5 * (std::sqrt(5.0) - 1.0);
+    double x1 = u - g * (u - l), x2 = l + g * (u - l);
+    GroundingGls f1 = at(x1), f2 = at(x2);
+    for (int it = 0; it < 15; ++it) {
+        if (f1.reml_nll < f2.reml_nll) { u = x2; x2 = x1; f2 = std::move(f1); x1 = u - g * (u - l); f1 = at(x1); }
+        else { l = x1; x1 = x2; f1 = std::move(f2); x2 = l + g * (u - l); f2 = at(x2); }
+    }
+    for (GroundingGls* f : {&f1, &f2})
+        if (f->reml_nll < best.reml_nll) best = std::move(*f);
+    return best;
+}
+
+}  // namespace
+
+void ResponseGenerator::ground_to_points(DetectorResponse& resp,
+                                         std::vector<GroundingPoint> points,
+                                         bool curve_derived,
+                                         const GroundingOptions& options) {
+    if (points.empty())
+        throw std::runtime_error("ground_to_points: no points");
+
+    // Model efficiencies with any existing grounding REMOVED (k is a ratio
+    // to the ungrounded model).
+    resp.grounding = GroundingBlock();
+    for (GroundingPoint& p : points) {
+        p.scatter_outlier = false;
+        if (p.model_eff > 0.0) continue;
+        const double theta = std::acos(std::min(std::max(p.cos_theta, -1.0), 1.0));
+        const EffResult r = resp.eps_fep(p.energy_keV, theta,
+                                         p.phi_deg * kPi / 180.0, p.distance_cm);
+        p.model_eff = r.value;
+    }
+    for (const GroundingPoint& p : points)
+        if (p.model_eff <= 0.0 || p.measured_eff <= 0.0)
+            throw std::runtime_error("ground_to_points: non-positive efficiency");
+
+    const size_t n = points.size();
+    std::vector<double> ln_es;
+    for (const GroundingPoint& p : points) ln_es.push_back(std::log(p.energy_keV));
+    const std::vector<double> knots = grounding_knots(ln_es, curve_derived);
+    const int n_knots = static_cast<int>(knots.size());
+
+    // Points sharing a certificate, by number (compared for every trial tau)
+    std::vector<int> source_ids(n, -1);
+    {
+        std::map<std::string, int> ids;
+        for (size_t i = 0; i < n; ++i)
+            if (!points[i].source_key.empty())
+                source_ids[i] = ids.emplace(points[i].source_key, static_cast<int>(ids.size())).first->second;
+    }
+
+    // The points' extra scatter (GroundingOptions).  Estimated by REML over the points within
+    // outlier_z of the fit - starting from all of them, and repeated until that set settles - but
+    // never from fewer than half of them, nor from too few to leave two degrees of freedom.
+    double tau = 0.0;
+    std::vector<char> counted(n, 1), tau_from(n, 1);  // tau_from: the points the tau used is of
+    if (!curve_derived) {
+        const double lo = std::max(0.0, options.min_line_frac_sigma);
+        const double hi = std::max(lo, options.max_line_frac_sigma);
+        tau = lo;
+        for (int iter = 0; options.estimate_line_scatter && iter < 10; ++iter) {
+            std::vector<size_t> idx;
+            std::vector<double> ln_sub;
+            for (size_t i = 0; i < n; ++i)
+                if (counted[i]) { idx.push_back(i); ln_sub.push_back(ln_es[i]); }
+            const std::vector<double> sub_knots = grounding_knots(ln_sub, false);
+            if (idx.size() < sub_knots.size() + 2) break;
+
+            const GroundingGls sub = reml_tau(points, source_ids, idx, sub_knots, lo, hi);
+            tau = sub.tau;
+            tau_from = counted;
+
+            std::vector<char> within(n, 0);
+            size_t n_within = 0;
+            for (size_t i = 0; i < n; ++i) {
+                const GroundingPoint& p = points[i];
+                const std::vector<double> B = hat_basis(ln_es[i], sub_knots);
+                double fitted = 0.0;
+                for (size_t j = 0; j < B.size(); ++j) fitted += B[j] * sub.c(static_cast<Eigen::Index>(j));
+                const double cert = p.source_key.empty() ? 0.0 : p.frac_cert_sigma;
+                const double var = p.frac_stat_sigma * p.frac_stat_sigma + 1e-8 + cert * cert + tau * tau;
+                within[i] = (std::fabs(std::log(p.measured_eff / p.model_eff) - fitted)
+                             <= options.outlier_z * std::sqrt(var));
+                n_within += within[i];
+            }
+            if ((2 * n_within < n) || (within == counted)) break;
+            counted = within;
+        }
+        if (options.estimate_line_scatter)
+            for (size_t i = 0; i < n; ++i) points[i].scatter_outlier = !tau_from[i];
+    }
+
+    std::vector<size_t> all(n);
+    for (size_t i = 0; i < n; ++i) all[i] = i;
+    const GroundingGls fit = grounding_gls(points, source_ids, all, knots, tau);
 
     GroundingBlock& g = resp.grounding;
     g.curve_derived = curve_derived;
+    g.line_frac_sigma = tau;
     g.points = std::move(points);
     g.knot_ln_energies = knots;
-    g.ln_k.assign(c.data(), c.data() + n_knots);
+    g.ln_k.assign(fit.c.data(), fit.c.data() + n_knots);
     // A response that carries `model_transfer` already applies the off-axis/near envelope on every
     // query, unconditionally.  The grounding block's own transfer would be a SECOND copy of the
     // same envelope -- and since frac_covariance carries both as correlated common modes, a doubled
@@ -2259,7 +2426,7 @@ void ResponseGenerator::ground_to_points(DetectorResponse& resp,
     g.cov.resize(static_cast<size_t>(n_knots) * n_knots);
     for (int i = 0; i < n_knots; ++i)
         for (int j = 0; j < n_knots; ++j)
-            g.cov[static_cast<size_t>(i) * n_knots + j] = C(i, j);
+            g.cov[static_cast<size_t>(i) * n_knots + j] = fit.C(i, j);
 }
 
 // ---------------------------------------------------------------------------
@@ -2669,6 +2836,99 @@ void ResponseGenerator::certify(DetectorResponse& resp,
     cert.converged = !fep_errs.empty() && (cert.fep_p95 <= opts.cert_tol);
 
     resp.certificate = std::move(cert);
+}
+
+int ResponseGenerator::near_field_total_node_count(const DetectorResponse& response) {
+    if (response.near_field.empty() || !response.tot_eff.characterized()
+        || !response.tot_eff.near_field.empty())
+        return 0;
+    const NearFieldModel& nf = response.near_field;
+    if (nf.dists_cm.size() < 2)
+        return 0;
+    return static_cast<int>(nf.energies_keV.size() * nf.cos_thetas.size()
+                            * (nf.dists_cm.size() - 1));  // the anchor row has no MC
+}
+
+bool ResponseGenerator::add_near_field_total(DetectorResponse& response,
+                                             const GenerationOptions& options_in) {
+    const int nodes_total = near_field_total_node_count(response);
+    if (nodes_total <= 0)
+        return false;
+
+    // The same graded precision generate() would use (an explicit node_precision wins).
+    GenerationOptions options = options_in;
+    if (!options.node_precision && options.precision_profile == PrecisionProfile::RelaxMild)
+        options.node_precision = relax_mild_precision_map(options.node_fep_precision);
+
+    // The far-field model generate() divides by: no table yet, no grounding, unit scale.
+    std::shared_ptr<DetectorResponse> far = DetectorResponse::from_xml_string(response.to_xml_string());
+    if (!far)
+        throw std::runtime_error("add_near_field_total: could not copy the response");
+    far->grounding = GroundingBlock{};
+    far->efficiency_scale = 1.0;
+    far->tot_eff.near_field = NearFieldModel{};
+    far->tot_eff.back_near_field = NearFieldModel{};
+    far->finalize();
+
+    NearFieldModel tn = response.near_field;   // axes + breakpoints; values replaced below
+    const size_t nnc = tn.cos_thetas.size();
+    const size_t nnd = tn.dists_cm.size();
+    int node = 0;
+    for (size_t ie = 0; ie < tn.energies_keV.size(); ++ie) {
+        const double E = tn.energies_keV[ie];
+        for (size_t ic = 0; ic < nnc; ++ic) {
+            for (size_t id = 0; id + 1 < nnd; ++id) {  // the anchor row stays ln N = 0
+                if (options.cancel && options.cancel->load())
+                    throw GenerationCancelled();
+
+                const Eigen::Vector3d src = source_position(tn.dists_cm[id], tn.cos_thetas[ic]);
+                EfficiencyCalculator calc;
+                std::vector<std::unique_ptr<Material>> owned;
+                configure_calculator(calc, response.descriptor, owned);
+                calc.set_point_source(src);
+                SimulationConfig cfg;
+                cfg.energy_keV = E;
+                // generate()'s near-field node budget, its precision target on the total.
+                apply_node_budget(cfg, options, resolve_node_precision(options, /*stage=*/3, E));
+                cfg.termination.target_total_rel_precision = cfg.termination.target_fep_rel_precision;
+                cfg.termination.target_fep_rel_precision = 0.0;
+                cfg.seed = node_seed(options.base_seed, /*stage=*/3, static_cast<uint32_t>(node));
+                const EfficiencyResult r = calc.compute(cfg);
+                ++node;
+
+                const double mc = r.total_efficiency;
+                const double model = far->eps_total_at(E, src, far->make_quadrature(src)).value;
+                const size_t idx = tn.index(ie, ic, id);
+                if (mc > 0.0 && model > 0.0) {
+                    tn.ln_n[idx] = std::log(mc / model);
+                    tn.frac_sigma[idx] = r.total_uncertainty / mc;
+                } else {
+                    // As generate(): hold the smaller-d value rather than kink the PCHIP, with an
+                    // honestly inflated sigma.
+                    tn.ln_n[idx] = (id > 0) ? tn.ln_n[tn.index(ie, ic, id - 1)] : 0.0;
+                    tn.frac_sigma[idx] = 0.75;
+                }
+
+                if (options.node_progress) {
+                    NodeProgress p;
+                    p.nodes_done = node;
+                    p.nodes_total = nodes_total;
+                    p.stage = 3;
+                    p.energy_keV = E;
+                    p.events = r.num_events_simulated;
+                    p.cpu_s = r.cpu_time_seconds;
+                    p.wall_s = r.wall_time_seconds;
+                    options.node_progress(p);
+                }
+                if (options.progress)
+                    options.progress(double(node) / nodes_total, "Near-field total");
+            }
+        }
+    }
+
+    response.tot_eff.near_field = std::move(tn);
+    response.tot_eff.finalize();
+    return true;
 }
 
 void ResponseGenerator::configure_calculator(

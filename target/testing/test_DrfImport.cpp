@@ -389,6 +389,40 @@ BOOST_AUTO_TEST_CASE( GadrasPair )
 }//BOOST_AUTO_TEST_CASE( GadrasPair )
 
 
+// The detector geometry a file describes, as "Import geometry from file..." and tools take it
+BOOST_AUTO_TEST_CASE( GeometryFromFile )
+{
+  set_dirs();
+
+  // A GADRAS Detector.dat that gives the crystal's shape
+  const string dat = SpecUtils::append_path( g_data_dir, "GenericGadrasDetectors/HPGe 20%/Detector.dat" );
+  string from_name = "stale";
+  vector<string> notes{ "stale" };
+  shared_ptr<const ceelo::GeometryDescriptor> geom;
+  BOOST_REQUIRE_NO_THROW( geom = DrfImport::geometryFromFile( dat, "Detector.dat", from_name, notes ) );
+  BOOST_REQUIRE( geom );
+  BOOST_CHECK( geom->problems().empty() );
+  BOOST_CHECK( geom->shape == ceelo::DetectorShape::Cylinder );
+  BOOST_CHECK_GT( geom->cylinder_dims().radius_cm, 1.0 );
+  BOOST_CHECK_GT( geom->cylinder_dims().full_length_cm, 1.0 );
+  BOOST_CHECK( !from_name.empty() && (from_name != "stale") );
+  BOOST_CHECK( std::find( begin(notes), end(notes), string("stale") ) == end(notes) );
+
+  // One that does not (its crystal length is zero): no geometry, and the parser's note of why
+  const string no_geom_dat = SpecUtils::append_path( g_data_dir, "GenericGadrasDetectors/HPGe 40%/Detector.dat" );
+  BOOST_REQUIRE_NO_THROW( geom = DrfImport::geometryFromFile( no_geom_dat, "Detector.dat", from_name, notes ) );
+  BOOST_CHECK( !geom );
+  BOOST_CHECK( from_name.empty() );
+  BOOST_CHECK_MESSAGE( !notes.empty(), "No note of why the file has no geometry" );
+
+  // Not a detector file, or not a file at all
+  BOOST_CHECK_THROW( DrfImport::geometryFromFile( SpecUtils::append_path( g_data_dir, "sandia.decay.xml" ),
+                                                  "sandia.decay.xml", from_name, notes ), std::exception );
+  BOOST_CHECK_THROW( DrfImport::geometryFromFile( SpecUtils::append_path( g_data_dir, "no_such_file.dat" ),
+                                                  "no_such_file.dat", from_name, notes ), std::exception );
+}//BOOST_AUTO_TEST_CASE( GeometryFromFile )
+
+
 BOOST_AUTO_TEST_CASE( AngleFiles )
 {
   set_dirs();

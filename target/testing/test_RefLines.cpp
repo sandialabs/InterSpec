@@ -225,6 +225,7 @@ void check_most_input_same( const RefLineInput &lhs, const RefLineInput &rhs )
   BOOST_CHECK_EQUAL( lhs.m_showAlphas, rhs.m_showAlphas );
   BOOST_CHECK_EQUAL( lhs.m_showBetas, rhs.m_showBetas );
   BOOST_CHECK_EQUAL( lhs.m_showCascades, rhs.m_showCascades );
+  BOOST_CHECK_EQUAL( lhs.m_showRandomSums, rhs.m_showRandomSums );
 }//check_most_input_same(...)
 
 
@@ -952,6 +953,162 @@ BOOST_AUTO_TEST_CASE( testCascade )
 
 
 
+BOOST_AUTO_TEST_CASE( testCascadeAnnihilation )
+{
+  SetDataDirs::set_data_dir();
+
+  // Na-22's 1274.5 keV gamma has no SandiaDecay coincidences, but its positron's annihilation
+  //  photons come with it, so the option is offered and the 511 + 1274.5 keV sum shows.
+  RefLineInput input;
+  input.m_input_txt = "Na22";
+  input.m_showGammas = true;
+  input.m_showXrays = true;
+  input.m_showCascades = true;
+  set_example_summing_detector( input, 2.54*PhysicalUnits::cm );
+
+  std::shared_ptr<ReferenceLineInfo> ref_lines;
+  BOOST_REQUIRE_NO_THROW( ref_lines = ReferenceLineInfo::generateRefLineInfo(input) );
+  BOOST_REQUIRE( ref_lines && (ref_lines->m_validity == ReferenceLineInfo::InputValidity::Valid) );
+  BOOST_CHECK( ref_lines->m_has_coincidences );
+  BOOST_CHECK( ref_lines->m_input.m_showCascades );
+
+  bool have_sum = false;
+  for( const ReferenceLineInfo::RefLine &line : ref_lines->m_ref_lines )
+  {
+    have_sum = have_sum || ((line.m_source_type == ReferenceLineInfo::RefLine::RefGammaType::CoincidenceSumPeak)
+                            && (fabs( line.m_energy - (510.999 + 1274.537) ) < 1.0));
+  }
+  BOOST_CHECK_MESSAGE( have_sum, "No Na-22 511 + 1274.5 keV cascade sum" );
+
+  // Pure beta- emitters with gammas still offer it from their gamma coincidences, and Cs-137
+  //  (one gamma, no positron) still does not
+  input.m_input_txt = "Cs137";
+  BOOST_REQUIRE_NO_THROW( ref_lines = ReferenceLineInfo::generateRefLineInfo(input) );
+  BOOST_REQUIRE( ref_lines );
+  BOOST_CHECK( !ref_lines->m_has_coincidences );
+}//BOOST_AUTO_TEST_CASE( testCascadeAnnihilation )
+
+
+BOOST_AUTO_TEST_CASE( testRandomSums )
+{
+  SetDataDirs::set_data_dir();
+
+  const auto random_sums = []( const string &src ) -> vector<ReferenceLineInfo::RefLine> {
+    RefLineInput input;
+    input.m_input_txt = src;
+    input.m_showGammas = true;
+    input.m_showXrays = true;
+    input.m_showRandomSums = true;
+
+    std::shared_ptr<ReferenceLineInfo> ref_lines;
+    BOOST_REQUIRE_NO_THROW( ref_lines = ReferenceLineInfo::generateRefLineInfo(input) );
+    BOOST_REQUIRE( ref_lines && (ref_lines->m_validity == ReferenceLineInfo::InputValidity::Valid) );
+    BOOST_CHECK( ref_lines->m_input.m_showRandomSums );
+
+    vector<ReferenceLineInfo::RefLine> answer;
+    for( const ReferenceLineInfo::RefLine &line : ref_lines->m_ref_lines )
+    {
+      if( line.m_source_type == ReferenceLineInfo::RefLine::RefGammaType::SumGammaPeak )
+        answer.push_back( line );
+    }
+    return answer;
+  };//random_sums lambda
+
+  const auto has_sum_near = []( const vector<ReferenceLineInfo::RefLine> &sums, const double energy ) -> bool {
+    for( const ReferenceLineInfo::RefLine &line : sums )
+    {
+      if( fabs( line.m_energy - energy ) < 0.5 )
+        return true;
+    }
+    return false;
+  };
+
+  // Eu-152: lines from its EC and beta- branches never come together, so their sums are pile-up
+  //  only; 121.8 + 244.7 keV are in cascade, so 366.5 keV is not offered.
+  const vector<ReferenceLineInfo::RefLine> eu = random_sums( "Eu152" );
+  BOOST_CHECK( has_sum_near( eu, 121.7817 + 344.2785 ) );
+  BOOST_CHECK( has_sum_near( eu, 344.2785 + 1408.006 ) );
+  BOOST_CHECK( !has_sum_near( eu, 121.7817 + 244.6974 ) );
+  // Sums on one of its real lines are left out (344.3 + 344.3 on 688.7 keV, 121.8 + 121.8 next
+  //  to 244.7 keV)
+  BOOST_CHECK( !has_sum_near( eu, 2.0*344.2785 ) );
+  BOOST_CHECK( !has_sum_near( eu, 2.0*121.7817 ) );
+
+  // With no detector the example HPGe's efficiency weights the sums, so U-238's L x-rays (13-20
+  //  keV), which barely reach a real detector, make no sums
+  for( const ReferenceLineInfo::RefLine &line : random_sums( "U238" ) )
+    BOOST_CHECK_MESSAGE( line.m_energy > 50.0, "U238 random sum at " << line.m_energy << " keV" );
+  for( const ReferenceLineInfo::RefLine &line : eu )
+  {
+    BOOST_CHECK( SpecUtils::istarts_with( line.m_decaystr, "Random sum Eu152" ) );
+    BOOST_CHECK( (line.m_normalized_intensity > 0.0) && (line.m_normalized_intensity <= 0.1 + 1.0E-9) );
+    BOOST_CHECK_CLOSE( line.m_sum_energies[0] + line.m_sum_energies[1], line.m_energy, 1.0E-3 );
+  }
+
+  // Ba-133: 356 + 356 keV is pile-up only; 81 + 356 = 437 keV is a cascade
+  const vector<ReferenceLineInfo::RefLine> ba = random_sums( "Ba133" );
+  BOOST_CHECK( has_sum_near( ba, 2.0*356.0129 ) );
+  BOOST_CHECK( !has_sum_near( ba, 80.9979 + 356.0129 ) );
+
+  // Cs-137: just the self sum
+  const vector<ReferenceLineInfo::RefLine> cs = random_sums( "Cs137" );
+  BOOST_CHECK( has_sum_near( cs, 2.0*661.657 ) );
+
+  // Am-241's 59.5 keV with itself: a rare cascade (98.97 keV with an L x-ray, ~0.02% of decays)
+  //  lands near it, but is far too weak to matter, so it is offered
+  const vector<ReferenceLineInfo::RefLine> am = random_sums( "Am241" );
+  BOOST_CHECK( has_sum_near( am, 2.0*59.5409 ) );
+
+  // The same sums whichever other lines are shown - even with neither gammas nor x-rays
+  for( const pair<bool,bool> &shown : vector<pair<bool,bool>>{ {false,false}, {true,false}, {false,true} } )
+  {
+    RefLineInput only;
+    only.m_input_txt = "Eu152";
+    only.m_showGammas = shown.first;
+    only.m_showXrays = shown.second;
+    only.m_showRandomSums = true;
+    std::shared_ptr<ReferenceLineInfo> only_lines;
+    BOOST_REQUIRE_NO_THROW( only_lines = ReferenceLineInfo::generateRefLineInfo(only) );
+    BOOST_REQUIRE( only_lines );
+    size_t nsums = 0, nother_photons = 0;
+    for( const ReferenceLineInfo::RefLine &line : only_lines->m_ref_lines )
+    {
+      if( line.m_source_type == ReferenceLineInfo::RefLine::RefGammaType::SumGammaPeak )
+      {
+        nsums += 1;
+        BOOST_CHECK( has_sum_near( eu, line.m_energy ) );
+      }else if( line.m_particle_type == ReferenceLineInfo::RefLine::Particle::Gamma )
+      {
+        nother_photons += !shown.first;
+      }else if( line.m_particle_type == ReferenceLineInfo::RefLine::Particle::Xray )
+      {
+        nother_photons += !shown.second;
+      }
+    }//for( const ReferenceLineInfo::RefLine &line : only_lines->m_ref_lines )
+    BOOST_CHECK_EQUAL( nsums, eu.size() );
+    BOOST_CHECK_EQUAL( nother_photons, 0 );   //only the kinds asked for
+  }//for( which other lines are shown )
+
+  // Off by default
+  RefLineInput input;
+  input.m_input_txt = "Eu152";
+  input.m_showGammas = true;
+  std::shared_ptr<ReferenceLineInfo> ref_lines;
+  BOOST_REQUIRE_NO_THROW( ref_lines = ReferenceLineInfo::generateRefLineInfo(input) );
+  BOOST_REQUIRE( ref_lines );
+  BOOST_CHECK_EQUAL( get_part_summary( ref_lines->m_ref_lines ).nrandsum, 0 );
+
+  // Not for an element's x-rays
+  input.m_input_txt = "Pb";
+  input.m_showRandomSums = true;
+  BOOST_REQUIRE_NO_THROW( ref_lines = ReferenceLineInfo::generateRefLineInfo(input) );
+  BOOST_REQUIRE( ref_lines );
+  BOOST_CHECK( !ref_lines->m_input.m_showRandomSums );
+  BOOST_CHECK_EQUAL( get_part_summary( ref_lines->m_ref_lines ).nrandsum, 0 );
+}//BOOST_AUTO_TEST_CASE( testRandomSums )
+
+
+
 BOOST_AUTO_TEST_CASE( testSerialization )
 {
   SetDataDirs::set_data_dir();
@@ -968,6 +1125,7 @@ BOOST_AUTO_TEST_CASE( testSerialization )
   input.m_showAlphas = false;
   input.m_showBetas = false;
   input.m_showCascades = true;
+  input.m_showRandomSums = true;
   
   input.m_detector_name = "";
   input.m_det_intrinsic_eff = nullptr;

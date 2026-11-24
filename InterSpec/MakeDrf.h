@@ -29,6 +29,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include <optional>
 
 #include <Wt/WContainerWidget.h>
 #include <Wt/Core/observing_ptr.hpp>
@@ -37,7 +38,6 @@
 #include "InterSpec/GroupBox.h"
 #include "InterSpec/MakeDrfFit.h"
 #include "InterSpec/MakeDrfCalc.h"
-#include "InterSpec/MakeDrfChart.h"
 #include "InterSpec/PeakFitUtils.h"
 #include "InterSpec/DetectorEfficiency.h"
 
@@ -118,9 +118,9 @@ public:
   Wt::Signal<bool> &farFieldIntrinsicEfficiencyIsValid();
   
   /** Assembles a SpecMeas with a single (summed, if need be) spectrum for
-   each sample number that has a peak being used; has peaks as well, source information as
-   remarks ("Source: ..." GADRAS-style, and "InterSpec-Source: ..." with uncertainties and assay
-   details), and the assembled DRF (see #assembleDrf) embedded.
+   each sample number that has a peak being used; has peaks as well, the sources as entered
+   (recorded as the file's measured items, see MakeDrfCalc::assembleCalFile; and as GADRAS-style
+   "Source: ..." remarks, for other programs), and the assembled DRF (see #assembleDrf) embedded.
    
    Will return nullptr on error.
    */
@@ -185,6 +185,17 @@ public:
    */
   void replacePeaks( const std::map<std::shared_ptr<const PeakDef>,std::shared_ptr<const PeakDef>> &old_to_new );
 
+  /** Keeps a detector response that was made - by this tool, or by another (e.g., the DRF tools of
+   the LLM interface): adds it to the user's stored responses (`addToLibrary`; one already there,
+   by its hash, is only marked as used now - see DrfSelect::updateLastUsedTimeOrAddToDb), and/or
+   makes it the session's current one (`makeActive`).
+
+   Throws std::runtime_error if there is no response or session, or the database could not be
+   written (the user has then been told why).
+   */
+  static void storeDrf( InterSpec *interspec, std::shared_ptr<DetectorPeakResponse> drf,
+                        const bool addToLibrary, const bool makeActive );
+
 protected:
   /** Recomputes the fits from the current source/peak inputs.
 
@@ -201,6 +212,19 @@ protected:
   /** "Diameter only" <-> "Detector geometry" toggle: seeds the geometry form from the diameter the
    first time, back-fills the diameter from the geometry, and re-fits. */
   void handleGeometryModeChanged();
+
+  /** What the three handlers above do, but for the re-fit: shows the inputs that go with the
+   choice made. */
+  void applyFwhmTypeChoice();
+  void applyFixedGeometryChoice();
+  void applyGeometryModeChoice();
+
+  /** Sets the detector description and the fit options to those of the response embedded in a
+   characterization file - one with its sources recorded, see MakeDrfCalc::assembleCalFile - so
+   opening such a file picks the work up where it was left.  Does not re-fit.  Does nothing for
+   any other file.
+   */
+  void seedFromCharacterization( const SpecMeas &file );
 
   /** Sets the sidebars width: wider when the full geometry form is showing.  Width is only ever set
    from here, never in CSS - Wt's layout measures its items off-screen, so CSS sizes confuse it. */
@@ -259,6 +283,10 @@ protected:
   /** Pushes the current fit (as a preview DRF) and data points to the chart, and re-seeds the
    embedded geometry/MC tool with it. */
   void updateChartDetector();
+
+  /** Sends #m_dataPoints (with their residuals, once there is a curve) to the chart;
+   `fitPending` when a fit, and so new residuals, will follow. */
+  void updateChartPoints( const bool fitPending );
 
   /** The DRF the current fit describes, WITHOUT a CeeLo response or geometry attached - the
    chart preview and the MC tool's seed.  Throws when there is no valid fit. */
@@ -405,8 +433,12 @@ protected:
 
   /** The per-peak data behind the chart, CSV summary and reference sheet, and the (flat-disk)
    diameter it was computed with. */
-  std::vector<MakeDrfChart::DataPoint> m_dataPoints;
+  std::vector<MakeDrfCalc::EffDataPoint> m_dataPoints;
   double m_dataDiameter;
+
+  /** Parallel to #m_dataPoints: the point each gave the efficiency fit (intrinsic, per element, in the
+   equation's energy units), if it gave one - what the curve, and the residuals, are computed on. */
+  std::vector<std::optional<MakeDrfFit::EffFitPoint>> m_dataFitPoints;
 
   /** The efficiency multiple (MakeDrfCalc::GeometryChoice::efficiencyMultiple) #m_dataPoints were fit
    with: the fitted equation is one element's, so everything shown for the detector is this times it. */

@@ -378,9 +378,12 @@ BOOST_AUTO_TEST_CASE(fallback_direct_beta_vectors_are_bounded) {
 }
 
 BOOST_AUTO_TEST_CASE(parent_beta_overflow_fails_closed_with_exact_throw_set) {
+    // 2026-11-23, SandiaDecay 85d283c: Pm155 and Tm151m left the set. Each had
+    // its b-/EC transition listed twice; the copy was removed (and Pm-155's beta
+    // vector, which summed to 2.24, replaced by the ENSDF feeds).
     const std::set<std::string> expected = {
         "Am244", "Ce148", "Hf181", "In131", "In131m2", "Lu179",
-        "Nd152", "Pa235", "Pm155", "Sn129m", "Te136", "Tm151m"
+        "Nd152", "Pa235", "Sn129m", "Te136"
     };
     std::set<std::string> actual;
     for (const SandiaDecay::Nuclide* parent : db().nuclides()) {
@@ -665,13 +668,27 @@ BOOST_AUTO_TEST_CASE(whole_database_rejection_rate_is_stable) {
     //        0.00851, so I*(1+alpha) = 1.0000384 and the 4-digit rounding is
     //        clamped; once each in the Y89m, Tc89 and Tc89m builds
     // The 2026-10-04..09 U-chain line reviews moved no category.
-    BOOST_CHECK_EQUAL(n_valid, 4566);
-    BOOST_CHECK_EQUAL(n_raw_only, 754);
-    BOOST_CHECK_EQUAL(n_partial_only, 1782);
-    BOOST_CHECK_EQUAL(n_both, 1328);
+    // 2026-11-23, SandiaDecay 85d283c (gammas placed from ENSDF decay datasets,
+    // duplicate transitions removed), 26687f1 and 617342a:
+    //   valid 4566 -> 4865, raw_only 754 -> 850, partial_only 1782 -> 1519,
+    //   raw_and_partial 1328 -> 1196: 148 branches (560 instances) moved, all
+    //   with changed data. 144 got ENSDF-consistent fl/tl; Nb96 350.05, Pd118
+    //   125.4 and W185m 23.54 keV swapped two same-energy records' placements;
+    //   Bi214 lost its double-counted lines. 16 duplicated transitions (14
+    //   empty superheavy alphas, Pm155 b-, Tm151m EC) were removed, which drops
+    //   one instance of each branch and no category.
+    //   accepted e0 323 -> 439 and capped 804 -> 788, from the same placements.
+    //   26687f1 left 9 ENSDF E0 lines unplaced, so CeeLo fired them as photons
+    //   and e0 fell to 421 (18 repairs on 6 branches); 617342a marks them
+    //   e0Verified (pure E0 with an RI limit, or 0+ -> 0+): no photon, 439.
+    // The 0743c4a W-187 half-life moved no category.
+    BOOST_CHECK_EQUAL(n_valid, 4865);
+    BOOST_CHECK_EQUAL(n_raw_only, 850);
+    BOOST_CHECK_EQUAL(n_partial_only, 1519);
+    BOOST_CHECK_EQUAL(n_both, 1196);
     BOOST_CHECK_EQUAL(n_invalid_topology_edges, 0);
-    BOOST_CHECK_EQUAL(n_accepted_e0, 323); // includes reviewed Eu152 615.4-keV E0
-    BOOST_CHECK_EQUAL(n_accepted_capped, 804);  // includes Y89m 908.96 keV x3
+    BOOST_CHECK_EQUAL(n_accepted_e0, 439); // includes reviewed Eu152 615.4-keV E0
+    BOOST_CHECK_EQUAL(n_accepted_capped, 788);  // includes Y89m 908.96 keV x3
 }
 
 BOOST_AUTO_TEST_CASE(e0_transitions_emit_no_photon) {

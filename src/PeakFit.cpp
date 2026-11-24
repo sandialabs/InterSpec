@@ -23,6 +23,7 @@
 
 #include "InterSpec_config.h"
 
+#include <map>
 #include <mutex>
 #include <memory>
 #include <limits>
@@ -2036,6 +2037,52 @@ vector<shared_ptr<const PeakDef>> refitPeaksThatShareROI( const std::shared_ptr<
 {
   return PeakFitLM::refitPeaksThatShareROI_LM( dataH, detector, inpeaks, det_type, fit_options );
 }//PeakShrdVec refitPeaksThatShareROI(...)
+
+
+vector<shared_ptr<const PeakDef>> refitPeaksWithFixedSkew( const shared_ptr<const Measurement> &data,
+                                                           const DetctorPtr &detector,
+                                                           const vector<shared_ptr<const PeakDef>> &peaks,
+                                                           const PeakFitUtils::CoarseResolutionType det_type )
+{
+  // Copies of the peaks, with the skew not fit, grouped by ROI (as indices into `peaks`)
+  vector<shared_ptr<const PeakDef>> fixed_skew( peaks.size() );
+  map<shared_ptr<const PeakContinuum>, vector<size_t>> roi_indices;
+  for( size_t i = 0; i < peaks.size(); ++i )
+  {
+    const shared_ptr<PeakDef> peak = make_shared<PeakDef>( *peaks[i] );
+    for( size_t k = 0; k < PeakDef::num_skew_parameters( peak->skewType() ); ++k )
+      peak->setFitFor( PeakDef::CoefficientType( PeakDef::SkewPar0 + k ), false );
+    fixed_skew[i] = peak;
+    roi_indices[peak->continuum()].push_back( i );
+  }//for( size_t i = 0; i < peaks.size(); ++i )
+
+  vector<shared_ptr<const PeakDef>> answer( peaks.size() );
+  if( !data )
+    return answer;
+
+  for( pair<const shared_ptr<const PeakContinuum>, vector<size_t>> &roi : roi_indices )
+  {
+    vector<size_t> &indices = roi.second;
+    std::sort( begin(indices), end(indices), [&fixed_skew]( const size_t lhs, const size_t rhs ){
+      return fixed_skew[lhs]->mean() < fixed_skew[rhs]->mean();
+    } );
+
+    vector<shared_ptr<const PeakDef>> roi_peaks;
+    for( const size_t index : indices )
+      roi_peaks.push_back( fixed_skew[index] );
+
+    vector<shared_ptr<const PeakDef>> refit
+      = refitPeaksThatShareROI( data, detector, roi_peaks, det_type, PeakFitLM::SmallRefinementOnly );
+    if( refit.size() != roi_peaks.size() )
+      continue;
+
+    std::sort( begin(refit), end(refit), &PeakDef::lessThanByMeanShrdPtr );
+    for( size_t i = 0; i < indices.size(); ++i )
+      answer[indices[i]] = refit[i];
+  }//for( loop over ROIs )
+
+  return answer;
+}//refitPeaksWithFixedSkew(...)
 
 
 double evaluate_chi2dof_for_range( const std::vector<PeakDef> &peaks,

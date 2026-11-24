@@ -153,6 +153,42 @@ std::string clean_uuid( string uuid )
   
   return uuid;
 }//std::string clean_uuid( string uuid )
+
+
+/** The record of what `samples` measured (the source, and how far away it was), when they are summed
+ into one spectrum numbered `sum_sample`: the sum of several samples is of no one of them, so their
+ records go; one sample's (its detectors summed) becomes the sum's.  A spectrum that one of them was
+ the background of has the sum as its background. */
+void item_states_of_summed_samples( SpecMeas &meas, const std::set<int> &samples, const int sum_sample )
+{
+  if( samples.empty() || meas.radItemStates().empty() )
+    return;
+
+  std::map<int,std::vector<SpecMeas::RadItemState>> states = meas.radItemStates();
+  std::vector<SpecMeas::RadItemState> kept;
+  if( samples.size() == 1 )
+  {
+    const auto pos = states.find( *begin(samples) );
+    if( pos != end(states) )
+      kept = std::move( pos->second );
+  }
+
+  for( const int sample : samples )
+    states.erase( sample );
+  if( !kept.empty() )
+    states[sum_sample] = std::move( kept );
+
+  for( std::pair<const int,std::vector<SpecMeas::RadItemState>> &sample_states : states )
+  {
+    for( SpecMeas::RadItemState &state : sample_states.second )
+    {
+      if( samples.count( state.backgroundSample ) )
+        state.backgroundSample = sum_sample;
+    }
+  }//for( loop over the states left )
+
+  meas.setRadItems( meas.radItems(), std::move(states) );
+}//item_states_of_summed_samples(...)
 }//namespace
 
 #if( USE_QR_CODES )
@@ -1944,6 +1980,9 @@ std::shared_ptr<const SpecMeas> ExportSpecFileTool::currentlySelectedFile() cons
     result->remove_measurements( result->measurements() );
     
     result->removeAllPeaks();
+    // The spectra added below are numbered anew, so the foreground file's measured-item states
+    //  (e.g., a calibration source and its distance) would be of other spectra
+    result->setRadItems( {}, {} );
     
     const set<int> &fore_samples = m_interspec->displayedSamples(SpecUtils::SpectrumType::Foreground);
     const set<int> &back_samples = m_interspec->displayedSamples(SpecUtils::SpectrumType::Background);
@@ -3393,6 +3432,7 @@ std::shared_ptr<const SpecMeas> ExportSpecFileTool::generate_file_to_save(
 
       shared_ptr<SpecUtils::Measurement> m = answer->sum_measurements( sum_samples, detectors, nullptr );
       m->set_sample_number( *begin(sum_samples) );
+      item_states_of_summed_samples( *answer, sum_samples, *begin(sum_samples) );
       const auto typePos = sampleSourceTypes.find(sum_samples);
       if( typePos != end(sampleSourceTypes) )
       {
@@ -3489,6 +3529,7 @@ std::shared_ptr<const SpecMeas> ExportSpecFileTool::generate_file_to_save(
       {
         auto sum_meas = answer->sum_measurements( samples, {det}, nullptr );
         sum_meas->set_sample_number( *begin(samples) );
+        item_states_of_summed_samples( *answer, samples, *begin(samples) );
         sum_meas->set_detector_name( det ); //just to make sure
         
         meas_to_add.push_back( sum_meas );
@@ -3603,6 +3644,7 @@ std::shared_ptr<const SpecMeas> ExportSpecFileTool::generate_file_to_save(
     const deque<shared_ptr<const PeakDef>> peaks_copy = peaks ? *peaks : deque<shared_ptr<const PeakDef>>{};
 
     answer->removePeaks( samples );
+    item_states_of_summed_samples( *answer, samples, 1 );
 
     sum_meas->set_sample_number( 1 );
     if( !peaks_copy.empty() )

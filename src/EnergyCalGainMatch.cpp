@@ -1477,7 +1477,7 @@ findSharedPeaks( const std::vector<SpectrumInput> &inputs,
       string nuclide;
       for( const shared_ptr<const PeakDef> &p : id_peaks )
       {
-        if( !p || !p->gausPeak() || !p->hasSourceGammaAssigned() )
+        if( !p || !p->gausPeak() || !p->hasSourceGammaAssigned() || p->isSumPeak() )
           continue;
         if( std::fabs(p->mean() - peak.energy) <= window )
         {

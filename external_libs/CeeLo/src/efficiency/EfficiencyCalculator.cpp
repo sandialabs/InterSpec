@@ -65,6 +65,57 @@ constexpr double kPi = 3.14159265358979323846;
 constexpr double kTwoPi = 2.0 * kPi;
 constexpr double kFourPi = 4.0 * kPi;
 
+/// Continuum bookkeeping for one FullRealization history (cascade_full_thread): the most energy
+/// any one photon that deposited something fell short of its own energy by, other than by losing
+/// one of the crystal's own K x-rays.  An event whose photons each deposited fully, not at all, or
+/// all but an escaping crystal x-ray is line-like - a peak, sum peak, escape peak, or an escape
+/// recovered by a coincident x-ray (I-125's 35.49 keV in NaI); any other partial deposit (Compton
+/// escape, scatter in the source or passive layers) is continuum, which a peak fit would not count.
+struct HistoryShortfall {
+    double max_continuum = 0.0;
+    const std::vector<double>* escape_lines = nullptr;  ///< crystal K x-ray energies (keV)
+
+    void note(const double energy_keV, const double dep) {
+        const double s = energy_keV - dep;
+        if (!(dep > 0.0) || !(s > 0.0)) return;
+        if (escape_lines)
+            for (const double x : *escape_lines)
+                if (std::abs(s - x) < kDefaultFepWindowKeV) return;
+        max_continuum = std::max(max_continuum, s);
+    }
+};
+
+/// The current thread's history being transported, else null (transport_cascade_member then
+/// records nothing).  Per thread: a history runs on one thread.
+thread_local HistoryShortfall* t_history_shortfall = nullptr;
+
+/// Points t_history_shortfall at `h` (reset) for one history.
+struct HistoryShortfallScope {
+    HistoryShortfallScope(HistoryShortfall& h, const std::vector<double>* escape_lines) {
+        h.max_continuum = 0.0;
+        h.escape_lines = escape_lines;
+        t_history_shortfall = &h;
+    }
+    ~HistoryShortfallScope() { t_history_shortfall = nullptr; }
+    HistoryShortfallScope(const HistoryShortfallScope&) = delete;
+    HistoryShortfallScope& operator=(const HistoryShortfallScope&) = delete;
+};
+
+/// The K x-ray energies a photon absorbed in `crystal` can lose by escape: every K line, with a
+/// probability of at least 1%, of each element whose K edge is above 1 keV.
+std::vector<double> crystal_escape_lines(const Material* crystal) {
+    std::vector<double> lines;
+    if (!crystal) return lines;
+    for (const MaterialComponent& c : crystal->composition()) {
+        const FluorescenceData* fl = CrossSectionData::instance().fluorescence(c.Z);
+        if (!fl || !(fl->k_edge_keV > 1.0f) || !(fl->fluorescence_yield > 0.0f)) continue;
+        for (int i = 0; i < fl->num_lines; ++i)
+            if (fl->line_probability[i] >= 0.01f)
+                lines.push_back(static_cast<double>(fl->line_energy_keV[i]));
+    }
+    return lines;
+}
+
 // Below this kinetic energy an internal-conversion / Auger electron is treated
 // as depositing locally (or dropped): its CSDA range is sub-mm and it cannot
 // bridge any real source->detector gap, so transporting it buys nothing. Also
@@ -2678,9 +2729,17 @@ double EfficiencyCalculator::transport_cascade_member(
     double energy_keV, std::vector<PathSegment>& seg_buffer,
     std::mt19937_64& rng) const
 {
+    // Records, for a FullRealization history, how far short of full absorption a detected photon
+    //  fell (source scatter, Compton escape, ...): see HistoryShortfall.
+    auto note = [energy_keV](const double dep) -> double {
+        if (t_history_shortfall)
+            t_history_shortfall->note(energy_keV, dep);
+        return dep;
+    };
+
     // No source material/shield: emit straight into the detector.
     if (!source_geometry_.has_source_effects())
-        return transport_into_detector(vertex, direction, energy_keV, seg_buffer, rng);
+        return note(transport_into_detector(vertex, direction, energy_keV, seg_buffer, rng));
 
     // Transport through the source material + shielding first (self-attenuation
     // and Compton/Rayleigh scatter), then sum the survivor and any source-
@@ -2694,7 +2753,7 @@ double EfficiencyCalculator::transport_cascade_member(
     for (const SourceGeometry::SourceSecondaryPhoton& s : src.secondaries)
         dep += transport_into_detector(s.position, s.direction,
                                        s.energy_keV, seg_buffer, rng);
-    return dep;
+    return note(dep);
 }
 
 // LevelDag (the shared visit/reach DAG DP) now lives in cascade/LevelDag.h so the
@@ -4041,6 +4100,7 @@ EfficiencyCalculator::CascadeFullTally EfficiencyCalculator::cascade_full_thread
     std::vector<double> dep;
     std::vector<Eigen::Vector3d> mdir;  // per-member emission directions (this event)
     std::vector<PathSegment> seg_buffer;
+    const std::vector<double> escape_lines = crystal_escape_lines(geometry_.detector_material());
 
     for (uint64_t e = 0; e < num_events; ++e) {
         ++tally.n;
@@ -4058,6 +4118,8 @@ EfficiencyCalculator::CascadeFullTally EfficiencyCalculator::cascade_full_thread
         mdir.assign(nm, Eigen::Vector3d::Zero());
         emitted.assign(nm, 0);
         double D = 0.0;
+        HistoryShortfall shortfall;
+        const HistoryShortfallScope shortfall_scope(shortfall, &escape_lines);
 
         // Select the weak decay mode exactly once.  The adapter's law is
         // branch-conditional and categorical: an EC vacancy and a positron can
@@ -4317,6 +4379,11 @@ EfficiencyCalculator::CascadeFullTally EfficiencyCalculator::cascade_full_thread
             const LevelOutTransition* sel = &lvl.out.front();
             for (const auto& t : lvl.out) { acct += t.weight; if (rt <= acct) { sel = &t; break; } }
             const double u = uniform(rng);
+            // The gamma correlations are adjacent-pair ones (see AngularSampling.h): a
+            // transition that does not emit its gamma (conversion, E0, ...) leaves the next
+            // gamma with no stated partner to be correlated with, so it starts afresh.
+            const int prev_gamma = prev_member;
+            prev_member = -1;
             // gamma_member is -1 for an E0 transition (no photon member). p_gamma
             // is 0 there so this branch is unreachable, but cascade_corr_link below
             // takes std::size_t and -1 would index at SIZE_MAX, so make the
@@ -4327,8 +4394,8 @@ EfficiencyCalculator::CascadeFullTally EfficiencyCalculator::cascade_full_thread
                 const int m = sel->gamma_member;
                 Eigen::Vector3d d;
                 double a2 = 0.0, a4 = 0.0;
-                if (prev_member >= 0 && cascade_corr_link(dc, prev_member, m, a2, a4))
-                    d = direction_at_angle(mdir[prev_member],
+                if (prev_gamma >= 0 && cascade_corr_link(dc, prev_gamma, m, a2, a4))
+                    d = direction_at_angle(mdir[prev_gamma],
                             sample_cos_theta_W(a2, a4, uniform, rng), kTwoPi * uniform(rng));
                 else
                     d = sample_isotropic_dir(uniform, rng);
@@ -4635,7 +4702,13 @@ EfficiencyCalculator::CascadeFullTally EfficiencyCalculator::cascade_full_thread
         for (std::size_t pi = 0; pi < targets.size(); ++pi) {
             const CascadePeakTarget& tg = targets[pi];
             if (!tg.found) continue;
-            if (std::abs(D - tg.energy_keV) < tg.tol_keV) ++tally.n_sum[pi];
+            // A peak area, as a fit would measure it: in the window, and line-like (see
+            //  HistoryShortfall; a continuum loss within the window's tolerance is in the peak).
+            //  Counting every event in the window also took in the continuum other lines leave
+            //  there - 49% of the Ba-133 160.6 keV window, 3.3% of 276.4 keV at a coax - and read
+            //  it as summing-in.
+            if ((std::abs(D - tg.energy_keV) < tg.tol_keV) && (shortfall.max_continuum < tg.tol_keV))
+                ++tally.n_sum[pi];
             // A fitted window can contain the same line from several mutually
             // exclusive branches, or multiple unresolved gamma identities in
             // one branch. The denominator is the total emitted-line yield, not

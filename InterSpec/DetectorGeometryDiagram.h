@@ -25,11 +25,14 @@
 
 #include "InterSpec_config.h"
 
+#include <memory>
 #include <string>
 #include <vector>
 
 #include <Wt/WContainerWidget.h>
 
+struct ColorTheme;
+namespace Wt{ class WPaintDevice; }
 namespace ceelo{ struct GeometryDescriptor; }
 
 /** A side-elevation cross-section (the r-z half section, mirrored about the axis) of a
@@ -41,6 +44,9 @@ namespace ceelo{ struct GeometryDescriptor; }
  volume, mass and tooltip text.  The JavaScript only scales, draws and shows tooltips: a single
  colour (the chart theme variables), every layer at least a couple of pixels wide and everything
  else to scale, orientation picked from the space it is given.
+
+ #paintImage draws the same section as a static image, with `Wt::WPainter` (for chart images made on
+ the server), from the same #buildModel.
  */
 class DetectorGeometryDiagram : public Wt::WContainerWidget
 {
@@ -86,6 +92,30 @@ public:
 
   /** The JSON the JavaScript draws from. */
   static std::string toJson( const Model &model );
+
+
+  /** What #paintImage draws besides the regions. */
+  struct ImageOptions
+  {
+    /** Colors; InterSpec's defaults if null. */
+    std::shared_ptr<const ColorTheme> theme;
+
+    /** Dimension the crystal's diameter (width, for a box) and length. */
+    bool dimensions = true;
+
+    /** List each region, with its material and dimensions (an image has no tooltips). */
+    bool legend = true;
+  };//struct ImageOptions
+
+  /** Paints `gd` (a valid geometry: one that passes `GeometryDescriptor::problems()`) filling
+   `device`, as a static image - for chart images made on the server (see
+   `SpectrumChartImage::renderImage(...)`): the regions mirrored about the axis (every layer at least
+   a couple of pixels wide, everything else to scale), standing with the front (source side) at the
+   top, plus #ImageOptions.  Needs no `Wt::WApplication`; with one, the text is translated.  Returns
+   false if there is nothing to draw, or the device is too small.
+   */
+  static bool paintImage( Wt::WPaintDevice &device, const ceelo::GeometryDescriptor &gd,
+                          const ImageOptions &options );
 
 protected:
   virtual void render( Wt::WFlags<Wt::RenderFlag> flags ) override;

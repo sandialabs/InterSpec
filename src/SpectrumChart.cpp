@@ -60,6 +60,7 @@
 #include "InterSpec/SpectrumChart.h"
 #include "InterSpec/ReferenceLineInfo.h"
 #include "InterSpec/SpectrumDataModel.h"
+#include "InterSpec/SpectrumChartImage.h"
 
 #include "src/js_inline/SpectrumChart.js"
 
@@ -96,9 +97,6 @@ struct MyTickLabel
   : u(v), tickLength(length), label(l)
   { }
 };//struct MyTickLabel
-
-
-double estimated_text_width( const size_t nchars, const double font_px );
 
 
 /** Returns if an axis' labels have been hidden, by setting a blank label format (e.g., " "). */
@@ -314,22 +312,24 @@ void getXAxisLabelTicks( const SpectrumChart *chart,
     ticks.clear();
     linear_ticks( rendermin, rendermax, nlabel, 5000, format, ticks );
 
-    size_t max_chars = 0;
+    // Estimated (never measured) widths: this is called from both renderGridLines() and
+    //  renderXAxis(), which must get the same ticks.
+    double max_label_px = 0.0;
     double label_spacing_px = widthpx;
     std::optional<double> prev_label_px;
     for( const MyTickLabel &tick : ticks )
     {
       if( tick.label.empty() )
         continue;
-      max_chars = std::max( max_chars, tick.label.value().size() );
+      max_label_px = std::max( max_label_px, SpectrumChartImage::estimatedTextWidth( tick.label, font_px ) );
       const double px = chart->mapToDevice( tick.u, 0 ).x();
       if( prev_label_px )
         label_spacing_px = std::min( label_spacing_px, px - *prev_label_px );
       prev_label_px = px;
     }//for( const MyTickLabel &tick : ticks )
 
-    const double needed_px = estimated_text_width( max_chars, font_px ) + font_px;
-    if( (max_chars == 0) || (label_spacing_px >= needed_px) || (nlabel <= 1.0) )
+    const double needed_px = max_label_px + font_px;
+    if( (max_label_px <= 0.0) || (label_spacing_px >= needed_px) || (nlabel <= 1.0) )
       break;
 
     nlabel = std::max( 1.0, std::floor( nlabel * label_spacing_px / needed_px ) );
@@ -557,27 +557,6 @@ void add_dashed_vline( WPainterPath &path, const double x, const double y0, cons
     pos = next;
   }//for( loop over dashes )
 }//void add_dashed_vline(...)
-
-
-/** An estimate of the width of `nchars` characters of a font `font_px` pixels tall, for when a
- paint device cant measure text (e.g., WSvgImage); generous, as digits are about 0.56 em wide.
- */
-double estimated_text_width( const size_t nchars, const double font_px )
-{
-  return 0.6 * font_px * nchars;
-}
-
-
-/** The width of `text` in the painters current font: measured if the paint device can, or else
- estimated.
- */
-double text_width( WPainter &painter, const WString &text )
-{
-  WPaintDevice * const device = painter.device();
-  if( device && device->features().test( PaintDeviceFeatureFlag::FontMetrics ) )
-    return device->measureText( text ).width();
-  return estimated_text_width( text.value().size(), painter.font().sizeLength( 12 ).toPixels() );
-}
 
 
 /** Returns if two colors have the same RGBA values. */
@@ -1431,7 +1410,8 @@ void SpectrumChart::renderXAxis( Wt::WPainter &painter,
       painter.drawLine(begin, end);
     }
     
-    const double titlewidthpx = 10.0*axis.title().narrow().size();
+    // (A few pixels of slack: a measured width can be a little short of what the browser draws.)
+    const double titlewidthpx = SpectrumChartImage::textWidth( painter, axis.title(), axis.titleFont() ) + 4.0;
 
     WPainterPath ticksPath;
     ticksPath.setOpenSubPathsEnabled( true );
@@ -1496,12 +1476,13 @@ void SpectrumChart::renderXAxis( Wt::WPainter &painter,
         if( m_compactAxis )
         {
           const double titlestartpx = (chartArea().right() - titlewidthpx);
-          const double labelwidthpx = 10.0*ticks[i].label.toUTF8().size();
-          const double labelendpx = labelPos.x() + 0.5*labelwidthpx;
+          const double labelwidthpx = SpectrumChartImage::textWidth( painter, ticks[i].label, axis.labelFont() );
+          const double labelendpx = labelPos.x() + 0.5*labelwidthpx + 4.0;
           drawText = (labelendpx < titlestartpx);
         }else if( i == last_label_index )
         {
-          const double labelendpx = labelPos.x() + 0.5*text_width( painter, ticks[i].label );
+          const double labelendpx = labelPos.x()
+                       + 0.5*SpectrumChartImage::textWidth( painter, ticks[i].label, axis.labelFont() );
           drawText = ((labelendpx - 10.0) <= chartArea().right());
         }//if( m_compactAxis ) / else
         
@@ -2856,6 +2837,12 @@ void SpectrumChart::drawPeakText( const PeakDef &peak, Wt::WPainter &painter,
     {
       txt = peak.reaction()->name();
       energy = peak.reactionEnergy();
+    }else if( peak.isSumPeak() )
+    {
+      txt = peak.sourceName();
+      if( txt.empty() )
+        txt = "Sum";
+      energy = peak.gammaParticleEnergy();
     }
 
     if( !txt.empty() && have_energy && showingPeakLabel( PeakLabelType::ShowPeakNuclideEnergies ) )
@@ -2868,6 +2855,7 @@ void SpectrumChart::drawPeakText( const PeakDef &peak, Wt::WPainter &painter,
         case PeakDef::XrayGamma:         type = " x-ray";  break;
         case PeakDef::DoubleEscapeGamma: type = " D.E.";   break;
         case PeakDef::SingleEscapeGamma: type = " S.E.";   break;
+        case PeakDef::SumPeak:           type = " sum";    break;
       }//switch( peak.sourceGammaType() )
 
       snprintf( buffer, sizeof(buffer), ", %.2f keV%s", energy, type );
@@ -2990,7 +2978,7 @@ void SpectrumChart::paintOnChartLegend( Wt::WPainter &painter ) const
   for( const Entry &entry : entries )
   {
     for( size_t i = 0; i < entry.rows.size(); ++i )
-      body_width = std::max( body_width, (i ? 20.0 : 15.0) + text_width( painter, entry.rows[i] ) );
+      body_width = std::max( body_width, (i ? 20.0 : 15.0) + SpectrumChartImage::textWidth( painter, entry.rows[i] ) );
     body_height += rowheight*entry.rows.size();
   }
   body_height += entry_spacing*(entries.size() - 1);

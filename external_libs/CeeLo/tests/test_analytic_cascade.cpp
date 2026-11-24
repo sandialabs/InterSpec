@@ -784,11 +784,11 @@ BOOST_AUTO_TEST_CASE(t9_overlapped_window_area_weighted) {
 
 // ===================== T7: angular correlation (deterministic) =============
 
-// The W(theta) angular correction multiplies a correlated SUMMING-IN pair by the
-// collinear limit g = W(0) = 1 + a2 + a4 (both photons must be FEP-detected, so
-// their mutual angle is small). On the Co-57 122+14->136 sum-fed channel with a
-// correlated 122-14 link, c_in(on) = c_in(off) * (1 + a2 + a4); c_out is
-// unaffected (136 is exclusive with 122/14, and summing-out gets g=1 anyway).
+// With a provider that knows no geometry the W(theta) correction multiplies a
+// correlated SUMMING-IN pair by the collinear limit g = W(0) = 1 + a2 + a4. On
+// the Co-57 122+14->136 sum-fed channel with a correlated 122-14 link,
+// c_in(on) = c_in(off) * (1 + a2 + a4); c_out is unaffected (136 is exclusive
+// with 122/14, so it has no correlated summing-out partner).
 BOOST_AUTO_TEST_CASE(t7_angular_w0_suminc) {
     DecayCascade dc = make_co57_like(/*feed_ecK=*/0.0);
     const double a2 = 0.10, a4 = 0.02;
@@ -808,6 +808,183 @@ BOOST_AUTO_TEST_CASE(t7_angular_w0_suminc) {
     BOOST_CHECK_GT(r_off[0].c_in, 0.0);
     BOOST_CHECK_CLOSE(r_on[0].c_in, r_off[0].c_in * (1.0 + a2 + a4), 1e-6);
     BOOST_CHECK_CLOSE(r_on[0].c_out, r_off[0].c_out, 1e-9);
+}
+
+// A MockProvider that also states each energy's direction moments - axisymmetric
+// about z with Legendre moments (q2, q4), separately for FEP and any deposit.
+class MomentsProvider : public MockProvider {
+public:
+    void set_q(double E, bool fep, double q2, double q4) { q_[{E, fep}] = {q2, q4}; }
+    bool direction_moments(double E, bool fep, DirectionMoments& out) const override {
+        for (const auto& kv : q_)
+            if (kv.first.second == fep && std::abs(kv.first.first - E) <= 0.2) {
+                out = DirectionMoments::axisymmetric(kv.second.first, kv.second.second);
+                return true;
+            }
+        return false;
+    }
+private:
+    std::map<std::pair<double, bool>, std::pair<double, double>> q_;
+};
+
+// With geometry known, a summing-in pair gets g = 1 + a2 Q2a Q2b + a4 Q4a Q4b
+// (FEP moments of both photons): the classic finite-solid-angle form.
+BOOST_AUTO_TEST_CASE(t7b_angular_qk_suminc) {
+    DecayCascade dc = make_co57_like(/*feed_ecK=*/0.0);
+    const double a2 = 0.10, a4 = 0.02;
+    dc.members[1].coincident.push_back({2, 1.0, a2, a4, true});
+    dc.members[2].coincident.push_back({1, 1.0, a2, a4, true});
+
+    MomentsProvider eff;
+    eff.set(136.47, 0.05, 0.15);
+    eff.set(122.06, 0.05, 0.10);
+    eff.set(14.41, 0.05, 0.10);
+    eff.set_q(122.06, true, 0.80, 0.50);
+    eff.set_q(14.41, true, 0.70, 0.30);
+    eff.set_q(122.06, false, 0.60, 0.20);   // any-deposit: must not be used for summing-in
+    eff.set_q(14.41, false, 0.50, 0.10);
+
+    AnalyticCascadeOptions off; off.apply_angular_correlation = false;
+    const auto r_off = compute_cascade_analytic({dc}, {{136.47, 1.5}}, eff, off);
+    const auto r_on  = compute_cascade_analytic({dc}, {{136.47, 1.5}}, eff);
+    BOOST_CHECK_CLOSE(r_on[0].c_in, r_off[0].c_in * (1.0 + a2 * 0.80 * 0.70 + a4 * 0.50 * 0.30), 1e-6);
+}
+
+// Summing-out of a correlated partner: Co-60 1173 keV is removed by 1332 keV depositing
+// anything with probability p_g * eps_tot(1332) * g, g over (1173 FEP, 1332 any-deposit).
+// Without geometry (collinear) that is W(0); off, 1.
+BOOST_AUTO_TEST_CASE(t7c_angular_summing_out) {
+    DecayCascade dc = make_co60_like();
+    const double a2 = 0.1005, a4 = 0.0094;
+    dc.members[0].coincident.push_back({1, 0.9998, a2, a4, true});
+
+    MomentsProvider eff;
+    const double tau = 0.30;
+    eff.set(1173.2, 0.04, 0.12);
+    eff.set(1332.5, 0.04, tau);
+    AnalyticCascadeOptions off; off.apply_angular_correlation = false;
+    BOOST_CHECK_CLOSE(compute_cascade_analytic({dc}, {{1173.2, 1.5}}, eff, off)[0].c_out,
+                      1.0 - 0.9998 * tau, 1e-6);
+    BOOST_CHECK_CLOSE(compute_cascade_analytic({dc}, {{1173.2, 1.5}}, eff)[0].c_out,
+                      1.0 - 0.9998 * tau * (1.0 + a2 + a4), 1e-6);
+
+    eff.set_q(1173.2, true, 0.6, 0.2);
+    eff.set_q(1332.5, false, 0.5, 0.1);
+    eff.set_q(1332.5, true, 0.9, 0.9);   // FEP moments of the partner: not used for summing-out
+    const auto r = compute_cascade_analytic({dc}, {{1173.2, 1.5}, {1332.5, 1.5}}, eff);
+    BOOST_CHECK_CLOSE(r[0].c_out, 1.0 - 0.9998 * tau * (1.0 + a2 * 0.6 * 0.5 + a4 * 0.2 * 0.1), 1e-6);
+    // ... and the 1332 primary is removed by 1173 with its own (FEP 1332, any-deposit 1173)
+    //  moments; 1173 any-deposit moments are unknown, so collinear (Q_k = 1).
+    BOOST_CHECK_CLOSE(r[1].c_out, 1.0 - 0.9998 * 0.12 * (1.0 + a2 * 0.9 + a4 * 0.9), 1e-6);
+}
+
+// The moment contraction is the exact pair average: for two arbitrary weighted direction
+// sets, legendre_overlap equals the brute-force double sum of P_k(u.v).
+BOOST_AUTO_TEST_CASE(t7d_direction_moments_exact) {
+    std::mt19937_64 rng(12345);
+    std::uniform_real_distribution<double> u(-1.0, 1.0), uw(0.1, 1.0);
+    auto make_set = [&](double bias) {
+        std::vector<std::array<double, 4>> s;
+        for (int i = 0; i < 40; ++i) {
+            const double x = u(rng), y = u(rng), z = u(rng) + bias;
+            const double n = std::sqrt(x * x + y * y + z * z);
+            s.push_back({uw(rng), x / n, y / n, z / n});
+        }
+        return s;
+    };
+    const auto sa = make_set(1.5), sb = make_set(-0.3);
+    DirectionMomentAccumulator acc_a, acc_b;
+    for (const auto& d : sa) acc_a.add(d[0], d[1], d[2], d[3]);
+    for (const auto& d : sb) acc_b.add(d[0], d[1], d[2], d[3]);
+    double p2 = 0.0, p4 = 0.0, w = 0.0;
+    for (const auto& da : sa)
+        for (const auto& db : sb) {
+            const double c = da[1] * db[1] + da[2] * db[2] + da[3] * db[3];
+            p2 += da[0] * db[0] * 0.5 * (3.0 * c * c - 1.0);
+            p4 += da[0] * db[0] * 0.125 * (35.0 * c * c * c * c - 30.0 * c * c + 3.0);
+            w += da[0] * db[0];
+        }
+    const std::array<double, 2> p = legendre_overlap(acc_a.result(), acc_b.result());
+    BOOST_CHECK_SMALL(p[0] - p2 / w, 1e-12);
+    BOOST_CHECK_SMALL(p[1] - p4 / w, 1e-12);
+
+    // Collinear: P_k(1) = 1; and the overlap is rotation invariant (axis-free).
+    const std::array<double, 2> pc = legendre_overlap(DirectionMoments::collinear(),
+                                                      DirectionMoments::collinear());
+    BOOST_CHECK_CLOSE(pc[0], 1.0, 1e-12);
+    BOOST_CHECK_CLOSE(pc[1], 1.0, 1e-12);
+    DirectionMomentAccumulator rot_a, rot_b;   // both sets rotated 90 deg about x: (x,y,z)->(x,-z,y)
+    for (const auto& d : sa) rot_a.add(d[0], d[1], -d[3], d[2]);
+    for (const auto& d : sb) rot_b.add(d[0], d[1], -d[3], d[2]);
+    const std::array<double, 2> pr = legendre_overlap(rot_a.result(), rot_b.result());
+    BOOST_CHECK_SMALL(pr[0] - p[0], 1e-12);
+    BOOST_CHECK_SMALL(pr[1] - p[1], 1e-12);
+}
+
+// flat_disk is the uniform cone: its Q_k match a fine numerical average over the cone,
+// axisymmetric() round-trips (q2, q4), and Q_k -> 1 far away.
+BOOST_AUTO_TEST_CASE(t7e_flat_disk_moments) {
+    const double R = 3.0, d = 2.0;
+    const double c0 = d / std::sqrt(d * d + R * R);
+    double q2 = 0.0, q4 = 0.0;
+    const int n = 200000;
+    for (int i = 0; i < n; ++i) {   // uniform in cos(beta) on [c0, 1] = uniform in solid angle
+        const double c = c0 + (1.0 - c0) * (i + 0.5) / n;
+        q2 += 0.5 * (3.0 * c * c - 1.0);
+        q4 += 0.125 * (35.0 * c * c * c * c - 30.0 * c * c + 3.0);
+    }
+    const DirectionMoments m = DirectionMoments::flat_disk(R, d);
+    BOOST_CHECK_SMALL(m.q2_about_z() - q2 / n, 1e-9);
+    BOOST_CHECK_SMALL(m.q4_about_z() - q4 / n, 1e-9);
+    const DirectionMoments a = DirectionMoments::axisymmetric(0.37, -0.12);
+    BOOST_CHECK_CLOSE(a.q2_about_z(), 0.37, 1e-9);
+    BOOST_CHECK_CLOSE(a.q4_about_z(), -0.12, 1e-9);
+    const std::array<double, 2> p = legendre_overlap(a, DirectionMoments::axisymmetric(0.5, 0.25));
+    BOOST_CHECK_CLOSE(p[0], 0.37 * 0.5, 1e-9);
+    BOOST_CHECK_CLOSE(p[1], -0.12 * 0.25, 1e-9);
+    BOOST_CHECK_GT(DirectionMoments::flat_disk(3.0, 1000.0).q4_about_z(), 0.9999);
+}
+
+// anchor_pure_sums_to_line_intensities: a pure sum's rate is scaled by its first-emitted gamma's
+// tabulated intensity over the scheme's rate for it (here 10% above), and only pure-sum windows
+// move.  Co-60-like: 1173 (upper, from level 2) + 1332 -> 2505.7 keV, where no line is emitted.
+BOOST_AUTO_TEST_CASE(t7g_pure_sum_anchored_to_tabulated_intensity) {
+    DecayCascade dc = make_co60_like();
+    dc.members[0].intensity = 1.1 * 0.9998;
+    dc.members[1].intensity = 0.9998;
+
+    MockProvider eff;
+    eff.set(1173.2, 0.04, 0.10);
+    eff.set(1332.5, 0.04, 0.10);
+    AnalyticCascadeOptions plain;
+    plain.report_pure_sums = true;
+    AnalyticCascadeOptions anchored = plain;
+    anchored.anchor_pure_sums_to_line_intensities = true;
+    const std::vector<PeakWindow> wins{{2505.7, 1.0}, {1173.2, 1.5}, {1332.5, 1.5}};
+    const auto r0 = compute_cascade_analytic({dc}, wins, eff, plain);
+    const auto r1 = compute_cascade_analytic({dc}, wins, eff, anchored);
+    BOOST_REQUIRE(!r0[0].found && (r0[0].pure_sum_rate > 0.0));
+    BOOST_CHECK_CLOSE(r0[0].pure_sum_rate, 0.9998 * 0.9998 * 0.04 * 0.04, 1e-6);
+    BOOST_CHECK_CLOSE(r1[0].pure_sum_rate, 1.1 * r0[0].pure_sum_rate, 1e-9);
+    for (size_t i = 1; i < wins.size(); ++i)
+        BOOST_CHECK_EQUAL(r1[i].c_net, r0[i].c_net);
+}
+
+// The rejection sampler's envelope is the exact maximum of W over [-1, 1] - including an
+// interior maximum (a4 < 0), where a scanned maximum can fall short.
+BOOST_AUTO_TEST_CASE(t7f_angular_envelope_exact) {
+    for (const auto& a : {std::pair<double, double>{0.1005, 0.0094}, {-0.495, -0.045},
+                          {0.2, -0.6}, {-0.3, 0.5}, {0.0, -1.0}}) {
+        double scan = 0.0;
+        for (int i = 0; i <= 2000000; ++i) {
+            const double c = -1.0 + 2.0 * i / 2000000.0, c2 = c * c;
+            scan = std::max(scan, 1.0 + a.first * 0.5 * (3.0 * c2 - 1.0)
+                                      + a.second * 0.125 * (35.0 * c2 * c2 - 30.0 * c2 + 3.0));
+        }
+        const double exact = angular_correlation_max(a.first, a.second);
+        BOOST_CHECK_GE(exact, scan - 1e-12);
+        BOOST_CHECK_SMALL(exact - scan, 1e-9);
+    }
 }
 
 // Exact weak modes are selected before the daughter walk.  Here only EC feeds
@@ -1028,4 +1205,240 @@ BOOST_AUTO_TEST_CASE(t15_pair_survival_preserves_path_exclusivity) {
         {primary, feeder}, {{100.0, 0.1}}, eff);
     BOOST_REQUIRE(r[0].found);
     BOOST_CHECK_SMALL(r[0].c_in, 1e-12);
+}
+
+// ======================= Vacancy x-ray primaries ===========================
+
+// A window on a K x-ray line finds the line's vacancy sources - here the EC
+// capture feeding level 2 and the K conversion of the 2->1 transition - and
+// sums each out against everything else its decay emits:
+//   EC vacancy:  the 2->1 transition (gamma or K x-ray) and the 50 keV gamma;
+//   IC vacancy:  the EC K x-ray and the 50 keV gamma (not its own transition).
+// The window's c_out is their emission-weighted mean (the line weight
+// cancels).  Checked with the level scheme's legacy EC fields and with the
+// categorical weak-outcome law, which must agree.  (A 150 keV crossover makes
+// level 2 reach the converting transition half the time: the IC source's
+// emission carries that reach.)
+BOOST_AUTO_TEST_CASE(t16_vacancy_xray_primary_cout) {
+    const std::vector<detail::XrayLine> kl = detail::k_lines(26);
+    BOOST_REQUIRE(kl.size() >= 2);
+    double W = 0.0;  // omega_K: the K x-ray lines per K vacancy
+    for (const detail::XrayLine& line : kl) W += line.weight;
+
+    const double a = 0.3, b = 0.2, d = 0.25, k = 0.4;  // eps_tot(100), (50), (150), (K lines)
+    MockProvider eff;
+    eff.set(100.0, 0.05, a);
+    eff.set(50.0, 0.05, b);
+    eff.set(150.0, 0.05, d);
+    for (const detail::XrayLine& line : kl) eff.set(line.energy, 0.1, k);
+
+    // EC vacancy: level 2 then exits by 2->1->0 or by the crossover, half each.
+    const double c_ec = 0.5 * (1.0 - 0.5 * a - 0.5 * W * k) * (1.0 - b) + 0.5 * (1.0 - d);
+    const double c_ic = (1.0 - 0.8 * W * k) * (1.0 - b);
+    const double expected = (0.8 * c_ec + 0.5 * 0.5 * c_ic) / (0.8 + 0.25);
+
+    for (const bool weak_law : {false, true}) {
+        DecayCascade dc;
+        dc.branch_weight = 1.0;
+        dc.daughter_Z = 26;
+        dc.members = {{100.0, CascadeParticleType::Gamma, 0.25},
+                      {50.0, CascadeParticleType::Gamma, 0.5},
+                      {150.0, CascadeParticleType::Gamma, 0.5}};
+        LevelScheme& ls = dc.level_scheme;
+        ls.daughter_Z = 26;
+        ls.levels.resize(3);
+        ls.levels[2].feeding = 1.0;
+        ls.levels[2].out.push_back({1, 0, 100.0, 1.0, /*pg*/0.5, /*icK*/0.5, 0, 0, 0});
+        ls.levels[2].out.push_back({0, 2, 150.0, 1.0, /*pg*/1.0, 0, 0, 0, 0});
+        ls.levels[1].out.push_back({0, 1, 50.0, 1.0, /*pg*/1.0, 0, 0, 0, 0});
+        ls.entry_probability = 1.0;
+        ls.valid = true;
+        if (weak_law)
+            dc.weak_outcome_law.outcomes = {
+                {WeakOutcomeKind::ElectronCapture, 2, 1.0, 1.0, 0.8, 0.0, 0.0}};
+        else
+            ls.levels[2].feed_ecK = 0.8;
+
+        // Two different K lines: they share their sources, so their factor.
+        const auto r = compute_cascade_analytic(
+            {dc}, {{kl[0].energy, 1e-6}, {kl[1].energy, 1e-6}}, eff);
+        for (const auto& res : r) {
+            BOOST_REQUIRE(res.found);
+            BOOST_CHECK_CLOSE(res.c_out, expected, 1e-9);
+            BOOST_CHECK_SMALL(res.c_in, 1e-15);
+            BOOST_CHECK_CLOSE(res.c_net, expected, 1e-9);
+            BOOST_CHECK_CLOSE(res.eff_no_summing, 0.1, 1e-9);
+        }
+    }
+}
+
+// The x-ray primary's survival reads the branch's x-ray deposit sums, which
+// summing-in prepares; a window on an x-ray evaluated before a gamma window in
+// the same call must leave the gamma window's result bit-identical (the sum-fed
+// 150 keV window's survival includes the converting 30 keV transition above).
+BOOST_AUTO_TEST_CASE(t17_xray_window_does_not_perturb_later_windows) {
+    const std::vector<detail::XrayLine> kl = detail::k_lines(26);
+    BOOST_REQUIRE(!kl.empty());
+    DecayCascade dc;
+    dc.branch_weight = 1.0;
+    dc.daughter_Z = 26;
+    dc.members = {{30.0, CascadeParticleType::Gamma, 0.5},
+                  {100.0, CascadeParticleType::Gamma, 0.5},
+                  {50.0, CascadeParticleType::Gamma, 0.5},
+                  {150.0, CascadeParticleType::Gamma, 0.5}};
+    LevelScheme& ls = dc.level_scheme;
+    ls.daughter_Z = 26;
+    ls.levels.resize(4);
+    ls.levels[3].feeding = 1.0;
+    ls.levels[3].feed_ecK = 0.8;
+    ls.levels[3].out.push_back({2, 0, 30.0, 1.0, /*pg*/0.5, /*icK*/0.5, 0, 0, 0});
+    ls.levels[2].out.push_back({1, 1, 100.0, 0.5, 1.0, 0, 0, 0, 0});
+    ls.levels[2].out.push_back({0, 3, 150.0, 0.5, 1.0, 0, 0, 0, 0});
+    ls.levels[1].out.push_back({0, 2, 50.0, 1.0, 1.0, 0, 0, 0, 0});
+    ls.entry_probability = 1.0;
+    ls.valid = true;
+
+    MockProvider eff;
+    eff.set(30.0, 0.2, 0.3);
+    eff.set(100.0, 0.2, 0.3);
+    eff.set(50.0, 0.2, 0.3);
+    eff.set(150.0, 0.2, 0.3);
+    for (const detail::XrayLine& line : kl) eff.set(line.energy, 0.1, 0.4);
+
+    const auto alone = compute_cascade_analytic({dc}, {{150.0, 0.1}}, eff);
+    const auto after = compute_cascade_analytic({dc}, {{kl[0].energy, 1e-6}, {150.0, 0.1}}, eff);
+    BOOST_REQUIRE(alone[0].found && after[0].found && after[1].found);
+    BOOST_REQUIRE_GT(alone[0].c_in, 0.0);
+    BOOST_CHECK_EQUAL(after[1].c_out, alone[0].c_out);
+    BOOST_CHECK_EQUAL(after[1].c_in, alone[0].c_in);
+}
+
+// A transition's conversion x-ray and its gamma are the same occurrence of the
+// transition, so with the angular correlation off (x-rays have none) a window
+// on a K line, or an L1 line, that only this transition converts into gets
+// exactly the gamma's summing-out - in the legacy and the weak-law forms.
+BOOST_AUTO_TEST_CASE(t18_conversion_xray_cout_equals_its_gamma) {
+    const std::vector<detail::XrayLine> kl = detail::k_lines(82);
+    const std::vector<detail::XrayLine> l1 = detail::l_lines(82, 0);
+    BOOST_REQUIRE(!kl.empty() && !l1.empty());
+
+    MockProvider eff;
+    for (const double e : {30.0, 100.0, 50.0, 150.0}) eff.set(e, 0.05, 0.2 + e / 1000.0);
+    for (const detail::XrayLine& line : kl) eff.set(line.energy, 0.1, 0.3);
+    for (int s = 0; s < 3; ++s)
+        for (const detail::XrayLine& line : detail::l_lines(82, s)) eff.set(line.energy, 0.1, 0.15);
+
+    AnalyticCascadeOptions opts;
+    opts.apply_angular_correlation = false;
+    for (const bool weak_law : {false, true}) {
+        DecayCascade dc;
+        dc.branch_weight = 1.0;
+        dc.daughter_Z = 82;
+        dc.members = {{30.0, CascadeParticleType::Gamma, 0.7},
+                      {100.0, CascadeParticleType::Gamma, 0.35},
+                      {50.0, CascadeParticleType::Gamma, 0.5},
+                      {150.0, CascadeParticleType::Gamma, 0.5}};
+        LevelScheme& ls = dc.level_scheme;
+        ls.daughter_Z = 82;
+        ls.levels.resize(4);
+        ls.levels[3].feeding = 1.0;
+        ls.levels[3].out.push_back({2, 0, 30.0, 1.0, /*pg*/0.7, 0, 0, 0, 0});
+        ls.levels[2].out.push_back({1, 1, 100.0, 1.0, /*pg*/0.7, /*icK*/0.2, /*L1*/0.1, 0, 0});
+        ls.levels[2].out.push_back({0, 3, 150.0, 1.0, /*pg*/1.0, 0, 0, 0, 0});
+        ls.levels[1].out.push_back({0, 2, 50.0, 1.0, /*pg*/1.0, 0, 0, 0, 0});
+        ls.entry_probability = 1.0;
+        ls.valid = true;
+        if (weak_law)
+            dc.weak_outcome_law.outcomes = {
+                {WeakOutcomeKind::ElectronCapture, 3, 1.0, 1.0, 0.0, 0.0, 0.0}};
+
+        const auto r = compute_cascade_analytic(
+            {dc}, {{100.0, 1e-6}, {kl[0].energy, 1e-6}, {l1[0].energy, 1e-6}}, eff, opts);
+        BOOST_REQUIRE(r[0].found && r[1].found && r[2].found);
+        BOOST_REQUIRE_LT(r[0].c_out, 0.9);
+        BOOST_CHECK_CLOSE(r[1].c_out, r[0].c_out, 1e-10);
+        BOOST_CHECK_CLOSE(r[2].c_out, r[0].c_out, 1e-10);
+    }
+}
+
+// A rejected branch (no valid level scheme) has no x-ray occurrences, but its
+// capture and conversion vacancies still emit the line: they count toward the
+// window's emission, so summing-in is not divided by a sliver of it, and sum
+// out pairwise against the branch's other emissions (its gammas, its other
+// vacancy), as its gamma primaries do.  A capture with nothing else emitted
+// sums out with nothing.
+BOOST_AUTO_TEST_CASE(t19_rejected_branch_vacancy_lines) {
+    const std::vector<detail::XrayLine> kl = detail::k_lines(26);
+    BOOST_REQUIRE(!kl.empty());
+    double W = 0.0;
+    for (const detail::XrayLine& line : kl) W += line.weight;
+    const double a = 0.3, k = 0.4;  // eps_tot(100), eps_tot(K lines)
+    MockProvider eff;
+    eff.set(100.0, 0.05, a);
+    for (const detail::XrayLine& line : kl) eff.set(line.energy, 0.1, k);
+
+    DecayCascade dc;  // level scheme left invalid
+    dc.branch_weight = 1.0;
+    dc.daughter_Z = 26;
+    dc.members = {{100.0, CascadeParticleType::Gamma, 0.6}};
+    dc.weak_outcome_law.outcomes = {
+        {WeakOutcomeKind::ElectronCapture, -1, 1.0, 1.0, 0.8, 0.0, 0.0}};
+    VacancyGroup ic;
+    ic.kind = VacancyGroupKind::InternalConversion;
+    ic.gamma_member = 0;
+    ic.transition_energy_keV = 100.0;
+    ic.p_K = 0.5;  // given the gamma is not emitted: 0.5 * (1 - 0.6) = 0.2 per firing
+    ic.p_none = 0.5;
+    dc.vacancy_groups.push_back(ic);
+
+    const auto r = compute_cascade_analytic({dc}, {{kl[0].energy, 1e-6}}, eff);
+    BOOST_REQUIRE(r[0].found);
+    BOOST_CHECK(!r[0].summing_model_complete);
+    const double c_ec = (1.0 - 0.6 * a) * (1.0 - 0.2 * W * k);
+    const double c_ic = 1.0 - 0.8 * W * k;  // its own gamma did not happen
+    BOOST_CHECK_CLOSE(r[0].c_out, (0.8 * c_ec + 0.2 * c_ic) / 1.0, 1e-9);
+    BOOST_CHECK_SMALL(r[0].c_in, 1e-15);
+
+    // Capture straight to the ground state (no gammas, no other vacancy).
+    DecayCascade ec_only;
+    ec_only.branch_weight = 1.0;
+    ec_only.daughter_Z = 26;
+    ec_only.weak_outcome_law.outcomes = dc.weak_outcome_law.outcomes;
+    const auto r0 = compute_cascade_analytic({ec_only}, {{kl[0].energy, 1e-6}}, eff);
+    BOOST_REQUIRE(r0[0].found);
+    BOOST_CHECK_EQUAL(r0[0].c_out, 1.0);
+}
+
+// A window whose only line is emitted less than min_line_emission per decay is
+// not a line window: dividing a strong pair's summing-in by that emission
+// would give an absurd factor (a 1e-17 progeny branch under a sum peak).  It
+// comes back not found, or as a pure sum.
+BOOST_AUTO_TEST_CASE(t20_negligible_line_is_not_found) {
+    DecayCascade cascade;  // 60 -> 40 -> ground: their sum lands on 100
+    cascade.branch_weight = 1.0;
+    cascade.members = {{60.0, CascadeParticleType::Gamma, 1.0},
+                       {40.0, CascadeParticleType::Gamma, 1.0}};
+    cascade.level_scheme.levels.resize(3);
+    cascade.level_scheme.levels[2].feeding = 1.0;
+    cascade.level_scheme.levels[2].out.push_back({1, 0, 60.0, 1.0, 1.0, 0, 0, 0, 0});
+    cascade.level_scheme.levels[1].out.push_back({0, 1, 40.0, 1.0, 1.0, 0, 0, 0, 0});
+    cascade.level_scheme.valid = true;
+
+    DecayCascade rare;  // a 100 keV line from a branch fired 1e-17 times per decay
+    rare.branch_weight = 1e-17;
+    rare.members = {{100.0, CascadeParticleType::Gamma, 1.0}};
+
+    MockProvider eff;
+    eff.set(60.0, 0.1, 0.2);
+    eff.set(40.0, 0.1, 0.2);
+    eff.set(100.0, 0.1, 0.2);
+    const auto r = compute_cascade_analytic({cascade, rare}, {{100.0, 0.5}}, eff);
+    BOOST_CHECK(!r[0].found);
+    BOOST_CHECK_EQUAL(r[0].c_net, 1.0);
+
+    AnalyticCascadeOptions opts;
+    opts.report_pure_sums = true;
+    const auto rp = compute_cascade_analytic({cascade, rare}, {{100.0, 0.5}}, eff, opts);
+    BOOST_CHECK(!rp[0].found);
+    BOOST_CHECK_CLOSE(rp[0].pure_sum_rate, 0.1 * 0.1, 1e-9);
 }

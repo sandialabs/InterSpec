@@ -1,0 +1,1426 @@
+/* InterSpec: an application to analyze spectral gamma radiation data.
+
+ Copyright 2018 National Technology & Engineering Solutions of Sandia, LLC
+ (NTESS). Under the terms of Contract DE-NA0003525 with NTESS, the U.S.
+ Government retains certain rights in this software.
+ For questions contact William Johnson via email at wcjohns@sandia.gov, or
+ alternative emails of interspec@sandia.gov.
+
+ This library is free software; you can redistribute it and/or
+ modify it under the terms of the GNU Lesser General Public
+ License as published by the Free Software Foundation; either
+ version 2.1 of the License, or (at your option) any later version.
+
+ This library is distributed in the hope that it will be useful,
+ but WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ Lesser General Public License for more details.
+
+ You should have received a copy of the GNU Lesser General Public
+ License along with this library; if not, write to the Free Software
+ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
+ */
+
+/* Tests the parts of "Make Detector Response" that record a characterization, and that are shared
+ by the tool and anything else that makes a DRF (see MakeDrfCalc.h): the sample times, the decay of
+ a source to the measurement, the source remarks, the characterization spectrum file, and the CSV
+ summary.  No Wt session is needed.
+ */
+
+#include "InterSpec_config.h"
+
+#include <set>
+#include <cmath>
+#include <deque>
+#include <chrono>
+#include <memory>
+#include <string>
+#include <vector>
+#include <sstream>
+#include <utility>
+#include <optional>
+#include <iostream>
+#include <algorithm>
+
+#define BOOST_TEST_MODULE test_MakeDrfExport_suite
+#include <boost/test/included/unit_test.hpp>
+
+#include "rapidxml/rapidxml.hpp"
+
+#include "SpecUtils/DateTime.h"
+#include "SpecUtils/SpecFile.h"
+#include "SpecUtils/StringAlgo.h"
+#include "SpecUtils/Filesystem.h"
+#include "SpecUtils/EnergyCalibration.h"
+
+#include "SandiaDecay/SandiaDecay.h"
+
+#include "InterSpec/PeakDef.h"
+#include "InterSpec/SpecMeas.h"
+#include "InterSpec/InterSpec.h"
+#include "InterSpec/CeeLoUtils.h"
+#include "InterSpec/MakeDrfFit.h"
+#include "InterSpec/MaterialDB.h"
+#include "InterSpec/MakeDrfCalc.h"
+#include "InterSpec/PhysicalUnits.h"
+#include "InterSpec/DetectorEfficiency.h"
+#include "InterSpec/DecayDataBaseServer.h"
+#include "InterSpec/DetectorPeakResponse.h"
+#include "InterSpec/DetectorGeometryState.h"
+
+// CeeLo (external_libs/CeeLo/src)
+#include "geometry/GeometryDescriptor.h"
+
+using namespace std;
+
+namespace
+{
+void set_data_dir()
+{
+  static bool s_have_set = false;
+  if( s_have_set )
+    return;
+  s_have_set = true;
+
+  const int argc = boost::unit_test::framework::master_test_suite().argc;
+  char ** const argv = boost::unit_test::framework::master_test_suite().argv;
+
+  string datadir;
+  for( int i = 1; i < argc; ++i )
+  {
+    const string arg = argv[i];
+    if( SpecUtils::istarts_with( arg, "--datadir=" ) )
+      datadir = arg.substr( 10 );
+  }
+  SpecUtils::ireplace_all( datadir, "%20", " " );
+
+  if( datadir.empty() )
+  {
+    for( const char * const d : { "data", "../data", "../../data", "../../../data" } )
+    {
+      if( SpecUtils::is_file( SpecUtils::append_path(d, "sandia.reactiongamma.xml") ) )
+      {
+        datadir = d;
+        break;
+      }
+    }
+  }//if( datadir.empty() )
+
+  BOOST_REQUIRE_MESSAGE( SpecUtils::is_file( SpecUtils::append_path(datadir, "sandia.decay.xml") ),
+                         "sandia.decay.xml not in '" << datadir << "'; pass --datadir=" );
+  BOOST_REQUIRE_NO_THROW( InterSpec::setStaticDataDirectory( datadir ) );
+  DecayDataBaseServer::setDecayXmlFile( SpecUtils::append_path( datadir, "sandia.decay.xml" ) );
+}//set_data_dir()
+
+
+const SandiaDecay::Nuclide *nuclide( const string &name )
+{
+  set_data_dir();
+  const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
+  BOOST_REQUIRE( db );
+  const SandiaDecay::Nuclide * const nuc = db->nuclide( name );
+  BOOST_REQUIRE_MESSAGE( nuc, "No nuclide " << name );
+  return nuc;
+}//nuclide(...)
+
+
+/** A Gaussian peak assigned to `nuc`'s line nearest `energy` (and centered on it). */
+shared_ptr<const PeakDef> make_peak( const SandiaDecay::Nuclide *nuc, const double energy,
+                                     const double sigma, const double area, const double area_uncert )
+{
+  shared_ptr<PeakDef> peak = make_shared<PeakDef>( energy, sigma, area );
+  peak->setAmplitudeUncert( area_uncert );
+  peak->setSigmaUncert( 0.01*sigma );
+
+  if( nuc )
+  {
+    const SandiaDecay::Transition *transition = nullptr;
+    size_t index = 0;
+    PeakDef::SourceGammaType type = PeakDef::NormalGamma;
+    PeakDef::findNearestPhotopeak( nuc, energy, 0.5, false, -1.0, transition, index, type );
+    BOOST_REQUIRE_MESSAGE( transition, "No " << nuc->symbol << " line near " << energy << " keV" );
+    peak->setNuclearTransition( nuc, transition, static_cast<int>(index), type );
+    peak->setMean( peak->gammaParticleEnergy() );
+  }//if( nuc )
+
+  return peak;
+}//make_peak(...)
+
+
+/** A spectrum with a flat continuum, 3 keV channels from 0 keV. */
+shared_ptr<SpecUtils::Measurement> make_spectrum( const string &title, const float live_time,
+                                                  const float real_time, const int sample,
+                                                  const string &detector = "Aa1" )
+{
+  const size_t nchannel = 1024;
+  shared_ptr<SpecUtils::Measurement> m = make_shared<SpecUtils::Measurement>();
+  m->set_gamma_counts( make_shared<vector<float>>( nchannel, 10.0f ), live_time, real_time );
+
+  shared_ptr<SpecUtils::EnergyCalibration> cal = make_shared<SpecUtils::EnergyCalibration>();
+  cal->set_polynomial( nchannel, { 0.0f, 3.0f }, {} );
+  m->set_energy_calibration( cal );
+  m->set_title( title );
+  m->set_sample_number( sample );
+  m->set_detector_name( detector );
+  m->set_start_time( SpecUtils::time_from_string( "2023-06-14T10:00:00" ) );
+
+  return m;
+}//make_spectrum(...)
+
+
+/** True if `haystack` has a line that is exactly `line`. */
+bool has_line( const string &haystack, const string &line )
+{
+  vector<string> lines;
+  SpecUtils::split_no_delim_compress( lines, haystack, "\r\n" );
+  return std::find( begin(lines), end(lines), line ) != end(lines);
+}//has_line(...)
+
+
+/** A measured point and its chart/CSV description, on the efficiency curve `coefs` (MeV) of a
+ detector of `diameter` at `distance`. */
+void add_point( const double energy, const vector<float> &coefs, const double diameter,
+                const double distance, const string &source_key,
+                vector<MeasuredEffPoint> &measured, vector<MakeDrfCalc::EffDataPoint> &data )
+{
+  const double intrinsic = DetectorPeakResponse::expOfLogPowerSeriesEfficiency( static_cast<float>(energy/1000.0), coefs );
+  const double solid_angle = DetectorPeakResponse::fractionalSolidAngle( diameter, distance );
+  const double live_time = 600.0, source_rate = 1.0E4;
+  const double area = intrinsic * solid_angle * source_rate * live_time;
+
+  MeasuredEffPoint raw;
+  raw.energy = static_cast<float>( energy );
+  raw.efficiency = static_cast<float>( intrinsic * solid_angle );
+  raw.fracStatUncert = static_cast<float>( 1.0 / sqrt(area) );
+  raw.fracCertUncert = 0.01f;
+  raw.sourceKey = source_key;
+  raw.distance = static_cast<float>( distance );
+  raw.distanceUncert = static_cast<float>( 1.0*PhysicalUnits::mm );
+  raw.peakArea = static_cast<float>( area );
+  raw.peakAreaUncert = static_cast<float>( sqrt(area) );
+  raw.liveTime = static_cast<float>( live_time );
+  raw.fileName = "cal, file.n42";
+  raw.sampleNumbers = "1-3,5";
+  measured.push_back( raw );
+
+  MakeDrfCalc::EffDataPoint point;
+  point.energy = raw.energy;
+  point.livetime = raw.liveTime;
+  point.peak_area = raw.peakArea;
+  point.peak_area_uncertainty = raw.peakAreaUncert;
+  point.peak_fwhm = static_cast<float>( 1.0 + 0.001*energy );
+  point.peak_fwhm_uncertainty = 0.02f;
+  point.source_count_rate = static_cast<float>( source_rate );
+  point.source_count_rate_uncertainty = static_cast<float>( 0.01*source_rate );
+  point.distance = raw.distance;
+  point.source_information = "Cs137, a source";
+  data.push_back( point );
+}//add_point(...)
+}//namespace
+
+
+BOOST_AUTO_TEST_CASE( sample_times )
+{
+  // Two samples of two detectors: the detectors of a sample count at the same time
+  SpecUtils::SpecFile file;
+  file.add_measurement( make_spectrum( "a", 90.0f, 100.0f, 1, "Aa1" ), false );
+  file.add_measurement( make_spectrum( "b", 95.0f, 101.0f, 1, "Ba1" ), false );
+  file.add_measurement( make_spectrum( "c", 190.0f, 200.0f, 2, "Aa1" ), false );
+  file.add_measurement( make_spectrum( "d", 180.0f, 198.0f, 2, "Ba1" ), false );
+  file.cleanup_after_load( SpecUtils::SpecFile::DontChangeOrReorderSamples );
+
+  const vector<string> dets = file.detector_names();
+  BOOST_REQUIRE_EQUAL( dets.size(), 2u );
+
+  const MakeDrfCalc::SampleTimes both = MakeDrfCalc::sampleTimes( file, {1, 2}, dets );
+  BOOST_CHECK_CLOSE( both.liveTime, 90.0 + 95.0 + 190.0 + 180.0, 1.0E-6 );
+  BOOST_CHECK_CLOSE( both.realTime, 101.0 + 200.0, 1.0E-6 );
+
+  const MakeDrfCalc::SampleTimes one = MakeDrfCalc::sampleTimes( file, {2}, {"Ba1"} );
+  BOOST_CHECK_CLOSE( one.liveTime, 180.0, 1.0E-6 );
+  BOOST_CHECK_CLOSE( one.realTime, 198.0, 1.0E-6 );
+
+  const MakeDrfCalc::SampleTimes none = MakeDrfCalc::sampleTimes( file, {7}, dets );
+  BOOST_CHECK_EQUAL( none.liveTime, 0.0 );
+  BOOST_CHECK_EQUAL( none.realTime, 0.0 );
+
+  // A detector with no spectrum to speak of (five channels or fewer; a neutron detector's, say)
+  //  does not count - neither its live time, nor its (longer) real time
+  SpecUtils::SpecFile with_stub;
+  with_stub.add_measurement( make_spectrum( "a", 90.0f, 100.0f, 1, "Aa1" ), false );
+  shared_ptr<SpecUtils::Measurement> stub = make_shared<SpecUtils::Measurement>();
+  stub->set_gamma_counts( make_shared<vector<float>>( 5, 1.0f ), 500.0f, 600.0f );
+  shared_ptr<SpecUtils::EnergyCalibration> stub_cal = make_shared<SpecUtils::EnergyCalibration>();
+  stub_cal->set_polynomial( 5, { 0.0f, 3.0f }, {} );
+  stub->set_energy_calibration( stub_cal );
+  stub->set_sample_number( 1 );
+  stub->set_detector_name( "Stub" );
+  with_stub.add_measurement( stub, false );
+  with_stub.cleanup_after_load( SpecUtils::SpecFile::DontChangeOrReorderSamples );
+  BOOST_REQUIRE_EQUAL( with_stub.detector_names().size(), 2u );
+  const MakeDrfCalc::SampleTimes real = MakeDrfCalc::sampleTimes( with_stub, {1}, with_stub.detector_names() );
+  BOOST_CHECK_CLOSE( real.liveTime, 90.0, 1.0E-6 );
+  BOOST_CHECK_CLOSE( real.realTime, 100.0, 1.0E-6 );
+}//BOOST_AUTO_TEST_CASE( sample_times )
+
+
+BOOST_AUTO_TEST_CASE( decayed_activity )
+{
+  const SandiaDecay::Nuclide * const co60 = nuclide( "Co60" );
+  const double act = 386.1E3 * PhysicalUnits::bq;
+
+  BOOST_CHECK_CLOSE( MakeDrfCalc::decayedActivity( co60, act, 0.0 ), act, 1.0E-9 );
+
+  // 18 May 2012 to 16 June 2023, in whole days as Make Detector Response counts them
+  const double seconds = 4046.0 * 24.0 * 3600.0;
+  const double expected = act * std::exp( -std::log(2.0) * seconds / co60->halfLife );
+  BOOST_CHECK_CLOSE( MakeDrfCalc::decayedActivity( co60, act, seconds ), expected, 1.0E-6 );
+  BOOST_CHECK_LT( expected, 0.25*act );  //more than two half lives
+
+  // Half a day matters for something short lived
+  const SandiaDecay::Nuclide * const tc99m = nuclide( "Tc99m" );
+  const double half_day = MakeDrfCalc::decayedActivity( tc99m, act, 12.0*3600.0 );
+  BOOST_CHECK_CLOSE( half_day, act * std::exp( -std::log(2.0) * 12.0*3600.0 / tc99m->halfLife ), 1.0E-6 );
+  BOOST_CHECK_LT( half_day, 0.3*act );
+
+  BOOST_CHECK_THROW( MakeDrfCalc::decayedActivity( nullptr, act, 1.0 ), std::exception );
+}//BOOST_AUTO_TEST_CASE( decayed_activity )
+
+
+BOOST_AUTO_TEST_CASE( gadras_source_string )
+{
+  const double activity = 10.0 * PhysicalUnits::microCi;
+  const string act_ci = PhysicalUnits::printToBestActivityUnits( activity, 5, true );
+  const string act_bq = PhysicalUnits::printToBestActivityUnits( activity, 5, false );
+  BOOST_REQUIRE( SpecUtils::icontains( act_ci, "ci" ) );
+  BOOST_REQUIRE( SpecUtils::icontains( act_bq, "bq" ) );
+
+  MakeDrfCalc::SourceRemarkInput src;
+  src.nuclide = nuclide( "Cs137" );
+  src.activity = activity;
+  BOOST_CHECK_EQUAL( MakeDrfCalc::gadrasLikeSourceString( src ), "137Cs," + act_ci );
+
+  src.useCurie = false;
+  BOOST_CHECK_EQUAL( MakeDrfCalc::gadrasLikeSourceString( src ), "137Cs," + act_bq );
+
+  // A metastable state goes after the element
+  src.nuclide = nuclide( "Tc99m" );
+  BOOST_CHECK_EQUAL( MakeDrfCalc::gadrasLikeSourceString( src ), "99Tcm," + act_bq );
+
+  // Shielding, age, and distance, in the order Make Detector Response reads them back
+  src.nuclide = nuclide( "Am241" );
+  src.useCurie = true;
+  src.hasShielding = true;
+  src.shieldAtomicNumber = 26.0;
+  src.shieldArealDensity = 0.5 * PhysicalUnits::gram / PhysicalUnits::cm2;
+  src.ageText = "31.07 y";
+  src.distance = 20.0 * PhysicalUnits::cm;
+  src.distanceUncert = 1.0 * PhysicalUnits::mm;
+  BOOST_CHECK_EQUAL( MakeDrfCalc::gadrasLikeSourceString( src ),
+                     "241Am," + act_ci + "{26.000000,0.500000} Age=31.07 y Distance="
+                     + PhysicalUnits::printToBestLengthUnits( src.distance, 6 )
+                     + " DistanceUncert=" + PhysicalUnits::printToBestLengthUnits( src.distanceUncert, 6 ) );
+
+  // Shielding ticked, but nothing entered: the placeholder the tool has always written
+  src.shieldAtomicNumber = 14.0;
+  src.shieldArealDensity = 0.0;
+  src.ageText.clear();
+  src.distanceUncert = 0.0;
+  BOOST_CHECK_EQUAL( MakeDrfCalc::gadrasLikeSourceString( src ),
+                     "241Am," + act_ci + "{14.000000,0.000000} Distance="
+                     + PhysicalUnits::printToBestLengthUnits( src.distance, 6 ) );
+
+  // No distance (a fixed geometry): its uncertainty is left out too.  And no nuclide: no prefix.
+  src.nuclide = nullptr;
+  src.hasShielding = false;
+  src.distance = 0.0;
+  src.distanceUncert = 1.0 * PhysicalUnits::mm;
+  BOOST_CHECK_EQUAL( MakeDrfCalc::gadrasLikeSourceString( src ), act_ci );
+}//BOOST_AUTO_TEST_CASE( gadras_source_string )
+
+
+BOOST_AUTO_TEST_CASE( measured_source_info )
+{
+  set_data_dir();
+  BOOST_REQUIRE_NO_THROW( MaterialDB::initialize() );
+  const shared_ptr<const MaterialDB> matdb = MaterialDB::instance();
+  BOOST_REQUIRE( matdb );
+  const shared_ptr<const Material> iron = matdb->material( "Fe (iron)" );
+  BOOST_REQUIRE( iron );
+
+  MakeDrfCalc::CalSource cs;
+  cs.nuclide = nuclide( "Cs137" );
+  cs.activity = 370.3E3 * PhysicalUnits::bq;
+  cs.fracActivityUncert = 0.006;
+  cs.age = 11.0 * PhysicalUnits::year;
+  cs.distance = 20.5 * PhysicalUnits::cm;
+  cs.distanceUncert = 1.0 * PhysicalUnits::mm;
+  cs.shieldAtomicNumber = 13.0;
+  cs.shieldArealDensity = 0.27 * PhysicalUnits::gram / PhysicalUnits::cm2;
+
+  const MeasuredSourceInfo generic = MakeDrfCalc::measuredSourceInfo( cs, "Cs137#2", "Assay 2012-05-18" );
+  BOOST_CHECK_EQUAL( generic.sourceKey, "Cs137#2" );
+  BOOST_CHECK_EQUAL( generic.nuclide, "Cs137" );
+  BOOST_CHECK_CLOSE( generic.activity, cs.activity, 1.0E-9 );
+  BOOST_CHECK_CLOSE( generic.fracActivityUncert, 0.006f, 1.0E-4 );
+  BOOST_CHECK_CLOSE( generic.age, cs.age, 1.0E-9 );
+  BOOST_CHECK_CLOSE( generic.distance, static_cast<float>(cs.distance), 1.0E-4 );
+  BOOST_CHECK_CLOSE( generic.distanceUncert, static_cast<float>(cs.distanceUncert), 1.0E-4 );
+  BOOST_CHECK_CLOSE( generic.shieldAtomicNumber, 13.0f, 1.0E-4 );
+  BOOST_CHECK_CLOSE( generic.shieldArealDensity, static_cast<float>(cs.shieldArealDensity), 1.0E-4 );
+  BOOST_CHECK( generic.shieldMaterial.empty() );
+  BOOST_CHECK_EQUAL( generic.assayInfo, "Assay 2012-05-18" );
+
+  // A named material is recorded by name, with the atomic number and areal density it amounts to
+  cs.shieldMaterial = iron;
+  cs.shieldThickness = 2.0 * PhysicalUnits::mm;
+  const MeasuredSourceInfo named = MakeDrfCalc::measuredSourceInfo( cs, "Cs137#0", "" );
+  BOOST_CHECK_EQUAL( named.shieldMaterial, iron->name );
+  BOOST_CHECK_CLOSE( named.shieldAtomicNumber, 26.0f, 0.1 );
+  BOOST_CHECK_CLOSE( named.shieldArealDensity, static_cast<float>(iron->density * cs.shieldThickness), 1.0E-4 );
+
+  // No nuclide (a source given by its activity): no age to record
+  MakeDrfCalc::CalSource user;
+  user.activity = 1.0E3 * PhysicalUnits::bq;
+  user.age = 5.0 * PhysicalUnits::year;
+  const MeasuredSourceInfo no_nuc = MakeDrfCalc::measuredSourceInfo( user, "user#0", "" );
+  BOOST_CHECK( no_nuc.nuclide.empty() );
+  BOOST_CHECK_LT( no_nuc.age, 0.0 );
+}//BOOST_AUTO_TEST_CASE( measured_source_info )
+
+
+BOOST_AUTO_TEST_CASE( eff_data_point )
+{
+  const SandiaDecay::Nuclide * const cs137 = nuclide( "Cs137" );
+
+  MakeDrfCalc::SampleInput input;
+  input.liveTime = 600.0;
+  input.realTime = 610.0;
+  MakeDrfCalc::CalSource src;
+  src.nuclide = cs137;
+  src.activity = 1.0E5 * PhysicalUnits::bq;
+  src.fracActivityUncert = 0.02;
+  src.age = 2.0 * PhysicalUnits::year;
+  src.distance = 25.0 * PhysicalUnits::cm;
+  input.sources.push_back( src );
+
+  MakeDrfCalc::SamplePeak sp;
+  sp.peak = make_peak( cs137, 661.66, 1.2, 5.0E4, 250.0 );
+  sp.source = 0;
+  input.peaks.push_back( sp );
+
+  const MakeDrfCalc::SampleResult result = MakeDrfCalc::samplePoints( input, {}, false );
+  BOOST_REQUIRE_EQUAL( result.points.size(), 1u );
+  const MakeDrfCalc::PeakPoint &pt = result.points[0];
+  BOOST_REQUIRE( pt.status == MakeDrfCalc::PeakPoint::Status::Used );
+
+  const MakeDrfCalc::EffDataPoint point = MakeDrfCalc::effDataPoint( pt, input );
+  BOOST_CHECK_CLOSE( point.energy, static_cast<float>(pt.energy), 1.0E-4 );
+  BOOST_CHECK_CLOSE( point.livetime, 600.0f, 1.0E-4 );
+  BOOST_CHECK_CLOSE( point.peak_area, 5.0E4f, 1.0E-4 );
+  BOOST_CHECK_CLOSE( point.peak_area_uncertainty, 250.0f, 1.0E-4 );
+  BOOST_CHECK_CLOSE( point.peak_fwhm, static_cast<float>(sp.peak->fwhm()), 1.0E-4 );
+  BOOST_CHECK_CLOSE( point.peak_fwhm_uncertainty, static_cast<float>(2.35482*0.01*1.2), 1.0E-3 );
+  BOOST_CHECK_CLOSE( point.source_count_rate, static_cast<float>(pt.sourceRate), 1.0E-4 );
+  BOOST_CHECK_CLOSE( point.source_count_rate_uncertainty, static_cast<float>(0.02*pt.sourceRate), 1.0E-3 );
+  BOOST_CHECK_CLOSE( point.distance, static_cast<float>(src.distance), 1.0E-4 );
+  BOOST_CHECK( point.use_for_fwhm_fit );
+  BOOST_CHECK_LE( point.background_peak_live_time, 0.0f );
+  BOOST_CHECK( point.source_information.empty() );  //user-facing text: the caller's
+  BOOST_CHECK( !point.residual.valid() );
+  BOOST_CHECK( point.peak_color.empty() );
+
+  // Two sources at different distances: each point is at its own source's; and a data-defined
+  //  peak (which has no width), with a color
+  const SandiaDecay::Nuclide * const co60 = nuclide( "Co60" );
+  MakeDrfCalc::CalSource far_src = src;
+  far_src.nuclide = co60;
+  far_src.distance = 80.0 * PhysicalUnits::cm;
+  input.sources.push_back( far_src );
+
+  shared_ptr<PeakDef> data_defined = make_shared<PeakDef>( *make_peak( co60, 1332.49, 1.6, 2.0E4, 150.0 ) );
+  data_defined->m_type = PeakDef::DataDefined;
+  data_defined->continuum()->setRange( 1325.0, 1340.0 );
+  data_defined->setLineColor( Wt::WColor( 255, 0, 0 ) );
+  MakeDrfCalc::SamplePeak co_peak;
+  co_peak.peak = data_defined;
+  co_peak.source = 1;
+  input.peaks.push_back( co_peak );
+
+  const MakeDrfCalc::SampleResult both = MakeDrfCalc::samplePoints( input, {}, false );
+  BOOST_REQUIRE_EQUAL( both.points.size(), 2u );
+  for( const MakeDrfCalc::PeakPoint &p : both.points )
+  {
+    const MakeDrfCalc::EffDataPoint d = MakeDrfCalc::effDataPoint( p, input );
+    if( p.peak == 0 )
+    {
+      BOOST_CHECK_CLOSE( d.distance, static_cast<float>(src.distance), 1.0E-4 );
+      BOOST_CHECK_GT( d.peak_fwhm, 0.0f );
+    }else
+    {
+      BOOST_CHECK_CLOSE( d.distance, static_cast<float>(far_src.distance), 1.0E-4 );
+      BOOST_CHECK_EQUAL( d.peak_fwhm, 0.0f );
+      BOOST_CHECK_EQUAL( d.peak_fwhm_uncertainty, 0.0f );
+      BOOST_CHECK( !d.use_for_fwhm_fit );
+      BOOST_CHECK( !d.peak_color.empty() );
+    }
+  }//for( loop over points )
+}//BOOST_AUTO_TEST_CASE( eff_data_point )
+
+
+BOOST_AUTO_TEST_CASE( cal_file )
+{
+  const SandiaDecay::Nuclide * const cs137 = nuclide( "Cs137" );
+  const SandiaDecay::Nuclide * const co60 = nuclide( "Co60" );
+
+  MakeDrfCalc::CalFileInput input;
+
+  // A source spectrum whose title already gives a (stale) distance, with a stale source remark
+  MakeDrfCalc::CalFileSample fore;
+  const shared_ptr<SpecUtils::Measurement> fore_spectrum = make_spectrum( "Cs137 @ 10 cm H=100 cm", 600.0f, 610.0f, 3 );
+  fore_spectrum->set_remarks( { "Source: 137Cs,1 uCi", "Operator note" } );
+  fore.spectrum = fore_spectrum;
+  fore.peaks.emplace_back( make_peak( cs137, 661.66, 1.2, 5.0E4, 250.0 ), true );
+  fore.peaks.emplace_back( make_peak( nullptr, 1460.8, 1.6, 300.0, 30.0 ), false );
+  fore.sourceRemarks = { "Source: 137Cs,10.0 uCi Distance=25 cm", "InterSpec-Source: nuc=Cs137; act=10.0 uCi" };
+  fore.titleDistance = 25.0 * PhysicalUnits::cm;
+  fore.manufacturer = "First Maker";
+  fore.instrumentModel = "First Model";
+  input.samples.push_back( fore );
+
+  // A second source spectrum, with no distance in its title
+  MakeDrfCalc::CalFileSample second;
+  second.spectrum = make_spectrum( "Co60", 300.0f, 305.0f, 7 );
+  second.peaks.emplace_back( make_peak( co60, 1173.2, 1.5, 2.0E4, 150.0 ), true );
+  second.peaks.emplace_back( make_peak( co60, 1332.5, 1.6, 1.8E4, 140.0 ), true );
+  second.sourceRemarks = { "Source: 60Co,5.0 uCi Distance=50 cm" };
+  second.titleDistance = 50.0 * PhysicalUnits::cm;
+  second.manufacturer = "Last Maker";
+  second.instrumentModel = "Last Model";
+  second.instrumentId = "SN123";
+  second.detectorType = SpecUtils::DetectorType::DetectiveEx100;
+  input.samples.push_back( second );
+
+  // A background, with a peak that is subtracted
+  MakeDrfCalc::CalFileSample back;
+  back.spectrum = make_spectrum( "Background", 3600.0f, 3600.0f, 9 );
+  back.isBackground = true;
+  back.peaks.emplace_back( make_peak( cs137, 661.66, 1.2, 400.0, 40.0 ), true );
+  back.manufacturer = "Last Maker";
+  back.instrumentModel = "Last Model";
+  back.instrumentId = "SN123";
+  back.detectorType = SpecUtils::DetectorType::DetectiveEx100;
+  input.samples.push_back( back );
+
+  // A sample with no spectrum is skipped
+  input.samples.emplace_back();
+
+  const float diameter = static_cast<float>( 6.0 * PhysicalUnits::cm );
+  input.drf = make_shared<DetectorPeakResponse>( "Test DRF", "for the cal file" );
+  input.drf->fromExpOfLogPowerSeries( { -1.6f, -0.9f, -0.1f }, {}, 0.0f, diameter, static_cast<float>(PhysicalUnits::MeV),
+                                      50.0f, 3000.0f, DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic );
+  BOOST_REQUIRE( input.drf->isValid() );
+
+  const shared_ptr<SpecMeas> file = MakeDrfCalc::assembleCalFile( input );
+  BOOST_REQUIRE( file );
+  BOOST_REQUIRE_EQUAL( file->num_measurements(), 3u );
+
+  // Written and read back, as the record of the characterization is
+  std::stringstream n42;
+  BOOST_REQUIRE( file->write_2012_N42( n42 ) );
+  SpecMeas reread;
+  BOOST_REQUIRE( reread.load_from_N42( n42 ) );
+  BOOST_REQUIRE_EQUAL( reread.num_measurements(), 3u );
+
+  BOOST_CHECK_EQUAL( reread.manufacturer(), "Last Maker" );
+  BOOST_CHECK_EQUAL( reread.instrument_model(), "Last Model" );
+  BOOST_CHECK_EQUAL( reread.instrument_id(), "SN123" );
+  BOOST_CHECK( reread.detector_type() == SpecUtils::DetectorType::DetectiveEx100 );
+
+  const shared_ptr<const DetectorPeakResponse> drf = reread.detector();
+  BOOST_REQUIRE( drf );
+  BOOST_CHECK_EQUAL( drf->name(), "Test DRF" );
+  BOOST_CHECK_CLOSE( drf->detectorDiameter(), diameter, 1.0E-4 );
+
+  shared_ptr<const SpecUtils::Measurement> fore_m, second_m, back_m;
+  for( const shared_ptr<const SpecUtils::Measurement> &m : reread.measurements() )
+  {
+    BOOST_REQUIRE( m );
+    if( SpecUtils::istarts_with( m->title(), "Cs137" ) )
+      fore_m = m;
+    else if( SpecUtils::istarts_with( m->title(), "Co60" ) )
+      second_m = m;
+    else if( SpecUtils::istarts_with( m->title(), "Background" ) )
+      back_m = m;
+  }//for( loop over measurements )
+  BOOST_REQUIRE( fore_m && second_m && back_m );
+
+  // The distance in a title is replaced, or added
+  const string dist25 = PhysicalUnits::printToBestLengthUnits( 25.0*PhysicalUnits::cm );
+  const string dist50 = PhysicalUnits::printToBestLengthUnits( 50.0*PhysicalUnits::cm );
+  BOOST_CHECK_EQUAL( fore_m->title(), "Cs137 @ " + dist25 + " H=100 cm" );
+  BOOST_CHECK_EQUAL( second_m->title(), "Co60 @ " + dist50 );
+  BOOST_CHECK_EQUAL( back_m->title(), "Background" );
+
+  BOOST_CHECK( fore_m->source_type() == SpecUtils::SourceType::Foreground );
+  BOOST_CHECK( second_m->source_type() == SpecUtils::SourceType::Foreground );
+  BOOST_CHECK( back_m->source_type() == SpecUtils::SourceType::Background );
+
+  // The source remarks come first, and replace the spectrum's own; its other remarks are kept
+  const vector<string> &remarks = fore_m->remarks();
+  BOOST_REQUIRE_GE( remarks.size(), 3u );
+  BOOST_CHECK_EQUAL( remarks[0], "Source: 137Cs,10.0 uCi Distance=25 cm" );
+  BOOST_CHECK_EQUAL( remarks[1], "InterSpec-Source: nuc=Cs137; act=10.0 uCi" );
+  BOOST_CHECK( std::find( begin(remarks), end(remarks), "Operator note" ) != end(remarks) );
+  BOOST_CHECK( std::find( begin(remarks), end(remarks), "Source: 137Cs,1 uCi" ) == end(remarks) );
+
+  // Each spectrum has its peaks, flagged with whether they were used
+  const auto peaks_of = [&reread]( const shared_ptr<const SpecUtils::Measurement> &m ){
+    const shared_ptr<const deque<shared_ptr<const PeakDef>>> peaks = reread.peaks( { m->sample_number() } );
+    BOOST_REQUIRE( peaks );
+    return *peaks;
+  };
+
+  const deque<shared_ptr<const PeakDef>> fore_peaks = peaks_of( fore_m );
+  BOOST_REQUIRE_EQUAL( fore_peaks.size(), 2u );
+  for( const shared_ptr<const PeakDef> &p : fore_peaks )
+  {
+    const bool is_cs = (fabs( p->mean() - 661.66 ) < 1.0);
+    BOOST_CHECK_EQUAL( p->useForDrfIntrinsicEffFit(), is_cs );
+    BOOST_CHECK( is_cs == (p->parentNuclide() == cs137) );
+  }
+
+  BOOST_CHECK_EQUAL( peaks_of( second_m ).size(), 2u );
+  const deque<shared_ptr<const PeakDef>> back_peaks = peaks_of( back_m );
+  BOOST_REQUIRE_EQUAL( back_peaks.size(), 1u );
+  BOOST_CHECK( back_peaks[0]->useForDrfIntrinsicEffFit() );
+  BOOST_CHECK_CLOSE( back_peaks[0]->amplitude(), 400.0, 1.0E-3 );
+
+  // What was passed in is not modified: the file has copies of the peaks, and of the spectra
+  BOOST_CHECK( fore.peaks[1].first->useForDrfIntrinsicEffFit() );
+  BOOST_CHECK_EQUAL( fore.spectrum->title(), "Cs137 @ 10 cm H=100 cm" );
+  BOOST_CHECK_EQUAL( fore.spectrum->sample_number(), 3 );
+  BOOST_CHECK_EQUAL( fore.spectrum->remarks().size(), 2u );
+  BOOST_CHECK_EQUAL( back.spectrum->sample_number(), 9 );
+
+  // ...so the same input makes the same file again
+  const shared_ptr<SpecMeas> file_again = MakeDrfCalc::assembleCalFile( input );
+  BOOST_REQUIRE( file_again );
+  BOOST_CHECK_EQUAL( file_again->num_measurements(), 3u );
+  for( const shared_ptr<const SpecUtils::Measurement> &m : file_again->measurements() )
+  {
+    const shared_ptr<const deque<shared_ptr<const PeakDef>>> peaks = file_again->peaks( { m->sample_number() } );
+    BOOST_CHECK( peaks && !peaks->empty() );
+  }
+
+
+  // Spectra that share a sample number (two files, each with one spectrum and no start time) each
+  //  keep their own peaks
+  MakeDrfCalc::CalFileInput same_numbers;
+  for( const char * const nuc : { "Cs137", "Co60" } )
+  {
+    MakeDrfCalc::CalFileSample sample;
+    const shared_ptr<SpecUtils::Measurement> spectrum = make_spectrum( nuc, 600.0f, 610.0f, 1 );
+    spectrum->set_start_time( SpecUtils::time_point_t{} );
+    sample.spectrum = spectrum;
+    const bool is_cs = (string(nuc) == "Cs137");
+    sample.peaks.emplace_back( make_peak( nuclide(nuc), (is_cs ? 661.66 : 1173.23), 1.2, 5.0E4, 250.0 ), true );
+    if( !is_cs )
+      sample.peaks.emplace_back( make_peak( nuclide(nuc), 1332.49, 1.3, 4.0E4, 200.0 ), true );
+    same_numbers.samples.push_back( sample );
+  }
+  const shared_ptr<SpecMeas> same_file = MakeDrfCalc::assembleCalFile( same_numbers );
+  BOOST_REQUIRE( same_file );
+  BOOST_REQUIRE_EQUAL( same_file->num_measurements(), 2u );
+  size_t num_cs_peaks = 0, num_co_peaks = 0;
+  for( const shared_ptr<const SpecUtils::Measurement> &m : same_file->measurements() )
+  {
+    const shared_ptr<const deque<shared_ptr<const PeakDef>>> peaks = same_file->peaks( { m->sample_number() } );
+    BOOST_REQUIRE_MESSAGE( peaks, "The " << m->title() << " spectrum lost its peaks" );
+    if( m->title() == "Cs137" )
+      num_cs_peaks = peaks->size();
+    else
+      num_co_peaks = peaks->size();
+  }
+  BOOST_CHECK_EQUAL( num_cs_peaks, 1u );
+  BOOST_CHECK_EQUAL( num_co_peaks, 2u );
+
+
+  // A title with an '@' that is not followed by a distance is left as it is
+  MakeDrfCalc::CalFileInput odd;
+  MakeDrfCalc::CalFileSample odd_sample;
+  odd_sample.spectrum = make_spectrum( "Cs137 @ the bench", 600.0f, 610.0f, 1 );
+  odd_sample.peaks.emplace_back( make_peak( cs137, 661.66, 1.2, 5.0E4, 250.0 ), true );
+  odd_sample.titleDistance = 25.0 * PhysicalUnits::cm;
+  odd.samples.push_back( odd_sample );
+  const shared_ptr<SpecMeas> odd_file = MakeDrfCalc::assembleCalFile( odd );
+  BOOST_REQUIRE( odd_file );
+  BOOST_CHECK_EQUAL( odd_file->measurements().at(0)->title(), "Cs137 @ the bench" );
+
+
+  // A fixed geometry has no distances: titles say so instead
+  MakeDrfCalc::CalFileInput fixed;
+  fixed.fixedGeometry = true;
+  MakeDrfCalc::CalFileSample fixed_sample;
+  fixed_sample.spectrum = make_spectrum( "Soil sample", 600.0f, 610.0f, 1 );
+  fixed_sample.peaks.emplace_back( make_peak( cs137, 661.66, 1.2, 5.0E4, 250.0 ), true );
+  fixed_sample.titleDistance = 25.0 * PhysicalUnits::cm;  //ignored
+  fixed.samples.push_back( fixed_sample );
+  const shared_ptr<SpecMeas> fixed_file = MakeDrfCalc::assembleCalFile( fixed );
+  BOOST_REQUIRE( fixed_file );
+  BOOST_REQUIRE_EQUAL( fixed_file->num_measurements(), 1u );
+  BOOST_CHECK_EQUAL( fixed_file->measurements()[0]->title(), "Soil sample Fixed Geometry" );
+  BOOST_CHECK( !fixed_file->detector() );
+
+  // ...once
+  fixed.samples[0].spectrum = make_spectrum( "Soil sample, fixed geometry", 600.0f, 610.0f, 1 );
+  BOOST_CHECK_EQUAL( MakeDrfCalc::assembleCalFile( fixed )->measurements().at(0)->title(), "Soil sample, fixed geometry" );
+
+  // Nothing to write
+  BOOST_CHECK( !MakeDrfCalc::assembleCalFile( MakeDrfCalc::CalFileInput() ) );
+}//BOOST_AUTO_TEST_CASE( cal_file )
+
+
+BOOST_AUTO_TEST_CASE( source_from_gadras_like_string )
+{
+  set_data_dir();
+  const SandiaDecay::Nuclide * const cs137 = nuclide( "Cs137" );
+  const SandiaDecay::Nuclide * const u232 = nuclide( "U232" );
+
+  // What gadrasLikeSourceString writes, reads back
+  MakeDrfCalc::SourceRemarkInput written;
+  written.nuclide = u232;
+  written.activity = 10.0 * PhysicalUnits::microCi;
+  written.hasShielding = true;
+  written.shieldAtomicNumber = 26.0;
+  written.shieldArealDensity = 10.0 * PhysicalUnits::gram / PhysicalUnits::cm2;
+  written.ageText = "2.5 y";
+  written.distance = 25.0 * PhysicalUnits::cm;
+  written.distanceUncert = 1.0 * PhysicalUnits::mm;
+
+  std::optional<MakeDrfCalc::SourceSpec> spec
+                     = MakeDrfCalc::sourceFromGadrasLikeString( MakeDrfCalc::gadrasLikeSourceString( written ) );
+  BOOST_REQUIRE( spec );
+  BOOST_CHECK( spec->nuclide == u232 );
+  BOOST_CHECK_CLOSE( spec->activity, written.activity, 1.0E-3 );
+  BOOST_CHECK( !spec->referenceTime );
+  BOOST_CHECK_EQUAL( spec->activityUncert, 0.0 );
+  BOOST_CHECK_CLOSE( spec->shieldAtomicNumber, 26.0, 1.0E-6 );
+  BOOST_CHECK_CLOSE( spec->shieldArealDensity, written.shieldArealDensity, 1.0E-4 );
+  BOOST_CHECK_CLOSE( spec->ageAtReference, 2.5*PhysicalUnits::year, 1.0E-6 );
+  BOOST_CHECK_CLOSE( spec->distance, written.distance, 1.0E-6 );
+  BOOST_CHECK_CLOSE( spec->distanceUncert, written.distanceUncert, 1.0E-6 );
+
+  // Just the source, as GADRAS itself writes it
+  spec = MakeDrfCalc::sourceFromGadrasLikeString( "137Cs,10.0 uCi" );
+  BOOST_REQUIRE( spec );
+  BOOST_CHECK( spec->nuclide == cs137 );
+  BOOST_CHECK_CLOSE( spec->activity, 10.0*PhysicalUnits::microCi, 1.0E-6 );
+  BOOST_CHECK_LT( spec->distance, 0.0 );
+  BOOST_CHECK_LT( spec->ageAtReference, 0.0 );
+  BOOST_CHECK_EQUAL( spec->shieldArealDensity, 0.0 );
+
+  // A metastable state is written with its "m" after the element
+  for( const char * const meta : { "Ho166m", "Am242m", "Tc99m" } )
+  {
+    MakeDrfCalc::SourceRemarkInput meta_src;
+    meta_src.nuclide = nuclide( meta );
+    meta_src.activity = 37.0E3 * PhysicalUnits::bq;
+    meta_src.useCurie = false;
+    const string text = MakeDrfCalc::gadrasLikeSourceString( meta_src );
+    spec = MakeDrfCalc::sourceFromGadrasLikeString( text );
+    BOOST_REQUIRE_MESSAGE( spec, "'" << text << "' was not read as a source" );
+    BOOST_CHECK( spec->nuclide == meta_src.nuclide );
+  }
+
+  // The uncertainty of a distance is not the distance
+  spec = MakeDrfCalc::sourceFromGadrasLikeString( "137Cs,37 kBq DistanceUncert=2 mm Distance=1.5 m" );
+  BOOST_REQUIRE( spec );
+  BOOST_CHECK_CLOSE( spec->distance, 1.5*PhysicalUnits::m, 1.0E-6 );
+  BOOST_CHECK_CLOSE( spec->distanceUncert, 2.0*PhysicalUnits::mm, 1.0E-6 );
+
+  // Not sources
+  BOOST_CHECK( !MakeDrfCalc::sourceFromGadrasLikeString( "" ) );
+  BOOST_CHECK( !MakeDrfCalc::sourceFromGadrasLikeString( "Background" ) );
+  BOOST_CHECK( !MakeDrfCalc::sourceFromGadrasLikeString( "137Cs" ) );
+  BOOST_CHECK( !MakeDrfCalc::sourceFromGadrasLikeString( "Unobtainium,10 uCi" ) );
+  BOOST_CHECK( !MakeDrfCalc::sourceFromGadrasLikeString( "137Cs,a lot" ) );
+
+  BOOST_CHECK_CLOSE( MakeDrfCalc::distanceFromSpectrumTitle( "60Co,58.599uCi @ 100cm H=83.5cm" ), 100.0*PhysicalUnits::cm, 1.0E-6 );
+  BOOST_CHECK_CLOSE( MakeDrfCalc::distanceFromSpectrumTitle( "U-232 @ the bench, then @ 25 cm" ), 25.0*PhysicalUnits::cm, 1.0E-6 );
+  BOOST_CHECK_LT( MakeDrfCalc::distanceFromSpectrumTitle( "Background, H=100 cm" ), 0.0 );
+
+  // A title is whatever a file has in it: a very long one is not a problem
+  string long_title = "Cs137 @";
+  for( size_t i = 0; i < 20000; ++i )
+    long_title += " 1m";
+  BOOST_CHECK_NO_THROW( MakeDrfCalc::distanceFromSpectrumTitle( long_title ) );
+}//BOOST_AUTO_TEST_CASE( source_from_gadras_like_string )
+
+
+BOOST_AUTO_TEST_CASE( cal_file_sources )
+{
+  set_data_dir();
+  const SandiaDecay::Nuclide * const cs137 = nuclide( "Cs137" );
+  const SandiaDecay::Nuclide * const co60 = nuclide( "Co60" );
+
+  // A source as a certificate gives it...
+  MakeDrfCalc::CalFileSource cs;
+  cs.spec.nuclide = cs137;
+  cs.spec.activity = 370.3E3 * PhysicalUnits::bq;
+  cs.spec.activityUncert = 0.012;  //"1.2 %", at k=2
+  cs.spec.activityUncertIsFraction = true;
+  cs.spec.coverageFactor = 2.0;
+  cs.spec.referenceTime = SpecUtils::time_from_string( "2012-05-18" );
+  cs.spec.referenceHasTimeOfDay = false;
+  cs.spec.distance = 20.5 * PhysicalUnits::cm;
+  cs.spec.distanceUncert = 1.0 * PhysicalUnits::mm;
+  cs.spec.note = "CMI certificate 1035-SE-40001/12 <EG3> & \"quotes\"";
+  cs.activityAtMeasurement = 287.1E3 * PhysicalUnits::bq;
+  cs.peaksNotFitTo = { 32.19, 661.657 };
+
+  // ...and one told other ways
+  MakeDrfCalc::CalFileSource co;
+  co.spec.nuclide = co60;
+  co.spec.activity = 1.234567 * PhysicalUnits::microCi;
+  co.spec.activityUncert = 2.0E3 * PhysicalUnits::bq;
+  co.spec.coverageFactor = 1.0;
+  co.spec.referenceTime = SpecUtils::time_from_string( "2020-08-01T12:00:00" );
+  co.spec.referenceHasTimeOfDay = true;
+  co.spec.ageAtReference = 0.25 * PhysicalUnits::year;
+  co.spec.distance = 10.5 * PhysicalUnits::cm;
+  co.spec.shieldMaterial = "Al";
+  co.spec.shieldThickness = 1.5 * PhysicalUnits::mm;
+
+  MakeDrfCalc::CalFileSource soil = cs;
+  soil.spec.distance = 25.43 * PhysicalUnits::cm;  //not what it was, to the last bit, once written in meters
+  soil.spec.shieldMaterial = "Dry soil (5% H2O)";
+  soil.spec.shieldThickness = 2.0 * PhysicalUnits::cm;
+  soil.peaksNotFitTo.clear();
+
+  MakeDrfCalc::CalFileSource generic = cs;
+  generic.spec.distance = 10.5 * PhysicalUnits::cm;
+  generic.spec.shieldAtomicNumber = 26.0;
+  generic.spec.shieldArealDensity = 0.75 * PhysicalUnits::gram / PhysicalUnits::cm2;
+  generic.peaksNotFitTo.clear();
+
+  MakeDrfCalc::CalFileInput input;
+  input.airAttenuation = false;
+
+  MakeDrfCalc::CalFileSample far;
+  far.spectrum = make_spectrum( "Cs137 far", 600.0f, 610.0f, 1 );
+  far.peaks.emplace_back( make_peak( cs137, 661.66, 1.2, 5.0E4, 250.0 ), false );
+  far.sources = { cs };
+  far.background = 2;
+  input.samples.push_back( far );
+
+  MakeDrfCalc::CalFileSample near;
+  near.spectrum = make_spectrum( "Cs137 and Co60 near", 300.0f, 305.0f, 2 );
+  near.peaks.emplace_back( make_peak( cs137, 661.66, 1.2, 9.0E4, 300.0 ), true );
+  near.peaks.emplace_back( make_peak( co60, 1332.5, 1.6, 1.8E4, 140.0 ), true );
+  MakeDrfCalc::CalFileSource cs_near = cs;
+  cs_near.spec.distance = 10.5 * PhysicalUnits::cm;
+  cs_near.peaksNotFitTo.clear();
+  near.sources = { cs_near, co };
+  input.samples.push_back( near );
+
+  MakeDrfCalc::CalFileSample back;
+  back.spectrum = make_spectrum( "Background", 3600.0f, 3600.0f, 3 );
+  back.isBackground = true;
+  back.peaks.emplace_back( make_peak( cs137, 661.66, 1.2, 400.0, 40.0 ), true );
+  input.samples.push_back( back );
+
+  MakeDrfCalc::CalFileSample shielded;
+  shielded.spectrum = make_spectrum( "Cs137 shielded", 300.0f, 305.0f, 4 );
+  shielded.peaks.emplace_back( make_peak( cs137, 661.66, 1.2, 7.0E4, 300.0 ), true );
+  shielded.sources = { generic };
+  input.samples.push_back( shielded );
+
+  MakeDrfCalc::CalFileSample in_soil;
+  in_soil.spectrum = make_spectrum( "Cs137 in soil", 300.0f, 305.0f, 5 );
+  in_soil.peaks.emplace_back( make_peak( cs137, 661.66, 1.2, 3.0E4, 300.0 ), false );
+  in_soil.sources = { soil };
+  in_soil.inFit = false;
+  input.samples.push_back( in_soil );
+
+  const shared_ptr<SpecMeas> file = MakeDrfCalc::assembleCalFile( input );
+  BOOST_REQUIRE( file );
+
+  // The Cs137 source is one item where it was described the same: far and near; each of the
+  //  shielded ones is another
+  BOOST_CHECK_EQUAL( file->radItems().size(), 4u );
+  BOOST_CHECK_EQUAL( file->radItemStates( 1 ).size(), 1u );
+  BOOST_CHECK_EQUAL( file->radItemStates( 2 ).size(), 2u );
+  BOOST_CHECK_EQUAL( file->radItemStates( 3 ).size(), 0u );
+  BOOST_CHECK_EQUAL( file->radItemStates( 4 ).size(), 1u );
+  BOOST_CHECK_EQUAL( file->radItemStates( 5 ).size(), 1u );
+  BOOST_CHECK_EQUAL( file->radItemStates( 1 ).at(0).itemId, file->radItemStates( 2 ).at(0).itemId );
+  BOOST_CHECK_NE( file->radItemStates( 1 ).at(0).itemId, file->radItemStates( 4 ).at(0).itemId );
+
+  std::stringstream strm;
+  BOOST_REQUIRE( file->write_2012_N42( strm ) );
+  const string n42 = strm.str();
+
+  // In the standard's own elements, and units
+  BOOST_CHECK( n42.find( "<RadItemQuantityValue>370300</RadItemQuantityValue>" ) != string::npos );
+  BOOST_CHECK( n42.find( "<RadItemQuantityUncertaintyValue>2221.8</RadItemQuantityUncertaintyValue>" ) != string::npos );
+  BOOST_CHECK( n42.find( "<RadItemQuantityUnits>Bq</RadItemQuantityUnits>" ) != string::npos );
+  BOOST_CHECK( n42.find( "<DistanceValue units=\"m\">0.205</DistanceValue>" ) != string::npos );
+  BOOST_CHECK( n42.find( "radItemInformationReference=\"Source1_Cs137\"" ) != string::npos );
+  BOOST_CHECK( n42.find( "<CharacteristicValue>2012-05-18</CharacteristicValue>" ) != string::npos );
+  BOOST_CHECK( n42.find( "<CharacteristicValue>2020-08-01T12:00:00</CharacteristicValue>" ) != string::npos );
+  BOOST_CHECK( n42.find( "<CharacteristicValueDataClassCode>dateTime</CharacteristicValueDataClassCode>" ) != string::npos );
+  BOOST_CHECK( n42.find( "<CharacteristicValue>32.19,661.657</CharacteristicValue>" ) != string::npos );
+  BOOST_CHECK( n42.find( "<RadItemDescription>Co60 calibration source</RadItemDescription>" ) != string::npos );
+
+  // A source's note is free text, so is the item's description rather than a characteristic,
+  //  whose value the standard restricts
+  BOOST_CHECK( n42.find( "<RadItemDescription>CMI certificate 1035-SE-40001/12 &lt;EG3&gt; &amp; &quot;quotes&quot;</RadItemDescription>" ) != string::npos );
+  BOOST_CHECK( n42.find( "<CharacteristicName>Note</CharacteristicName>" ) == string::npos );
+
+  // The items come after the detectors, and before the spectra, as the standard has them
+  const size_t item_pos = n42.find( "<RadItemInformation " );
+  BOOST_REQUIRE( item_pos != string::npos );
+  BOOST_CHECK_LT( n42.rfind( "<RadDetectorInformation", item_pos ), item_pos );
+  BOOST_CHECK_GT( n42.find( "<RadMeasurement " ), item_pos );
+  BOOST_CHECK_GT( n42.find( "<EnergyCalibration" ), item_pos );
+
+  // A value the standard would not take as it is has no-break spaces for its spaces
+  BOOST_CHECK( n42.find( "<CharacteristicValue>Dry\xC2\xA0soil\xC2\xA0(5%\xC2\xA0H2O)</CharacteristicValue>" ) != string::npos );
+  BOOST_CHECK( n42.find( "<CharacteristicValue>Al</CharacteristicValue>" ) != string::npos );
+  BOOST_CHECK( n42.find( "<CharacteristicName>SpectrumInEfficiencyFit</CharacteristicName>" ) != string::npos );
+
+  // No efficiency tables for a file with no detector response made from its own points
+  BOOST_CHECK( n42.find( "EfficiencyCalibration" ) == string::npos );
+
+  SpecMeas reread;
+  BOOST_REQUIRE( reread.load_from_N42( strm ) );
+  BOOST_CHECK( reread.radItems() == file->radItems() );
+  BOOST_REQUIRE_EQUAL( reread.radItemStates().size(), file->radItemStates().size() );
+  for( const pair<const int,vector<SpecMeas::RadItemState>> &sample_states : file->radItemStates() )
+  {
+    const vector<SpecMeas::RadItemState> &read_states = reread.radItemStates( sample_states.first );
+    BOOST_REQUIRE_EQUAL( read_states.size(), sample_states.second.size() );
+    for( size_t i = 0; i < read_states.size(); ++i )
+    {
+      SpecMeas::RadItemState read_state = read_states[i];
+      BOOST_CHECK_CLOSE( read_state.distance, sample_states.second[i].distance, 1.0E-12 );
+      read_state.distance = sample_states.second[i].distance;
+      BOOST_CHECK( read_state == sample_states.second[i] );
+    }
+  }//for( loop over the samples with states )
+
+  const MakeDrfCalc::CalFileContents contents = MakeDrfCalc::parseCalFile( reread );
+  BOOST_CHECK( contents.sourcesFromItems );
+  BOOST_CHECK_MESSAGE( contents.warnings.empty(), (contents.warnings.empty() ? string() : contents.warnings.front()) );
+  BOOST_REQUIRE( contents.airAttenuation.has_value() );
+  BOOST_CHECK( !(*contents.airAttenuation) );
+  BOOST_REQUIRE_EQUAL( contents.samples.size(), 5u );
+  BOOST_CHECK( contents.samples[0].inFit && contents.samples[1].inFit && contents.samples[3].inFit );
+  BOOST_CHECK( !contents.samples[4].inFit );
+
+  BOOST_CHECK( !contents.samples[0].isBackground );
+  BOOST_CHECK( contents.samples[2].isBackground );
+  BOOST_CHECK_EQUAL( contents.samples[0].background, 2 );
+  BOOST_CHECK_EQUAL( contents.samples[1].background, -1 );
+  BOOST_CHECK_EQUAL( contents.samples[1].peaks.size(), 2u );
+  BOOST_CHECK( contents.samples[2].sources.empty() );
+
+  const auto check_source = []( const MakeDrfCalc::CalFileSource &read, const MakeDrfCalc::CalFileSource &given ){
+    BOOST_CHECK( read.spec.nuclide == given.spec.nuclide );
+    BOOST_CHECK_EQUAL( read.spec.activity, given.spec.activity );
+    BOOST_CHECK_CLOSE( read.spec.activityUncert + 1.0, given.spec.activityUncert + 1.0, 1.0E-12 );
+    BOOST_CHECK_EQUAL( read.spec.activityUncertIsFraction, given.spec.activityUncertIsFraction );
+    BOOST_CHECK_EQUAL( read.spec.coverageFactor, given.spec.coverageFactor );
+    BOOST_CHECK( read.spec.referenceTime == given.spec.referenceTime );
+    BOOST_CHECK_EQUAL( read.spec.referenceHasTimeOfDay, given.spec.referenceHasTimeOfDay );
+    BOOST_CHECK_EQUAL( read.spec.ageAtReference, given.spec.ageAtReference );
+    BOOST_CHECK_CLOSE( read.spec.distance, given.spec.distance, 1.0E-12 );
+    BOOST_CHECK_CLOSE( read.spec.distanceUncert + 1.0, given.spec.distanceUncert + 1.0, 1.0E-12 );
+    BOOST_CHECK_EQUAL( read.spec.shieldMaterial, given.spec.shieldMaterial );
+    BOOST_CHECK_CLOSE( read.spec.shieldThickness + 1.0, given.spec.shieldThickness + 1.0, 1.0E-12 );
+    BOOST_CHECK_EQUAL( read.spec.shieldAtomicNumber, given.spec.shieldAtomicNumber );
+    BOOST_CHECK_CLOSE( read.spec.shieldArealDensity + 1.0, given.spec.shieldArealDensity + 1.0, 1.0E-12 );
+    BOOST_CHECK_EQUAL( read.spec.note, given.spec.note );
+    BOOST_CHECK_CLOSE( read.spec.fracActivityUncert() + 1.0, given.spec.fracActivityUncert() + 1.0, 1.0E-10 );
+    BOOST_REQUIRE_EQUAL( read.peaksNotFitTo.size(), given.peaksNotFitTo.size() );
+    for( size_t i = 0; i < given.peaksNotFitTo.size(); ++i )
+      BOOST_CHECK_CLOSE( read.peaksNotFitTo[i], given.peaksNotFitTo[i], 1.0E-5 );
+  };//check_source lambda
+
+  BOOST_REQUIRE_EQUAL( contents.samples[0].sources.size(), 1u );
+  check_source( contents.samples[0].sources[0], cs );
+  BOOST_REQUIRE_EQUAL( contents.samples[1].sources.size(), 2u );
+  check_source( contents.samples[1].sources[0], cs_near );
+  check_source( contents.samples[1].sources[1], co );
+  BOOST_REQUIRE_EQUAL( contents.samples[3].sources.size(), 1u );
+  check_source( contents.samples[3].sources[0], generic );
+  BOOST_REQUIRE_EQUAL( contents.samples[4].sources.size(), 1u );
+  check_source( contents.samples[4].sources[0], soil );
+
+  // What Make Detector Response asks for: the sources of a set of samples
+  BOOST_CHECK_EQUAL( MakeDrfCalc::calFileSources( reread, {1, 2} ).size(), 3u );
+  BOOST_CHECK( MakeDrfCalc::calFileSources( reread, {3} ).empty() );
+
+  // Written again, the file says the same of its sources: nothing is added to or changed
+  std::stringstream again;
+  BOOST_REQUIRE( reread.write_2012_N42( again ) );
+  const auto item_text = []( const string &xml ) -> string {
+    string answer;
+    for( const char * const name : { "RadItemInformation", "RadItemState" } )
+    {
+      size_t pos = 0;
+      const string open = string("<") + name, close = string("</") + name + ">";
+      while( (pos = xml.find( open, pos )) != string::npos )
+      {
+        const size_t end_pos = xml.find( close, pos );
+        if( end_pos == string::npos )
+          break;
+        answer += xml.substr( pos, end_pos + close.size() - pos ) + "\n";
+        pos = end_pos;
+      }
+    }
+    return answer;
+  };//item_text lambda
+  BOOST_CHECK( !item_text( n42 ).empty() );
+  BOOST_CHECK_EQUAL( item_text( again.str() ), item_text( n42 ) );
+
+  // A copy of the file has them too
+  SpecMeas copy;
+  copy.uniqueCopyContents( reread );
+  BOOST_CHECK( copy.radItems() == reread.radItems() );
+  BOOST_CHECK( copy.radItemStates() == reread.radItemStates() );
+
+  // The states follow their samples when those are renumbered...
+  const string far_item = reread.radItemStates( 1 ).at(0).itemId;
+  const string soil_item = reread.radItemStates( 5 ).at(0).itemId;
+  copy.change_sample_numbers( { {1, 11}, {5, 1} } );
+  BOOST_CHECK_EQUAL( copy.radItemStates( 11 ).size(), 1u );
+  BOOST_CHECK_EQUAL( copy.radItemStates( 11 ).at(0).itemId, far_item );
+  BOOST_REQUIRE_EQUAL( copy.radItemStates( 1 ).size(), 1u );
+  BOOST_CHECK_EQUAL( copy.radItemStates( 1 ).at(0).itemId, soil_item );
+  BOOST_CHECK( copy.radItemStates( 5 ).empty() );
+  BOOST_CHECK_EQUAL( copy.radItemStates( 2 ).size(), 2u );
+
+  // ...as does the background a spectrum is of, which is known by its sample number
+  BOOST_CHECK_EQUAL( file->radItemStates( 1 ).at(0).backgroundSample, 3 );
+  BOOST_CHECK_EQUAL( reread.radItemStates( 1 ).at(0).backgroundSample, 3 );
+  BOOST_CHECK( !reread.radItemStates( 1 ).at(0).characteristic( "BackgroundSampleNumber" ) );
+  BOOST_CHECK_EQUAL( reread.radItemStates( 2 ).at(0).backgroundSample, -1 );
+  BOOST_CHECK_EQUAL( copy.radItemStates( 11 ).at(0).backgroundSample, 3 );
+  copy.change_sample_numbers( { {3, 7}, {2, 3} } );
+  BOOST_CHECK_EQUAL( copy.radItemStates( 11 ).at(0).backgroundSample, 7 );
+  {
+    const MakeDrfCalc::CalFileContents renumbered = MakeDrfCalc::parseCalFile( copy );
+    BOOST_CHECK_MESSAGE( renumbered.warnings.empty(), (renumbered.warnings.empty() ? string() : renumbered.warnings.front()) );
+    bool found = false;
+    for( const MakeDrfCalc::CalFileContents::Sample &sample : renumbered.samples )
+    {
+      if( sample.sampleNumber != 11 )
+        continue;
+      found = true;
+      BOOST_REQUIRE( (sample.background >= 0) && (static_cast<size_t>(sample.background) < renumbered.samples.size()) );
+      BOOST_CHECK_EQUAL( renumbered.samples[sample.background].sampleNumber, 7 );
+      BOOST_CHECK( renumbered.samples[sample.background].isBackground );
+    }
+    BOOST_CHECK( found );
+  }
+
+  // ...and go with a sample that is removed, as does an item then in no sample
+  SpecMeas pruned;
+  pruned.uniqueCopyContents( reread );
+  vector<shared_ptr<const SpecUtils::Measurement>> to_remove;
+  for( const shared_ptr<const SpecUtils::Measurement> &m : pruned.measurements() )
+  {
+    if( m->sample_number() >= 4 )
+      to_remove.push_back( m );
+  }
+  BOOST_REQUIRE_EQUAL( to_remove.size(), 2u );
+  pruned.remove_measurements( to_remove );
+  pruned.cleanup_orphaned_info();
+  BOOST_CHECK( pruned.radItemStates( 4 ).empty() && pruned.radItemStates( 5 ).empty() );
+  BOOST_CHECK_EQUAL( pruned.radItemStates( 1 ).size(), 1u );
+  BOOST_CHECK_EQUAL( pruned.radItems().size(), 2u );  //the Cs137 and Co60 sources of samples 1 and 2
+  BOOST_CHECK( !pruned.radItem( soil_item ) );
+
+  // A background that is removed is no longer one of the spectrum it was of
+  BOOST_CHECK_EQUAL( pruned.radItemStates( 1 ).at(0).backgroundSample, 3 );
+  to_remove.clear();
+  for( const shared_ptr<const SpecUtils::Measurement> &m : pruned.measurements() )
+  {
+    if( m->sample_number() == 3 )
+      to_remove.push_back( m );
+  }
+  BOOST_REQUIRE_EQUAL( to_remove.size(), 1u );
+  pruned.remove_measurements( to_remove );
+  pruned.cleanup_orphaned_info();
+  BOOST_REQUIRE_EQUAL( pruned.radItemStates( 1 ).size(), 1u );
+  BOOST_CHECK_EQUAL( pruned.radItemStates( 1 ).at(0).backgroundSample, -1 );
+
+  // A sample whose detectors are written as measurements of their own (their times differ) has
+  //  its states once, however many times the file is written and read
+  {
+    const shared_ptr<SpecMeas> two_det = make_shared<SpecMeas>();
+    const shared_ptr<SpecUtils::Measurement> det_a = make_spectrum( "Cs137", 600.0f, 610.0f, 1, "Aa1" );
+    const shared_ptr<SpecUtils::Measurement> det_b = make_spectrum( "Cs137", 580.0f, 640.0f, 1, "Ba1" );
+    two_det->add_measurement( det_a, false );
+    two_det->add_measurement( det_b, false );
+    two_det->cleanup_after_load( 0x0 );
+    BOOST_REQUIRE_EQUAL( two_det->sample_numbers().size(), 1u );
+
+    SpecMeas::RadItemInfo item;
+    item.id = "Source1_Cs137";
+    item.quantity = 370300.0;
+    item.quantityUnits = "Bq";
+    SpecMeas::RadItemState state;
+    state.itemId = item.id;
+    state.distance = 25.0 * PhysicalUnits::cm;
+    two_det->setRadItems( { item }, { { *begin(two_det->sample_numbers()), { state } } } );
+
+    string text;
+    shared_ptr<SpecMeas> current = two_det;
+    for( int pass = 0; pass < 3; ++pass )
+    {
+      std::stringstream out;
+      BOOST_REQUIRE( current->write_2012_N42( out ) );
+      text = out.str();
+      const shared_ptr<SpecMeas> next = make_shared<SpecMeas>();
+      BOOST_REQUIRE( next->load_from_N42( out ) );
+      BOOST_REQUIRE_EQUAL( next->radItemStates().size(), 1u );
+      BOOST_CHECK_EQUAL( begin(next->radItemStates())->second.size(), 1u );
+      current = next;
+    }
+    size_t num_states = 0;
+    for( size_t pos = text.find( "<RadItemState" ); pos != string::npos; pos = text.find( "<RadItemState", pos + 1 ) )
+      ++num_states;
+    BOOST_CHECK_EQUAL( num_states, 1u );
+  }
+
+  // A fixed-geometry characterization has no distances, and no air to correct for
+  MakeDrfCalc::CalFileInput fixed = input;
+  fixed.fixedGeometry = true;
+  const shared_ptr<SpecMeas> fixed_file = MakeDrfCalc::assembleCalFile( fixed );
+  BOOST_REQUIRE( fixed_file );
+  for( const pair<const int,vector<SpecMeas::RadItemState>> &states : fixed_file->radItemStates() )
+  {
+    for( const SpecMeas::RadItemState &state : states.second )
+      BOOST_CHECK_LT( state.distance, 0.0 );
+  }
+  BOOST_CHECK( !MakeDrfCalc::parseCalFile( *fixed_file ).airAttenuation.has_value() );
+
+
+  // A file of before sources were recorded as items: its remarks, and the distance of its title
+  MakeDrfCalc::CalFileInput old_input;
+  MakeDrfCalc::CalFileSample old_sample;
+  old_sample.spectrum = make_spectrum( "Cs137", 600.0f, 610.0f, 1 );
+  old_sample.peaks.emplace_back( make_peak( cs137, 661.66, 1.2, 5.0E4, 250.0 ), true );
+  old_sample.sourceRemarks = { "Source: 137Cs,10.0 uCi{26,0.5} Age=2.5 y", "Source: gibberish" };
+  old_sample.titleDistance = 25.0 * PhysicalUnits::cm;
+  old_input.samples.push_back( old_sample );
+  const shared_ptr<SpecMeas> old_file = MakeDrfCalc::assembleCalFile( old_input );
+  BOOST_REQUIRE( old_file );
+  BOOST_CHECK( old_file->radItems().empty() );
+
+  std::stringstream old_strm;
+  BOOST_REQUIRE( old_file->write_2012_N42( old_strm ) );
+  BOOST_CHECK( old_strm.str().find( "RadItemInformation" ) == string::npos );
+  BOOST_CHECK( old_strm.str().find( "EfficiencyCalibration" ) == string::npos );
+  SpecMeas old_reread;
+  BOOST_REQUIRE( old_reread.load_from_N42( old_strm ) );
+
+  const MakeDrfCalc::CalFileContents old_contents = MakeDrfCalc::parseCalFile( old_reread );
+  BOOST_CHECK( !old_contents.sourcesFromItems );
+  BOOST_CHECK( !old_contents.airAttenuation.has_value() );
+  BOOST_CHECK_EQUAL( old_contents.warnings.size(), 1u );  //the remark that is not a source
+  BOOST_REQUIRE_EQUAL( old_contents.samples.size(), 1u );
+  BOOST_REQUIRE_EQUAL( old_contents.samples[0].sources.size(), 1u );
+  const MakeDrfCalc::SourceSpec &old_spec = old_contents.samples[0].sources[0].spec;
+  BOOST_CHECK( old_spec.nuclide == cs137 );
+  BOOST_CHECK_CLOSE( old_spec.activity, 10.0*PhysicalUnits::microCi, 1.0E-6 );
+  BOOST_CHECK_CLOSE( old_spec.distance, 25.0*PhysicalUnits::cm, 1.0E-6 );
+  BOOST_CHECK_CLOSE( old_spec.shieldAtomicNumber, 26.0, 1.0E-6 );
+  BOOST_CHECK_CLOSE( old_spec.ageAtReference, 2.5*PhysicalUnits::year, 1.0E-6 );
+  BOOST_CHECK( !old_spec.referenceTime );
+}//BOOST_AUTO_TEST_CASE( cal_file_sources )
+
+
+BOOST_AUTO_TEST_CASE( csv_summary )
+{
+  set_data_dir();
+
+  const double diameter = 6.0 * PhysicalUnits::cm;
+  const double distance = 25.0 * PhysicalUnits::cm;
+  const vector<float> truth{ -1.6f, -0.9f, -0.1f };
+
+  vector<MeasuredEffPoint> measured;
+  vector<MakeDrfCalc::EffDataPoint> data;
+  for( const double energy : { 59.5, 121.8, 344.3, 661.7, 1173.2, 1332.5 } )
+    add_point( energy, truth, diameter, distance, "Cs137#0", measured, data );
+
+  MeasuredSourceInfo source;
+  source.sourceKey = "Cs137#0";
+  source.nuclide = "Cs137";
+  source.activity = 370.3E3 * PhysicalUnits::bq;
+  source.fracActivityUncert = 0.006f;
+  source.age = 11.0 * PhysicalUnits::year;
+  source.distance = static_cast<float>( distance );
+  source.distanceUncert = static_cast<float>( 1.0*PhysicalUnits::mm );
+  source.shieldMaterial = "Fe (iron)";
+  source.assayInfo = "Assay 2012-05-18: 370.3 kBq; spectrum 2023-06-14";
+
+  MakeDrfCalc::CsvSummaryInput input;
+  input.name = "Test DRF";
+  input.description = "Line one\nline two";
+  input.dataPoints = data;
+  BOOST_REQUIRE_NO_THROW( input.measured.setPoints( measured ) );
+  input.measured.setSources( { source } );
+  input.diameter = diameter;
+
+  MakeDrfCalc::GeometryChoice geom;
+  geom.diameter = diameter;
+  const vector<MakeDrfFit::EffFitPoint> fit_points = MakeDrfCalc::intrinsicFitPoints( input.measured, geom, true );
+  BOOST_REQUIRE_EQUAL( fit_points.size(), measured.size() );
+  BOOST_REQUIRE_NO_THROW( input.fit.eff = MakeDrfFit::performEfficiencyFit( fit_points, 3 ) );
+  BOOST_REQUIRE_EQUAL( input.fit.eff.coefs.size(), 3u );
+  input.fit.effInMeV = true;
+  input.fit.lowerEnergy = 59.5f;
+  input.fit.upperEnergy = 1332.5f;
+  input.fit.fwhm.coefs = { 1.0f, 0.25f, 0.5f };
+  input.fit.fwhm.uncerts = { 0.1f, 0.01f, 0.02f };
+  input.fit.fwhm.chi2 = 4.5;
+  input.fit.fwhmForm = DetectorPeakResponse::kGadrasResolutionFcn;
+
+  input.drf = MakeDrfCalc::assembleDrf( "Test DRF", "", input.measured, geom, input.fit, nullptr );
+  BOOST_REQUIRE( input.drf );
+
+  input.now = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
+                                   SpecUtils::time_from_string( "2026-11-17T12:30:00" ) );
+
+  std::ostringstream strm;
+  BOOST_REQUIRE_NO_THROW( MakeDrfCalc::writeCsvSummary( strm, input ) );
+  const string csv = strm.str();
+
+  // CRLF line endings throughout, and the time it says it was written - UTC with no offset
+  BOOST_CHECK_GT( std::count( begin(csv), end(csv), '\n' ), 100 );
+  BOOST_CHECK_EQUAL( std::count( begin(csv), end(csv), '\n' ), std::count( begin(csv), end(csv), '\r' ) );
+  BOOST_CHECK( SpecUtils::starts_with( csv, "# Detector Response Function generated by InterSpec 20261117T123000 UTC\r\n" ) );
+
+  // Line endings in the description are taken out
+  BOOST_CHECK( has_line( csv, "# Name,Test DRF" ) );
+  BOOST_CHECK( has_line( csv, "# Description,Line one line two" ) );
+
+  BOOST_CHECK( csv.find( "where x is energy in MeV" ) != string::npos );
+  BOOST_CHECK( csv.find( "\r\nTest DRF Intrinsic," ) != string::npos );
+  BOOST_CHECK( csv.find( "\r\nTest DRF Absolute," ) != string::npos );
+  BOOST_CHECK( csv.find( ",FarField\r\n" ) != string::npos );
+  BOOST_CHECK( has_line( csv, "Detector diameter = 6 cm." ) );
+  BOOST_CHECK( csv.find( "Detector setback" ) == string::npos );
+  BOOST_CHECK( has_line( csv, "Valid energy range: 59.5 keV to 1332.5 keV." ) );
+  BOOST_CHECK( csv.find( "GadrasEqn" ) != string::npos );
+  BOOST_CHECK( csv.find( "# Coefficient covariance matrix (row-major, c0..c2)" ) != string::npos );
+  BOOST_CHECK( csv.find( "# Cov row 2," ) != string::npos );
+  // The FWHM degrees of freedom are of the points given: six, less three coefficients
+  BOOST_CHECK( csv.find( "# Chi2 / DOF = 4.5 / 3 = 1.5" ) != string::npos );
+
+  // A row per peak, with its provenance, and the sources table
+  BOOST_CHECK( csv.find( ",Cs137  a source," ) != string::npos );  //commas taken out of the description
+  BOOST_CHECK( csv.find( ",Cs137#0," ) != string::npos );
+  BOOST_CHECK( csv.find( ",\"cal, file.n42\",\"1-3,5\"\r\n" ) != string::npos );
+  BOOST_CHECK( csv.find( "# Sources used to create DRF" ) != string::npos );
+  BOOST_CHECK( csv.find( "Cs137#0,Cs137,370300," ) != string::npos );
+  BOOST_CHECK( csv.find( ",Fe (iron),Assay 2012-05-18: 370.3 kBq; spectrum 2023-06-14\r\n" ) != string::npos );
+
+  // The efficiency and FWHM table, every 25 keV to 3 MeV
+  BOOST_CHECK( csv.find( "\r\n25," ) != string::npos );
+  BOOST_CHECK( csv.find( "\r\n3000," ) != string::npos );
+
+  // Reading the file back as a DRF gives the fit
+  {
+    std::istringstream instrm( csv );
+    const shared_ptr<DetectorPeakResponse> reread = DetectorPeakResponse::parseInterSpecRelEffCsv( instrm );
+    BOOST_REQUIRE( reread );
+    BOOST_REQUIRE( reread->isValid() );
+    BOOST_CHECK_CLOSE( reread->detectorDiameter(), static_cast<float>(diameter), 1.0E-3 );
+    for( const float energy : { 100.0f, 661.7f, 1332.5f } )
+      BOOST_CHECK_CLOSE( reread->farFieldIntrinsicEfficiency( energy ), input.drf->farFieldIntrinsicEfficiency( energy ), 1.0E-3 );
+    BOOST_CHECK_CLOSE( reread->lowerEnergy(), 59.5, 1.0E-3 );
+    BOOST_CHECK_CLOSE( reread->upperEnergy(), 1332.5, 1.0E-3 );
+  }
+
+  // The name and description fields are quoted where a CSV needs it
+  {
+    MakeDrfCalc::CsvSummaryInput quoted = input;
+    quoted.name = "Test, \"DRF\"";
+    quoted.description = "With, a comma";
+    std::ostringstream quoted_strm;
+    MakeDrfCalc::writeCsvSummary( quoted_strm, quoted );
+    BOOST_CHECK( has_line( quoted_strm.str(), "# Name,\"Test, \"\"DRF\"\"\"" ) );
+    BOOST_CHECK( has_line( quoted_strm.str(), "# Description,\"With, a comma\"" ) );
+  }
+
+  // A user's time zone offset is applied, and then the time is not called UTC
+  {
+    MakeDrfCalc::CsvSummaryInput offset = input;
+    offset.tzOffset = std::chrono::minutes( -420 );
+    std::ostringstream offset_strm;
+    MakeDrfCalc::writeCsvSummary( offset_strm, offset );
+    BOOST_CHECK( SpecUtils::starts_with( offset_strm.str(), "# Detector Response Function generated by InterSpec 20261117T053000\r\n" ) );
+    // ...and nothing else differs
+    BOOST_CHECK_EQUAL( offset_strm.str().substr( offset_strm.str().find( "\r\n" ) ), csv.substr( csv.find( "\r\n" ) ) );
+  }
+
+  // An efficiency multiple is folded into the constant term, and said
+  {
+    MakeDrfCalc::CsvSummaryInput multiple = input;
+    multiple.efficiencyMultiple = 2.0;
+    std::ostringstream multiple_strm;
+    MakeDrfCalc::writeCsvSummary( multiple_strm, multiple );
+    const string mcsv = multiple_strm.str();
+    BOOST_CHECK( mcsv.find( "# Efficiency scalar multiple 2 " ) != string::npos );
+    std::istringstream instrm( mcsv );
+    const shared_ptr<DetectorPeakResponse> reread = DetectorPeakResponse::parseInterSpecRelEffCsv( instrm );
+    BOOST_REQUIRE( reread && reread->isValid() );
+    BOOST_CHECK_CLOSE( reread->farFieldIntrinsicEfficiency( 661.7f ), 2.0f*input.drf->farFieldIntrinsicEfficiency( 661.7f ), 1.0E-3 );
+  }
+
+  // The relative efficiency is the DRF's, by IEEE 325: here of a flat disk, which is said
+  BOOST_REQUIRE_GT( input.drf->relativeEfficiencyIeee325(), 0.0 );
+  const string rel_eff = SpecUtils::printCompact( input.drf->relativeEfficiencyIeee325(), 4 ) + "%";
+  BOOST_CHECK( csv.find( "\r\nTest DRF Intrinsic," + rel_eff + ",," ) != string::npos );
+  BOOST_CHECK( csv.find( "\r\nTest DRF Absolute," + rel_eff + ",," ) != string::npos );
+  BOOST_CHECK( csv.find( "(estimated with the flat-disk model" ) != string::npos );
+  BOOST_CHECK( csv.find( "# Detector geometry (CeeLo XML)" ) == string::npos );
+
+  // The absolute equation is the intrinsic one with the solid angle at 25 cm in its constant term
+  {
+    const double solid_angle = DetectorPeakResponse::fractionalSolidAngle( diameter, 25.0*PhysicalUnits::cm );
+    const auto first_coef = [&csv]( const string &row_start ) -> double {
+      const size_t row = csv.find( "\r\n" + row_start );
+      BOOST_REQUIRE( row != string::npos );
+      vector<string> fields;
+      SpecUtils::split_no_delim_compress( fields, csv.substr( row + 2, csv.find( "\r\n", row + 2 ) - row - 2 ), "," );
+      BOOST_REQUIRE_GT( fields.size(), 4u );
+      return std::stod( fields[3] );
+    };
+    BOOST_CHECK_CLOSE( first_coef( "Test DRF Absolute," ) - first_coef( "Test DRF Intrinsic," ), std::log( solid_angle ), 1.0E-3 );
+  }
+
+  // With no DRF given, the relative efficiency is left blank; the rest is as it was
+  {
+    MakeDrfCalc::CsvSummaryInput no_drf = input;
+    no_drf.drf.reset();
+    std::ostringstream no_drf_strm;
+    MakeDrfCalc::writeCsvSummary( no_drf_strm, no_drf );
+    BOOST_CHECK( no_drf_strm.str().find( "\r\nTest DRF Intrinsic,,," ) != string::npos );
+    BOOST_CHECK( no_drf_strm.str().find( "(estimated with the flat-disk model" ) == string::npos );
+  }
+
+  // The setback and the full geometry are given when there are any
+  {
+    MakeDrfCalc::CsvSummaryInput setback = input;
+    setback.setback = 0.5 * PhysicalUnits::cm;
+
+    BOOST_REQUIRE_NO_THROW( MaterialDB::initialize() );
+    DetectorGeometryState state;
+    state.shape = 0;
+    const vector<string> &crystals = CeeLoUtils::crystalMaterialNames();
+    state.crystalMaterial = static_cast<int>( std::find( begin(crystals), end(crystals), "HPGe" ) - begin(crystals) );
+    state.dim1 = "6 cm";
+    state.dim2 = "5 cm";
+    setback.geometry = make_shared<const ceelo::GeometryDescriptor>( DetectorGeometryCalc::toDescriptor( state ) );
+
+    std::ostringstream setback_strm;
+    MakeDrfCalc::writeCsvSummary( setback_strm, setback );
+    const string with_geom = setback_strm.str();
+    BOOST_CHECK( has_line( with_geom, "Detector setback = 0.5 cm." ) );
+
+    // The geometry is on one line, however its XML is laid out
+    const size_t geom_pos = with_geom.find( "# Detector geometry (CeeLo XML): <" );
+    BOOST_REQUIRE( geom_pos != string::npos );
+    const string geom_line = with_geom.substr( geom_pos, with_geom.find( "\r\n", geom_pos ) - geom_pos );
+    BOOST_CHECK( geom_line.find( "CeeLoGeometry" ) != string::npos );
+    BOOST_CHECK( geom_line.find( '\n' ) == string::npos );
+    BOOST_CHECK_GT( geom_line.size(), 200u );
+  }
+
+  // No diameter: for a far-field DRF that is all there is to say
+  {
+    MakeDrfCalc::CsvSummaryInput bad = input;
+    bad.diameter = 0.0;
+    bad.diameterError = "not a distance";
+    std::ostringstream bad_strm;
+    MakeDrfCalc::writeCsvSummary( bad_strm, bad );
+    BOOST_CHECK_EQUAL( bad_strm.str(), "Invalid detector diameter: not a distance\r\n" );
+
+    // ...but a fixed-geometry DRF has no diameter to begin with
+    bad.fit.geometryType = DetectorPeakResponse::EffGeometryType::FixedGeomTotalAct;
+    std::ostringstream fixed_strm;
+    MakeDrfCalc::writeCsvSummary( fixed_strm, bad );
+    BOOST_CHECK( fixed_strm.str().find( "# This is a DRF for a fixed geometry." ) != string::npos );
+    BOOST_CHECK( fixed_strm.str().find( ",FixedTotalAct\r\n" ) != string::npos );
+    BOOST_CHECK( fixed_strm.str().find( "Fixed Geometry DRF - total activity" ) != string::npos );
+    BOOST_CHECK( fixed_strm.str().find( "Absolute Efficiency Coefficients" ) == string::npos );
+  }
+
+  // No fit: the problems are listed instead
+  {
+    MakeDrfCalc::CsvSummaryInput nofit = input;
+    nofit.fit.eff = MakeDrfFit::EffFitResult();
+    nofit.problems = { "First problem", "Second problem" };
+    std::ostringstream nofit_strm;
+    MakeDrfCalc::writeCsvSummary( nofit_strm, nofit );
+    BOOST_CHECK_EQUAL( nofit_strm.str(), "Detector response function not valid\r\nFirst problem\r\nSecond problem\r\n" );
+  }
+}//BOOST_AUTO_TEST_CASE( csv_summary )
+
+
+BOOST_AUTO_TEST_CASE( more_points_than_covariance_nodes )
+{
+  set_data_dir();
+
+  // A characterization with sources of many lines has more points than the points' own
+  //  covariance may have nodes; the DRF is made of it all the same, with every point kept.
+  const double diameter = 6.0 * PhysicalUnits::cm;
+  const double distance = 25.0 * PhysicalUnits::cm;
+  const vector<float> truth{ -1.6f, -0.9f, -0.1f };
+
+  vector<MeasuredEffPoint> measured;
+  vector<MakeDrfCalc::EffDataPoint> data;
+  const size_t num_points = 2*DetectorEfficiencyUncert::sm_maxCovarianceNodes + 7;
+  for( size_t i = 0; i < num_points; ++i )
+    add_point( 60.0 + 8.0*i, truth, diameter, distance, (i % 2) ? "Eu152#0" : "Ba133#1", measured, data );
+
+  MeasuredDrfPoints points;
+  points.setPoints( measured );
+
+  std::shared_ptr<DetectorEfficiencyUncert> uncert;
+  BOOST_REQUIRE_NO_THROW( uncert = points.toEfficiencyUncert() );
+  BOOST_REQUIRE( uncert );
+  BOOST_CHECK( !uncert->isEmpty() );
+
+  MakeDrfCalc::GeometryChoice geom;
+  geom.diameter = diameter;
+  const vector<MakeDrfFit::EffFitPoint> fit_points = MakeDrfCalc::intrinsicFitPoints( points, geom, true );
+  BOOST_REQUIRE_EQUAL( fit_points.size(), num_points );
+
+  MakeDrfCalc::FitResults fit;
+  fit.eff = MakeDrfFit::performEfficiencyFit( fit_points, 3 );
+  fit.effInMeV = true;
+  fit.lowerEnergy = 60.0f;
+  fit.upperEnergy = static_cast<float>( 60.0 + 8.0*(num_points - 1) );
+
+  std::shared_ptr<DetectorPeakResponse> drf;
+  BOOST_REQUIRE_NO_THROW( drf = MakeDrfCalc::assembleDrf( "Many points", "", points, geom, fit, nullptr ) );
+  BOOST_REQUIRE( drf && drf->isValid() );
+  BOOST_REQUIRE( drf->measuredPoints() );
+  BOOST_CHECK_EQUAL( drf->measuredPoints()->points().size(), num_points );
+  BOOST_CHECK_CLOSE( drf->intrinsicEfficiencyEval( 661.7f ).value,
+                     DetectorPeakResponse::expOfLogPowerSeriesEfficiency( 0.6617f, truth ), 1.0 );
+
+  // ...and it is written and read
+  rapidxml::xml_document<char> doc;
+  BOOST_REQUIRE_NO_THROW( drf->toXml( &doc, &doc ) );
+  DetectorPeakResponse reread;
+  BOOST_REQUIRE_NO_THROW( reread.fromXml( doc.first_node() ) );
+  BOOST_CHECK( reread.isValid() );
+}//BOOST_AUTO_TEST_CASE( more_points_than_covariance_nodes )

@@ -33,6 +33,8 @@
 #include <Wt/WContainerWidget.h>
 #include <Wt/Core/observing_ptr.hpp>
 
+#include "InterSpec/DetectorGeometryState.h"
+
 class InterSpec;
 class DetectorPeakResponse;
 class ShieldMaterialSuggestion;
@@ -81,7 +83,8 @@ public:
     Wt::WFormWidget *m_field;
   };//class FieldError
 
-  /** Builds the geometry descriptor from the current inputs.
+  /** Builds the geometry descriptor from the current inputs (DetectorGeometryCalc::toDescriptor of
+   #currentState).
    Throws std::runtime_error with a user-displayable message when input is
    missing or invalid - a FieldError when it is about one input.
    */
@@ -154,39 +157,9 @@ public:
   Wt::Signal<> &changed();
 
 
-  /** A verbatim snapshot of the form, for undo/redo.
-
-   Deliberately the raw widget contents rather than a `ceelo::GeometryDescriptor`: a half-typed
-   dimension is a state the user can undo back to, and would not survive a descriptor round trip.
-   */
-  struct State
-  {
-    int shape = 0, crystalMaterial = 0;
-    std::string dim1, dim2, dim3;
-    std::string bulletRadius, boreDiam, boreDepth, deadFront, deadSide;
-    bool boreRounded = false, hasCollimator = false;
-    std::string collimatorMaterial, collimatorThickness, collimatorExtension;
-
-    struct Layer
-    {
-      std::string material, frontThickness, sideThickness, backThickness;
-      /** See LayerRow::seeded - carried so a descriptor-supplied composition survives undo. */
-      std::shared_ptr<const ceelo::MaterialSpec> seeded;
-      std::string seededName;
-
-      bool operator==( const Layer &rhs ) const;
-    };//struct Layer
-
-    std::vector<Layer> layers;
-
-    /** Whether the form is still the length==diameter guess (see #generationReady) - part of the
-     state so undoing an import blocks generation again - and the import notes shown with it. */
-    bool seededFromDiameterGuess = false;
-    std::string importNotes;
-
-    bool operator==( const State &rhs ) const;
-    bool operator!=( const State &rhs ) const{ return !((*this) == rhs); }
-  };//struct State
+  /** A verbatim snapshot of the form, for undo/redo - the raw contents of its inputs; see
+   DetectorGeometryState. */
+  using State = DetectorGeometryState;
 
   State currentState() const;
 
@@ -227,6 +200,9 @@ protected:
    #seedFromDrf and #seedFromDiameter turn a setback into layers.
    */
   void setLayersFromSetback( const double setback );
+
+  /** The input `field` is (of layer row `layer`, for the layer fields); nullptr for none. */
+  Wt::WFormWidget *fieldWidget( const DetectorGeometryCalc::Field field, const int layer ) const;
 
   /** One concentric endcap/housing layer input row. */
   struct LayerRow

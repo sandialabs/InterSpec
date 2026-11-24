@@ -532,9 +532,13 @@ inline void shell_path_toward_imp( const DistributedSrcCalcT<T> &calc, const T p
 }//shell_path_toward_imp(...)
 
 
-/** Response-based cascade partner legs everywhere a response is attached, not only beside/behind
- the detector (TEST HOOK: the A/B against the front truth scenes decides whether to adopt them). */
-inline bool sm_cascade_response_legs_front = false;
+/** Response-based cascade partner legs in front of the detector too, not only beside/behind it
+ (build_cascade_fields).  On: against the FullRealization truth scenes (test_CascadeSummingFit,
+ 2026-11-20, with the finite-solid-angle angular correlation) the Co-60 extended scenes went from
+ 0.8-4.0% off to 0.1-0.4% and the Ba-133 ones stayed within 0.75-1.8%, for ~1.5-2x the
+ correction's cost; the flat-disk legs at the stated diameter and setback had only matched by
+ cancelling the missing summing-out correlation.  A test hook: false restores the flat-disk legs. */
+inline bool sm_cascade_response_legs_front = true;
 
 
 /** The same walk for a calculator's own geometry: from the emission point `point` (assembly frame)
@@ -610,6 +614,11 @@ struct CascadeFieldT
   int n[3] = { 1, 1, 1 };
   std::vector<T> C;           //[i0][i1][i2]
 
+  /** For the calculation log only (#VolumetricCascadeLog): C's summing-in part at each node, and
+   whether the engine found the calculator's line in its cascades at any node. */
+  std::vector<double> C_in;
+  bool found = false;
+
   bool empty() const { return C.empty(); }
 
   size_t index( const int i0, const int i1, const int i2 ) const
@@ -619,6 +628,18 @@ struct CascadeFieldT
 
   /** Trilinear C at normalised coordinates u (each in [0,1]; the periodic axis wraps). */
   T eval( const T u[3] ) const
+  {
+    return interpolate( C, u );
+  }
+
+  /** Trilinear #C_in, as #eval. */
+  T eval_in( const T u[3] ) const
+  {
+    return interpolate( C_in, u );
+  }
+
+  template<typename V>
+  T interpolate( const std::vector<V> &values, const T u[3] ) const
   {
     int i0[3], i1[3];
     T t[3];
@@ -662,10 +683,10 @@ struct CascadeFieldT
     {
       const bool b0 = c & 1, b1 = c & 2, b2 = c & 4;
       const T w = (b0 ? t[0] : one - t[0]) * (b1 ? t[1] : one - t[1]) * (b2 ? t[2] : one - t[2]);
-      val += w * C[index( b0 ? i1[0] : i0[0], b1 ? i1[1] : i0[1], b2 ? i1[2] : i0[2] )];
+      val += w * values[index( b0 ? i1[0] : i0[0], b1 ? i1[1] : i0[1], b2 ? i1[2] : i0[2] )];
     }
     return val;
-  }//eval(...)
+  }//interpolate(...)
 };//struct CascadeFieldT
 
 
@@ -851,10 +872,15 @@ std::vector<CascadeFieldT<T>> build_cascade_fields( const std::vector<Distribute
   frame.shape( n, periodic1 );
   const size_t num_nodes = static_cast<size_t>( n[0]*n[1]*n[2] );
 
-  // Beside or behind the detector the flat-disk, face-on legs are undefined: the partner legs take
-  //  the response's own absolute efficiencies at each node instead, walked toward the crystal.
+  // The partner legs take the response's own absolute efficiencies at each node, walked toward the
+  //  crystal: beside or behind the detector the flat-disk, face-on legs are undefined, and in front
+  //  of it they are the better model (see sm_cascade_response_legs_front).  In front, a response
+  //  with no characterized total keeps the flat-disk legs, which fall back to the DRF's legacy
+  //  total curve; the response legs would have no total, and so no summing-out, at all.
   const bool response_legs = lead.m_effResponse && lead.m_cascade && lead.m_lineCache
-                             && (lead.m_lineCache->extended || sm_cascade_response_legs_front);
+                             && (lead.m_lineCache->extended
+                                 || (sm_cascade_response_legs_front
+                                     && lead.m_effResponse->tot_eff.characterized()));
   const auto &lc = lead.m_lineCache;   //(the cache type is completed further down this file)
   T crystal_a[3] = { T(0.0), T(0.0), T(0.0) };
   if( response_legs )
@@ -934,6 +960,13 @@ std::vector<CascadeFieldT<T>> build_cascade_fields( const std::vector<Distribute
           lg.fep[j] = std::max( 0.0, resp.eps_fep_at( partners[j], pc, q ).value );
           lg.tot[j] = have_tot ? std::max( 0.0, resp.eps_total_at( partners[j], pc, q ).value ) : 0.0;
         }
+        ceelo::DirectionMomentAccumulator dir_acc;
+        for( const ceelo::KernelRay &ray : q.rays )
+        {
+          if( ray.active_len > 0.0f )
+            dir_acc.add( ray.omega_w, ray.dir.x(), ray.dir.y(), ray.dir.z() );
+        }
+        lg.moments = dir_acc.result();
         const T dx = p[0] - crystal_a[0], dy = p[1] - crystal_a[1], dz = p[2] - crystal_a[2];
         lg.carrier = T(s_end*s_end) / (dx*dx + dy*dy + dz*dz);
       }
@@ -950,11 +983,14 @@ std::vector<CascadeFieldT<T>> build_cascade_fields( const std::vector<Distribute
     for( int ax = 0; ax < 3; ++ax )
       f.n[ax] = n[ax];
     f.C.resize( num_nodes );
+    f.C_in.resize( num_nodes );
     for( size_t idx = 0; idx < num_nodes; ++idx )
     {
       record_shell_path_imp( calc, walks[idx] );
       f.C[idx] = calc.cascade_correction_factor( det_factors[idx], 1.0,
                                                  response_legs ? &legs[idx] : nullptr );
+      f.C_in[idx] = calc.m_cascade_last.in;
+      f.found = (f.found || calc.m_cascade_last.found);
     }
   };
 
@@ -2853,12 +2889,18 @@ T in_situ_depth( const GeometryType geometry, const std::array<T,3> &Do, const T
 
  `line_out` (T = double only, for display): when given, receives each calculator's per-line terms,
  `(*line_out)[calc][line]`, which sum to its `integral` - zero for a line that misses the source or
- the crystal. */
+ the crystal.
+
+ `cascade_log` (T = double only, for the calculation log): when given, receives one
+ #VolumetricCascadeLog per calculator - the cascade-summing correction it applied, from the
+ #CascadeLogComponents accumulated on the same chord nodes (the summing-in part interpolated from
+ the same field nodes as the correction), so at no extra integration. */
 template<typename T>
 void line_source_integration_imp( const std::vector<DistributedSrcCalcT<T>*> &group,
                                   const bool multithread,
                                   std::vector<EffShieldComponents> *eff_out = nullptr,
-                                  std::vector<std::vector<double>> *line_out = nullptr )
+                                  std::vector<std::vector<double>> *line_out = nullptr,
+                                  std::vector<VolumetricCascadeLog> *cascade_log = nullptr )
 {
   using namespace std;
   using namespace ceres;
@@ -2867,11 +2909,12 @@ void line_source_integration_imp( const std::vector<DistributedSrcCalcT<T>*> &gr
     return;
 
   const bool accumulate_eff = (eff_out != nullptr);
+  const bool accumulate_cascade = (cascade_log != nullptr);
   if constexpr( !std::is_same_v<T,double> )
   {
-    if( accumulate_eff || line_out )
-      throw logic_error( "line_source_integration_imp: effective-shielding components and per-line"
-                         " terms are double-only" );
+    if( accumulate_eff || line_out || accumulate_cascade )
+      throw logic_error( "line_source_integration_imp: effective-shielding components, per-line"
+                         " terms and the cascade log are double-only" );
   }
 
   DistributedSrcCalcT<T> &lead = *group.front();
@@ -3058,6 +3101,8 @@ void line_source_integration_imp( const std::vector<DistributedSrcCalcT<T>*> &gr
   std::vector<std::vector<T>> partial( num_chunks, std::vector<T>( num_calc, T(0.0) ) );
   std::vector<std::vector<EffShieldComponents>> partial_eff( accumulate_eff ? num_chunks : 0,
                                                              std::vector<EffShieldComponents>( num_calc ) );
+  std::vector<std::vector<CascadeLogComponents>> partial_cascade( accumulate_cascade ? num_chunks : 0,
+                                                             std::vector<CascadeLogComponents>( num_calc ) );
 #if( PERFORM_DEVELOPER_CHECKS )
   std::vector<std::array<uint64_t,3>> partial_diag( num_chunks, std::array<uint64_t,3>{ 0, 0, 0 } );
 #endif
@@ -3068,6 +3113,7 @@ void line_source_integration_imp( const std::vector<DistributedSrcCalcT<T>*> &gr
     const size_t hi = (num_lines*(chunk + 1))/num_chunks;
     std::vector<T> &acc = partial[chunk];
     std::vector<EffShieldComponents> * const acc_eff = accumulate_eff ? &partial_eff[chunk] : nullptr;
+    std::vector<CascadeLogComponents> * const acc_cascade = accumulate_cascade ? &partial_cascade[chunk] : nullptr;
 #if( PERFORM_DEVELOPER_CHECKS )
     std::array<uint64_t,3> &diag = partial_diag[chunk];
 #endif
@@ -3272,6 +3318,8 @@ void line_source_integration_imp( const std::vector<DistributedSrcCalcT<T>*> &gr
           tau_out += T(calc.m_airTransLenCoef) * air_len;
 
         T line_sum( 0.0 );
+        // Cascade log (double only): the same sum without the correction, and with its summing-in part.
+        [[maybe_unused]] double line_sum_uncorr = 0.0, line_sum_in = 0.0;
         for( int pc = 0; pc < num_pieces; ++pc )
         {
           const Piece &piece = pieces[pc];
@@ -3361,6 +3409,7 @@ void line_source_integration_imp( const std::vector<DistributedSrcCalcT<T>*> &gr
 
           // Average of the smooth remainder (prefactor P, radial-profile residual) over y in [y1,1].
           T mean( 0.0 );
+          [[maybe_unused]] double mean_uncorr = 0.0, mean_in = 0.0;
           for( int n = 0; n < n_gl; ++n )
           {
             const T y = y1 + (T(1.0) - y1)*T(gl_x[n]);
@@ -3443,12 +3492,28 @@ void line_source_integration_imp( const std::vector<DistributedSrcCalcT<T>*> &gr
             {
               T u[3];
               cascade_frame.coords( p, u );
+              if constexpr( std::is_same_v<T,double> )
+              {
+                if( acc_cascade )
+                {
+                  mean_uncorr += gl_w[n] * val;
+                  mean_in += gl_w[n] * val * cascade_fields[c].eval_in( u );
+                }
+              }
               val *= cascade_fields[c].eval( u );
             }
             mean += T(gl_w[n]) * val;
           }//for( GL nodes )
 
           line_sum += pref * mean;
+          if constexpr( std::is_same_v<T,double> )
+          {
+            if( acc_cascade )
+            {
+              line_sum_uncorr += pref * mean_uncorr;
+              line_sum_in += pref * mean_in;
+            }
+          }
 
           if constexpr( std::is_same_v<T,double> )
           {
@@ -3492,6 +3557,13 @@ void line_source_integration_imp( const std::vector<DistributedSrcCalcT<T>*> &gr
         {
           if( line_out )
             (*line_out)[c][j] = w_line * k * line_sum;
+          if( acc_cascade && !cascade_fields[c].empty() )
+          {
+            CascadeLogComponents &cl = (*acc_cascade)[c];
+            cl.c[0] += w_line * k_T * line_sum;
+            cl.c[1] += w_line * k_T * line_sum_uncorr;
+            cl.c[2] += w_line * k_T * line_sum_in;
+          }
         }
       }//for( calculators )
     }//for( lines in chunk )
@@ -3579,6 +3651,23 @@ void line_source_integration_imp( const std::vector<DistributedSrcCalcT<T>*> &gr
       for( size_t chunk = 0; chunk < num_chunks; ++chunk )
         (*eff_out)[c] += partial_eff[chunk][c];
   }
+
+  if( accumulate_cascade )
+  {
+    cascade_log->assign( num_calc, VolumetricCascadeLog() );
+    for( size_t c = 0; c < num_calc; ++c )
+    {
+      if( cascade_fields[c].empty() )
+        continue;
+      CascadeLogComponents comps;
+      for( size_t chunk = 0; chunk < num_chunks; ++chunk )
+        comps += partial_cascade[chunk][c];
+      // Accumulated on the same nodes, in the same block order, as `integral` itself.
+      assert( std::fabs( comps.c[0] - scalar_of( group[c]->integral ) )
+              <= 1.0E-9 * std::fabs( scalar_of( group[c]->integral ) ) );
+      (*cascade_log)[c] = VolumetricCascadeLog::from( comps, cascade_fields[c].found );
+    }
+  }//if( accumulate_cascade )
 }//line_source_integration_imp(...)
 
 
@@ -4015,25 +4104,47 @@ VolumetricPartitionT<T> partition_volumetric_calculators(
 
 
 /** Runs the element path on each calculator (one task each when multithreaded), rethrowing the
- first failure after the pool drains. */
+ first failure after the pool drains.  `cascade_log` (T = double only): when given, receives one entry
+ per calculator, parallel to `element_only` - see #self_shielding_cascade_log_integration. */
 template<typename T>
 void integrate_element_calculators( const std::vector<DistributedSrcCalcT<T>*> &element_only,
-                                    const bool multithread )
+                                    const bool multithread,
+                                    std::vector<VolumetricCascadeLog> *cascade_log = nullptr )
 {
+  if( cascade_log )
+    cascade_log->assign( element_only.size(), VolumetricCascadeLog() );
+
   if( element_only.empty() )
     return;
+
+  const auto integrate_one = [&element_only,cascade_log]( const size_t index ){
+    DistributedSrcCalcT<T> &calc = *element_only[index];
+    if constexpr( std::is_same_v<T,double> )
+    {
+      if( cascade_log && calc.m_cascade )
+      {
+        (*cascade_log)[index] = self_shielding_cascade_log_integration( calc );
+        return;
+      }
+    }else
+    {
+      if( cascade_log )
+        throw std::logic_error( "integrate_element_calculators: the cascade log is double-only" );
+    }
+    self_shielding_integration_imp( calc );
+  };//integrate_one
 
   if( multithread && (element_only.size() > 1) )
   {
     std::mutex error_mutex;
     std::exception_ptr first_error;
     SpecUtilsAsync::ThreadPool pool;
-    for( DistributedSrcCalcT<T> *calc : element_only )
+    for( size_t index = 0; index < element_only.size(); ++index )
     {
-      pool.post( [calc,&error_mutex,&first_error](){
+      pool.post( [index,&integrate_one,&error_mutex,&first_error](){
         try
         {
-          self_shielding_integration_imp( *calc );
+          integrate_one( index );
         }catch( std::exception & )
         {
           std::lock_guard<std::mutex> lock( error_mutex );
@@ -4047,8 +4158,8 @@ void integrate_element_calculators( const std::vector<DistributedSrcCalcT<T>*> &
       std::rethrow_exception( first_error );
   }else
   {
-    for( DistributedSrcCalcT<T> *calc : element_only )
-      self_shielding_integration_imp( *calc );
+    for( size_t index = 0; index < element_only.size(); ++index )
+      integrate_one( index );
   }
 }//integrate_element_calculators(...)
 
@@ -4056,20 +4167,51 @@ void integrate_element_calculators( const std::vector<DistributedSrcCalcT<T>*> &
 /** Integrates every calculator: line groups where the line path applies, the element path
  elsewhere.  A calculator whose source extent is below #sm_line_path_extent_ratio_floor is
  integrated through a floored copy (#floor_source_extent) and receives that copy's result.
- Replaces the per-calculator `self_shielding_integration_imp` loops in the fit and display paths. */
+ Replaces the per-calculator `self_shielding_integration_imp` loops in the fit and display paths.
+
+ `cascade_log` (T = double only, for the calculation log): when given, receives one
+ #VolumetricCascadeLog per calculator, in the calculators' order - the cascade-summing correction
+ each applied, accumulated in the same integration (#line_source_integration_imp,
+ #self_shielding_cascade_log_integration). */
 template<typename T>
 void integrate_volumetric_calculators( const std::vector<std::unique_ptr<DistributedSrcCalcT<T>>> &calculators,
-                                       const bool multithread )
+                                       const bool multithread,
+                                       std::vector<VolumetricCascadeLog> *cascade_log )
 {
   using namespace std;
 
   const VolumetricPartitionT<T> part = partition_volumetric_calculators( calculators );
 
-  integrate_element_calculators( part.element_only, multithread );
+  // Where each calculator (or the floored copy standing in for it) puts its cascade-log entry.
+  map<const DistributedSrcCalcT<T>*,size_t> log_index;
+  if( cascade_log )
+  {
+    cascade_log->assign( calculators.size(), VolumetricCascadeLog() );
+    for( size_t i = 0; i < calculators.size(); ++i )
+      log_index[calculators[i].get()] = i;
+    for( const pair<DistributedSrcCalcT<T>*,unique_ptr<DistributedSrcCalcT<T>>> &fl : part.floored )
+      log_index[fl.second.get()] = log_index.at( fl.first );
+  }
+
+  vector<VolumetricCascadeLog> element_logs;
+  integrate_element_calculators( part.element_only, multithread, cascade_log ? &element_logs : nullptr );
+  if( cascade_log )
+  {
+    for( size_t i = 0; i < part.element_only.size(); ++i )
+      (*cascade_log)[log_index.at( part.element_only[i] )] = element_logs[i];
+  }
 
   // Line groups (each parallel over line chunks internally).
   for( const vector<DistributedSrcCalcT<T>*> &g : part.line_groups )
-    line_source_integration_imp( g, multithread );
+  {
+    vector<VolumetricCascadeLog> group_logs;
+    line_source_integration_imp( g, multithread, nullptr, nullptr, cascade_log ? &group_logs : nullptr );
+    if( cascade_log )
+    {
+      for( size_t c = 0; c < g.size(); ++c )
+        (*cascade_log)[log_index.at( g[c] )] = group_logs[c];
+    }
+  }//for( const vector<DistributedSrcCalcT<T>*> &g : part.line_groups )
 
   for( const pair<DistributedSrcCalcT<T>*,unique_ptr<DistributedSrcCalcT<T>>> &fl : part.floored )
   {

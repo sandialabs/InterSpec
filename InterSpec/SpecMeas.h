@@ -174,6 +174,93 @@ public:
   std::shared_ptr<DetectorPeakResponse> detector();
   std::shared_ptr<const DetectorPeakResponse> detector() const;
 
+
+  /** A named value of an item (an N42-2012 `Characteristic`). */
+  struct N42Characteristic
+  {
+    std::string name, value;
+
+    /** E.g. "Bq", "m", "s"; "unit-less" (what the standard's examples use) when there are none. */
+    std::string units = "unit-less";
+
+    /** One of the N42-2012 `ValueDataClassCode` values: "string", "double", "date", "dateTime",
+     "boolean", "DoubleList", ... */
+    std::string dataClass = "string";
+
+    bool operator==( const N42Characteristic &rhs ) const;
+  };//struct N42Characteristic
+
+
+  /** Something that was measured (an N42-2012 `RadItemInformation`): e.g., a calibration source,
+   with its activity.  What an item is, and so what its quantity and characteristics mean, is up to
+   whoever puts it here (see MakeDrfCalc::assembleCalFile); SpecMeas only carries it to and from
+   N42 files.
+   */
+  struct RadItemInfo
+  {
+    /** What its states refer to it by; unique in the file.  Made a valid XML id when written. */
+    std::string id;
+
+    std::string description;
+
+    /** How much of it there is, the 1-sigma uncertainty of that, and the units of both (e.g., an
+     activity in "Bq").  A quantity that is not positive is not written, nor such an uncertainty. */
+    double quantity = 0.0;
+    double quantityUncert = 0.0;
+    std::string quantityUnits;
+
+    /** Free text on how it was measured: its shape, what was around it, ... */
+    std::string geometryDescription;
+
+    std::vector<N42Characteristic> characteristics;
+
+    /** The value of the characteristic named `name`, or nullptr. */
+    const std::string *characteristic( const std::string &name ) const;
+
+    bool operator==( const RadItemInfo &rhs ) const;
+  };//struct RadItemInfo
+
+
+  /** An item during the measurement of one sample (an N42-2012 `RadItemState`). */
+  struct RadItemState
+  {
+    /** The RadItemInfo::id of the item. */
+    std::string itemId;
+
+    /** Its distance from the origin described, PhysicalUnits; negative when there is none. */
+    double distance = -1.0;
+    std::string originDescription;
+
+    /** The sample number of the background spectrum that goes with this measurement of the item;
+     negative when there is none.  It follows that sample when the file's sample numbers are
+     changed, and is written as a characteristic of the state ("BackgroundSampleNumber"). */
+    int backgroundSample = -1;
+
+    std::vector<N42Characteristic> characteristics;
+
+    const std::string *characteristic( const std::string &name ) const;
+
+    bool operator==( const RadItemState &rhs ) const;
+  };//struct RadItemState
+
+
+  /** The items measured, and for each sample number the states of the items it measured. */
+  const std::vector<RadItemInfo> &radItems() const;
+  const RadItemInfo *radItem( const std::string &id ) const;
+  const std::map<int,std::vector<RadItemState>> &radItemStates() const;
+  const std::vector<RadItemState> &radItemStates( const int sample_number ) const;
+
+  /** Replaces the items and their states; states of items not in `items` are dropped. */
+  void setRadItems( std::vector<RadItemInfo> items, std::map<int,std::vector<RadItemState>> states );
+
+  /** The shortest text that reads back (with #parseExactDouble) as exactly `value`: how a number
+   is best put in a N42Characteristic::value. */
+  static std::string exactDoubleString( const double value );
+
+  /** Reads a number, rounded correctly - so what #exactDoubleString wrote is what is read.  False if
+   `text` is not just a number. */
+  static bool parseExactDouble( const std::string &text, double &value );
+
   /** The detector response as it was read from the spectrum file - an InterSpec N42's own
    `<DetectorPeakResponse>`, or a CNF file's efficiency - or null.
 
@@ -408,6 +495,26 @@ public:
   //Throws on error.
   void decodeSpecMeasStuffFromXml( const ::rapidxml::xml_node<char> *parent );
 
+  /** Writes #radItems and #radItemStates into an N42-2012 document as the standard's
+   `RadItemInformation` and `RadItemState` elements, and - for a detector characterization file,
+   i.e. one with an item whose quantity is an activity and a detector response that has the
+   measured points it was made from - that response as the standard's
+   `IntrinsicFullEnergyPeakEfficiencyCalibration` and `FWHMCalibration` tables, for other programs
+   (InterSpec reads its own, complete, record of the response).
+
+   A characteristic's value is written with no-break spaces in place of its spaces when it has
+   punctuation in more than one of its words - all the standard's `NonBlankString` allows it then
+   - and read back with spaces.
+
+   \param RadInstrumentData The document's root, with its measurements already in it.
+   */
+  void addRadItemsToN42( ::rapidxml::xml_node<char> *RadInstrumentData ) const;
+
+  /** Reads #radItems and #radItemStates from an N42-2012 document, once its measurements have
+   their final sample numbers; never throws.  States are read from measurements whose ids give
+   their sample ("Sample3", "Survey3", as InterSpec and many instruments write them). */
+  void setRadItemsFromN42( const ::rapidxml::xml_node<char> *RadInstrumentData );
+
   /** Makes the sample numbers of a just-parsed N42 file InterSpec wrote match the ones its
    <DHS:InterSpec> information is keyed by; must be called before #decodeSpecMeasStuffFromXml.
 
@@ -551,7 +658,11 @@ protected:
   mutable std::mutex m_autoSearchMutex;
   
   std::unique_ptr<rapidxml::xml_document<char>> m_shieldingSourceModel;
-  
+
+  /** See #radItems and #radItemStates. */
+  std::vector<RadItemInfo> m_radItems;
+  std::map<int,std::vector<RadItemState>> m_radItemStates;
+
 #if( USE_REL_ACT_TOOL )
   std::unique_ptr<rapidxml::xml_document<char>> m_relActManualGuiState;
   std::unique_ptr<rapidxml::xml_document<char>> m_relActAutoGuiState;

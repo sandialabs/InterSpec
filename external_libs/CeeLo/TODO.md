@@ -880,6 +880,26 @@ Found by review on 2026-11-03 and measured there with direct Monte Carlo; not ye
 - **Shows up:** U/Pu-chain nuclides with strongly converted low-energy transitions; the
   calibration set is unaffected.
 
+### `SummingOutProgram`: pair survivals are still most of a sum-heavy evaluation
+`[low]`
+- **Effect:** with a few hundred sum pairs (U-235 + U-238 + U-232 + U-234 near a dozen ROIs:
+  ~320 pairs, ~90 lines, ~600 partner energies) the pair survivals remain the larger part of
+  an `evaluate` call, after the transfer passes were shared between pairs with one target
+  (which took the whole call from ~65 us to ~25 us in double).
+- **Fix:** skip the exact survival for pairs below a caller-given rate (the member-line
+  estimate is within a few percent).
+- **Shows up:** InterSpec's RelActCalcAuto cascade correction, where it sets the solve time.
+
+### `coincidence_sum_pairs` omits sums of three photons, and rejected branches
+`[low]`
+- **Effect:** a sum peak fed by three-photon sums is under-predicted: order eps^3, so
+  nothing by a few cm, and at contact 0.4% of a two-photon peak for U-235 but up to 21% for
+  Eu-152 (`test_RelActCalcCascade`'s `sum_peaks_match_engine` prints it). The pairs of a
+  branch without an accepted level scheme are not listed at all, and nothing says so (the
+  engine has `cascade_invalid_branch_can_feed_peak` -> `summing_model_complete`).
+- **Fix:** export the engine's `sum_three` occurrences the same way; return, per range, a
+  flag that a rejected branch can feed it.
+
 ### Analytic cascade summing: remaining approximations
 `[low]`
 - **Effect:** `compute_cascade_analytic` matches FullRealization to ≲1% at all geometries
@@ -887,17 +907,33 @@ Found by review on 2026-11-03 and measured there with direct Monte Carlo; not ye
   Am-241, Eu-152, Co-60; |z| ≤ 0.97 at 2 cm). Known residuals:
   - **Escape-peak recovery** (`Π(1−p·ε_tot)` treats the peak as a delta): misses events where
     the primary's escape peak plus a coincident x-ray sum back into the window — I-125 35.49
-    @2 cm −4%, Ba-133 81 @2 cm −6%, Eu-152 121.78 −1.5%; ~0 by 20 cm. Not fixable from
-    ε_FEP/ε_tot alone; these rows are report-only in the gate.
-  - **W(θ)** uses the collinear limit `g = W(0)` for correlated summing-in pairs (recovers
-    Co-57 122+14 → 136 to ~0.2%); slight over-correction possible at very close geometry.
+    in NaI @2 cm −7% (z 2.1); ~0 by 20 cm. Not fixable from ε_FEP/ε_tot alone; report-only in
+    the gate. (Until 2026-11-20 FullRealization's per-peak tally also counted the continuum other
+    lines leave in the window, which made weak lines look summed-in; with it excluded - only
+    line-like events, escape recoveries kept - Ba-133 81 keV in NaI @2 cm is −1.4% (z 1.0, was
+    −2.4%), and on HPGe the engine matches FullRealization to ≤0.1% given the MC's own ε.)
+  - **W(θ)** is averaged over the detector's finite solid angle when the provider states
+    direction moments (`EfficiencyProviderT::direction_moments`, `cascade/AngularCorrelation.h`):
+    `g = 1 + Σ a_k <P_k(u·v)>`, i.e. `1 + Σ a_k Q_k Q_k` on axis, for summing-in (FEP×FEP),
+    summing-out (FEP primary × any-deposit partner) and triples (pair terms added). A provider
+    without geometry (e.g. `CachedEfficiencyProvider`) still gets the collinear limit
+    `W(0)`, which over-states the correlation close in. Only adjacent-transition pairs carry
+    a2/a4 in the data; non-adjacent pairs (deorientation coefficients U_k) are isotropic.
   - **Triple-fed summing-in** is enumerated only for gamma lines on distinct transitions;
     x-ray / EC / annihilation triples, 4+-member sums and topology-free residual gammas are
     omitted (ε³-small, and a perf necessity).
-  - **Non-gamma primaries**: a 511 primary uses a marginal-product fallback; a peak at a
-    pure vacancy x-ray energy returns `found=false`.
+  - **Non-gamma primaries**: a 511 primary uses a marginal-product fallback.  A vacancy x-ray
+    primary (since 2026-11-23) sums out against everything its source's decay emits; checked
+    against FullRealization's summed-spectrum peaks (Ba-133, Eu-152, I-125 on HPGe and NaI at
+    1-2 cm) to about ±2-3 % absolute on the factor - the comparison's own statistics.  A rejected
+    branch's (no level scheme) vacancy lines sum out pairwise against its other emissions, as its
+    gammas do (`summing_model_complete = false`).  Those gamma primaries do not yet count the
+    branch's vacancy x-rays as partners (Ho-166m's gammas against its Er K x-rays).
   - IC-electron deposition is whatever the ε provider models; Kα→L secondary vacancies are
-    dropped (summing-out is idempotent, summing-in ε²-small).
+    dropped (summing-out of another primary is idempotent, summing-in ε²-small).  For a K x-ray
+    primary they are a summing-out channel of its own - the L x-ray following a Kα.  For Cs that
+    is ω_L ~0.1 at ~5 keV, which any endcap absorbs; for Bi-Pu daughters it is ω_L ~0.3-0.5 at
+    10-20 keV, about 0.3·ε_tot(L) of missing summing-out on a thin-window or BEGe detector.
 - **Implementation:** a deposit-spectrum-aware provider (escape energy + fraction); a real
   angular joint acceptance; EC/annihilation triples if a case needs them.
 - **Shows up:** very low-energy lines just above the detector K edge at contact;

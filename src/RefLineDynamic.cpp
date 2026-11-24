@@ -1993,6 +1993,8 @@ void RefLineDynamic::startUpdateLines()
             ref_line.m_particle_type = ReferenceLineInfo::RefLine::Particle::Gamma;
             ref_line.m_source_type = ReferenceLineInfo::RefLine::RefGammaType::SumGammaPeak;
             ref_line.m_attenuation_applies = false;
+            ref_line.m_sum_energies[0] = static_cast<float>( std::min( peak_i_energy, peak_j_energy ) );
+            ref_line.m_sum_energies[1] = static_cast<float>( std::max( peak_i_energy, peak_j_energy ) );
             snprintf( buffer, sizeof(buffer), "Random sum %.1f + %.1f keV", peak_i_energy, peak_j_energy );
             ref_line.m_decaystr = buffer;
             

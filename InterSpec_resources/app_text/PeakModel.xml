@@ -10,6 +10,8 @@
   <message id="pm-err-use-fit-no-nuc">You must associate a nuclide with the peak before using it for shielding/source-fitting.</message>
   <message id="pm-err-use-cal-no-nuc">You must associate a nuclide, x-ray, or reaction with the peak before using it for calibration.</message>
   <message id="pm-err-use-rel-act-no-nuc">Only peaks associated with a nuclides gamma can be used for relative activity analysis.</message>
+  <message id="pm-sum-peak">Sum</message>
+  <message id="pm-src-sum-peak">{1} sum</message>
   <message id="pm-warn-use-xray-fit">Warning: using x-rays for fitting source nuclides is not usually a great idea, so please use caution.</message>
   
   <message id="pm-hdr-diff">Difference</message>

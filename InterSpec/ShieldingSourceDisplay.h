@@ -116,6 +116,8 @@ namespace ShieldSourcePullTrend
   struct TrendResult;
 }//namespace ShieldSourcePullTrend
 
+namespace CeeLoUtils{ struct McUseNeeds; }
+
 class InterSpec;
 class SourceFitModel;
 class ShieldingSelect;
@@ -806,6 +808,21 @@ public:
   /** Handler for the volumetric-efficiency method combo; records undo/redo and refits the chart. */
   void volEffMethodChanged();
 
+  /** Handler for the random-summing row (checkbox, resolving time, "fit"): reads the widgets into
+   #m_randomSumSpec, records undo/redo, and re-fits the chart. */
+  void randomSumInputChanged();
+
+  /** Sets #m_randomSumSpec and the random-summing widgets to `spec`; does not add an undo/redo step. */
+  void setRandomSumSpec( const ShieldingSourceFitCalc::RandomSumSpec &spec );
+
+  /** Updates the random-summing row: which widgets are enabled, the status text (how many sum peaks
+   are marked for the fit, or the fit result), and whether to offer marking likely sum peaks. */
+  void updateRandomSumDisplay();
+
+  /** Marks the peaks SumPeakUtils::find_sum_peaks finds, among those with no source, as sum peaks;
+   with undo/redo. */
+  void assignSumPeaks();
+
   /** Handler for the "Back decay" checkbox and value entry: reads the widgets into #m_backDecaySpec,
    records undo/redo, and updates the shown back-decay values.  Does not re-fit, as back-decay does
    not affect the fit. */
@@ -883,6 +900,13 @@ public:
   SourceFitModel *sourceFitModel();
   
   ShieldingSourceFitCalc::ShieldingSourceFitOptions fitOptions() const;
+
+  /** What the fit, as currently entered, asks of the detector's Monte-Carlo characterization
+   (GammaInteractionCalc::detector_use_needs, from the distance, offsets and material shieldings):
+   so the Detector Response Modify dialog can offer what the detector lacks.  Total efficiency when
+   correcting for cascade summing.  No needs for a fixed geometry or a distance that does not parse.
+   */
+  CeeLoUtils::McUseNeeds detectorUseNeeds() const;
 protected:
   /** Sets the widget state for a fit that is starting (shows progress/cancel, sets the fit
    button to its "Updating…" state).  When `autoTriggered` is false (manual fit) the rest of
@@ -1075,6 +1099,29 @@ protected:
 
   /** Non-empty when the value currently in #m_backDecayEdit could not be used; shown as the status. */
   Wt::WString m_backDecayInputError;
+
+  /** The random-summing (pile-up) option row: enable checkbox, the resolving time (us), whether to
+   fit it, a status text, and a button to mark likely sum peaks. */
+  Wt::WCheckBox *m_randomSumCb = nullptr;
+  Wt::WLineEdit *m_randomSumTimeEdit = nullptr;
+  Wt::WCheckBox *m_randomSumFitCb = nullptr;
+  Wt::WText *m_randomSumStatus = nullptr;
+  Wt::WPushButton *m_randomSumAssignBtn = nullptr;
+
+  /** The random-summing option; the source of truth for #fitOptions. */
+  ShieldingSourceFitCalc::RandomSumSpec m_randomSumSpec;
+
+  /** What the last fit found for random summing (e.g., "fit 0.62 +- 0.01 us, 1.0% loss"), shown in
+   #m_randomSumStatus until the option is changed; empty if the last fit did not use it. */
+  Wt::WString m_randomSumLastResultTxt;
+
+  /** Set when the peaks change, so the random-summing row (whose likely-sum-peak search is not
+   cheap) is updated once, at the next render, rather than on every peak-model signal. */
+  bool m_randomSumDisplayNeedsUpdate = false;
+
+  /** Whether random summing is on and a sum peak marked for the fit may be partly a cascade sum
+   (see #updateRandomSumDisplay), which keeps cascade summing correction available. */
+  bool m_randomSumCascadePeaks = false;
 
   Wt::WPushButton *m_fixedGeomMcBtn = nullptr;
   Wt::WText *m_fixedGeomLockedNote;

@@ -131,8 +131,8 @@ struct PeakDefImpWithCont : public RelActCalcAuto::PeakDefImp<T>
     this->m_rad_particle_index = parent.decayParticleIndex();
     this->m_xray_element = parent.xrayElement();
     this->m_reaction = parent.reaction();
-    this->m_src_energy = (this->m_parent_nuclide || this->m_xray_element || this->m_reaction)
-                          ? parent.gammaParticleEnergy() : 0.0f;
+    this->m_src_energy = (this->m_parent_nuclide || this->m_xray_element || this->m_reaction
+                          || parent.isSumPeak()) ? parent.gammaParticleEnergy() : 0.0f;
     this->m_gamma_type = parent.sourceGammaType();
     //m_rel_eff_index = ...
   }
@@ -2462,11 +2462,27 @@ struct PeakFitDiffCostFunction
       upper_values[i]   = upper;
     }
 
+    // For where a refinement starts the anchors of the energy-dependent values: the sums of a straight
+    //  line fit, through the values the peaks came with, against where each is between the anchors
+    const double anchor_span = m_skew_anchor_upper_energy - m_skew_anchor_lower_energy;
+    size_t num_matching_peaks = 0;
+    double sum_frac = 0.0, sum_frac2 = 0.0;
+    vector<double> sum_val( num_skew_pars, 0.0 ), sum_frac_val( num_skew_pars, 0.0 );
+
     // Use values from the matching peaks (matching global skew type); the last one wins
     for( const auto &p : inpeaks )
     {
       if( p->skewType() != m_skew_type )
         continue;
+
+      // (a ROI's skew is the one at its center - see #roi_skew_frac)
+      const shared_ptr<const PeakContinuum> continuum = p->continuum();
+      const double energy = (continuum && continuum->energyRangeDefined())
+                            ? 0.5*(continuum->lowerEnergy() + continuum->upperEnergy()) : p->mean();
+      const double frac = (anchor_span > 0.0) ? ((energy - m_skew_anchor_lower_energy) / anchor_span) : 0.0;
+      num_matching_peaks += 1;
+      sum_frac += frac;
+      sum_frac2 += frac*frac;
 
       for( size_t i = 0; i < num_skew_pars; ++i )
       {
@@ -2515,6 +2531,8 @@ struct PeakFitDiffCostFunction
         }//switch( m_skew_type )
 
         starting_value[i] = val;
+        sum_val[i] += val;
+        sum_frac_val[i] += frac*val;
       }
     }//for( const auto &p : inpeaks )
 
@@ -2526,6 +2544,29 @@ struct PeakFitDiffCostFunction
     // A refinement keeps the given values (tails that really are zero shouldnt restart each refit)
     if( !restrict_skew_range )
       PeakDef::avoid_stationary_skew_start( m_skew_type, starting_value, fit_parameter );
+
+    // A refinement of peaks that already have an energy dependence starts on it - the line through
+    //  their values - with each anchor kept near its own start; so refining again goes on from the
+    //  dependence found, rather than from one value (the last peak's) at both anchors, whose window
+    //  the other end of a steep dependence can be outside of.  Peaks that all have one value (those
+    //  not fit before) start as they always did.
+    vector<double> upper_anchor_start = starting_value;
+    if( restrict_skew_range && m_fit_skew_energy_dependence && (num_matching_peaks > 1) )
+    {
+      const double num = static_cast<double>( num_matching_peaks );
+      const double denom = num*sum_frac2 - sum_frac*sum_frac;
+      for( size_t i = 0; (denom > 1.0E-6*num*num) && (i < num_skew_pars); ++i )
+      {
+        const auto ct = PeakDef::CoefficientType( static_cast<int>(PeakDef::SkewPar0) + static_cast<int>(i) );
+        if( !fit_parameter[i] || !PeakDef::is_energy_dependent( m_skew_type, ct ) )
+          continue;
+
+        const double slope = (num*sum_frac_val[i] - sum_frac*sum_val[i]) / denom;
+        const double at_lower = (sum_val[i] - slope*sum_frac) / num;
+        starting_value[i] = (std::min)( (std::max)( at_lower, lower_values[i] ), upper_values[i] );
+        upper_anchor_start[i] = (std::min)( (std::max)( at_lower + slope, lower_values[i] ), upper_values[i] );
+      }//for( loop over the skew parameters )
+    }//if( a refinement, of an energy-dependent skew )
 
     // Set up the base (lower-anchor) skew parameters at params[0..num_skew_pars-1]
     for( size_t skew_index = 0; skew_index < num_skew_pars; ++skew_index )
@@ -2564,12 +2605,21 @@ struct PeakFitDiffCostFunction
         if( !PeakDef::is_energy_dependent( m_skew_type, ct ) )
           continue;
 
-        // Initialize upper-anchor to same value as lower-anchor
-        pars[upper_idx] = starting_value[i];
+        // The upper-anchor starts at the lower-anchor's value, unless refining an energy dependence
+        pars[upper_idx] = upper_anchor_start[i];
         if( fit_parameter[i] )
         {
-          lower_bounds[upper_idx] = lower_bounds[i];
-          upper_bounds[upper_idx] = upper_bounds[i];
+          if( restrict_skew_range )
+          {
+            const pair<double,double> bounds = restricted_skew_bounds( upper_anchor_start[i],
+                                                                       lower_values[i], upper_values[i] );
+            lower_bounds[upper_idx] = bounds.first;
+            upper_bounds[upper_idx] = bounds.second;
+          }else
+          {
+            lower_bounds[upper_idx] = lower_bounds[i];
+            upper_bounds[upper_idx] = upper_bounds[i];
+          }
         }
         else
         {

@@ -37,7 +37,9 @@ struct GadrasDetectorDat;
 struct AngleMaterial;
 struct AngleOutxContents;
 class DetectorPeakResponse;
+struct MeasuredEffPoint;
 
+namespace ceelo{ struct GenerationOptions; }
 namespace SandiaDecay{ class SandiaDecayDataBase; }
 namespace PeakFitUtils{ enum class CoarseResolutionType : int; }
 
@@ -325,7 +327,20 @@ namespace CeeLoUtils
    */
   void groundResponseToFacePoints( ceelo::DetectorResponse &response,
                                    std::vector<ceelo::GroundingPoint> points,
-                                   const bool curve_derived );
+                                   const bool curve_derived,
+                                   const ceelo::GroundingOptions &options = ceelo::GroundingOptions() );
+
+  /** How InterSpec grounds a response to measured (peak-fit) efficiencies: the points' scatter beyond
+   their counting and certificate uncertainties is estimated from the points themselves (REML, see
+   ceelo::GroundingOptions), and kept within 0.25% - for a calibration with too few lines to show
+   it, about what emission probabilities and peak areas carry for strong lines - and 2.5%, so a set
+   still holding outliers is not weighted flat.
+   */
+  ceelo::GroundingOptions measuredPointGroundingOptions();
+
+  /** The points of a detector characterization (Make Detector Response) as grounding points: those
+   with a distance and an efficiency, each from the detector face, on its axis. */
+  std::vector<ceelo::GroundingPoint> groundingPoints( const std::vector<MeasuredEffPoint> &points );
 
   /** THE far-field on-axis query InterSpec's intrinsic (solid-angle-free) views of a response use:
    DetectorPeakResponse::intrinsicEfficiencyEval, its no-geometry efficiencyFracCovariance, and
@@ -622,6 +637,79 @@ namespace CeeLoUtils
    Only meaningful for a response with #responseHasMcBackbone.  Throws on a copy failure.
    */
   std::shared_ptr<const ceelo::DetectorResponse> withoutGrounding( const ceelo::DetectorResponse &resp );
+
+
+  /** Whether @p resp is a Monte-Carlo characterization made before its total efficiency carried a
+   near-field table (generated before 2026-10-02): it has the FEP near-field table, a characterized
+   total, and no near-field total, so close in its total efficiency is the far-field value carried
+   inward - low by a few percent at contact (2.6-5.5% at 0.5 cm for a coaxial HPGe), which
+   under-states cascade summing-out there.  #withNearFieldTotal adds the table.
+   */
+  bool needsNearFieldTotal( const ceelo::DetectorResponse &resp );
+
+  /** A copy of @p resp with the near-field total-efficiency table added
+   (ceelo::ResponseGenerator::add_near_field_total - a few minutes of Monte Carlo; its precision,
+   cancel flag and progress callbacks come from @p options).  Everything else, grounding included,
+   is kept.  Throws ceelo::GenerationCancelled when cancelled, std::runtime_error if
+   #needsNearFieldTotal is false or the copy fails.
+   */
+  std::shared_ptr<ceelo::DetectorResponse> withNearFieldTotal( const ceelo::DetectorResponse &resp,
+                                                               const ceelo::GenerationOptions &options );
+
+
+  /** What a use of a detector asks of its Monte-Carlo characterization - see #assessMcForUse. */
+  struct McUseNeeds
+  {
+    /** Total (any-deposit) efficiency is used: cascade summing. */
+    bool total_efficiency = false;
+
+    /** The nearest a source comes to the detector face (PhysicalUnits); negative when there is no
+     source, or it is not known. */
+    double nearest_distance = -1.0;
+
+    /** A source reaches beside or behind the plane of the detector face. */
+    bool beside_or_behind = false;
+
+    /** Combines two uses of the same detector (e.g. the Activity/Shielding fit and the reference
+     lines' cascade sums): what either needs. */
+    void merge( const McUseNeeds &other );
+  };//struct McUseNeeds
+
+  /** Where a detector's Monte-Carlo characterization falls short of a use, in the order
+   #assessMcForUse checks: the first needs a new characterization, the last only an addition. */
+  enum class McShortfall : int
+  {
+    None,              ///< it covers the use, or there is nothing a Monte-Carlo run can add
+    NoBackCoverage,    ///< a source beside or behind the detector, and no side & back coverage
+    NoTotal,           ///< total efficiency used, and none characterized (nor a total curve)
+    NoNearField,       ///< close in, and a far-field-only or transfer response (no near-field tables)
+    NoResponse,        ///< a modelled geometry but no Monte-Carlo response, and a use that needs one
+    NoNearFieldTotal   ///< close in with total efficiency, and no near-field total (#needsNearFieldTotal)
+  };//enum class McShortfall
+
+  /** The verdict of #assessMcForUse, with what the Monte-Carlo run that covers the use needs. */
+  struct McAssessment
+  {
+    McShortfall shortfall = McShortfall::None;
+
+    /** For NoNearFieldTotal: add the table (#withNearFieldTotal, minutes) - nothing else changes.
+     For an imported efficiency grid's NoTotal: generate its total (the grid is kept).
+     Otherwise a full Monte-Carlo characterization of the detector's geometry, with: */
+    bool contact_profile = false;   ///< the contact profile (a source within ~quarter a radius, or the response has it)
+    bool back_coverage = false;     ///< side & back coverage
+  };//struct McAssessment
+
+  /** Whether @p drf's Monte-Carlo characterization covers @p use, and if not, the run that would.
+   Only for a detector CeeLo models - an attached response, or a stated geometry that is switched
+   on; a fixed-geometry or flat-disk detector gets McShortfall::None (no run can help it).  An
+   imported efficiency grid is the detector's measured characterization, so only its total is ever
+   offered.  "Close in" is within about two crystal radii of the face for the near-field tables, and
+   one radius for the near-field total (where each moves cascade summing by of order a percent).
+   */
+  McAssessment assessMcForUse( const DetectorPeakResponse &drf, const McUseNeeds &use );
+
+  /** One English sentence on @p shortfall and its fix, for fit warnings and logs (empty for None). */
+  std::string mcShortfallDescription( const McShortfall shortfall );
 
 
   /** A copy of @p drf whose ordinary efficiency curve reproduces the attached Monte-Carlo
