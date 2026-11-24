@@ -72,6 +72,7 @@
 
 #include "InterSpec_config.h"
 
+#include <map>
 #include <set>
 #include <cmath>
 #include <chrono>
@@ -2379,3 +2380,363 @@ BOOST_AUTO_TEST_CASE( ExtendedCascadePointVsTinySphere )
     BOOST_CHECK_SMALL( point[i] - sphere[i], 0.005 );
   }
 }//BOOST_AUTO_TEST_CASE( ExtendedCascadePointVsTinySphere )
+
+
+/** A nuclide's x-ray peaks are cascade-summing corrected like its gamma peaks.  Ba-133's Cs K x-rays
+ come from the electron capture and from conversion of the cascade's transitions, so they sum out with
+ the gammas and with each other; the analytic engine once matched windows to cascade gammas only, so
+ an x-ray peak silently got no correction (a factor of exactly 1).  Checked here at 5 cm: the x-ray
+ lines are corrected, every K line of one element gets the same factor (they share their vacancy
+ sources), the calculation log reports what was applied, and a 2 mm trace sphere - the volumetric
+ path - agrees with the point.  (The engine's x-ray factors were checked against CeeLo's
+ FullRealization Monte Carlo when this was added, from its summed spectrum as a 1 cm / 25 cm ratio
+ for an HPGe behind 1 mm Al: Cs K-alpha1 0.608 vs 0.604 +- 0.007; within about 2-3% generally.)
+
+ The sphere is checked on both volumetric integrators, since each reports its own correction to the
+ log (the volume average, accumulated in the same integration): the line path's uncorrected integral
+ is the cascade-off integral on the same chord nodes, so its multiplier matches the counts ratio to
+ rounding; the element path's adaptive refinement can differ between the two runs, so its matches to
+ the integration tolerance.  Forced onto a response-carrying DRF, the element path (the line path's
+ validation reference) takes the cascade partners' efficiencies from the flat disk at the DRF's stated
+ geometry, not from the response (DistributedSrcCalcT::cascade_correction_factor), which sums out ~1%
+ more here than the point and the line path do. */
+BOOST_AUTO_TEST_CASE( XrayPeaksAreCascadeCorrected )
+{
+  set_data_dir();
+  using Fcn = GammaInteractionCalc::ShieldingSourceChi2Fcn;
+  using GammaInteractionCalc::VolumetricIntegrator;
+
+  const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
+  const SandiaDecay::Nuclide * const ba133 = db->nuclide( "Ba133" );
+  BOOST_REQUIRE( ba133 );
+  const shared_ptr<const MaterialDB> matdb = MaterialDB::instance();
+  const shared_ptr<const Material> water = material_or_fail( *matdb, "water" );
+  const double cm = PhysicalUnits::cm;
+  const shared_ptr<DetectorPeakResponse> drf = fit_drf();
+
+  // Cs K-alpha1 and K-beta1 (x-rays of Ba-133's decay), and two gammas.
+  struct PeakSpec { double energy; bool xray; };
+  const vector<PeakSpec> specs{ {30.973, true}, {34.987, true}, {80.997, false}, {356.013, false} };
+  std::deque<std::shared_ptr<const PeakDef>> peaks;
+  for( const PeakSpec &spec : specs )
+  {
+    const SandiaDecay::Transition *transition = nullptr;
+    int particle_index = -1;
+    for( const SandiaDecay::Transition *trans : ba133->decaysToChildren )
+    {
+      for( size_t i = 0; !transition && (i < trans->products.size()); ++i )
+      {
+        const SandiaDecay::RadParticle &product = trans->products[i];
+        const SandiaDecay::ProductType type = spec.xray ? SandiaDecay::XrayParticle : SandiaDecay::GammaParticle;
+        if( (product.type == type) && (fabs(product.energy - spec.energy) < 0.01) )
+        {
+          transition = trans;
+          particle_index = static_cast<int>( i );
+        }
+      }
+    }
+    BOOST_REQUIRE_MESSAGE( transition, "no Ba133 line at " << spec.energy << " keV" );
+
+    auto peak = make_shared<PeakDef>();
+    peak->setMean( spec.energy );
+    peak->setSigma( spec.xray ? 0.45 : 0.6 );
+    peak->setPeakArea( 1.0E4 );
+    peak->setPeakAreaUncert( 100.0 );
+    peak->setNuclearTransition( ba133, transition, particle_index,
+                                spec.xray ? PeakDef::SourceGammaType::XrayGamma : PeakDef::SourceGammaType::NormalGamma );
+    peak->useForShieldingSourceFit( true );
+    peaks.push_back( peak );
+  }//for( const PeakSpec &spec : specs )
+
+  // Per-peak (decay-particle energy -> calculation-log entry), with the cascade correction off and on.
+  const auto peak_details = [&]( const bool tiny_sphere, const bool cascade,
+                                 const VolumetricIntegrator path ) -> map<double,GammaInteractionCalc::PeakDetail> {
+    ShieldingSourceFitCalc::SourceFitDef src;
+    src.nuclide = ba133;
+    src.activity = 10.0*PhysicalUnits::microCi;
+    src.fitActivity = true;
+    src.age = PeakDef::defaultDecayTime( ba133 );
+    src.fitAge = false;
+    src.ageDefiningNuc = nullptr;
+    src.sourceType = tiny_sphere ? ShieldingSourceFitCalc::ModelSourceType::Trace
+                                 : ShieldingSourceFitCalc::ModelSourceType::Point;
+
+    Fcn::ShieldSourceInput input;
+    input.config.distance = 5.0*cm;
+    input.config.geometry = GammaInteractionCalc::GeometryType::Spherical;
+    if( tiny_sphere )
+    {
+      ShieldingSourceFitCalc::ShieldingInfo sph;
+      sph.m_geometry = GammaInteractionCalc::GeometryType::Spherical;
+      sph.m_isGenericMaterial = false;
+      sph.m_forFitting = false;
+      sph.m_material = water;
+      sph.m_dimensions[0] = 0.2*cm;
+      sph.m_fitDimensions[0] = sph.m_fitDimensions[1] = sph.m_fitDimensions[2] = false;
+      ShieldingSourceFitCalc::TraceSourceInfo trace;
+      trace.m_type = GammaInteractionCalc::TraceActivityType::TotalActivity;
+      trace.m_fitActivity = true;
+      trace.m_nuclide = ba133;
+      trace.m_activity = src.activity;
+      trace.m_relaxationDistance = 0.0f;
+      sph.m_traceSources.push_back( trace );
+      input.config.shieldings = { sph };
+    }
+    input.config.sources = { src };
+    input.config.options.attenuate_for_air = false;
+    input.config.options.correct_for_cascade_summing = cascade;
+    auto foreground = make_shared<SpecUtils::Measurement>();
+    foreground->set_gamma_counts( make_shared<vector<float>>( 16, 1.0f ), 600.0f, 600.0f );
+    input.foreground = foreground;
+    input.foreground_peaks = peaks;
+    input.detector = drf;
+    input.supplemental_options.compute = false;
+
+    const GammaInteractionCalc::ScopedVolumetricIntegratorOverride force( path );
+    pair<shared_ptr<Fcn>, ShieldingSourceFitCalc::FitParameters> fcn = Fcn::create( input );
+    Fcn::NucMixtureCache cache;
+    vector<GammaInteractionCalc::PeakDetail> log_info;
+    fcn.first->energy_chi_contributions( fcn.second.values(), {}, cache, &log_info );
+
+    map<double,GammaInteractionCalc::PeakDetail> answer;
+    for( const GammaInteractionCalc::PeakDetail &detail : log_info )
+      answer[detail.decayParticleEnergy] = detail;
+    BOOST_REQUIRE_EQUAL( answer.size(), specs.size() );
+    return answer;
+  };//peak_details
+
+  struct Case
+  {
+    bool tiny_sphere;
+    VolumetricIntegrator path;
+    const char *name;
+    double log_tolerance;   //percent, the log's multiplier against the counts ratio
+    double point_tolerance; //absolute, the summing factors against the point's
+  };
+  // The point case comes first: the sphere cases are compared against it.
+  const vector<Case> cases{ { false, VolumetricIntegrator::Auto, "point", 1.0E-6, 0.0 },
+                            { true, VolumetricIntegrator::Line, "2 mm sphere (line)", 1.0E-6, 0.005 },
+                            { true, VolumetricIntegrator::Element, "2 mm sphere (element)", 0.02, 0.02 } };
+
+  map<double,double> point_factor;
+  map<double,GammaInteractionCalc::PeakDetail> point_log;
+  for( const Case &test_case : cases )
+  {
+    const bool tiny_sphere = test_case.tiny_sphere;
+    const map<double,GammaInteractionCalc::PeakDetail> off = peak_details( tiny_sphere, false, test_case.path );
+    const map<double,GammaInteractionCalc::PeakDetail> on = peak_details( tiny_sphere, true, test_case.path );
+    BOOST_REQUIRE( off.size() == on.size() );
+
+    map<double,double> factor;
+    for( const auto &ed : on )
+    {
+      const GammaInteractionCalc::PeakDetail &with = ed.second, &without = off.at( ed.first );
+      BOOST_REQUIRE( without.expectedCounts > 0.0 );
+      const double f = with.expectedCounts / without.expectedCounts;
+      factor[ed.first] = f;
+      BOOST_TEST_MESSAGE( "  Ba133 " << ed.first << " keV, " << test_case.name
+                          << ": summing factor " << std::setprecision(8) << f << " (log: applied "
+                          << with.cascadeCorrApplied << ", net " << with.cascadeNetMult
+                          << ", out " << with.cascadeSummingOut << ", in " << with.cascadeSummingIn << ")" );
+
+      // Every peak, x-ray or gamma, is corrected - by a few percent at 5 cm.
+      BOOST_CHECK_MESSAGE( (f > 0.8) && (f < 0.995), "Ba133 " << ed.first << " keV summing factor " << f );
+
+      // The log reports the correction that was applied; nothing when it was off.
+      BOOST_CHECK( !without.cascadeCorrApplied );
+      BOOST_CHECK( with.cascadeCorrApplied );
+      BOOST_CHECK_CLOSE( with.cascadeNetMult, f, test_case.log_tolerance );
+      BOOST_CHECK_CLOSE( with.cascadeSummingOut + with.cascadeSummingIn, with.cascadeNetMult, 1.0E-6 );
+      BOOST_CHECK( (with.cascadeSummingIn >= 0.0) && (with.cascadeSummingOut < 1.0) );
+
+      // A 2 mm sphere is nearly a point: its volume-averaged out/in are the point's.
+      if( !tiny_sphere )
+      {
+        point_log[ed.first] = with;
+      }else
+      {
+        BOOST_REQUIRE( point_log.count( ed.first ) );
+        const GammaInteractionCalc::PeakDetail &point = point_log.at( ed.first );
+        BOOST_CHECK_SMALL( with.cascadeSummingOut - point.cascadeSummingOut, test_case.point_tolerance );
+        BOOST_CHECK_SMALL( with.cascadeSummingIn - point.cascadeSummingIn, 0.001 );
+      }
+    }//for( const auto &ed : on )
+
+    // The K lines share their vacancy sources, so they share their summing factor (in the sphere,
+    //  each line's own self-attenuation weights the volume average a little differently).
+    const auto x0 = factor.begin(), x1 = std::next( x0 );
+    BOOST_REQUIRE( (x0->first < 31.0) && (x1->first < 36.0) );
+    BOOST_CHECK_CLOSE( x0->second, x1->second, tiny_sphere ? 1.0E-3 : 1.0E-6 );
+
+    // The x-rays are coincident with what the 81 keV gamma is (the 356 keV gamma feeding its level,
+    //  the other x-rays) plus the cascade's other gammas; FullRealization puts their summing-out a little
+    //  above the 81 keV line's (Ba-133 at 2 cm: 27% vs 24%).
+    const auto g81 = std::find_if( begin(factor), end(factor), []( const pair<const double,double> &ef ){
+      return fabs( ef.first - 80.997 ) < 0.01;
+    } );
+    BOOST_REQUIRE( g81 != end(factor) );
+    const double xray_loss = 1.0 - x0->second, gamma81_loss = 1.0 - g81->second;
+    BOOST_CHECK_MESSAGE( (xray_loss > 0.8*gamma81_loss) && (xray_loss < 1.5*gamma81_loss),
+                         "x-ray summing-out " << xray_loss << " vs 81 keV " << gamma81_loss );
+
+    if( !tiny_sphere )
+      point_factor = factor;
+    else
+      for( const auto &ef : factor )
+        BOOST_CHECK_SMALL( ef.second - point_factor.at( ef.first ), test_case.point_tolerance );
+  }//for( const Case &test_case : cases )
+}//BOOST_AUTO_TEST_CASE( XrayPeaksAreCascadeCorrected )
+
+
+/** Every photon line of common nuclides - gammas, x-rays, 511 - is a line of the decay cascades the
+ summing correction uses, so a peak on it gets a correction.  A whole category of lines going missing
+ is otherwise silent: the fit applies a factor of exactly 1, which looks just like "no summing" (until
+ 2026-11 that was every x-ray line).  Ho-166m's Er and Cd-109's Ag K x-rays come from decay branches
+ CeeLo has no level scheme for, so this also covers their fallback.  Also: a window whose lines are
+ partly from such a branch is normalized by all of its emission - Am-243's Pu K-alpha1 with a 1 keV
+ window once came out with a summing factor of 2.6e5. */
+BOOST_AUTO_TEST_CASE( EveryLineHasACascadeLine )
+{
+  set_data_dir();
+  const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
+  const shared_ptr<const DetectorPeakResponse> drf = fit_drf();
+  const std::function<double(double)> fep = []( double ){ return 0.01; };
+  const std::function<double(double)> tot = []( double ){ return 0.03; };
+
+  for( const char *label : { "Ba133", "Eu152", "Am241", "Co57", "I125", "Na22", "Cd109", "Co60", "Cs137",
+                             "U235", "Pu239", "Th232", "Ra226", "Eu154", "Ho166m", "Se75", "Lu177", "Y88" } )
+  {
+    const SandiaDecay::Nuclide * const nuc = db->nuclide( label );
+    BOOST_REQUIRE( nuc );
+    const double age = PeakDef::defaultDecayTime( nuc );
+
+    // InterSpec's own lines, as the fit clusters them: within 0.1% of the strongest, above 10 keV.
+    SandiaDecay::NuclideMixture mix;
+    mix.addNuclideByActivity( nuc, 1.0E6 );
+    const vector<SandiaDecay::EnergyRatePair> photons = mix.photons( age / PhysicalUnits::second );
+    double max_rate = 0.0;
+    for( const SandiaDecay::EnergyRatePair &erp : photons )
+      max_rate = std::max( max_rate, erp.numPerSecond );
+    vector<pair<double,double>> windows;  //energy, peak sigma
+    for( const SandiaDecay::EnergyRatePair &erp : photons )
+    {
+      if( (erp.numPerSecond >= 1.0E-3*max_rate) && (erp.energy >= 10.0) )
+        windows.emplace_back( erp.energy, 0.5 );
+    }
+    BOOST_REQUIRE( !windows.empty() );
+
+    const GammaInteractionCalc::CascadeSummingCalc calc( {{nuc, age}}, windows, 1.25, drf, 0.0, false, g_data_dir );
+    const vector<ceelo::AnalyticPeakResult> res = calc.evaluate<double>( nuc, age, fep, tot );
+    BOOST_REQUIRE_EQUAL( res.size(), windows.size() );
+    for( const ceelo::AnalyticPeakResult &r : res )
+      BOOST_CHECK_MESSAGE( r.found, string(label) << ": no cascade line for its " << r.energy_keV << " keV line" );
+  }//for( each nuclide )
+
+  // Am-243 at 100 days: the Pu K x-rays are from Np-239's decay, a branch with no level scheme.
+  const SandiaDecay::Nuclide * const am243 = db->nuclide( "Am243" );
+  BOOST_REQUIRE( am243 );
+  const double age = 100.0*PhysicalUnits::day;
+  const GammaInteractionCalc::CascadeSummingCalc calc( {{am243, age}}, {{103.73, 0.8}}, 1.25, drf, 0.0, false, g_data_dir );
+  const vector<ceelo::AnalyticPeakResult> res = calc.evaluate<double>( am243, age, fep, tot );
+  BOOST_REQUIRE_EQUAL( res.size(), size_t(1) );
+  BOOST_CHECK( res[0].found );
+  BOOST_CHECK_MESSAGE( (res[0].c_net > 0.8) && (res[0].c_net < 1.2), "Am243 103.73 keV: c_net " << res[0].c_net );
+}//BOOST_AUTO_TEST_CASE( EveryLineHasACascadeLine )
+
+
+/** A fit with cascade summing on says which peaks it could not correct: a peak a fitted nuclide feeds
+ whose line the decay cascades do not have.  U-238's 95.86 keV (Pa K-alpha1) is such a line today -
+ SandiaDecay tabulates it, while the cascades emit it below the engine's `min_line_emission`; the
+ caution is checked against what the engine reports rather than assumed, so a data change that gives it
+ a line only needs a different example. */
+BOOST_AUTO_TEST_CASE( UncorrectedPeaksAreReported )
+{
+  set_data_dir();
+  using Fcn = GammaInteractionCalc::ShieldingSourceChi2Fcn;
+  const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
+  const SandiaDecay::Nuclide * const u238 = db->nuclide( "U238" );
+  BOOST_REQUIRE( u238 );
+
+  // A peak on a gamma (1001 keV) and on an x-ray (95.86 keV), each assigned the way the GUI does.
+  std::deque<std::shared_ptr<const PeakDef>> peaks;
+  for( const pair<double,SandiaDecay::ProductType> &line : { make_pair( 95.86, SandiaDecay::XrayParticle ),
+                                                             make_pair( 1000.99, SandiaDecay::GammaParticle ) } )
+  {
+    const SandiaDecay::Transition *transition = nullptr;
+    int particle_index = -1;
+    for( const SandiaDecay::Nuclide *member : u238->descendants() )
+      for( const SandiaDecay::Transition *trans : member->decaysToChildren )
+        for( size_t i = 0; !transition && (i < trans->products.size()); ++i )
+          if( (trans->products[i].type == line.second) && (fabs(trans->products[i].energy - line.first) < 0.02) )
+          {
+            transition = trans;
+            particle_index = static_cast<int>( i );
+          }
+    BOOST_REQUIRE_MESSAGE( transition, "no U238 line at " << line.first << " keV" );
+
+    auto peak = make_shared<PeakDef>();
+    peak->setMean( line.first );
+    peak->setSigma( 0.45 );
+    peak->setPeakArea( 1.0E4 );
+    peak->setPeakAreaUncert( 100.0 );
+    peak->setNuclearTransition( u238, transition, particle_index,
+                    (line.second == SandiaDecay::XrayParticle) ? PeakDef::SourceGammaType::XrayGamma
+                                                               : PeakDef::SourceGammaType::NormalGamma );
+    peak->useForShieldingSourceFit( true );
+    peaks.push_back( peak );
+  }
+
+  ShieldingSourceFitCalc::SourceFitDef src;
+  src.nuclide = u238;
+  src.activity = 1.0*PhysicalUnits::microCi;
+  src.fitActivity = true;
+  src.age = PeakDef::defaultDecayTime( u238 );
+  src.fitAge = false;
+  src.ageDefiningNuc = nullptr;
+  src.sourceType = ShieldingSourceFitCalc::ModelSourceType::Point;
+
+  Fcn::ShieldSourceInput input;
+  input.config.distance = 10.0*PhysicalUnits::cm;
+  input.config.geometry = GammaInteractionCalc::GeometryType::Spherical;
+  input.config.sources = { src };
+  input.config.options.attenuate_for_air = false;
+  input.config.options.correct_for_cascade_summing = true;
+  auto foreground = make_shared<SpecUtils::Measurement>();
+  foreground->set_gamma_counts( make_shared<vector<float>>( 16, 1.0f ), 600.0f, 600.0f );
+  input.foreground = foreground;
+  input.foreground_peaks = peaks;
+  input.detector = fit_drf();
+  input.supplemental_options.compute = false;
+
+  pair<shared_ptr<Fcn>, ShieldingSourceFitCalc::FitParameters> fcn_pars = Fcn::create( input );
+  auto progress = make_shared<ShieldingSourceFitCalc::ModelFitProgress>();
+  auto results = make_shared<ShieldingSourceFitCalc::ModelFitResults>();
+  bool finished_called = false;
+  ShieldingSourceFitCalc::fit_model( "", fcn_pars.first,
+                                     make_shared<ShieldingSourceFitCalc::FitParameters>( fcn_pars.second ),
+                                     progress, [](){}, results, [&finished_called](){ finished_called = true; } );
+  BOOST_REQUIRE( finished_called );
+  BOOST_REQUIRE( results->successful == ShieldingSourceFitCalc::ModelFitResults::FitStatus::Final );
+
+  // Which peaks the engine has a line for, at the fit's age.
+  const std::function<double(double)> eff = []( double ){ return 0.01; };
+  const vector<ceelo::AnalyticPeakResult> res
+                         = fcn_pars.first->cascadeCalc()->evaluate<double>( u238, src.age, eff, eff );
+  string caution;
+  for( const string &warning : results->warnings )
+  {
+    BOOST_TEST_MESSAGE( "  warning: " << warning );
+    if( warning.find( "Cascade summing could not be computed" ) != string::npos )
+      caution = warning;
+  }
+
+  size_t num_missing = 0;
+  for( const ceelo::AnalyticPeakResult &r : res )
+  {
+    const string label = SpecUtils::printCompact( r.energy_keV, 5 ) + " keV (U238)";
+    num_missing += !r.found;
+    BOOST_CHECK_MESSAGE( (caution.find( label ) != string::npos) == !r.found,
+                         "caution '" << caution << "' vs engine found=" << r.found << " at " << label );
+  }
+  BOOST_REQUIRE_MESSAGE( num_missing > 0, "U238 95.86 keV now has a cascade line - pick another example" );
+}//BOOST_AUTO_TEST_CASE( UncorrectedPeaksAreReported )

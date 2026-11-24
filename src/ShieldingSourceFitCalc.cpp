@@ -3156,6 +3156,74 @@ static void check_for_fit_warnings( ShieldingSourceFitCalc::ModelFitResults &res
 
   }//if( results.random_sum )
 
+  // Cascade summing left a fitted peak uncorrected.  The correction is found by the peak's energy
+  //  among the lines CeeLo's decay cascades emit; a peak that a fitted nuclide feeds (by InterSpec's
+  //  own line list) but whose line the cascades do not have - at that energy, or often enough to be a
+  //  peak - gets a factor of exactly 1, which otherwise looks just like "no summing".  A nuclide giving
+  //  under 1% of a peak's expected counts is not worth a caution.  Sum peaks are corrected separately.
+  if( chi2Fcn.cascadeCalc() && chi2Fcn.options().correct_for_cascade_summing && results.peak_calc_details )
+  {
+    const GammaInteractionCalc::CascadeSummingCalc &calc = *chi2Fcn.cascadeCalc();
+    const vector<ceelo::PeakWindow> &windows = calc.peakWindows();
+    const std::function<double(double)> any_eff = []( double ){ return 0.01; };  //`found` does not depend on it
+    map<const SandiaDecay::Nuclide *,vector<bool>> found_by_nuc;  //per window of `calc`
+    vector<string> uncorrected;
+
+    for( const GammaInteractionCalc::PeakDetail &detail : *results.peak_calc_details )
+    {
+      if( detail.isSumPeak || !(detail.expectedCounts > 0.0) )
+        continue;
+
+      map<const SandiaDecay::Nuclide *,double> nuc_counts;
+      for( const GammaInteractionCalc::PeakDetailSrc &src : detail.m_sources )
+      {
+        if( src.nuclide )
+          nuc_counts[src.nuclide] += src.modelContribToPeak;
+      }
+
+      for( const pair<const SandiaDecay::Nuclide * const,double> &nc : nuc_counts )
+      {
+        if( nc.second < 0.01*detail.expectedCounts )
+          continue;
+
+        map<const SandiaDecay::Nuclide *,vector<bool>>::iterator pos = found_by_nuc.find( nc.first );
+        if( pos == end(found_by_nuc) )
+        {
+          vector<bool> found( windows.size(), false );
+          try
+          {
+            const double age = chi2Fcn.age( nc.first, params );
+            const vector<ceelo::AnalyticPeakResult> res = calc.evaluate<double>( nc.first, age, any_eff, any_eff );
+            for( size_t i = 0; (i < res.size()) && (i < found.size()); ++i )
+              found[i] = res[i].found;
+          }catch( std::exception & )
+          {
+            //leave it all not-found: the fit would have thrown first
+          }
+          pos = found_by_nuc.emplace( nc.first, std::move(found) ).first;
+        }//if( this nuclide not evaluated yet )
+
+        bool corrected = false;
+        for( size_t i = 0; !corrected && (i < windows.size()); ++i )
+          corrected = (fabs( windows[i].energy_keV - detail.decayParticleEnergy ) < 0.01) && pos->second[i];
+
+        if( !corrected )
+          uncorrected.push_back( SpecUtils::printCompact( detail.decayParticleEnergy, 5 ) + " keV ("
+                                 + nc.first->symbol + ")" );
+      }//for( each nuclide feeding this peak )
+    }//for( each peak )
+
+    if( !uncorrected.empty() )
+    {
+      string list;
+      for( size_t i = 0; i < uncorrected.size(); ++i )
+        list += (i ? ", " : "") + uncorrected[i];
+      results.warnings.push_back( "Cascade summing could not be computed for the peak"
+        + string(uncorrected.size() > 1 ? "s at " : " at ") + list + ": the decay cascades used for"
+        " summing have no such line, so the expected counts there are not corrected for summing." );
+    }
+  }//if( cascade summing correction )
+
   // x-ray peaks: their tabulated intensities can be misleading, so caution the user.  Kept last so
   //  higher-priority warnings above are shown first.
   {
