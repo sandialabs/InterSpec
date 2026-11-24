@@ -1034,8 +1034,15 @@ bool MeasuredEffPoint::hasProvenance() const
 {
   return (peakArea != 0.0f) || (peakAreaUncert != 0.0f) || (liveTime != 0.0f)
          || (distanceUncert != 0.0f) || (bkgPeakArea >= 0.0f) || (bkgPeakAreaUncert != 0.0f)
-         || !fileName.empty() || !sampleNumbers.empty();
+         || !fileName.empty() || !sampleNumbers.empty() || summingCorrected();
 }//MeasuredEffPoint::hasProvenance()
+
+
+bool MeasuredEffPoint::summingCorrected() const
+{
+  return (summingFactor != 1.0f) || (cascadeFactor != 1.0f) || (pileupLoss != 1.0f)
+         || (pileupRate != 0.0f) || (randomSumInPerTau != 0.0f);
+}//MeasuredEffPoint::summingCorrected()
 
 
 bool MeasuredEffPoint::operator==( const MeasuredEffPoint &rhs ) const
@@ -1053,7 +1060,12 @@ bool MeasuredEffPoint::operator==( const MeasuredEffPoint &rhs ) const
          && (bkgPeakArea == rhs.bkgPeakArea)
          && (bkgPeakAreaUncert == rhs.bkgPeakAreaUncert)
          && (fileName == rhs.fileName)
-         && (sampleNumbers == rhs.sampleNumbers);
+         && (sampleNumbers == rhs.sampleNumbers)
+         && (summingFactor == rhs.summingFactor)
+         && (cascadeFactor == rhs.cascadeFactor)
+         && (pileupLoss == rhs.pileupLoss)
+         && (pileupRate == rhs.pileupRate)
+         && (randomSumInPerTau == rhs.randomSumInPerTau);
 }//MeasuredEffPoint::operator==
 
 
@@ -1295,6 +1307,14 @@ void MeasuredDrfPoints::toXml( ::rapidxml::xml_node<char> *parent,
     }
     add_str_attrib( "file", p.fileName );
     add_str_attrib( "samples", p.sampleNumbers );
+    if( p.summingCorrected() )
+    {
+      add_attrib( "sumF", p.summingFactor );
+      add_attrib( "sumCascade", p.cascadeFactor );
+      add_attrib( "sumPileup", p.pileupLoss );
+      add_attrib( "sumRate", p.pileupRate );
+      add_attrib( "sumInPerTau", p.randomSumInPerTau );
+    }
   }//for( const MeasuredEffPoint &p : m_points )
 
   if( !m_sources.empty() )
@@ -1391,6 +1411,11 @@ void MeasuredDrfPoints::fromXml( const ::rapidxml::xml_node<char> *node )
     attrib_float( "bkgAreaSig", p.bkgPeakAreaUncert, false );
     attrib_str( "file", p.fileName );
     attrib_str( "samples", p.sampleNumbers );
+    attrib_float( "sumF", p.summingFactor, false );
+    attrib_float( "sumCascade", p.cascadeFactor, false );
+    attrib_float( "sumPileup", p.pileupLoss, false );
+    attrib_float( "sumRate", p.pileupRate, false );
+    attrib_float( "sumInPerTau", p.randomSumInPerTau, false );
 
     points.push_back( std::move(p) );
   }//for( loop over Pt nodes )
@@ -1466,6 +1491,16 @@ void MeasuredDrfPoints::appendToHash( std::size_t &seed ) const
       boost::hash_combine( seed, p.fileName );
       boost::hash_combine( seed, p.sampleNumbers );
     }
+
+    // Likewise the summing correction, only when the point has one
+    if( p.summingCorrected() )
+    {
+      boost::hash_combine( seed, p.summingFactor );
+      boost::hash_combine( seed, p.cascadeFactor );
+      boost::hash_combine( seed, p.pileupLoss );
+      boost::hash_combine( seed, p.pileupRate );
+      boost::hash_combine( seed, p.randomSumInPerTau );
+    }
   }//for( const MeasuredEffPoint &p : m_points )
 
   for( const MeasuredSourceInfo &s : m_sources )
@@ -1508,10 +1543,14 @@ void MeasuredDrfPoints::equalEnough( const MeasuredDrfPoints &lhs,
                            + std::to_string(i) + " doesnt match" );
     check_float_vectors_close( { a.energy, a.efficiency, a.fracStatUncert,
                                  a.fracCertUncert, a.distance, a.peakArea, a.peakAreaUncert,
-                                 a.liveTime, a.distanceUncert, a.bkgPeakArea, a.bkgPeakAreaUncert },
+                                 a.liveTime, a.distanceUncert, a.bkgPeakArea, a.bkgPeakAreaUncert,
+                                 a.summingFactor, a.cascadeFactor, a.pileupLoss,
+                                 a.pileupRate, a.randomSumInPerTau },
                                { b.energy, b.efficiency, b.fracStatUncert,
                                  b.fracCertUncert, b.distance, b.peakArea, b.peakAreaUncert,
-                                 b.liveTime, b.distanceUncert, b.bkgPeakArea, b.bkgPeakAreaUncert },
+                                 b.liveTime, b.distanceUncert, b.bkgPeakArea, b.bkgPeakAreaUncert,
+                                 b.summingFactor, b.cascadeFactor, b.pileupLoss,
+                                 b.pileupRate, b.randomSumInPerTau },
                                "MeasuredDrfPoints point" );
   }//for( size_t i = 0; i < lhs.m_points.size(); ++i )
 

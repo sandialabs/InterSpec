@@ -38,6 +38,7 @@
 #include "InterSpec/MakeDrfFit.h"
 #include "InterSpec/MakeDrfCalc.h"
 #include "InterSpec/PeakFitUtils.h"
+#include "InterSpec/MakeDrfSumming.h"
 #include "InterSpec/DetectorGeometryState.h"
 
 class PeakDef;
@@ -283,6 +284,10 @@ public:
     };//struct ExcludedPoint
 
     std::vector<ExcludedPoint> excludedPoints;
+
+    /** Whether, and with what resolving time, the points are corrected for coincidence summing in
+     their spectra (see MakeDrfSumming.h); off by default. */
+    MakeDrfCalc::SummingOptions summing;
   };//struct FitOptions
 
 
@@ -318,6 +323,10 @@ public:
 
     /** Why it was left out of the fit, if it was. */
     std::string excludedWhy;
+
+    /** Its coincidence-summing correction, when the fit makes one (FitOptions::summing); its
+     efficiency (point.measured) has then been divided by it. */
+    MakeDrfCalc::SummingFactor summing;
   };//struct Point
 
 
@@ -352,6 +361,10 @@ public:
 
     /** The FitOptions::excludedPoints that are no point's. */
     std::vector<FitOptions::ExcludedPoint> unmatchedExclusions;
+
+    /** The coincidence-summing correction, when FitOptions::summing has it made: the resolving time,
+     the factors' range, and what could not be done.  The factors themselves are each point's. */
+    std::optional<MakeDrfCalc::SummingResult> summing;
 
     std::vector<std::string> warnings;
   };//struct Fit
@@ -495,7 +508,8 @@ public:
   const McResponse *mcResponse() const { return m_mcResponse.get(); }
 
   /** Sets the Monte Carlo response.  Throws std::runtime_error if there is no full geometry, or
-   `response` is of another one. */
+   `response` is of another one.  When the fit corrects for summing, whose factors use the response's
+   total efficiency, the last fit is then out of date. */
   void setMcResponse( McResponse response );
 
   /** The geometry, as the fit takes it.  Throws std::runtime_error if none has been set. */
@@ -505,8 +519,15 @@ public:
   Computed compute( const bool airAttenuation ) const;
 
   /** Fits the efficiency and FWHM, and keeps the result as #lastFit.
-   Throws std::runtime_error when there is no geometry, or nothing to fit - leaving the last fit,
-   and its options, as they were. */
+
+   With FitOptions::summing enabled, the efficiency is fit twice: to the points as measured, giving
+   the DRF (with the Monte Carlo response, if there is one) the summing factors are computed with
+   (MakeDrfCalc::summingFactors, for every entry's points, fit to or not); then to the points with
+   their factors divided out.
+
+   Throws std::runtime_error when there is no geometry, or nothing to fit, or the summing correction
+   is asked for and the detector has no total efficiency (no Monte Carlo response) - leaving the last
+   fit, and its options, as they were. */
   const Fit &fit( const FitOptions &options );
 
   /** The last fit, if nothing has changed since; else null. */
@@ -554,6 +575,15 @@ public:
                                         const std::string &fileKey, const std::string &fileName );
 
 protected:
+  /** Of #fit: puts every point that gave an efficiency on the curve's footing, fits the curve to
+   those in the fit, and sets their residuals, the counts of points, the energy range, and what the
+   DRF records (Fit::measured).  May be called again, after the points' efficiencies changed. */
+  void fitEfficiency( Fit &fit ) const;
+
+  /** Of #fit: computes the summing factors with the DRF of `fit` as it is, divides them out of its
+   points, and fits the curve again (#fitEfficiency). */
+  void correctForSumming( Fit &fit ) const;
+
   /** The sources of `entry`, at its measurement. */
   static std::vector<EntrySource> entrySources( const Entry &entry );
 

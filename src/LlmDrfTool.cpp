@@ -2318,6 +2318,8 @@ static nlohmann::json executeList( const nlohmann::json &params, InterSpec *inte
     f["points_fit"] = fit->numFitPoints;
     f["points_not_fit"] = fit->numOtherPoints;
     f["energy_range_keV"] = { num( fit->results.lowerEnergy, 5 ), num( fit->results.upperEnergy, 5 ) };
+    if( fit->summing )
+      f["summing_corrected_resolving_time_us"] = num( fit->summing->resolvingTime / (1.0E-6*PhysicalUnits::second), 4 );
     result["fit"] = std::move( f );
   }else
   {
@@ -2439,7 +2441,8 @@ static nlohmann::json executeRemove( const nlohmann::json &params, InterSpec *in
 static nlohmann::json executeFit( const nlohmann::json &params, InterSpec *interspec )
 {
   check_fields( params, { "efficiency_terms", "energy_units", "fwhm_form", "fwhm_terms", "air_attenuation",
-                          "fit_entries", "exclude_entries", "exclude_points" }, "drf_fit" );
+                          "fit_entries", "exclude_entries", "exclude_points", "summing_correction",
+                          "resolving_time_us", "fit_resolving_time" }, "drf_fit" );
 
   Workspace &ws = existing_workspace( interspec );
   if( ws.entries().empty() )
@@ -2470,6 +2473,18 @@ static nlohmann::json executeFit( const nlohmann::json &params, InterSpec *inter
 
   if( const optional<bool> air = bool_param( params, "air_attenuation" ) )
     options.airAttenuation = *air;
+
+  // The coincidence-summing correction of the points, and its pile-up resolving time
+  if( const optional<bool> summing = bool_param( params, "summing_correction" ) )
+    options.summing.enabled = *summing;
+  if( const optional<bool> fit_tau = bool_param( params, "fit_resolving_time" ) )
+    options.summing.fitResolvingTime = *fit_tau;
+  if( const optional<double> tau_us = number_param( params, "resolving_time_us" ) )
+  {
+    if( !(*tau_us >= 0.0) || (*tau_us > 50.0) )
+      throw runtime_error( "resolving_time_us must be from 0 (none) to 50 microseconds." );
+    options.summing.resolvingTime = (*tau_us) * 1.0E-6 * PhysicalUnits::second;
+  }
 
   // Which entries are fit to: either list replaces what was chosen; an empty one means all of them
   const json * const fit_entries = find( params, "fit_entries" );
@@ -2698,6 +2713,15 @@ static nlohmann::json executeFit( const nlohmann::json &params, InterSpec *inter
     row.push_back( res.valid() ? num( 100.0*res.relativeUncert, 3 ) : json() );
     row.push_back( num( res.pull, 3 ) );
     row.push_back( drf_ratio );
+    if( fit.summing )
+    {
+      const MakeDrfCalc::SummingFactor &sf = point.summing;
+      row.push_back( sf.computed ? num( sf.factor, 5 ) : json() );
+      row.push_back( sf.cascadeComputed ? num( sf.cascadeOut, 5 ) : json() );
+      row.push_back( sf.cascadeComputed ? num( sf.cascadeIn, 4 ) : json() );
+      row.push_back( sf.computed ? num( sf.pileupLoss, 5 ) : json() );
+      row.push_back( sf.computed ? num( sf.randomSumIn, 4 ) : json() );
+    }
     rows.push_back( std::move(row) );
 
     if( res.valid() )
@@ -2720,13 +2744,65 @@ static nlohmann::json executeFit( const nlohmann::json &params, InterSpec *inter
     }//if( res.valid() )
   }//for( loop over points )
 
+  vector<string> columns{ "entry", "nuclide", "energy_keV", "distance_cm", "in_fit", "not_fit_because",
+                          "measured_intrinsic_eff", "curve_intrinsic_eff", "residual_pct", "residual_uncert_pct",
+                          "pull", "measured_over_drf" };
+  string points_note = "residual_pct, pull: against the fitted curve.  measured_over_drf: against the DRF itself,"
+                       " at the point's energy and distance.";
+  if( fit.summing )
+  {
+    columns.insert( end(columns), { "summing_factor", "cascade_out", "cascade_in", "pileup_loss", "random_sum_in" } );
+    points_note += "  The efficiencies are corrected for coincidence summing: each was divided by summing_factor"
+                   " = (cascade_out + cascade_in) x pileup_loss + random_sum_in, its peak as measured over what the"
+                   " line alone would give (null where it was not corrected; cascade parts null where cascade summing"
+                   " was not computed).";
+  }
   result["points"] = {
-    {"columns", { "entry", "nuclide", "energy_keV", "distance_cm", "in_fit", "not_fit_because", "measured_intrinsic_eff",
-                  "curve_intrinsic_eff", "residual_pct", "residual_uncert_pct", "pull", "measured_over_drf" }},
+    {"columns", columns},
     {"rows", std::move(rows)},
-    {"notes", "residual_pct, pull: against the fitted curve.  measured_over_drf: against the DRF itself,"
-              " at the point's energy and distance."}
+    {"notes", points_note}
   };
+
+  // The coincidence-summing correction as a whole
+  if( fit.summing )
+  {
+    const MakeDrfCalc::SummingResult &sr = *fit.summing;
+    const double us = 1.0E-6 * PhysicalUnits::second;
+    json summing = json::object();
+    if( sr.resolvingTime > 0.0 )
+    {
+      summing["resolving_time_us"] = num( sr.resolvingTime / us, 4 );
+      if( sr.resolvingTimeUncert > 0.0 )
+        summing["resolving_time_uncert_us"] = num( sr.resolvingTimeUncert / us, 3 );
+      summing["resolving_time_from"] = sr.resolvingTimeFit
+              ? ("fit to " + std::to_string( sr.numSumPeaks ) + " sum peak(s) in " + std::to_string( sr.numSumPeakSpectra )
+                 + " entr" + string( (sr.numSumPeakSpectra == 1) ? "y" : "ies" ))
+              : string( "entered" );
+      summing["note"] = "The DRF carries this resolving time; the Activity/Shielding fit uses it for random summing"
+                        " when none is entered there.";
+    }else
+    {
+      summing["resolving_time_us"] = json();
+      summing["note"] = "Random (pile-up) summing was not corrected for: no resolving time (give resolving_time_us,"
+                        " or mark sum peaks in the spectra and fit_resolving_time).";
+    }
+    // The range over the points fit to: a point only compared with the curve can be far off (a weak line
+    //  close in that summing nearly makes, say), and is in the points table
+    double min_factor = 1.0, max_factor = 1.0;
+    bool any_factor = false;
+    for( const Workspace::Point &point : fit.computed.points )
+    {
+      if( !point.inFit || !point.summing.computed )
+        continue;
+      min_factor = any_factor ? std::min( min_factor, point.summing.factor ) : point.summing.factor;
+      max_factor = any_factor ? std::max( max_factor, point.summing.factor ) : point.summing.factor;
+      any_factor = true;
+    }
+    summing["factor_range_of_points_fit"] = { num( min_factor, 5 ), num( max_factor, 5 ) };
+    if( !sr.warnings.empty() )
+      summing["notes"] = sr.warnings;
+    result["summing_correction"] = std::move( summing );
+  }//if( fit.summing )
 
   // Per source of each entry: how its points sit, on average
   json summary = json::array();
@@ -2789,7 +2865,7 @@ static nlohmann::json executeFit( const nlohmann::json &params, InterSpec *inter
       }
     }//for( loop over entries )
 
-    if( !close_sources.empty() )
+    if( !close_sources.empty() && !options.summing.enabled )
     {
       string list;
       for( const string &s : close_sources )
@@ -2797,7 +2873,8 @@ static nlohmann::json executeFit( const nlohmann::json &params, InterSpec *inter
       warnings.push_back( "True-coincidence (cascade) summing is NOT corrected for.  It lowers the peaks of"
                           " nuclides that emit gammas in cascade when the source is close to the detector,"
                           " and is in this fit for: " + list + ".  Compare their points with single-gamma"
-                          " nuclides (Cs137, Mn54, Am241) and with the same nuclide farther away." );
+                          " nuclides (Cs137, Mn54, Am241) and with the same nuclide farther away, or correct"
+                          " for it (summing_correction: true; needs a Monte Carlo response)." );
     }
   }
 
@@ -2928,6 +3005,14 @@ static json fit_options_json( const Workspace::FitOptions &options )
     for( const Workspace::FitOptions::ExcludedPoint &ex : options.excludedPoints )
       points.push_back( { {"entry", ex.entry}, {"energy_keV", num( ex.energy, 7 )} } );
     answer["exclude_points"] = std::move( points );
+  }
+
+  answer["summing_correction"] = options.summing.enabled;
+  if( options.summing.enabled )
+  {
+    answer["fit_resolving_time"] = options.summing.fitResolvingTime;
+    if( options.summing.resolvingTime > 0.0 )
+      answer["resolving_time_us"] = num( options.summing.resolvingTime / (1.0E-6*PhysicalUnits::second), 5 );
   }
 
   return answer;
@@ -3221,6 +3306,19 @@ static nlohmann::json executeWorkspaceLoad( const nlohmann::json &params, InterS
     warnings.push_back( "The file has no detector efficiency function, so no detector description; describe"
                         " the detector with drf_set_detector_geometry." );
   }//if( the file has a DRF ) / else
+
+  // Points corrected for summing need a Monte Carlo response's total efficiency to be corrected
+  //  again; without one (none in the file, or only its curve transfer), the workspace starts with the
+  //  correction off rather than unable to fit at all
+  if( ws->fitOptions().summing.enabled && !ws->mcResponse() )
+  {
+    Workspace::FitOptions options = ws->fitOptions();
+    options.summing.enabled = false;
+    ws->setFitOptions( options );
+    warnings.push_back( "The file's efficiency points were corrected for coincidence summing, which needs a"
+                        " Monte Carlo response of the detector; the correction is off until one is made"
+                        " (drf_generate_mc_response) and drf_fit is called with summing_correction true." );
+  }//if( summing, but no Monte Carlo response )
 
   // The fit the file's options give, and how its curve compares with the one the file has
   json comparison;
@@ -3813,15 +3911,12 @@ static void mc_start( WorkspaceHolder &holder, const json &params )
     }
 
     job.groundingPoints = CeeLoUtils::groundingPoints( fit->measured.points() );
+
+    // The response is made over the energies of the points (see CeeLoUtils::coverEnergiesInMonteCarlo)
+    vector<double> point_energies;
     for( const ceelo::GroundingPoint &p : job.groundingPoints )
-    {
-      // The response is made over the energies of the points: by default it starts at 35 keV,
-      //  and below (or above) what it was made for a point is compared with its end value.  Not
-      //  below 20 keV, though: the energies simulated are spread over the range, and little of
-      //  what is emitted lower gets through an endcap and dead layer to be simulated.
-      opts.e_min_keV = std::min( opts.e_min_keV, std::max( 0.9*p.energy_keV, 20.0 ) );
-      opts.e_max_keV = std::max( opts.e_max_keV, 1.05*p.energy_keV );
-    }//for( loop over the points fit to )
+      point_energies.push_back( p.energy_keV );
+    CeeLoUtils::coverEnergiesInMonteCarlo( opts, point_energies );
 
     if( job.groundingPoints.empty() )
       throw runtime_error( string("There are no measured points to correct the response to.") + no_points );

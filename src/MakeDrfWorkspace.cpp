@@ -991,6 +991,10 @@ void MakeDrfWorkspace::setMcResponse( McResponse response )
     throw runtime_error( "The Monte Carlo response is of another detector geometry." );
 
   m_mcResponse = std::make_unique<McResponse>( std::move(response) );
+
+  // The summing factors are computed with the response's total efficiency
+  if( m_fitOptions.summing.enabled )
+    m_fit.reset();
 }//setMcResponse(...)
 
 
@@ -1204,6 +1208,81 @@ const MakeDrfWorkspace::Fit &MakeDrfWorkspace::fit( const FitOptions &options )
       fit->unmatchedExclusions.push_back( options.excludedPoints[i] );
   }
 
+  fitEfficiency( *fit );
+
+  // The coincidence-summing correction: the factors from the DRF of the fit just made, then the
+  //  curve fit again to the points with them divided out
+  if( options.summing.enabled )
+    correctForSumming( *fit );
+
+  MakeDrfCalc::FitResults &results = fit->results;
+
+  // How the peaks were fit: with the detector's peak shape, if one was fit; else as the first of the
+  //  spectra fit to says (a shape that is one spectrum's alone is never in its preferences)
+  results.peakFitPrefs = m_peakShapePrefs;
+  for( const Entry &e : m_entries )
+  {
+    if( !results.peakFitPrefs && e.peakFitPrefs && options.entryInFit( e.id ) )
+      results.peakFitPrefs = e.peakFitPrefs;
+  }
+
+  // The FWHM, from the peaks of the points fit to that have a width to give
+  vector<shared_ptr<const PeakDef>> fwhm_peaks;
+  for( const Point &point : points )
+  {
+    const Entry * const e = entry( point.entry );
+    assert( e );
+    if( !e || !point.point.useForFwhm || (point.peak >= e->peaks.size()) )
+      continue;
+
+    const bool gives_width = (point.point.status == MakeDrfCalc::PeakPoint::Status::Used) ? point.inFit
+                              : ((point.point.status == MakeDrfCalc::PeakPoint::Status::NoSourceGammas)
+                                 || (point.point.status == MakeDrfCalc::PeakPoint::Status::NoNetArea));
+    if( gives_width && options.entryInFit( point.entry ) )
+      fwhm_peaks.push_back( e->peaks[point.peak] );
+  }//for( const Point &point : points )
+
+  results.fwhmForm = DetectorPeakResponse::kNumResolutionFnctForm;
+  if( !fwhm_peaks.empty() )
+  {
+    try
+    {
+      int sqrt_terms = -1;
+      if( options.fwhmForm == DetectorPeakResponse::kSqrtPolynomial )
+      {
+        const int nfwhm = static_cast<int>( fwhm_peaks.size() );
+        sqrt_terms = (options.sqrtTerms > 0) ? std::min( options.sqrtTerms, std::min( nfwhm, 6 ) )
+                                             : MakeDrfCalc::defaultEquationTerms( nfwhm, 5 );
+      }
+
+      const shared_ptr<deque<shared_ptr<const PeakDef>>> peak_deque
+              = make_shared<deque<shared_ptr<const PeakDef>>>( begin(fwhm_peaks), end(fwhm_peaks) );
+      results.fwhm = MakeDrfFit::performResolutionFitEx( peak_deque, options.fwhmForm, sqrt_terms, {} );
+      if( !results.fwhm.coefs.empty() )
+        results.fwhmForm = options.fwhmForm;
+      if( !results.fwhm.warnings.empty() )
+        fit->warnings.push_back( results.fwhm.warnings );
+    }catch( std::exception &e )
+    {
+      results.fwhm = MakeDrfFit::FwhmFitResult();
+      fit->warnings.push_back( "The FWHM could not be fit: " + string(e.what()) );
+    }
+  }else
+  {
+    fit->warnings.push_back( "No peaks to fit the FWHM to." );
+  }//if( !fwhm_peaks.empty() ) / else
+
+  m_fitOptions = options;
+  m_fit = std::move( fit );
+
+  return *m_fit;
+}//fit(...)
+
+
+void MakeDrfWorkspace::fitEfficiency( Fit &fit ) const
+{
+  vector<Point> &points = fit.computed.points;
+
   // All the points that gave an efficiency go through the conversion to the curve's footing
   //  together, so each has a residual against the curve whether or not it was fit to.
   vector<MeasuredEffPoint> all_measured;
@@ -1220,9 +1299,10 @@ const MakeDrfWorkspace::Fit &MakeDrfWorkspace::fit( const FitOptions &options )
   MeasuredDrfPoints all_points;
   all_points.setPoints( all_measured );
 
+  const FitOptions &options = fit.options;
   const bool in_mev = options.efficiencyInMeV;
   const vector<MakeDrfFit::EffFitPoint> all_fit_points
-                               = MakeDrfCalc::intrinsicFitPoints( all_points, fit->geometry, in_mev );
+                               = MakeDrfCalc::intrinsicFitPoints( all_points, fit.geometry, in_mev );
 
   // Match each fit point back to its point by source key and energy (converted exactly as
   //  intrinsicFitPoints does); points sharing both keep their order.
@@ -1283,8 +1363,8 @@ const MakeDrfWorkspace::Fit &MakeDrfWorkspace::fit( const FitOptions &options )
     }
   }//for( size_t i = 0; i < points.size(); ++i )
 
-  fit->numFitPoints = fit_points.size();
-  fit->numOtherPoints = all_fit_points.size() - fit_points.size();
+  fit.numFitPoints = fit_points.size();
+  fit.numOtherPoints = all_fit_points.size() - fit_points.size();
 
   if( fit_points.empty() )
     throw runtime_error( "No efficiency points are left to fit to: every one is excluded." );
@@ -1299,23 +1379,14 @@ const MakeDrfWorkspace::Fit &MakeDrfWorkspace::fit( const FitOptions &options )
     throw runtime_error( "The efficiency equation can not have more terms (" + std::to_string(nterms)
                          + ") than there are points to fit to (" + std::to_string(npoints) + ")." );
 
-  MakeDrfCalc::FitResults &results = fit->results;
+  MakeDrfCalc::FitResults &results = fit.results;
   results.eff = MakeDrfFit::performEfficiencyFit( fit_points, nterms );
   results.effInMeV = in_mev;
   results.lowerEnergy = lower_energy;
   results.upperEnergy = upper_energy;
   results.geometryType = DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic;
   if( !results.eff.warnings.empty() )
-    fit->warnings.push_back( results.eff.warnings );
-
-  // How the peaks were fit: with the detector's peak shape, if one was fit; else as the first of the
-  //  spectra fit to says (a shape that is one spectrum's alone is never in its preferences)
-  results.peakFitPrefs = m_peakShapePrefs;
-  for( const Entry &e : m_entries )
-  {
-    if( !results.peakFitPrefs && e.peakFitPrefs && options.entryInFit( e.id ) )
-      results.peakFitPrefs = e.peakFitPrefs;
-  }
+    fit.warnings.push_back( results.eff.warnings );
 
   // How each point compares with the curve
   const vector<MakeDrfCalc::EffResidual> residuals
@@ -1332,58 +1403,12 @@ const MakeDrfWorkspace::Fit &MakeDrfWorkspace::fit( const FitOptions &options )
     point.data.used_in_fit = used_in_fit[i];
   }//for( loop over fit points )
 
-  // The FWHM, from the peaks of the points fit to that have a width to give
-  vector<shared_ptr<const PeakDef>> fwhm_peaks;
-  for( const Point &point : points )
-  {
-    const Entry * const e = entry( point.entry );
-    assert( e );
-    if( !e || !point.point.useForFwhm || (point.peak >= e->peaks.size()) )
-      continue;
-
-    const bool gives_width = (point.point.status == MakeDrfCalc::PeakPoint::Status::Used) ? point.inFit
-                              : ((point.point.status == MakeDrfCalc::PeakPoint::Status::NoSourceGammas)
-                                 || (point.point.status == MakeDrfCalc::PeakPoint::Status::NoNetArea));
-    if( gives_width && options.entryInFit( point.entry ) )
-      fwhm_peaks.push_back( e->peaks[point.peak] );
-  }//for( const Point &point : points )
-
-  results.fwhmForm = DetectorPeakResponse::kNumResolutionFnctForm;
-  if( !fwhm_peaks.empty() )
-  {
-    try
-    {
-      int sqrt_terms = -1;
-      if( options.fwhmForm == DetectorPeakResponse::kSqrtPolynomial )
-      {
-        const int nfwhm = static_cast<int>( fwhm_peaks.size() );
-        sqrt_terms = (options.sqrtTerms > 0) ? std::min( options.sqrtTerms, std::min( nfwhm, 6 ) )
-                                             : MakeDrfCalc::defaultEquationTerms( nfwhm, 5 );
-      }
-
-      const shared_ptr<deque<shared_ptr<const PeakDef>>> peak_deque
-              = make_shared<deque<shared_ptr<const PeakDef>>>( begin(fwhm_peaks), end(fwhm_peaks) );
-      results.fwhm = MakeDrfFit::performResolutionFitEx( peak_deque, options.fwhmForm, sqrt_terms, {} );
-      if( !results.fwhm.coefs.empty() )
-        results.fwhmForm = options.fwhmForm;
-      if( !results.fwhm.warnings.empty() )
-        fit->warnings.push_back( results.fwhm.warnings );
-    }catch( std::exception &e )
-    {
-      results.fwhm = MakeDrfFit::FwhmFitResult();
-      fit->warnings.push_back( "The FWHM could not be fit: " + string(e.what()) );
-    }
-  }else
-  {
-    fit->warnings.push_back( "No peaks to fit the FWHM to." );
-  }//if( !fwhm_peaks.empty() ) / else
-
   // What the DRF records: the points the curve was fit to, and their sources
-  fit->measured.setPoints( fit_measured );
+  fit.measured.setPoints( fit_measured );
   vector<MeasuredSourceInfo> source_infos;
   for( size_t entry_index = 0; entry_index < m_entries.size(); ++entry_index )
   {
-    const vector<EntrySource> &sources = fit->computed.sources[entry_index];
+    const vector<EntrySource> &sources = fit.computed.sources[entry_index];
     for( const EntrySource &src : sources )
     {
       if( src.sourceKey.empty() )
@@ -1396,13 +1421,115 @@ const MakeDrfWorkspace::Fit &MakeDrfWorkspace::fit( const FitOptions &options )
                                                                 src.atMeasurement.assayInfo ) );
     }//for( loop over the entry's sources )
   }//for( loop over entries )
-  fit->measured.setSources( source_infos );
+  fit.measured.setSources( source_infos );
 
-  m_fitOptions = options;
-  m_fit = std::move( fit );
+}//fitEfficiency(...)
 
-  return *m_fit;
-}//fit(...)
+
+void MakeDrfWorkspace::correctForSumming( Fit &fit ) const
+{
+  const shared_ptr<const ceelo::DetectorResponse> mc_response = m_mcResponse ? m_mcResponse->response : nullptr;
+
+  // The DRF of the fit to the points as measured - with the Monte Carlo response, whose total
+  //  efficiency is what the cascade summing goes by
+  shared_ptr<const DetectorPeakResponse> drf
+          = MakeDrfCalc::summingDrf( fit.measured, fit.geometry, fit.results, mc_response );
+
+  const string why_not = MakeDrfCalc::whyNoSummingCorrection( drf );
+  if( !why_not.empty() )
+    throw runtime_error( "The points can not be corrected for summing: " + why_not + "." );
+
+  // Every entry that gave a point, fit to or not, so all are compared with the curve alike
+  vector<MakeDrfCalc::SummingSpectrum> spectra;
+  vector<int> spectrum_entry_ids;
+  for( size_t entry_index = 0; entry_index < m_entries.size(); ++entry_index )
+  {
+    const Entry &entry = m_entries[entry_index];
+    const bool has_point = std::any_of( begin(fit.computed.points), end(fit.computed.points),
+      [&entry]( const Point &p ){
+        return (p.entry == entry.id) && (p.point.status == MakeDrfCalc::PeakPoint::Status::Used);
+    } );
+    if( !has_point )
+      continue;
+
+    MakeDrfCalc::SummingSpectrum spec;
+    spec.input = sampleInput( entry, fit.computed.sources[entry_index] );
+    spec.spectrum = entry.spectrum;
+
+    // The random sum-in is a fraction of the area each point came from, after any background subtraction
+    spec.netAreas.resize( spec.input.peaks.size(), 0.0 );
+    for( const Point &p : fit.computed.points )
+    {
+      if( (p.entry == entry.id) && (p.peak < spec.netAreas.size()) )
+        spec.netAreas[p.peak] = p.point.measured.peakArea;
+    }
+
+    spec.label = "entry " + std::to_string( entry.id ) + " (" + entry.fileName
+                 + (entry.sampleNumbers.empty() ? string() : (", sample " + entry.sampleNumbers)) + ")";
+    spectra.push_back( std::move(spec) );
+    spectrum_entry_ids.push_back( entry.id );
+  }//for( loop over entries )
+
+  // The factors from that DRF - and, when the correction is large enough to change the efficiency
+  //  they go by, once more from the corrected fit's - each pass applied to the points as measured
+  const vector<Point> measured_points = fit.computed.points;
+  MakeDrfCalc::SummingResult result;
+  for( int pass = 0; pass < 2; ++pass )
+  {
+    if( pass )
+    {
+      drf = MakeDrfCalc::summingDrf( fit.measured, fit.geometry, fit.results, mc_response );
+      fit.computed.points = measured_points;
+    }
+
+    result = MakeDrfCalc::summingFactors( spectra, drf, fit.options.summing, fit.options.airAttenuation );
+
+    for( Point &point : fit.computed.points )
+    {
+      if( point.point.status != MakeDrfCalc::PeakPoint::Status::Used )
+        continue;
+
+      const auto pos = std::find( begin(spectrum_entry_ids), end(spectrum_entry_ids), point.entry );
+      assert( pos != end(spectrum_entry_ids) );
+      if( pos == end(spectrum_entry_ids) )
+        continue;
+
+      const vector<MakeDrfCalc::SummingFactor> &factors = result.factors[pos - begin(spectrum_entry_ids)];
+      assert( point.peak < factors.size() );
+      if( point.peak >= factors.size() )
+        continue;
+
+      point.summing = factors[point.peak];
+      MakeDrfCalc::applySummingFactor( point.point.measured, point.summing );
+      point.data.summing_factor = point.point.measured.summingFactor;
+      point.data.cascade_factor = point.point.measured.cascadeFactor;
+      point.data.pileup_loss = point.point.measured.pileupLoss;
+    }//for( Point &point : fit.computed.points )
+
+    // The curve again, now to the corrected points (its warnings are the new fit's)
+    fit.warnings.clear();
+    fitEfficiency( fit );
+
+    if( !MakeDrfCalc::summingSecondPassWanted( result ) )
+      break;
+  }//for( int pass = 0; pass < 2; ++pass )
+
+  if( result.resolvingTime > 0.0 )
+  {
+    DetectorPeakResponse::PileupResolvingTime tau;
+    tau.value = result.resolvingTime;
+    tau.uncert = result.resolvingTimeUncert;
+    tau.fromSumPeaks = result.resolvingTimeFit;
+    if( tau.fromSumPeaks )
+    {
+      tau.fitValue = tau.value;
+      tau.fitUncert = tau.uncert;
+    }
+    fit.results.pileupResolvingTime = tau;
+  }
+
+  fit.summing = std::move( result );
+}//correctForSumming(...)
 
 
 const MakeDrfWorkspace::Fit *MakeDrfWorkspace::lastFit() const
@@ -1862,6 +1989,17 @@ std::vector<std::string> MakeDrfWorkspace::loadCalFile( const MakeDrfCalc::CalFi
       options.fwhmForm = drf.resolutionFcnType();
       if( options.fwhmForm == DetectorPeakResponse::kSqrtPolynomial )
         options.sqrtTerms = static_cast<int>( drf.resolutionFcnCoefficients().size() );
+    }
+
+    // The coincidence-summing correction, if its points had one, with the resolving time it used
+    const shared_ptr<const MeasuredDrfPoints> drf_points = drf.measuredPoints();
+    if( drf_points && std::any_of( begin(drf_points->points()), end(drf_points->points()),
+                                   []( const MeasuredEffPoint &p ){ return p.summingCorrected(); } ) )
+    {
+      const optional<DetectorPeakResponse::PileupResolvingTime> &tau = drf.pileupResolvingTime();
+      options.summing.enabled = true;
+      options.summing.fitResolvingTime = (!tau || tau->fromSumPeaks);  //as Make Detector Response re-seeds it
+      options.summing.resolvingTime = tau ? tau->value : 0.0;
     }
   }//if( contents.drf )
 

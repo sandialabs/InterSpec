@@ -328,6 +328,8 @@ DrfChart = function (elem, options) {
   // Whether the efficiency is drawn; when it is not, the FWHM takes the left-hand axis.
   this.showEff = true;
   this.refDetector = null;        // DetectorPeakResponseJS drawn dashed, or null
+  this.refLabel = null;           // its legend text, or null for no legend entry
+  this.refLegend = null;          // the <g> of that legend entry
   // Colors for 0, 22.5, 45, 62.5, 90 degrees.
   this.angleColors = ["#1f77b4", "#2ca02c", "#ff7f0e", "#9467bd", "#d62728"];
 
@@ -659,6 +661,8 @@ DrfChart.prototype.updateEfficiencyLine = function() {
     this.refEffPath.datum(refPoints).attr("d", this.efficiencyLine).style("display", null);
   else
     this.refEffPath.style("display", "none");
+  this.refEffPath.classed("drf-ref-labelled", !!this.refLabel);
+  this.updateRefLegend(refPoints.length > 0);
 };
 
 
@@ -1308,10 +1312,40 @@ DrfChart.prototype.setShowEfficiency = function(show) {
 
 // Sets (or, with null, clears) a second detector to draw dashed for comparison: its efficiency,
 //  and its FWHM, but no uncertainty band, angle curves or tooltip values.
-DrfChart.prototype.setReferenceData = function(detectorData) {
+DrfChart.prototype.setReferenceData = function(detectorData, label) {
   this.refDetector = detectorData ? new DetectorPeakResponseJS(detectorData) : null;
+  this.refLabel = (detectorData && label) ? label : null;
+
+  // A labelled curve is compared with the main one, which it may lie right on: drawn over it (its
+  //  dashes then show on the main line), rather than hidden under it.
+  const refNode = this.refEffPath.node(), mainNode = this.efficiencyPath.node();
+  if (refNode && mainNode && mainNode.parentNode) {
+    if (this.refLabel)
+      mainNode.parentNode.insertBefore(refNode, mainNode.nextSibling);
+    else
+      mainNode.parentNode.insertBefore(refNode, mainNode);
+  }
+
   this.updateEfficiencyLine();
   this.updateFwhmLine();
+};
+
+// A legend entry for the dashed reference curve, when it is drawn and has a label: at the top right
+//  of the plot (where the angle legend goes, which is only shown when the reference is not).
+DrfChart.prototype.updateRefLegend = function(shown) {
+  if (!this.refLegend)
+    this.refLegend = this.plotGroup.append("g").attr("class", "drf-ref-legend");
+  this.refLegend.selectAll("*").remove();
+  if (!shown || !this.refLabel)
+    return;
+
+  const g = this.refLegend.append("g").attr("transform", `translate(${this.chartAreaWidth - 6},6)`);
+  const text = g.append("text").attr("x", 0).attr("y", 8).attr("text-anchor", "end")
+    .attr("class", "drf-angle-legend-text").text(this.refLabel);
+  let width = 100;
+  try { width = text.node().getComputedTextLength(); } catch (e) {}
+  g.append("line").attr("x1", -width - 24).attr("x2", -width - 6).attr("y1", 4).attr("y2", 4)
+    .attr("class", "efficiency-line drf-ref-line drf-ref-labelled").style("stroke-width", "2px");
 };
 
 // Method to get current x-axis range

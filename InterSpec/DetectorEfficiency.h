@@ -397,6 +397,33 @@ struct MeasuredEffPoint
   std::string fileName;
   std::string sampleNumbers;
 
+  /** The coincidence-summing correction #efficiency has had divided out (Make Detector Response's
+   optional summing correction): the measured efficiency over the true one, F = cascadeFactor x
+   pileupLoss + (random sum-in counts over the counts the line alone would give).  So the efficiency
+   as measured, peakArea over the gammas emitted, is efficiency x F.  All three at their defaults
+   (1) when the point was not corrected. */
+  float summingFactor = 1.0f;
+
+  /** Of #summingFactor: the true-coincidence (cascade) part - summing out plus summing in - and the
+   fraction of the line's events not lost to random summing (pile-up). */
+  float cascadeFactor = 1.0f;
+  float pileupLoss = 1.0f;
+
+  /** What the random-summing parts of #summingFactor were computed from, so they can be redone for
+   another resolving time tau (MakeDrfCalc::recorrectForResolvingTime): the recorded count rate R of
+   the spectrum (counts per live second), and the random sum-in counts per unit tau over the peak's
+   area (K/A, per second; K from SumPeakUtils::random_sum_k).  With x = tau n
+   (SumPeakUtils::pileup_tau_true_rate of tau R), #pileupLoss is exp(-2x) and #summingFactor =
+   #cascadeFactor x #pileupLoss / (1 - tau x SumPeakUtils::pileup_sum_in_factor(x) x
+   #randomSumInPerTau).  Both 0 for a point not corrected for summing; R is recorded for every point
+   of a corrected set, even with no resolving time. */
+  float pileupRate = 0.0f;
+  float randomSumInPerTau = 0.0f;
+
+  /** True if the point is of a set corrected for summing (see #summingFactor), even if its factor
+   came out as 1. */
+  bool summingCorrected() const;
+
   /** True if any of the optional provenance fields is set. */
   bool hasProvenance() const;
 

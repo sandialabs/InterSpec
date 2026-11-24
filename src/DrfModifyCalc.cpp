@@ -39,6 +39,8 @@
 #include "InterSpec/MakeDrfCalc.h"
 #include "InterSpec/DrfModifyCalc.h"
 #include "InterSpec/PhysicalUnits.h"
+#include "InterSpec/MakeDrfSumming.h"
+#include "InterSpec/DetectorEffG2kPar.h"
 #include "InterSpec/DetectorEfficiency.h"
 #include "InterSpec/DetectorPeakResponse.h"
 
@@ -559,6 +561,113 @@ bool applyPointRows( DetectorPeakResponse &working,
 
   return true;
 }//applyPointRows(...)
+
+
+bool applyResolvingTimeChange( DetectorPeakResponse &working, const double origTime,
+                               const bool refit, std::vector<Problem> &problems )
+{
+  const shared_ptr<const MeasuredDrfPoints> measured = working.measuredPoints();
+  if( !measured )
+    return true;
+
+  const vector<MeasuredEffPoint> &orig_points = measured->points();
+  if( std::none_of( begin(orig_points), end(orig_points),
+                    []( const MeasuredEffPoint &p ){ return p.summingCorrected(); } ) )
+    return true;
+
+  const optional<DetectorPeakResponse::PileupResolvingTime> &tau = working.pileupResolvingTime();
+  const double new_time = tau ? tau->value : 0.0;
+  if( new_time == std::max( 0.0, origTime ) )
+    return true;
+
+  auto new_measured = make_shared<MeasuredDrfPoints>( *measured );
+  try
+  {
+    vector<MeasuredEffPoint> points = orig_points;
+    MakeDrfCalc::recorrectForResolvingTime( points, new_time );
+    new_measured->setPoints( std::move(points) );
+  }catch( std::exception &e )
+  {
+    problems.push_back( Problem( "dmw-err-pileup-recorrect", e.what() ) );
+    return false;
+  }
+
+  if( !refit )
+  {
+    // The curve is not from the points (e.g., the bare Monte Carlo), which stay as its record
+    working.setMeasuredPoints( new_measured );
+    return true;
+  }
+
+  if( editorForDrf( working ) != AnchorEditor::RefitPoints )
+  {
+    problems.push_back( Problem( "dmw-err-pileup-no-refit" ) );
+    return false;
+  }
+
+  string warnings;
+  try
+  {
+    MakeDrfCalc::refitEfficiencyFromPoints( working, *new_measured, 0, warnings );
+  }catch( std::exception &e )
+  {
+    problems.push_back( Problem( "dmw-err-refit-failed", e.what() ) );
+    return false;
+  }
+
+  if( !warnings.empty() )
+    problems.push_back( Problem( "dmw-note-refit-warning", warnings, false ) );
+
+  const shared_ptr<const ceelo::DetectorResponse> resp = working.ceeloResponse();
+  if( !resp )
+    return true;
+
+  // A curve-transfer response (what Make Detector Response attaches without a Monte Carlo one) is
+  //  the equation carried to every position, and answers every efficiency query: rebuilt from the
+  //  re-fit equation, as Make Detector Response builds it.
+  if( resp->provenance.method == ceelo::ProductionMethod::CurveTransfer )
+  {
+    try
+    {
+      const ceelo::GeometryDescriptor geometry = resp->descriptor;
+      working.setCeeloResponse( nullptr );
+      const shared_ptr<const DetectorPeakResponse> drf_ptr( shared_ptr<const void>(), &working );  //not owning
+      working.setCeeloResponse( MakeDrfCalc::curveTransferResponse( drf_ptr, geometry ) );
+    }catch( std::exception &e )
+    {
+      problems.push_back( Problem( "dmw-err-pileup-reground", e.what() ) );
+      return false;
+    }
+    return true;
+  }//if( a curve-transfer response )
+
+  // A Monte Carlo response grounded to the measured points (as Make Detector Response leaves it) is
+  //  re-grounded to them; any other kind does not follow the points, and is left as it is.
+  if( resp->grounding.empty() || resp->grounding.curve_derived || DetEffG2kPar::isGridResponse( resp ) )
+  {
+    problems.push_back( Problem( "dmw-note-pileup-response-not-regrounded", string(), false ) );
+    return true;
+  }
+
+  try
+  {
+    // A copy: the response may be shared with the DRF the editor was opened on
+    const shared_ptr<ceelo::DetectorResponse> copy
+                               = ceelo::DetectorResponse::from_xml_string( resp->to_xml_string() );
+    if( !copy )
+      throw runtime_error( "could not copy the response" );
+
+    CeeLoUtils::groundResponseToFacePoints( *copy, CeeLoUtils::groundingPoints( new_measured->points() ),
+                                            /*curve_derived=*/false, CeeLoUtils::measuredPointGroundingOptions() );
+    working.setCeeloResponse( copy );
+  }catch( std::exception &e )
+  {
+    problems.push_back( Problem( "dmw-err-pileup-reground", e.what() ) );
+    return false;
+  }
+
+  return true;
+}//applyResolvingTimeChange(...)
 
 
 bool applyCoefficients( DetectorPeakResponse &working,

@@ -218,6 +218,19 @@ namespace DrfModifyCalc
                        const std::shared_ptr<const MeasuredDrfPoints> &seedPoints,
                        std::vector<Problem> &problems );
 
+  /** For a detector whose measured points were corrected for summing (Make Detector Response's
+   option), redoes that correction for the pile-up resolving time `working` now has (none, if it has
+   none) - its only input the editor can change: the points are corrected for it
+   (MakeDrfCalc::recorrectForResolvingTime), and if `refit`, the equation is re-fit to them (keeping
+   its number of terms), an attached curve-transfer response is rebuilt from it, and an attached
+   Monte Carlo response that is grounded to the points is re-grounded to them.  Does nothing if the points were not corrected for summing, or the time is
+   `origTime` (PhysicalUnits; zero for none), the one they were corrected with.
+
+   Returns false, with a blocking problem, if the correction could not be redone.
+   */
+  bool applyResolvingTimeChange( DetectorPeakResponse &working, const double origTime,
+                                 const bool refit, std::vector<Problem> &problems );
+
   /** Applies the coefficient editor: the equation, and (when `writeCovariance`) the covariance
    composed from `sigmas` and `rho` - refusing an impossible one rather than storing it.
 

@@ -363,6 +363,15 @@ namespace CeeLoUtils
    */
   unsigned monteCarloThreadCount();
 
+  /** Widens a Monte Carlo run's energy range (`opts.e_min_keV`, `e_max_keV`) to cover the energies of
+   the calibration points it is for: CeeLo's default range starts at 35 keV, and an energy outside the
+   range is answered with the end node's residual (the ray-traced attenuation stays exact).  Down to
+   0.9 of the lowest energy, but not below 20 keV (little of what is emitted lower gets through an
+   endcap and dead layer to be simulated), and up to 1.05 of the highest.  Never narrows the range;
+   non-positive energies are ignored.
+   */
+  void coverEnergiesInMonteCarlo( ceelo::GenerationOptions &opts, const std::vector<double> &energies_keV );
+
   /** The detector face (endcap front) in the crystal-face frame, (0, 0, -endcap_front_offset_cm):
    the point InterSpec's distances are measured to, and the point a source-side ray aims at.
    */

@@ -133,6 +133,13 @@ div.DrfChartTooltip {
   stroke-opacity: 0.65;
 }
 
+/* A labelled comparison curve (e.g., Make Detector Response's Monte Carlo of the geometry, which lies
+   on the fit where they agree) is drawn in its own color, so it can be told from the curve. */
+.DrfChart .efficiency-line.drf-ref-line.drf-ref-labelled {
+  stroke: var(--d3spec-second-line-color, rgb(0,128,128));
+  stroke-opacity: 0.85;
+}
+
 /* Responsive design considerations */
 @media screen and (max-width: 600px) {
   .DrfChart .axis-label {

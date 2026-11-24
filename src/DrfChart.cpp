@@ -184,7 +184,16 @@ void DrfChart::refreshData()
       if( need_angles && drf && show_angles )
         result.angles_json = drf->responseAngleSeriesJSON( distance );
       if( need_reference && ref_drf )
-        result.reference_json = ref_drf->toJSON();
+      {
+        // A comparison curve is drawn as low as its detector says it is good for: toJSON()'s 50 keV
+        //  floor is for where a chart of a detector opens, and this one is drawn over another's
+        const double lower = ref_drf->lowerEnergy(), upper = ref_drf->upperEnergy();
+        if( (lower > 0.0) && (lower < 50.0) && (upper > (lower + 100.0)) )
+          result.reference_json = ref_drf->toJSON( static_cast<float>( lower ),
+                                                   static_cast<float>( std::min( upper, 3000.0 ) ) );
+        else
+          result.reference_json = ref_drf->toJSON();
+      }
     }catch( std::exception &e )
     {
       cerr << "DrfChart: failed to compute chart data: " << e.what() << endl;
@@ -285,7 +294,7 @@ void DrfChart::pushData( const bool detector, const bool angles, const bool refe
     doChartJs( "setResponseSeries(" + m_anglesJson + ")" );
 
   if( reference )
-    doChartJs( "setReferenceData(" + m_referenceJson + ")" );
+    doChartJs( "setReferenceData(" + m_referenceJson + "," + m_referenceLabel.jsStringLiteral() + ")" );
 }//void pushData(...)
 
 
@@ -391,11 +400,12 @@ void DrfChart::setShowEfficiency( const bool show )
 }//DrfChart::setShowEfficiency(...)
 
 
-void DrfChart::setReferenceDetector( std::shared_ptr<const DetectorPeakResponse> det )
+void DrfChart::setReferenceDetector( std::shared_ptr<const DetectorPeakResponse> det, const Wt::WString &label )
 {
-  if( det == m_reference )
+  if( (det == m_reference) && (label == m_referenceLabel) )
     return;
   m_reference = det;
+  m_referenceLabel = label;
   ++m_referenceSerial;
   scheduleRender();
 }//DrfChart::setReferenceDetector(...)
@@ -441,7 +451,7 @@ void DrfChart::defineJavaScript()
   doChartJs( "setDetectorData(" + m_detectorJson + ")" );
   doChartJs( "setShowFwhm(" + string(m_showFwhm ? "true" : "false") + ")" );
   doChartJs( "setShowEfficiency(" + string(m_showEfficiency ? "true" : "false") + ")" );
-  doChartJs( "setReferenceData(" + m_referenceJson + ")" );
+  doChartJs( "setReferenceData(" + m_referenceJson + "," + m_referenceLabel.jsStringLiteral() + ")" );
   doChartJs( "setEfficiencyMode('" + string(m_intrinsic ? "intrinsic" : "absolute") + "')" );
   doChartJs( "setShowEffPoints(" + string(m_showEffPoints ? "true" : "false") + ")" );
   doChartJs( "setShowFwhmPoints(" + string(m_showFwhmPoints ? "true" : "false") + ")" );

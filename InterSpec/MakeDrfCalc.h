@@ -410,6 +410,12 @@ namespace MakeDrfCalc
      for comparison only. */
     bool used_in_fit = true;
 
+    /** The coincidence-summing factor this point's efficiency is divided by, and its cascade and
+     pile-up parts (see MeasuredEffPoint::summingFactor); all 1 when it was not corrected. */
+    double summing_factor = 1.0;
+    double cascade_factor = 1.0;
+    double pileup_loss = 1.0;
+
     /** How the point compares with the curve; not valid until there is one. */
     EffResidual residual;
   };//struct EffDataPoint
@@ -431,6 +437,10 @@ namespace MakeDrfCalc
     DetectorPeakResponse::EffGeometryType geometryType = DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic;
 
     std::shared_ptr<const PeakFitDetPrefs> peakFitPrefs;
+
+    /** The pile-up resolving time the points were corrected for summing with (see MakeDrfSumming.h),
+     which the DRF then carries (DetectorPeakResponse::pileupResolvingTime); empty if none. */
+    std::optional<DetectorPeakResponse::PileupResolvingTime> pileupResolvingTime;
   };//struct FitResults
 
 
@@ -449,6 +459,15 @@ namespace MakeDrfCalc
                                                      const GeometryChoice &geom,
                                                      const FitResults &fit,
                                                      std::shared_ptr<ceelo::DetectorResponse> mcResponse );
+
+
+  /** The instant curve-transfer response #assembleDrf gives a DRF with a full geometry and no Monte
+   Carlo response: `drf`'s fitted curve carried to every position through `geometry`, anchored on
+   that curve with its covariance (CeeLoUtils::curveAnchorWithCovarianceForDrf).  `drf` should carry
+   no response (a total efficiency would be taken from it).  Throws std::runtime_error on failure.
+   */
+  std::shared_ptr<ceelo::DetectorResponse> curveTransferResponse( const std::shared_ptr<const DetectorPeakResponse> &drf,
+                                                                  const ceelo::GeometryDescriptor &geometry );
 
 
   /** The geometry `drf` describes itself with, ready to hand to #intrinsicFitPoints or

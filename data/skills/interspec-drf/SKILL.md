@@ -121,19 +121,30 @@ most 7): a curve with as many terms as it can have chases scatter.
 
 ### 5. Coincidence summing - read this before trusting close-in points
 
-**Nothing here corrects for true-coincidence (cascade) summing or random summing (pile-up).**
+**By default nothing corrects for true-coincidence (cascade) summing or random summing (pile-up);
+`drf_fit` with `summing_correction: true` does.**
 
 - Cascade emitters (Co-60, Eu-152, Ba-133, Na-22, Y-88, Cs-134, ...) lose counts from their peaks
   when the source is close to the detector: several percent at 10 cm from a large HPGe, more
-  closer, and it differs line by line (some lines gain). Single-gamma nuclides (Cs-137, Mn-54,
-  Am-241, Cd-109, Co-57 mostly) are unaffected.
-- So: fit the curve to spectra taken far enough away (15-25 cm or more for a large detector), or
-  to single-gamma nuclides, and use `fit_entries` to see how the close cascade points sit. A
+  closer, and it differs line by line (some lines gain). Even at 20 cm it is 0.3-1% for a large
+  HPGe, and their K x-rays lose about 0.5%. Single-gamma nuclides (Cs-137, Mn-54, Am-241, Cd-109,
+  Co-57 mostly) are unaffected.
+- High count rates lose peak counts to pile-up that live time does not account for: 0.1-0.3% at a
+  few thousand counts per second, more at dead times above ~10%. `get_spectrum_info` gives live and
+  real time.
+- `summing_correction: true` divides each point by its summing factor (in the points table, with
+  its cascade and pile-up parts). It needs the detector's total efficiency, which only a Monte Carlo
+  response has: fit, `drf_generate_mc_response` (`quick` is enough), then `drf_fit` again with the
+  correction - the factors use the response's total efficiency. Pile-up needs one resolving time for the detector: fit to the sum peaks the
+  spectra have (`fit_resolving_time`, the default; `sum_peak_check` finds sum peaks, but they must be
+  marked as sum peaks in the spectra), else the entered `resolving_time_us` - ask the user for it
+  (often 0.5-2 us for HPGe electronics with pile-up rejection) rather than guess. The saved DRF
+  carries the resolving time, which the Activity/Shielding fit then uses. Report the
+  `summing_correction` block: the resolving time and where it came from, the factor range, notes.
+- Corrected or not, fitting the curve to spectra taken far enough away (15-25 cm or more for a large
+  detector) keeps the correction small; `fit_entries` shows how the close cascade points sit. A
   cascade nuclide that is low close in, while single-gamma nuclides at the same distance agree, is
-  summing, not a geometry error.
-- High count rates (dead time above ~10%) also lose peak counts to pile-up that live time does not
-  account for. `get_spectrum_info` gives live and real time.
-- `sum_peak_check` identifies sum peaks in a spectrum.
+  summing (or a summing correction that is off), not a geometry error.
 
 Tell the user when the data you fit to is affected, and by roughly how much.
 
@@ -177,7 +188,8 @@ After `drf_workspace_load`, `drf_fit` keeps the file's fit options (the load res
 3. The fit: number of points, terms, chi2/dof, energy range, relative efficiency if given; the
    peak shape used, and what was done to the ROIs.
 4. How the data sat: sources or lines that disagree, and your reading of why.
-5. Summing and dead time: whether the fitted data is affected.
+5. Summing and dead time: whether the fitted data is affected, and whether it was corrected for
+   (the resolving time used and where it came from, the factor range).
 6. What was saved, and where.
 
 These are analyses for a qualified person to review, not certifications.

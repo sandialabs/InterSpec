@@ -283,6 +283,9 @@ std::shared_ptr<DetectorPeakResponse> assembleDrf( const std::string &name,
   if( fit.peakFitPrefs )
     drf->setPeakFitDetPrefs( fit.peakFitPrefs );
 
+  if( fit.pileupResolvingTime )
+    drf->setPileupResolvingTime( fit.pileupResolvingTime );
+
   // Raw points (+ source table) for provenance and re-grounding, and the efficiency uncertainty:
   //  the fit's coefficient covariance (what the curve's uncertainty actually is), with the points'
   //  own block covariance kept alongside as the fallback for other representations.
@@ -401,11 +404,7 @@ std::shared_ptr<DetectorPeakResponse> assembleDrf( const std::string &name,
   {
     try
     {
-      const CeeLoUtils::TransferAnchor anchor
-                  = CeeLoUtils::curveAnchorWithCovarianceForDrf( drf, *geom.geometry, -1.0 );
-      const ceelo::AnchorCurve tot_curve = CeeLoUtils::totalTransferAnchorForDrf( drf, anchor );
-      drf->setCeeloResponse( CeeLoUtils::makeTransferResponse( *geom.geometry, anchor, tot_curve, name,
-                                                               drf->efficiencyMultiple() ) );
+      drf->setCeeloResponse( curveTransferResponse( drf, *geom.geometry ) );
     }catch( std::exception &e )
     {
       cerr << "MakeDrfCalc::assembleDrf: could not build the curve-transfer response: " << e.what() << endl;
@@ -433,6 +432,23 @@ GeometryChoice geometryChoiceForDrf( const DetectorPeakResponse &drf )
 
   return answer;
 }//geometryChoiceForDrf(...)
+
+
+std::shared_ptr<ceelo::DetectorResponse> curveTransferResponse( const std::shared_ptr<const DetectorPeakResponse> &drf,
+                                                                const ceelo::GeometryDescriptor &geometry )
+{
+  if( !drf )
+    throw runtime_error( "curveTransferResponse: no DRF" );
+
+  const CeeLoUtils::TransferAnchor anchor = CeeLoUtils::curveAnchorWithCovarianceForDrf( drf, geometry, -1.0 );
+  const ceelo::AnchorCurve tot_curve = CeeLoUtils::totalTransferAnchorForDrf( drf, anchor );
+  const shared_ptr<ceelo::DetectorResponse> answer
+            = CeeLoUtils::makeTransferResponse( geometry, anchor, tot_curve, drf->name(), drf->efficiencyMultiple() );
+  if( !answer )
+    throw runtime_error( "the curve-transfer response could not be made" );
+
+  return answer;
+}//curveTransferResponse(...)
 
 
 void refitEfficiencyFromPoints( DetectorPeakResponse &drf,
@@ -2122,8 +2138,28 @@ void writeCsvSummary( std::ostream &out, const CsvSummaryInput &input )
   }//switch( geom_type )
 
   out << "Valid energy range: " << lowerEnergy
-      << " keV to " << upperEnergy << " keV." << endline
-      << endline;
+      << " keV to " << upperEnergy << " keV." << endline;
+
+  // The coincidence-summing correction of the points, and the resolving time it used
+  const bool summing_corrected = std::any_of( begin(input.measured.points()), end(input.measured.points()),
+                                              []( const MeasuredEffPoint &p ){ return p.summingCorrected(); } );
+  if( summing_corrected )
+    out << "# The efficiency was fit to the points corrected for coincidence (cascade and random) summing:"
+           " each DetectionEfficiency below (as measured) divided by its SummingFactor" << endline;
+  if( input.drf && input.drf->pileupResolvingTime() )
+  {
+    const DetectorPeakResponse::PileupResolvingTime &tau = *input.drf->pileupResolvingTime();
+    const double us = 1.0E-6 * PhysicalUnits::second;
+    out << "Pile-up resolving time = " << SpecUtils::printCompact( tau.value / us, 5 ) << " us";
+    if( tau.uncert > 0.0 )
+      out << " +- " << SpecUtils::printCompact( tau.uncert / us, 3 ) << " us";
+    out << (tau.fromSumPeaks ? " (fit to sum peaks)" : " (entered)");
+    if( !tau.fromSumPeaks && (tau.fitValue > 0.0) )
+      out << "; the sum peaks gave " << SpecUtils::printCompact( tau.fitValue / us, 5 ) << " +- "
+          << SpecUtils::printCompact( tau.fitUncert / us, 3 ) << " us";
+    out << "." << endline;
+  }
+  out << endline;
 
   //Give infomation on the peaks and sources used to do the fit
   out << "# Peaks used to create DRF" << endline;
@@ -2131,7 +2167,8 @@ void writeCsvSummary( std::ostream &out, const CsvSummaryInput &input )
   out << "# Energy (keV),LiveTime (s),PeakArea,PeakArea Uncert,FWHM (keV),FWHM Uncert (keV),"
          "Source CPS,Source CPS Uncert,Distance (cm),SourceInfo,BackgroundPeakCounts,BackgroundLiveTime"
          ",DetectionEfficiency,DetectionEfficiencyUncert,FlatDiskGeometryFactor"
-         ",DistanceUncert (cm),SourceKey,StatUncert (frac),CertUncert (frac),File,Samples" << endline;
+         ",DistanceUncert (cm),SourceKey,StatUncert (frac),CertUncert (frac),File,Samples"
+         ",SummingFactor,CascadeSummingFactor,PileupLoss" << endline;
   const vector<MeasuredEffPoint> &meas_pts = input.measured.points();
   for( EffDataPoint d: data )
   {
@@ -2177,6 +2214,8 @@ void writeCsvSummary( std::ostream &out, const CsvSummaryInput &input )
     out << ",";
     if( raw )
       output_csv_field( out, raw->sampleNumbers );  //e.g. "1-3,5"
+    // The measured efficiency over that of the line alone (DetectionEfficiency is as measured)
+    out << "," << d.summing_factor << "," << d.cascade_factor << "," << d.pileup_loss;
     out << endline;
   }//for( EffDataPoint d: data )
 

@@ -191,6 +191,9 @@ public:
     std::string name, description;
     int tabIndex = 0;
 
+    /** The pile-up resolving time, as typed (microseconds). */
+    std::string pileupTau;
+
     /** The icon and exterior model the General tab holds; nullptr for none. */
     std::shared_ptr<const DrfAppearance> appearance;
 
@@ -306,6 +309,9 @@ protected:
    a separate detector property the Monte Carlo never sees).  Everything #markEdited does except
    marking the response stale - offering to regenerate over one of these is just confusing. */
   void markEditedNoRegen();
+
+  /** Sets #m_pileupTauNote for the pile-up time as it is now typed. */
+  void updatePileupTauNote();
 
   /** Opens a dialog to upload the icon (an SVG) or, with `is_model`, the exterior model (glTF). */
   void startAppearanceUpload( const bool is_model );
@@ -526,6 +532,17 @@ protected:
 
   Wt::WLineEdit *m_name;
   Wt::WTextArea *m_description;
+
+  /** General tab: the pile-up resolving time (DetectorPeakResponse::pileupResolvingTime), in
+   microseconds; empty for none.  Left as it was shown, the DRF's value is kept as it is (with its
+   uncertainty, and whether it was fit); a new value is "entered". */
+  Wt::WLineEdit *m_pileupTau;
+  Wt::WText *m_pileupTauNote;
+
+  /** What #m_pileupTauNote says: with the time as the DRF has it (#m_pileupTauOrigText), and once
+   it is edited (see #updatePileupTauNote). */
+  std::string m_pileupTauOrigText;
+  Wt::WString m_pileupTauOrigNote, m_pileupTauEditedNote;
 
   /** General tab: the instrument's icon and exterior model as currently set (see DrfAppearance);
    nullptr for none.  Seeded from the DRF; changed only by the upload and remove buttons. */

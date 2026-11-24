@@ -1225,7 +1225,7 @@ BOOST_AUTO_TEST_CASE( csv_summary )
   // A row per peak, with its provenance, and the sources table
   BOOST_CHECK( csv.find( ",Cs137  a source," ) != string::npos );  //commas taken out of the description
   BOOST_CHECK( csv.find( ",Cs137#0," ) != string::npos );
-  BOOST_CHECK( csv.find( ",\"cal, file.n42\",\"1-3,5\"\r\n" ) != string::npos );
+  BOOST_CHECK( csv.find( ",\"cal, file.n42\",\"1-3,5\",1,1,1\r\n" ) != string::npos );  //not summing corrected
   BOOST_CHECK( csv.find( "# Sources used to create DRF" ) != string::npos );
   BOOST_CHECK( csv.find( "Cs137#0,Cs137,370300," ) != string::npos );
   BOOST_CHECK( csv.find( ",Fe (iron),Assay 2012-05-18: 370.3 kBq; spectrum 2023-06-14\r\n" ) != string::npos );

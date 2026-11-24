@@ -636,6 +636,42 @@ public:
   /** Sets, or with nullptr (or an empty appearance) clears, the appearance; does not change the hash. */
   void setAppearance( std::shared_ptr<const DrfAppearance> appearance );
 
+  /** The pile-up (random summing) resolving time of the detector's electronics - a property of the
+   detector system as much as its efficiency is.  Make Detector Response records the one it corrected
+   its points with; it can be entered in the detector editor; and the Activity/Shielding fit's
+   random-summing correction uses it when no time is entered there (see
+   ShieldingSourceFitCalc::RandomSumSpec).  Not part of the hash, and not carried by #toAppUrl.
+   */
+  struct PileupResolvingTime
+  {
+    /** PhysicalUnits; always positive. */
+    double value = 0.0;
+
+    /** Its 1-sigma uncertainty, PhysicalUnits; zero if not known. */
+    double uncert = 0.0;
+
+    /** True if it was fit to sum peaks (of the calibration spectra), false if it was entered. */
+    bool fromSumPeaks = false;
+
+    /** The value fit to the calibration spectra's sum peaks, and its 1-sigma uncertainty, PhysicalUnits;
+     both zero if it never was.  Kept when #value is later edited (it then no longer is the fit), as
+     the record of what the calibration showed. */
+    double fitValue = 0.0;
+    double fitUncert = 0.0;
+
+    bool operator==( const PileupResolvingTime &rhs ) const;
+    bool operator!=( const PileupResolvingTime &rhs ) const { return !(*this == rhs); }
+  };//struct PileupResolvingTime
+
+  /** See #PileupResolvingTime; empty if not known. */
+  const std::optional<PileupResolvingTime> &pileupResolvingTime() const;
+
+  /** Sets, or with nullopt clears, the resolving time; does not change the hash.
+   Throws std::runtime_error if the value is not positive and finite, or an uncertainty or the fit
+   value negative.
+   */
+  void setPileupResolvingTime( const std::optional<PileupResolvingTime> &tau );
+
   /** The result of parsing an ISOCS .ECC file. */
   struct EccParseResult
   {
@@ -1881,6 +1917,10 @@ protected:
    node (XML + DrfExtra/DB); never null-but-empty.
    */
   std::shared_ptr<const DrfAppearance> m_appearance;
+
+  /** See #pileupResolvingTime.  Serialized as the optional <PileupResolvingTime> node (XML +
+   DrfExtra/DB). */
+  std::optional<PileupResolvingTime> m_pileupResolvingTime;
 
   /** Optional raw measured efficiency points the DRF was characterized from
    (see #MeasuredDrfPoints) - provenance + grounding input.

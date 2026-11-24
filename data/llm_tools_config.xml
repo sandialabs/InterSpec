@@ -1559,7 +1559,7 @@ Further investigation of top returned candidates is required to make sure they m
               "type": "number",
               "minimum": 0,
               "maximum": 50,
-              "description": "Random-summing resolving time in microseconds, used when not fit (and the starting value when fit). Default: 0"
+              "description": "Random-summing resolving time in microseconds, used when not fit (and the starting value when fit). Default: 0 - the detector efficiency function's own resolving time, if it has one (detector_efficiency_function_info shows it), else none"
             }
           }
         }
@@ -1717,7 +1717,7 @@ Further investigation of top returned candidates is required to make sure they m
         "type": "number",
         "minimum": 0,
         "maximum": 50,
-        "description": "For `set_fit_options`: the random-summing resolving time, in microseconds - used when not fit, and the starting value when fit. Digital electronics with pile-up rejection: typically 0.3-1 us; analog: a few us."
+        "description": "For `set_fit_options`: the random-summing resolving time, in microseconds - used when not fit, and the starting value when fit; 0 uses the detector efficiency function's own, if it has one (one made with a summing correction does). Digital electronics with pile-up rejection: typically 0.3-1 us; analog: a few us."
       }
     },
     "required": ["operation"],
@@ -3276,7 +3276,7 @@ Output notes:
   </Tool>
 
   <Tool name="drf_fit">
-    <Description>Fit the intrinsic full-energy-peak efficiency curve of the detector, and its FWHM, to the efficiency points of the DRF workspace. Needs the detector described (drf_set_detector_geometry) and at least one spectrum added (drf_add_foreground). Entries or single points can be left out of the fit; they are still compared with the curve, so fitting the spectra of some distances (fit_entries) and seeing how well the others are predicted is one call. Returns the coefficients, chi2, the calibrated energy range, the FWHM, and for every point whether the curve was fit to it (and why not), its residual and pull against the curve, and the ratio of its measured efficiency to what the resulting DRF gives at its energy and distance, with a summary per source. With a Monte Carlo response, monte_carlo_correction gives how far the lines scatter beyond their own uncertainties (line_scatter_percent, estimated from the points), which correcting the response to the points allows for. Fast; no Monte Carlo is run. Options not given keep their current values (the last fit's, or a loaded file's; fit_options in the result); a list given replaces the current one, and an empty array clears it. True-coincidence summing is not corrected for.</Description>
+    <Description>Fit the intrinsic full-energy-peak efficiency curve of the detector, and its FWHM, to the efficiency points of the DRF workspace. Needs the detector described (drf_set_detector_geometry) and at least one spectrum added (drf_add_foreground). Entries or single points can be left out of the fit; they are still compared with the curve, so fitting the spectra of some distances (fit_entries) and seeing how well the others are predicted is one call. Returns the coefficients, chi2, the calibrated energy range, the FWHM, and for every point whether the curve was fit to it (and why not), its residual and pull against the curve, and the ratio of its measured efficiency to what the resulting DRF gives at its energy and distance, with a summary per source. With a Monte Carlo response, monte_carlo_correction gives how far the lines scatter beyond their own uncertainties (line_scatter_percent, estimated from the points), which correcting the response to the points allows for. Fast; no Monte Carlo is run. Options not given keep their current values (the last fit's, or a loaded file's; fit_options in the result); a list given replaces the current one, and an empty array clears it. Coincidence summing in the calibration spectra goes into the efficiency unless summing_correction is set: then each point is divided by its summing factor (cascade summing from the decay scheme and the detector's total efficiency, which needs a Monte Carlo response - drf_generate_mc_response, quick is enough; random summing from one pile-up resolving time for the detector, fit to the sum peaks the spectra have or entered), the factors are in the points table, and the saved DRF carries the resolving time for the Activity/Shielding fit. Summing matters most for cascade nuclides (Co60, Eu152, Ba133, Na22, ...) close to the detector, and at high count rates; it is computed from the DRF the uncorrected points give, with the Monte Carlo response's total efficiency, so call drf_fit again after generating a response.</Description>
     <ParametersSchema>{
       "type": "object",
       "properties": {
@@ -3343,6 +3343,18 @@ Output notes:
               "energy_keV"
             ]
           }
+        },
+        "summing_correction": {
+          "type": "boolean",
+          "description": "Optional: correct each point for true-coincidence (cascade) and random (pile-up) summing in its spectrum (false unless set). Needs the detector's total efficiency: its full geometry and a Monte Carlo response (drf_generate_mc_response; quick is enough)."
+        },
+        "fit_resolving_time": {
+          "type": "boolean",
+          "description": "Optional, with summing_correction: fit the pile-up resolving time to the sum peaks marked in the spectra (true unless set false); one time for the detector. With no sum peaks, or false, resolving_time_us is used."
+        },
+        "resolving_time_us": {
+          "type": "number",
+          "description": "Optional, with summing_correction: the pile-up resolving time, in microseconds (typically 0.5 to 2 for HPGe electronics with pile-up rejection); used when it is not fit. 0 for none: random summing is then corrected for only if the time is fit."
         }
       },
       "required": []
