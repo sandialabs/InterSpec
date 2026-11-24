@@ -206,12 +206,23 @@ struct SimulationState {
     // CPU time summed across worker threads (protected by mutex)
     double cpu_seconds = 0.0;
 
+    // The events still needed to meet every precision target, projected from the
+    //  current relative precisions (which go as 1/sqrt(N)); valid only when
+    //  have_projection (a target is set and every targeted efficiency is nonzero).
+    //  Workers size their batches from it (protected by mutex).
+    bool have_projection = false;
+    uint64_t projected_remaining = 0;
+
+    // Events handed to workers and not yet merged (protected by mutex).
+    uint64_t in_flight = 0;
+
     void merge_and_check(EfficiencyCalculator::ThreadTally& batch, double batch_cpu_s) {
         std::lock_guard<std::mutex> lock(mutex);
 
         cpu_seconds += batch_cpu_s;
 
         merged.num_events += batch.num_events;
+        in_flight -= std::min(in_flight, batch.num_events);
         merged.num_fep += batch.num_fep;
         merged.num_any += batch.num_any;
         merged.sum_weights += batch.sum_weights;
@@ -272,6 +283,27 @@ struct SimulationState {
         // Current efficiency estimates (IS variance; shared by the precision
         // checks and the progress callback payload).
         const TallyEstimates est = compute_estimates(merged);
+
+        {   // Project the events still needed: N (rel / target)^2 - N.
+            const double N = static_cast<double>(merged.num_events);
+            double need = 0.0;
+            bool ok = (termination.target_fep_rel_precision > 0.0
+                       || termination.target_total_rel_precision > 0.0);
+            if (termination.target_fep_rel_precision > 0.0) {
+                if (est.eps_fep > 0.0) {
+                    const double r = (est.sig_fep / est.eps_fep) / termination.target_fep_rel_precision;
+                    need = std::max(need, N * r * r);
+                } else ok = false;
+            }
+            if (termination.target_total_rel_precision > 0.0) {
+                if (est.eps_tot > 0.0) {
+                    const double r = (est.sig_tot / est.eps_tot) / termination.target_total_rel_precision;
+                    need = std::max(need, N * r * r);
+                } else ok = false;
+            }
+            have_projection = ok;
+            projected_remaining = (ok && need > N) ? static_cast<uint64_t>(need - N) : 0;
+        }
 
         // Precision checks (only after min_events)
         if (merged.num_events >= termination.min_events) {
@@ -5365,6 +5397,25 @@ EfficiencyResult EfficiencyCalculator::compute(const SimulationConfig& config)
                 this_batch = std::min(this_batch, term.max_events - done);
             }
             if (this_batch == 0) break;
+
+            // Near a precision target no thread takes more than its share of the
+            //  events still needed - beyond those already handed out - plus 10%:
+            //  when one merge meets the target the others are mid-batch and run
+            //  theirs to the end, and full-size batches there ran DRF-generation
+            //  nodes 24% (short ones 2.4x) past their targets.  The floor keeps the
+            //  per-batch overhead small.
+            {
+                constexpr uint64_t kMinProjectedBatch = 1000;
+                std::lock_guard<std::mutex> lock(state.mutex);
+                if (state.have_projection) {
+                    const uint64_t unassigned = state.projected_remaining > state.in_flight
+                                                ? state.projected_remaining - state.in_flight : 0;
+                    const uint64_t share = unassigned / num_threads
+                                           + unassigned / (10 * num_threads);
+                    this_batch = std::min(this_batch, std::max(share, kMinProjectedBatch));
+                }
+                state.in_flight += this_batch;
+            }
 
             // Run batch using existing simulate_thread with a fresh per-batch seed
             uint64_t batch_seed = rng();

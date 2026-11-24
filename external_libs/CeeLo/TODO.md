@@ -1285,19 +1285,6 @@ Found by review on 2026-11-03 and measured there with direct Monte Carlo; not ye
 
 ## Error estimation
 
-### Precision-targeted runs overshoot their target
-`[medium — performance]`
-- **Effect:** when one worker thread's merge meets the precision target, the others still
-  finish their in-flight batches (up to 10k events each).  DRF generation ran 24% more events
-  than its targets needed (`bench_generator`, quick profile, bulleted HPGe, 8 threads) and
-  10% more in the general profile; short nodes overshoot most (mean per node 2.4× / 1.7×).
-- **Implementation:** size each batch from the events still projected to be needed - no
-  thread takes more than its share of N((rel/target)^2 - 1) - so the last batches are small.
-  Measured as a switch-gated experiment (patch in `studies/perf/patches/batch_projection.patch`):
-  quick profile 27.8 -> 21.6 CPU s (1.29x), 4.2 -> 3.0 s wall, overshoot 24% -> 10%; general
-  profile 1.07x CPU.  Results change only statistically (fewer events, same stopping rule).
-- **Shows up:** InterSpec DRF generation; any multi-threaded precision-targeted compute().
-
 ### No systematic-error budget
 `[low]`
 - **Effect:** reported σ is statistical only, while documented model biases (LaBr3 ≥2 MeV,

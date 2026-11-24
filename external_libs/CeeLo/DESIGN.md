@@ -2251,7 +2251,14 @@ Standing explanations that are easy to trip over. Open work on any of them is in
 - **Eigen `.cross()`** needs `#include <Eigen/Geometry>`, not just `<Eigen/Core>`.
 - **Batch size**: the convenience `compute(double, …)` uses `max(10000, num_events/10)` so
   threads check termination often; `compute(SimulationConfig)` uses `config.batch_size`
-  (default 10000, floor 100) for the first wave and doubles later waves.
+  (default 10000, floor 100) for the first wave and doubles later waves (cap 10000). With a
+  precision target, each merge also projects the events still needed, N((rel/target)^2 - 1),
+  and no worker takes more than its share of what is not already handed out (+10%, floor
+  1000): otherwise, once one merge met the target, the others ran their in-flight batches
+  to the end - DRF generation ran 24% (quick profile; short nodes 2.4x) and 10% (general)
+  past its targets.  Now 3% and 1%, for 1.5x and 1.25-1.3x less CPU.  A run therefore
+  ends at about the precision asked for rather than better; the stopping rule itself, and
+  fixed-event runs, are unchanged.
 - **Importance-sampling denominator**: `(1/N) * sum(w_i * I_i)`. Using `sum(w_i)` gives
   intrinsic efficiency (it cancels the cone weight), not absolute efficiency.
 - **Code placement moves timings by ~10%**: the same library code linked at different
