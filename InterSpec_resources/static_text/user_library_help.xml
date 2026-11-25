@@ -37,6 +37,27 @@ the same package replaces that folder - the earlier version's files are removed,
 are your choices and disabled items.  To go back to an earlier version, install its package file again.  Uninstalling deletes the folder.
 </p>
 
+<h2>Saved app states</h2>
+<p>
+Your saved app states (<em>File</em> &rarr; <em>Store</em> / <em>Store As…</em> / <em>Tag…</em>) can be moved to another
+computer, or shared, as a package.  In <em>File</em> &rarr; <em>Previous…</em>, select a state and use its export icon
+(next to the pencil), or check <em>Select</em> to choose several states and use <em>Export</em>; this makes a
+package file (<code>&lt;state name&gt;.state.ispkg</code> for one state, <code>user_states_&lt;date&gt;_InterSpec.ispkg</code>
+for several) holding each state, its tags, and the spectrum files they use (with peaks, detector response, and tool settings).  The same window shows how much space your saved states take, and in select mode can delete several states,
+or spectra that were opened but never explicitly stored, at once.  Saved states can also be added to a package on the
+<em>Create package</em> tab, along with other items.
+</p>
+<p>
+Drop the file onto <b>InterSpec</b> (or open it with <b>InterSpec</b>) to import it: the dialog lists the states, and the
+checked ones are added to your saved states, with their tags, when you click <em>Import</em>.  A state you already have a copy
+of (one made at the same time, even if renamed since) is marked, and not checked: <em>Skip the states you already have</em>
+checks or unchecks them all, or check just the ones you want.  The mark says whether the copies are the same, or which has
+been saved (or tagged) since they were last the same - <b>InterSpec</b> remembers when each state was last saved as it
+imports it, to tell.  Importing a state you already have adds it as another saved state; your copy is not changed.
+Imported states are not installed as a package, so they do not appear on the <em>Installed</em> or <em>By type</em> tabs;
+manage them in <em>File</em> &rarr; <em>Previous…</em>.
+</p>
+
 <h2>Which item is used</h2>
 <p>
 When items share a name (a detector efficiency function, a preset, ...), the one looked up by name - by a saved setup, the
@@ -80,6 +101,7 @@ A package is a zip file laid out like the user data folder, so you can also make
   <tr><td><code>source_libs/</code></td><td>Check-source libraries for <em>Make Detector Response</em> (<code>.lib</code>, in the format of <code>Source.lib</code>)</td></tr>
   <tr><td><code>color_themes/</code></td><td>Color themes (<code>.json</code>, as the <em>Color Themes</em> window exports them)</td></tr>
   <tr><td><code>reference_spectra/</code></td><td>Reference spectra; each folder in it is one set</td></tr>
+  <tr><td><code>app_states/</code></td><td>Saved app states: one folder per state, with a <code>state.xml</code>, its spectra (<code>spectra/*.n42</code>), and its tags (<code>tags/</code>); added to <b>InterSpec</b>'s database when imported, not installed as files</td></tr>
   <tr><td><code>llm_knowledge/</code></td><td>AI assistant knowledge: one folder per skill, with a <code>SKILL.md</code> (and optional <code>references/</code>)</td></tr>
   <tr><td><code>llm_agents/</code></td><td>AI assistant agent definitions (<code>.xml</code>, in the format of <code>llm_agent_MainAgent.xml</code>); read when <b>InterSpec</b> starts</td></tr>
 </table>

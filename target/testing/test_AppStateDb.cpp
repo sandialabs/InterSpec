@@ -34,17 +34,23 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include <fstream>
 #include <thread>
 #include <chrono>
+#include <sstream>
+#include <filesystem>
 
 #define BOOST_TEST_MODULE TestAppStateDb
 #include <boost/test/included/unit_test.hpp>
+
+#include <nlohmann/json.hpp>
 
 #include <Wt/WApplication.h>
 #include <Wt/Dbo/Dbo.h>
 #include <Wt/Test/WTestEnvironment.h>
 
 #include "SpecUtils/SpecFile.h"
+#include "SpecUtils/DateTime.h"
 #include "SpecUtils/Filesystem.h"
 #include "SpecUtils/StringAlgo.h"
 
@@ -57,7 +63,11 @@
 #include "InterSpec/DataBaseUtils.h"
 #include "InterSpec/UserPreferences.h"
 #include "InterSpec/SpecMeasManager.h"
+#include "InterSpec/ZipArchive.h"
+#include "InterSpec/UserLibrary.h"
 #include "InterSpec/SpectraFileModel.h"
+#include "InterSpec/UserStatePackage.h"
+#include "InterSpec/UserLibraryPackage.h"
 
 using namespace std;
 
@@ -1230,6 +1240,911 @@ BOOST_FIXTURE_TEST_CASE( LoadNewestAutoSavedWork, StateFixture )
 
   check_invariants( snapshot() );
 }//LoadNewestAutoSavedWork
+
+
+// ---------------------------------------------------------------------------------------------
+//  Exporting saved states to a package, and importing them (UserStatePackage)
+// ---------------------------------------------------------------------------------------------
+namespace
+{
+  /** Unzips a package into a new temporary folder, and returns the folder. */
+  string unzip_to_temp( const string &zip_data, const string &tag )
+  {
+    const string dir = SpecUtils::append_path( SpecUtils::temp_dir(),
+                                               "StatePkgTest_" + tag + "_" + UserLibrary::newUuid().substr( 0, 8 ) );
+    std::filesystem::remove_all( dir );
+    std::filesystem::create_directories( dir );
+
+    std::istringstream in( zip_data );
+    const ZipArchive::FilenameToZipHeaderMap entries = ZipArchive::open_zip_file( in );
+    ZipArchive::ExtractionLimits limits;
+    limits.max_uncompressed_bytes = 64*1024*1024;
+    limits.max_compression_ratio = 5000;
+    for( const auto &entry : entries )
+    {
+      const string path = SpecUtils::append_path( dir, entry.first );
+      std::filesystem::create_directories( SpecUtils::parent_path( path ) );
+      std::ofstream out( path.c_str(), ios::out | ios::binary | ios::trunc );
+      ZipArchive::read_file_from_zip( in, entry.second, out, limits );
+    }
+    return dir;
+  }//unzip_to_temp(...)
+
+
+  string read_text_file( const string &path )
+  {
+    std::ifstream in( path.c_str(), ios::in | ios::binary );
+    std::ostringstream strm;
+    strm << in.rdbuf();
+    return strm.str();
+  }
+
+
+  void write_text_file( const string &path, const string &contents )
+  {
+    std::ofstream out( path.c_str(), ios::out | ios::binary | ios::trunc );
+    out << contents;
+    BOOST_REQUIRE( out.good() );
+  }
+
+
+  /** A "state.xml" without its <Provenance> line (which an import adds to). */
+  string without_provenance( const string &xml )
+  {
+    string answer;
+    std::istringstream input( xml );
+    for( string line; std::getline( input, line ); )
+    {
+      if( line.find( "<Provenance" ) == string::npos )
+        answer += line + "\n";
+    }
+    return answer;
+  }//without_provenance(...)
+
+  /** Checks two states' package files (state.xml - every exported column, of the state and its spectrum
+   files - and the spectra) are identical; `ignoreProvenance` for an imported copy of a state.
+   */
+  void check_same_package_files( const UserStatePackage::StateFiles &lhs, const UserStatePackage::StateFiles &rhs,
+                                 const bool ignoreProvenance = false )
+  {
+    BOOST_CHECK_EQUAL( lhs.name, rhs.name );
+    BOOST_REQUIRE_EQUAL( lhs.files.size(), rhs.files.size() );
+    for( size_t i = 0; i < lhs.files.size(); ++i )
+    {
+      BOOST_CHECK_EQUAL( lhs.files[i].first, rhs.files[i].first );
+      BOOST_REQUIRE( lhs.files[i].second && rhs.files[i].second );
+      const bool is_xml = SpecUtils::iends_with( lhs.files[i].first, ".xml" );
+      const string lhs_contents = (is_xml && ignoreProvenance) ? without_provenance( *lhs.files[i].second ) : *lhs.files[i].second;
+      const string rhs_contents = (is_xml && ignoreProvenance) ? without_provenance( *rhs.files[i].second ) : *rhs.files[i].second;
+      BOOST_CHECK_MESSAGE( lhs_contents == rhs_contents, "Contents of '" << lhs.files[i].first << "' differ" );
+      if( is_xml && (lhs_contents != rhs_contents) )
+        BOOST_TEST_MESSAGE( "Was:\n" << lhs_contents << "\nNow:\n" << rhs_contents );
+    }
+  }//check_same_package_files(...)
+
+
+  /** The events of a states provenance (`UserState::provenance`); empty if it has none. */
+  nlohmann::json provenance_of( DataBaseUtils::DbSession &dbsession, const long long stateId )
+  {
+    DataBaseUtils::DbTransaction transaction( dbsession );
+    const Wt::Dbo::ptr<UserState> state = dbsession.session()->find<UserState>().where( "id = ?" ).bind( stateId ).resultValue();
+    transaction.commit();
+    BOOST_REQUIRE( state );
+    return state->provenance.empty() ? nlohmann::json::array() : nlohmann::json::parse( state->provenance );
+  }//provenance_of(...)
+}//namespace
+
+
+// A state, with its tag and auto-saved work, exported and imported again, is the same in every field
+//  "state.xml" carries (and its spectra are byte-for-byte the same), and loads the same.
+BOOST_FIXTURE_TEST_CASE( ExportImportRoundTrip, StateFixture )
+{
+  const shared_ptr<SpecMeas> meas = show( "fore_and_back.n42", {1, 2} );
+  m_interspec->setSpectrum( meas, {3}, SpecUtils::SpectrumType::Background, {} );
+  show( "second.n42", {2, 3}, SpecUtils::SpectrumType::SecondForeground );
+  addPeak( 554.3 );
+
+  // XML-special and non-ASCII characters, and a multi-line description.
+  const string name = "Round <trip> & \"quotes\" \xC3\xA9";
+  const long long int state = storeAs( name );
+  {
+    std::shared_ptr<DataBaseUtils::DbSession> sql = m_interspec->sql();
+    DataBaseUtils::DbTransaction transaction( *sql );
+    stateById( state ).modify()->description = Wt::WString::fromUTF8( "Line one\n  line two & <three>" );
+    transaction.commit();
+  }
+
+  addPeak( 776.5 );
+  tag( "Tag one" );
+  addPeak( 619.1 );
+  m_interspec->saveStateAtForegroundChange( false );  //auto-saved work
+
+  const DbSnapshot before = snapshot();
+  check_invariants( before );
+  BOOST_REQUIRE_EQUAL( before.children( state, UserState::kUserSaved ).size(), 1 );
+  BOOST_REQUIRE_EQUAL( before.children( state, UserState::kUserStateAutoSavedWork ).size(), 1 );
+
+  const long long user_id = m_interspec->user().id();
+  DataBaseUtils::DbSession dbsession;
+
+  // Sizes: the state carries its own, its tag's, and its auto-saved work's spectra.
+  {
+    DataBaseUtils::DbTransaction transaction( dbsession );
+    const map<long long,size_t> file_bytes = UserStatePackage::spectrumFileBytes( *dbsession.session(), user_id );
+    const map<long long,size_t> state_bytes = UserStatePackage::stateBytes( *dbsession.session(), user_id, file_bytes );
+    transaction.commit();
+    BOOST_REQUIRE( state_bytes.count( state ) );
+    const UserStatePackage::StateFiles files = UserStatePackage::stateFiles( dbsession, user_id, state );
+    size_t spectra_bytes = 0;
+    for( const auto &f : files.files )
+      spectra_bytes += SpecUtils::iends_with( f.first, ".n42" ) ? (f.second->size() + 1) : 0;  //the database copy is null-terminated
+    BOOST_CHECK_EQUAL( state_bytes.at( state ), spectra_bytes );
+  }
+
+  std::ostringstream zip;
+  BOOST_REQUIRE_NO_THROW( UserStatePackage::writePackage( dbsession, user_id, { state }, zip ) );
+
+  const string dir = unzip_to_temp( zip.str(), "roundtrip" );
+  BOOST_REQUIRE( SpecUtils::is_file( SpecUtils::append_path( dir, UserLibrary::ManifestFileName ) ) );
+  const UserLibrary::Manifest manifest
+                  = UserLibrary::Manifest::fromJson( read_text_file( SpecUtils::append_path( dir, UserLibrary::ManifestFileName ) ) );
+  BOOST_REQUIRE_EQUAL( manifest.items.size(), 1 );
+  BOOST_CHECK_EQUAL( manifest.items[0].type, UserStatePackage::TypeId );
+  BOOST_CHECK_EQUAL( manifest.name, name );
+
+  const string folder = SpecUtils::append_path( dir, manifest.items[0].path );
+  UserLibrary::FoundItem found;
+  found.path = folder;
+  found.isFolder = true;
+  BOOST_CHECK_EQUAL( UserLibrary::sha256OfItem( found ), manifest.items[0].sha256 );
+
+  UserStatePackage::StateInfo info;
+  BOOST_REQUIRE_NO_THROW( info = UserStatePackage::readStateFolder( folder, true ) );
+  BOOST_CHECK_EQUAL( info.state.name.toUTF8(), name );
+  BOOST_CHECK_EQUAL( info.state.description.toUTF8(), "Line one\n  line two & <three>" );
+  BOOST_CHECK_EQUAL( info.foregroundFile, info.backgroundFile );  //the same file, in both roles, written once
+  BOOST_CHECK_EQUAL( info.files.size(), 2 );
+  BOOST_REQUIRE_EQUAL( info.children.size(), 2 );
+  BOOST_CHECK( info.children[0].state.stateType == UserState::kUserSaved );
+  BOOST_CHECK_EQUAL( info.children[0].state.name.toUTF8(), "Tag one" );
+  BOOST_CHECK( info.children[1].state.stateType == UserState::kUserStateAutoSavedWork );
+
+  {
+    DataBaseUtils::DbTransaction transaction( dbsession );
+    BOOST_CHECK( UserStatePackage::findLocalCopy( info, *dbsession.session(), user_id ).changes
+                 == UserStatePackage::LocalCopy::Changes::Same );
+    transaction.commit();
+  }
+
+  const UserStatePackage::StateFiles original = UserStatePackage::stateFiles( dbsession, user_id, state );
+
+  BOOST_CHECK( info.state.provenance.empty() );  //made here
+
+  UserStatePackage::ImportSource source;
+  source.packageFile = "roundtrip.state.ispkg";
+  source.packageId = manifest.id;
+  source.packageName = manifest.name;
+  source.packageSha256 = "0123abcd";
+  source.packageCreated = manifest.created;
+  source.packageCreatedWith = manifest.createdWith;
+
+  vector<long long> imported;
+  BOOST_REQUIRE_NO_THROW( imported = UserStatePackage::importStates( { info }, dbsession, user_id, "test-session", source ) );
+  BOOST_REQUIRE_EQUAL( imported.size(), 1 );
+  BOOST_CHECK( imported[0] != state );
+
+  const DbSnapshot after = snapshot();
+  check_invariants( after );
+  BOOST_CHECK_EQUAL( after.children( imported[0], UserState::kUserSaved ).size(), 1 );
+  BOOST_CHECK_EQUAL( after.children( imported[0], UserState::kUserStateAutoSavedWork ).size(), 1 );
+  BOOST_CHECK_EQUAL( after.states.size(), 2*before.states.size() );
+
+  // The original is untouched, and every exported field (bar provenance), and every spectrum, of the copy is
+  //  the same.
+  check_same_package_files( original, UserStatePackage::stateFiles( dbsession, user_id, state ) );
+  check_same_package_files( original, UserStatePackage::stateFiles( dbsession, user_id, imported[0] ), true );
+
+  // The copy, and its tag and auto-saved work, record where they came from; the original records nothing.
+  BOOST_CHECK( provenance_of( dbsession, state ).empty() );
+  vector<long long> imported_states{ imported[0] };
+  for( const StateRow &kid : after.children( imported[0], UserState::kUserSaved ) )
+    imported_states.push_back( kid.id );
+  for( const StateRow &kid : after.children( imported[0], UserState::kUserStateAutoSavedWork ) )
+    imported_states.push_back( kid.id );
+  BOOST_REQUIRE_EQUAL( imported_states.size(), 3 );
+  for( const long long id : imported_states )
+  {
+    const nlohmann::json events = provenance_of( dbsession, id );
+    BOOST_REQUIRE_EQUAL( events.size(), 1 );
+    BOOST_CHECK_EQUAL( events[0].value( "event", "" ), "imported" );
+    BOOST_CHECK_EQUAL( events[0].value( "package_file", "" ), "roundtrip.state.ispkg" );
+    BOOST_CHECK_EQUAL( events[0].value( "package_id", "" ), manifest.id );
+    BOOST_CHECK_EQUAL( events[0].value( "package_name", "" ), name );
+    BOOST_CHECK_EQUAL( events[0].value( "package_sha256", "" ), "0123abcd" );
+    BOOST_CHECK_EQUAL( events[0].value( "exported_utc", "" ), manifest.created );
+    BOOST_CHECK_EQUAL( events[0].value( "exported_with", "" ), manifest.createdWith );
+    BOOST_CHECK( !events[0].value( "imported_with", "" ).empty() );
+    BOOST_CHECK( !events[0].value( "utc", "" ).empty() );
+  }
+
+  // Exported again, the provenance goes along, and importing that adds to it.
+  {
+    std::ostringstream zip2;
+    BOOST_REQUIRE_NO_THROW( UserStatePackage::writePackage( dbsession, user_id, { imported[0] }, zip2 ) );
+    const string dir2 = unzip_to_temp( zip2.str(), "roundtrip2" );
+    const UserLibrary::Manifest manifest2
+                  = UserLibrary::Manifest::fromJson( read_text_file( SpecUtils::append_path( dir2, UserLibrary::ManifestFileName ) ) );
+    BOOST_REQUIRE_EQUAL( manifest2.items.size(), 1 );
+    const UserStatePackage::StateInfo info2
+                  = UserStatePackage::readStateFolder( SpecUtils::append_path( dir2, manifest2.items[0].path ), true );
+    BOOST_CHECK_EQUAL( nlohmann::json::parse( info2.state.provenance ), provenance_of( dbsession, imported[0] ) );
+
+    const vector<long long> again = UserStatePackage::importStates( { info2 }, dbsession, user_id, "test-session" );
+    BOOST_REQUIRE_EQUAL( again.size(), 1 );
+    const nlohmann::json events = provenance_of( dbsession, again[0] );
+    BOOST_REQUIRE_EQUAL( events.size(), 2 );
+    BOOST_CHECK_EQUAL( events[0].value( "package_file", "" ), "roundtrip.state.ispkg" );
+    BOOST_CHECK_EQUAL( events[1].value( "event", "" ), "imported" );
+
+    {
+      std::shared_ptr<DataBaseUtils::DbSession> sql = m_interspec->sql();
+      DataBaseUtils::DbTransaction transaction( *sql );
+      UserState::removeFromDatabase( stateById( again[0] ), *sql );
+      transaction.commit();
+    }
+    std::filesystem::remove_all( dir2 );
+  }
+
+  // And it loads the same.
+  load( state );
+  const set<int> fg = m_interspec->displayedSamples( SpecUtils::SpectrumType::Foreground );
+  const set<int> bg = m_interspec->displayedSamples( SpecUtils::SpectrumType::Background );
+  const set<int> sec = m_interspec->displayedSamples( SpecUtils::SpectrumType::SecondForeground );
+  const size_t npeak = npeaks();
+  BOOST_CHECK_EQUAL( npeak, 1 );
+
+  load( imported[0] );
+  BOOST_CHECK( m_interspec->displayedSamples( SpecUtils::SpectrumType::Foreground ) == fg );
+  BOOST_CHECK( m_interspec->displayedSamples( SpecUtils::SpectrumType::Background ) == bg );
+  BOOST_CHECK( m_interspec->displayedSamples( SpecUtils::SpectrumType::SecondForeground ) == sec );
+  BOOST_CHECK_EQUAL( npeaks(), npeak );
+  BOOST_CHECK_EQUAL( link(), imported[0] );
+  BOOST_CHECK_EQUAL( foreground()->filename(), "fore_and_back.n42" );
+
+  check_invariants( snapshot() );
+  std::filesystem::remove_all( dir );
+}//ExportImportRoundTrip
+
+
+// Whether the user already has a state is by name and times; removing the original makes it new again.
+BOOST_FIXTURE_TEST_CASE( ImportDetectsAlreadyPresent, StateFixture )
+{
+  show( "fore.n42", {1} );
+  const long long int state = storeAs( "Already" );
+  show( "other.n42", {1} );
+  const long long int other = storeAs( "Other" );
+
+  const long long user_id = m_interspec->user().id();
+  DataBaseUtils::DbSession dbsession;
+
+  std::ostringstream zip;
+  UserStatePackage::writePackage( dbsession, user_id, { state, other }, zip );
+  const string dir = unzip_to_temp( zip.str(), "already" );
+  const UserLibrary::Manifest manifest
+                  = UserLibrary::Manifest::fromJson( read_text_file( SpecUtils::append_path( dir, UserLibrary::ManifestFileName ) ) );
+  BOOST_REQUIRE_EQUAL( manifest.items.size(), 2 );
+
+  // One state's package is named after it; several states' after the date.
+  BOOST_CHECK_EQUAL( UserStatePackage::packageFileName( { "Already" } ), "Already.state.ispkg" );
+  const string several = UserStatePackage::packageFileName( { "Already", "Other" } );
+  BOOST_CHECK_MESSAGE( SpecUtils::starts_with( several, "user_states_" ) && SpecUtils::iends_with( several, "_InterSpec.ispkg" )
+                       && (several.size() == string( "user_states_20261124_InterSpec.ispkg" ).size()),
+                       "Unexpected package name '" << several << "'" );
+
+  const UserStatePackage::StateInfo info
+                  = UserStatePackage::readStateFolder( SpecUtils::append_path( dir, manifest.items[0].path ), true );
+  BOOST_REQUIRE_EQUAL( info.state.name.toUTF8(), "Already" );
+
+  using Changes = UserStatePackage::LocalCopy::Changes;
+  const auto copy_of = [&]( const UserStatePackage::StateInfo &incoming ){
+    DataBaseUtils::DbTransaction transaction( dbsession );
+    const UserStatePackage::LocalCopy copy = UserStatePackage::findLocalCopy( incoming, *dbsession.session(), user_id );
+    transaction.commit();
+    return copy;
+  };
+
+  // A copy is found by when it was made, whatever it is called (in the package, or here).
+  UserStatePackage::StateInfo renamed = info;
+  renamed.state.name = "Renamed";
+  BOOST_CHECK( copy_of( info ).changes == Changes::Same );
+  BOOST_CHECK_EQUAL( copy_of( info ).localId, state );
+  BOOST_CHECK( copy_of( renamed ).changes == Changes::Same );
+  BOOST_CHECK_EQUAL( copy_of( renamed ).localName, "Already" );
+
+  // ... but not one made at another time, even of the same name.
+  UserStatePackage::StateInfo other_time = info;
+  other_time.state.creationTime = info.state.creationTime.addSecs( 60 );
+  BOOST_CHECK( copy_of( other_time ).changes == Changes::NoCopy );
+
+  m_interspec->resetCurrentAppStateDbId();
+  UserState::removeFromDatabase( stateById( state ), *m_interspec->sql() );
+  BOOST_CHECK( copy_of( info ).changes == Changes::NoCopy );
+
+  UserStatePackage::importStates( { info }, dbsession, user_id, "test-session" );
+  BOOST_CHECK( copy_of( info ).changes == Changes::Same );
+
+  check_invariants( snapshot() );
+  std::filesystem::remove_all( dir );
+}//ImportDetectsAlreadyPresent
+
+
+// How a state being imported compares with the user's copy: the same, or which copy changed since they were
+//  last the same (known from the saved time an import records), or which was saved later (when not known);
+//  and tags only one copy has.
+BOOST_FIXTURE_TEST_CASE( ImportComparesWithYourCopy, StateFixture )
+{
+  show( "fore.n42", {1} );
+  addPeak( 554.3 );
+  const long long int state = storeAs( "Mine" );
+  tag( "Mine tag" );
+
+  const long long user_id = m_interspec->user().id();
+  DataBaseUtils::DbSession dbsession;
+
+  std::ostringstream zip;
+  UserStatePackage::writePackage( dbsession, user_id, { state }, zip );
+  const string dir = unzip_to_temp( zip.str(), "copies" );
+  const UserLibrary::Manifest manifest
+                  = UserLibrary::Manifest::fromJson( read_text_file( SpecUtils::append_path( dir, UserLibrary::ManifestFileName ) ) );
+  BOOST_REQUIRE_EQUAL( manifest.items.size(), 1 );
+  const UserStatePackage::StateInfo incoming
+                  = UserStatePackage::readStateFolder( SpecUtils::append_path( dir, manifest.items[0].path ), true );
+  BOOST_REQUIRE_EQUAL( incoming.children.size(), 1 );
+  const Wt::WDateTime t0 = incoming.state.serializeTime;
+  BOOST_REQUIRE( t0.isValid() );
+
+  using Changes = UserStatePackage::LocalCopy::Changes;
+  const auto copy_of = [&]( const UserStatePackage::StateInfo &in ){
+    DataBaseUtils::DbTransaction transaction( dbsession );
+    const UserStatePackage::LocalCopy copy = UserStatePackage::findLocalCopy( in, *dbsession.session(), user_id );
+    transaction.commit();
+    return copy;
+  };
+  const auto set_local_saved = [&]( const Wt::WDateTime &t ){
+    std::shared_ptr<DataBaseUtils::DbSession> sql = m_interspec->sql();
+    DataBaseUtils::DbTransaction transaction( *sql );
+    stateById( state ).modify()->serializeTime = t;
+    transaction.commit();
+  };
+  // The provenance of a copy imported from here, when this state was saved at `saved`.
+  const auto imported_when_saved = []( const Wt::WDateTime &saved ){
+    string provenance;
+    const auto tp = std::chrono::time_point_cast<std::chrono::microseconds>( saved.toTimePoint() );
+    UserState::addProvenanceEvent( provenance, "imported", { { "state_saved_utc", SpecUtils::to_extended_iso_string( tp ) + "Z" } } );
+    return provenance;
+  };
+
+  {
+    const UserStatePackage::LocalCopy copy = copy_of( incoming );
+    BOOST_CHECK( copy.changes == Changes::Same );
+    BOOST_CHECK_EQUAL( copy.localId, state );
+    BOOST_CHECK_EQUAL( copy.tagsOnlyIncoming + copy.tagsOnlyLocal, 0 );
+  }
+
+  // Saved at different times, with no record of when they were last the same: which was saved later.
+  {
+    UserStatePackage::StateInfo older = incoming, newer = incoming;
+    older.state.serializeTime = t0.addSecs( -3600 );
+    newer.state.serializeTime = t0.addSecs( 3600 );
+    BOOST_CHECK( copy_of( older ).changes == Changes::Unknown );
+    BOOST_CHECK( copy_of( older ).localSavedLater );
+    BOOST_CHECK( copy_of( newer ).changes == Changes::Unknown );
+    BOOST_CHECK( !copy_of( newer ).localSavedLater );
+  }
+
+  // The package's copy was imported from here when this state was saved at t0.
+  {
+    UserStatePackage::StateInfo theirs = incoming;
+    theirs.state.provenance = imported_when_saved( t0 );
+    BOOST_CHECK( copy_of( theirs ).changes == Changes::Same );
+
+    theirs.state.serializeTime = t0.addSecs( 3600 );   // they changed it
+    BOOST_CHECK( copy_of( theirs ).changes == Changes::Incoming );
+
+    set_local_saved( t0.addSecs( 7200 ) );             // and so did we
+    BOOST_CHECK( copy_of( theirs ).changes == Changes::Both );
+
+    theirs.state.serializeTime = t0;                   // only we did
+    BOOST_CHECK( copy_of( theirs ).changes == Changes::Local );
+    set_local_saved( t0 );
+  }
+
+  // Tags only one copy has.
+  {
+    UserStatePackage::StateInfo more_tags = incoming;
+    UserStatePackage::StateInfo extra = incoming.children[0];
+    extra.state.creationTime = incoming.children[0].state.creationTime.addSecs( 600 );
+    extra.state.name = "Their tag";
+    more_tags.children.push_back( extra );
+    const UserStatePackage::LocalCopy more = copy_of( more_tags );
+    BOOST_CHECK_EQUAL( more.tagsOnlyIncoming, 1 );
+    BOOST_CHECK_EQUAL( more.tagsOnlyLocal, 0 );
+    BOOST_CHECK( more.changes == Changes::Incoming );
+
+    UserStatePackage::StateInfo fewer_tags = incoming;
+    fewer_tags.children.clear();
+    const UserStatePackage::LocalCopy fewer = copy_of( fewer_tags );
+    BOOST_CHECK_EQUAL( fewer.tagsOnlyLocal, 1 );
+    BOOST_CHECK( fewer.changes == Changes::Local );
+  }
+
+  // Importing records when the state was saved, so the copies can be compared later; with two copies here,
+  //  an exact one is the one compared with.
+  {
+    const vector<long long> imported = UserStatePackage::importStates( { incoming }, dbsession, user_id, "test-session" );
+    BOOST_REQUIRE_EQUAL( imported.size(), 1 );
+    const nlohmann::json events = provenance_of( dbsession, imported[0] );
+    BOOST_REQUIRE_EQUAL( events.size(), 1 );
+    const auto tp = std::chrono::time_point_cast<std::chrono::microseconds>( t0.toTimePoint() );
+    BOOST_CHECK_EQUAL( events[0].value( "state_saved_utc", "" ), SpecUtils::to_extended_iso_string( tp ) + "Z" );
+
+    set_local_saved( t0.addSecs( 3600 ) );  // the original changes; the imported copy is still the same
+    const UserStatePackage::LocalCopy copy = copy_of( incoming );
+    BOOST_CHECK( copy.changes == Changes::Same );
+    BOOST_CHECK_EQUAL( copy.localId, imported[0] );
+
+    // Without the exact copy, the original is compared with - and the import record says it changed.
+    {
+      std::shared_ptr<DataBaseUtils::DbSession> sql = m_interspec->sql();
+      DataBaseUtils::DbTransaction transaction( *sql );
+      UserState::removeFromDatabase( stateById( imported[0] ), *sql );
+      transaction.commit();
+    }
+    UserStatePackage::StateInfo theirs = incoming;
+    theirs.state.provenance = imported_when_saved( t0 );
+    BOOST_CHECK( copy_of( theirs ).changes == Changes::Local );
+  }
+
+  check_invariants( snapshot() );
+  std::filesystem::remove_all( dir );
+}//ImportComparesWithYourCopy
+
+
+// Each state of an import is added in a transaction of its own; if one fails, those already added are removed,
+//  so a failed import adds nothing.
+BOOST_FIXTURE_TEST_CASE( FailedImportAddsNothing, StateFixture )
+{
+  show( "fore.n42", {1} );
+  addPeak( 554.3 );
+  const long long int state = storeAs( "Good" );
+  tag( "Good tag" );
+
+  const long long user_id = m_interspec->user().id();
+  DataBaseUtils::DbSession dbsession;
+
+  std::ostringstream zip;
+  UserStatePackage::writePackage( dbsession, user_id, { state }, zip );
+  const string dir = unzip_to_temp( zip.str(), "failed_import" );
+  const UserLibrary::Manifest manifest
+                  = UserLibrary::Manifest::fromJson( read_text_file( SpecUtils::append_path( dir, UserLibrary::ManifestFileName ) ) );
+  BOOST_REQUIRE_EQUAL( manifest.items.size(), 1 );
+  const string folder = SpecUtils::append_path( dir, manifest.items[0].path );
+  const UserStatePackage::StateInfo good = UserStatePackage::readStateFolder( folder, true );
+
+  UserStatePackage::StateInfo broken = good;
+  BOOST_REQUIRE( !broken.files.empty() );
+  broken.files[0].data.reset();  // as if it could not be read
+
+  const DbSnapshot before = snapshot();
+  BOOST_CHECK_THROW( UserStatePackage::importStates( { good, good, broken }, dbsession, user_id, "test-session" ),
+                     std::exception );
+  DbSnapshot after = snapshot();
+  BOOST_CHECK_EQUAL( after.states.size(), before.states.size() );
+  BOOST_CHECK_EQUAL( after.files.size(), before.files.size() );
+  check_invariants( after );
+
+  // The same reading the folders one at a time (as the import dialog does): the second is not there.
+  BOOST_CHECK_THROW( UserStatePackage::importStateFolders( { folder, SpecUtils::append_path( dir, "app_states/missing" ) },
+                                                           dbsession, user_id, "test-session" ), std::exception );
+  after = snapshot();
+  BOOST_CHECK_EQUAL( after.states.size(), before.states.size() );
+  BOOST_CHECK_EQUAL( after.files.size(), before.files.size() );
+
+  // And one that works, adds it.
+  vector<long long> added;
+  BOOST_REQUIRE_NO_THROW( added = UserStatePackage::importStateFolders( { folder }, dbsession, user_id, "test-session" ) );
+  BOOST_CHECK_EQUAL( added.size(), 1 );
+  after = snapshot();
+  BOOST_CHECK_EQUAL( after.topLevelUserStates().size(), before.topLevelUserStates().size() + 1 );
+  check_invariants( after );
+
+  std::filesystem::remove_all( dir );
+}//FailedImportAddsNothing
+
+
+// Every database column of a state, and of its spectrum files, is either carried by "state.xml", or
+//  deliberately left out - so a column added later (a new DB_SCHEMA_VERSION) can not be silently dropped
+//  from exports.
+BOOST_AUTO_TEST_CASE( ExportedFieldsCoverSchema )
+{
+  set_test_data_dir();
+
+  DataBaseUtils::DbSession probe;
+  DataBaseUtils::DbTransaction transaction( probe );
+
+  const auto check_columns = []( const vector<Wt::Dbo::FieldInfo> &fields, const vector<string> &exported,
+                                 const vector<string> &not_exported, const char *table ){
+    set<string> known( begin(exported), end(exported) );
+    known.insert( begin(not_exported), end(not_exported) );
+    set<string> columns;
+    for( const Wt::Dbo::FieldInfo &f : fields )
+    {
+      columns.insert( f.name() );
+      BOOST_CHECK_MESSAGE( known.count( f.name() ), table << " column '" << f.name()
+                           << "' is neither exported nor listed as not exported (UserStatePackage)" );
+    }
+    for( const string &c : exported )
+      BOOST_CHECK_MESSAGE( columns.count( c ), table << " has no column '" << c << "'" );
+  };
+
+  vector<Wt::Dbo::FieldInfo> state_fields, file_fields;
+  Wt::Dbo::query_result_traits<Wt::Dbo::ptr<UserState>>::getFields( *probe.session(), nullptr, state_fields );
+  Wt::Dbo::query_result_traits<Wt::Dbo::ptr<UserFileInDb>>::getFields( *probe.session(), nullptr, file_fields );
+  BOOST_REQUIRE( !state_fields.empty() && !file_fields.empty() );
+  check_columns( state_fields, UserStatePackage::stateColumnsExported(), UserStatePackage::stateColumnsNotExported(), "UserState" );
+  check_columns( file_fields, UserStatePackage::fileColumnsExported(), UserStatePackage::fileColumnsNotExported(), "UserFileInDb" );
+  transaction.commit();
+
+  // "state.xml" really has an element for each exported column.
+  UserStatePackage::StateInfo info;
+  info.state.stateType = UserState::kUserSaved;
+  UserStatePackage::SpectrumFile file;
+  file.path = "spectra/a.n42";
+  info.files.push_back( file );
+  info.foregroundFile = info.backgroundFile = info.secondForegroundFile = file.path;
+  const string xml = UserStatePackage::toStateXml( info );
+  for( const string &c : UserStatePackage::stateColumnsExported() )
+  {
+    const string elem = SpecUtils::iends_with( c, "Id" ) ? c.substr( 0, c.size() - 2 ) + "File" : c;  //ForegroundId -> ForegroundFile
+    BOOST_CHECK_MESSAGE( (xml.find( "<" + elem + ">" ) != string::npos) || (xml.find( "<" + elem + "/>" ) != string::npos),
+                         "state.xml has no <" << elem << ">" );
+  }
+  for( const string &c : UserStatePackage::fileColumnsExported() )
+    BOOST_CHECK_MESSAGE( (xml.find( "<" + c + ">" ) != string::npos) || (xml.find( "<" + c + "/>" ) != string::npos),
+                         "state.xml has no <" << c << "> for a spectrum file" );
+
+  // And reads back to the same.
+  const UserStatePackage::StateInfo back = UserStatePackage::fromStateXml( xml );
+  BOOST_CHECK_EQUAL( UserStatePackage::toStateXml( back ), xml );
+}//ExportedFieldsCoverSchema
+
+
+// A package of states goes through the same checking and unpacking as any package (as when dropped onto
+//  InterSpec): its states validate (with matching hashes), are added to the database, and nothing of them
+//  is installed as files; other items in the same package install as usual.  Bad state folders are caught.
+BOOST_FIXTURE_TEST_CASE( StatePackageThroughUserLibrary, StateFixture )
+{
+  string previous_user_dir;
+  try
+  {
+    previous_user_dir = InterSpec::writableDataDirectory();
+  }catch( std::exception & )
+  {
+  }
+
+  const string user_dir = SpecUtils::append_path( SpecUtils::temp_dir(), "StatePkgUser_" + UserLibrary::newUuid().substr( 0, 8 ) );
+  std::filesystem::create_directories( user_dir );
+  InterSpec::setWritableDataDirectory( user_dir );
+  UserLibrary::notifyChanged();
+  BOOST_REQUIRE( UserLibrary::available() );
+
+  show( "fore.n42", {1, 2} );
+  addPeak( 554.3 );
+  const long long int state = storeAs( "Through the library" );
+  tag( "A tag" );
+
+  const long long user_id = m_interspec->user().id();
+  DataBaseUtils::DbSession dbsession;
+
+  // 1) As exported from the "Previous..." window.
+  {
+    const string pkg = SpecUtils::append_path( user_dir, "exported" + string( UserStatePackage::FileExtension ) );
+    {
+      std::ofstream out( pkg.c_str(), ios::out | ios::binary | ios::trunc );
+      UserStatePackage::writePackage( dbsession, user_id, { state }, out );
+    }
+    BOOST_CHECK( UserLibraryPackage::looksLikePackage( SpecUtils::filename( pkg ), pkg ) );
+
+    const shared_ptr<UserLibraryPackage::Inspection> insp = UserLibraryPackage::inspect( pkg, SpecUtils::filename( pkg ) );
+    BOOST_REQUIRE( insp );
+    BOOST_REQUIRE_MESSAGE( insp->error.empty(), insp->error );
+    BOOST_REQUIRE_EQUAL( insp->items.size(), 1 );
+    const UserLibraryPackage::IncomingItem &item = insp->items[0];
+    BOOST_CHECK_EQUAL( item.typeId, UserStatePackage::TypeId );
+    BOOST_CHECK( item.validation.status == UserLibrary::Status::Ok );
+    BOOST_CHECK( !item.hashMismatch );
+    BOOST_CHECK( item.state == UserLibraryPackage::ItemState::New );
+    BOOST_CHECK( insp->skipped.empty() );
+
+    const UserStatePackage::StateInfo info = UserStatePackage::readStateFolder( item.found.path, true );
+    UserStatePackage::importStates( { info }, dbsession, user_id, "test-session" );
+
+    BOOST_CHECK( !UserLibraryPackage::removeDatabaseItems( *insp ) );  //nothing else to install
+    BOOST_CHECK( !SpecUtils::is_directory( item.found.path ) );
+    UserLibraryPackage::discard( *insp );
+    BOOST_CHECK( UserLibrary::installedPackages().empty() );
+    BOOST_CHECK( UserLibrary::items( UserStatePackage::TypeId, true ).empty() );
+  }
+
+  // 2) Made on the Packages window's "Create" page, along with a colour theme.
+  {
+    UserLibraryPackage::CreateRequest request;
+    request.manifest.name = "States and a theme";
+    request.manifest.version = "1";
+
+    const UserStatePackage::StateFiles files = UserStatePackage::stateFiles( dbsession, user_id, state );
+    UserLibraryPackage::CreateItem state_item;
+    state_item.item.typeId = UserStatePackage::TypeId;
+    state_item.item.source.kind = UserLibrary::SourceKind::User;
+    state_item.item.names.push_back( files.name );
+    state_item.generatedName = files.folderName;
+    state_item.generatedFiles = files.files;
+    state_item.sourceKey = "database-state:" + std::to_string( state );
+    request.items.push_back( state_item );
+
+    UserLibraryPackage::CreateItem theme_item;
+    theme_item.item.typeId = "color_theme";
+    theme_item.item.source.kind = UserLibrary::SourceKind::User;
+    theme_item.item.names.push_back( "Test Theme" );
+    theme_item.generatedName = "Test Theme.json";
+    theme_item.generatedData = make_shared<const string>( R"({"name":"Test Theme","description":"","spectrum":{}})" );
+    theme_item.sourceKey = "database-theme:1";
+    request.items.push_back( theme_item );
+
+    for( const UserLibraryPackage::PreflightIssue &issue : UserLibraryPackage::preflight( request ) )
+      BOOST_CHECK_MESSAGE( !issue.blocking, "Blocking preflight issue: " << issue.message );
+
+    const string pkg = SpecUtils::append_path( user_dir, "created.ispkg" );
+    {
+      std::ofstream out( pkg.c_str(), ios::out | ios::binary | ios::trunc );
+      UserLibraryPackage::create( request, out );
+    }
+
+    const shared_ptr<UserLibraryPackage::Inspection> insp = UserLibraryPackage::inspect( pkg, SpecUtils::filename( pkg ) );
+    BOOST_REQUIRE( insp && insp->error.empty() );
+    BOOST_REQUIRE_EQUAL( insp->items.size(), 2 );
+    const UserLibraryPackage::IncomingItem *state_found = nullptr;
+    for( const UserLibraryPackage::IncomingItem &item : insp->items )
+      state_found = (item.typeId == UserStatePackage::TypeId) ? &item : state_found;
+    BOOST_REQUIRE( state_found );
+    BOOST_CHECK( state_found->validation.status == UserLibrary::Status::Ok );
+    BOOST_CHECK( !state_found->hashMismatch );
+
+    // The state goes to the database; the theme installs as a package that does not mention the state.
+    BOOST_CHECK( UserLibraryPackage::removeDatabaseItems( *insp ) );
+    BOOST_REQUIRE_EQUAL( insp->items.size(), 1 );
+    BOOST_CHECK_EQUAL( insp->items[0].typeId, "color_theme" );
+    BOOST_REQUIRE_NO_THROW( UserLibraryPackage::install( *insp, {} ) );
+
+    const vector<UserLibrary::Package> installed = UserLibrary::installedPackages();
+    BOOST_REQUIRE_EQUAL( installed.size(), 1 );
+    BOOST_CHECK( !SpecUtils::is_directory( SpecUtils::append_path( installed[0].path, UserStatePackage::PackageFolder ) ) );
+    for( const UserLibrary::ManifestItem &mi : installed[0].manifest.items )
+      BOOST_CHECK_MESSAGE( mi.type != UserStatePackage::TypeId, "Installed manifest still lists " << mi.path );
+    BOOST_CHECK( UserLibrary::items( UserStatePackage::TypeId, true ).empty() );
+    UserLibraryPackage::uninstall( installed[0].id );
+  }
+
+  // 3) Bad state folders: written by a newer InterSpec, a path out of the folder, a missing spectrum.
+  {
+    const UserStatePackage::StateFiles files = UserStatePackage::stateFiles( dbsession, user_id, state );
+    string state_xml;
+    vector<pair<string,string>> entries;
+    for( const auto &f : files.files )
+    {
+      if( f.first == UserStatePackage::StateFileName )
+        state_xml = *f.second;
+    }
+    BOOST_REQUIRE( !state_xml.empty() );
+
+    const auto make_package = [&]( const string &tag, const string &xml, const bool with_spectra ) -> string {
+      const string pkg = SpecUtils::append_path( user_dir, tag + ".ispkg" );
+      std::ofstream out( pkg.c_str(), ios::out | ios::binary | ios::trunc );
+      ZipArchive::ZipWriter zip( out );
+      zip.add_file( UserLibrary::ManifestFileName,
+                    R"({"format_version":1,"id":")" + tag + R"(","name":")" + tag + R"(","version":"1"})" );
+      for( const auto &f : files.files )
+      {
+        const string path = string( UserStatePackage::PackageFolder ) + "/s/" + f.first;
+        if( f.first == UserStatePackage::StateFileName )
+          zip.add_file( path, xml );
+        else if( with_spectra || SpecUtils::istarts_with( f.first, "tags/" ) )
+          zip.add_file( path, *f.second );
+      }
+      zip.finish();
+      return pkg;
+    };
+
+    const auto status_of = [&]( const string &pkg ) -> UserLibrary::Status {
+      const shared_ptr<UserLibraryPackage::Inspection> insp = UserLibraryPackage::inspect( pkg, SpecUtils::filename( pkg ) );
+      BOOST_REQUIRE( insp && insp->error.empty() );
+      BOOST_REQUIRE_EQUAL( insp->items.size(), 1 );
+      const UserLibrary::Status status = insp->items[0].validation.status;
+      UserLibraryPackage::discard( *insp );
+      return status;
+    };
+
+    BOOST_CHECK( status_of( make_package( "good", state_xml, true ) ) == UserLibrary::Status::Ok );
+
+    string newer = state_xml;
+    SpecUtils::ireplace_all( newer, "InterSpecSavedState version=\"1\"", "InterSpecSavedState version=\"99\"" );
+    BOOST_REQUIRE( newer != state_xml );
+    BOOST_CHECK( status_of( make_package( "newer", newer, true ) ) == UserLibrary::Status::NeedsNewer );
+
+    string escape = state_xml;
+    const size_t pos = escape.find( "path=\"spectra/" );
+    BOOST_REQUIRE( pos != string::npos );
+    escape.replace( pos, 14, "path=\"../spectra/" );
+    BOOST_CHECK( status_of( make_package( "escape", escape, true ) ) == UserLibrary::Status::Unreadable );
+
+    BOOST_CHECK( status_of( make_package( "missing", state_xml, false ) ) == UserLibrary::Status::Unreadable );
+  }
+
+  m_interspec->resetCurrentAppStateDbId();
+  if( !previous_user_dir.empty() )
+    InterSpec::setWritableDataDirectory( previous_user_dir );
+  UserLibrary::notifyChanged();
+  std::filesystem::remove_all( user_dir );
+}//StatePackageThroughUserLibrary
+
+
+// Names the importer would refuse ("Packages" and the like are private folders to it; DEL, invalid UTF-8) are
+//  given other names on export, so the package imports; and preferences that only mean something in the
+//  exporting database (a theme by row id, or by a file path) are not carried into the importer's states.
+BOOST_FIXTURE_TEST_CASE( ExportNamesAndPreferencesTheImporterTakes, StateFixture )
+{
+  string previous_user_dir;
+  try
+  {
+    previous_user_dir = InterSpec::writableDataDirectory();
+  }catch( std::exception & )
+  {
+  }
+
+  const string user_dir = SpecUtils::append_path( SpecUtils::temp_dir(), "StatePkgNames_" + UserLibrary::newUuid().substr( 0, 8 ) );
+  std::filesystem::create_directories( user_dir );
+  InterSpec::setWritableDataDirectory( user_dir );
+  UserLibrary::notifyChanged();
+  BOOST_REQUIRE( UserLibrary::available() );
+
+  show( "InterSpecUserData\x7f\xff.n42", {1} );
+  addPeak( 554.3 );
+  const long long int state = storeAs( "Packages" );
+  tag( "test_datasets" );
+
+  // Theme preferences as another computer would have them.
+  {
+    std::shared_ptr<DataBaseUtils::DbSession> sql = m_interspec->sql();
+    DataBaseUtils::DbTransaction transaction( *sql );
+    Wt::Dbo::ptr<UserState> st = stateById( state );
+    nlohmann::json options = nlohmann::json::parse( st->userOptionsJson );
+    BOOST_REQUIRE( options.is_array() );
+    for( nlohmann::json &opt : options )
+    {
+      if( opt.value( "name", "" ) == "ColorThemeIndex" )
+        opt["value"] = 7;
+      else if( opt.value( "name", "" ) == "ColorThemeFile" )
+        opt["value"] = "../../theme.json";
+    }
+    st.modify()->userOptionsJson = options.dump();
+    transaction.commit();
+  }
+
+  const long long user_id = m_interspec->user().id();
+  DataBaseUtils::DbSession dbsession;
+
+  const string pkg = SpecUtils::append_path( user_dir, "names" + string( UserStatePackage::FileExtension ) );
+  {
+    std::ofstream out( pkg.c_str(), ios::out | ios::binary | ios::trunc );
+    BOOST_REQUIRE_NO_THROW( UserStatePackage::writePackage( dbsession, user_id, { state }, out ) );
+  }
+
+  const shared_ptr<UserLibraryPackage::Inspection> insp = UserLibraryPackage::inspect( pkg, SpecUtils::filename( pkg ) );
+  BOOST_REQUIRE( insp );
+  BOOST_REQUIRE_MESSAGE( insp->error.empty(), insp->error );
+  BOOST_CHECK( insp->skipped.empty() );
+  BOOST_REQUIRE_EQUAL( insp->items.size(), 1 );
+  BOOST_CHECK( insp->items[0].validation.status == UserLibrary::Status::Ok );
+
+  UserStatePackage::StateInfo info;
+  BOOST_REQUIRE_NO_THROW( info = UserStatePackage::readStateFolder( insp->items[0].found.path, true ) );
+  BOOST_CHECK_EQUAL( info.state.name.toUTF8(), "Packages" );  //only the folder name changes
+  BOOST_REQUIRE_EQUAL( info.children.size(), 1 );
+  BOOST_CHECK_EQUAL( info.children[0].state.name.toUTF8(), "test_datasets" );
+  BOOST_REQUIRE_EQUAL( info.files.size(), 1 );
+  BOOST_CHECK_EQUAL( info.files[0].info.filename, "InterSpecUserData\x7f\xff.n42" );
+
+  vector<long long> imported;
+  BOOST_REQUIRE_NO_THROW( imported = UserStatePackage::importStates( { info }, dbsession, user_id, "test-session" ) );
+  BOOST_REQUIRE_EQUAL( imported.size(), 1 );
+  UserLibraryPackage::discard( *insp );
+
+  const auto option_names = [this]( const long long id ){
+    set<string> names;
+    for( const nlohmann::json &opt : nlohmann::json::parse( stateById( id )->userOptionsJson ) )
+      names.insert( opt.value( "name", "" ) );
+    return names;
+  };
+  const set<string> original_names = option_names( state ), imported_names = option_names( imported[0] );
+  BOOST_CHECK( original_names.count( "ColorThemeIndex" ) && original_names.count( "ColorThemeFile" ) );
+  BOOST_CHECK( !imported_names.count( "ColorThemeIndex" ) && !imported_names.count( "ColorThemeFile" ) );
+  BOOST_CHECK_EQUAL( imported_names.size() + 2, original_names.size() );
+  BOOST_CHECK_EQUAL( stateById( imported[0] )->colorThemeJson, stateById( state )->colorThemeJson );
+
+  // A spectrum file missing from the database fails the export, rather than leaving the state without it.
+  {
+    std::shared_ptr<DataBaseUtils::DbSession> sql = m_interspec->sql();
+    DataBaseUtils::DbTransaction transaction( *sql );
+    Wt::Dbo::ptr<UserState> st = stateById( state );
+    const int fg = st->foregroundId;
+    st.modify()->foregroundId = 987654;
+    transaction.commit();
+
+    BOOST_CHECK_THROW( UserStatePackage::stateFiles( dbsession, user_id, state ), std::exception );
+
+    DataBaseUtils::DbTransaction restore( *sql );
+    stateById( state ).modify()->foregroundId = fg;
+    restore.commit();
+  }
+
+  m_interspec->resetCurrentAppStateDbId();
+  if( !previous_user_dir.empty() && SpecUtils::is_directory( previous_user_dir ) )
+    InterSpec::setWritableDataDirectory( previous_user_dir );
+  UserLibrary::notifyChanged();
+  std::filesystem::remove_all( user_dir );
+}//ExportNamesAndPreferencesTheImporterTakes
+
+
+// A hand-made "state.xml": a reference resolves to the file as listed (whatever its case), a file nothing refers
+//  to is left out (it would be in the database where nothing could show or remove it), and a tag listed twice
+//  is refused.
+BOOST_AUTO_TEST_CASE( StateXmlReferencesAndChildren )
+{
+  UserStatePackage::StateInfo info;
+  info.state.stateType = UserState::kUserSaved;
+  info.state.name = "Hand made";
+  UserStatePackage::SpectrumFile fore, extra;
+  fore.path = "spectra/Fore.n42";
+  fore.info.filename = "Fore.n42";
+  extra.path = "spectra/extra.n42";
+  extra.info.filename = "extra.n42";
+  info.files = { fore, extra };
+  info.foregroundFile = fore.path;
+  UserStatePackage::StateInfo tag;
+  tag.folder = "tags/A";
+  info.children = { tag };
+
+  string xml = UserStatePackage::toStateXml( info );
+  SpecUtils::ireplace_all( xml, "<ForegroundFile>spectra/Fore.n42</ForegroundFile>", "<ForegroundFile>SPECTRA/fore.N42</ForegroundFile>" );
+  BOOST_REQUIRE( xml.find( "SPECTRA/fore.N42" ) != string::npos );
+
+  const UserStatePackage::StateInfo read = UserStatePackage::fromStateXml( xml );
+  BOOST_CHECK_EQUAL( read.foregroundFile, "spectra/Fore.n42" );
+  BOOST_REQUIRE_EQUAL( read.files.size(), 1 );
+  BOOST_CHECK_EQUAL( read.files[0].path, "spectra/Fore.n42" );
+  BOOST_REQUIRE_EQUAL( read.children.size(), 1 );
+
+  string twice = xml;
+  SpecUtils::ireplace_all( twice, "<Child>tags/A</Child>", "<Child>tags/A</Child><Child>TAGS/a</Child>" );
+  BOOST_REQUIRE( twice.find( "TAGS/a" ) != string::npos );
+  BOOST_CHECK_THROW( UserStatePackage::fromStateXml( twice ), std::exception );
+
+  // Hostile nesting is refused before parsing (rapidxml recurses).
+  string deep = "<InterSpecSavedState version=\"1\">";
+  for( int i = 0; i < 100000; ++i )
+    deep += "<a>";
+  BOOST_CHECK_THROW( UserStatePackage::fromStateXml( deep ), std::runtime_error );
+}//StateXmlReferencesAndChildren
 
 #else
 

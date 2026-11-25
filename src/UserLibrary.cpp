@@ -64,6 +64,10 @@
 #include "InterSpec/DetectorPeakResponse.h"
 #include "InterSpec/ShieldingSourceDisplay.h"
 
+#if( USE_DB_TO_STORE_SPECTRA )
+#include "InterSpec/UserStatePackage.h"
+#endif
+
 #if( USE_REL_ACT_TOOL )
 #include "InterSpec/RelActCalcAuto.h"
 #include "InterSpec/RelActAutoReport.h"
@@ -906,6 +910,61 @@ namespace
   }//ref_spectra_validate(...)
 
 
+#if( USE_DB_TO_STORE_SPECTRA )
+  // -----------------------------------------------------------------------------------------------
+  //  Saved app states: each a folder with a "state.xml" (see UserStatePackage), added to the database
+  //  when imported.
+  // -----------------------------------------------------------------------------------------------
+
+  vector<UserLibrary::FoundItem> app_state_items( const string &root )
+  {
+    vector<UserLibrary::FoundItem> answer;
+    if( !SpecUtils::is_directory( root ) )
+      return answer;
+
+    vector<string> dirs = SpecUtils::ls_directories_in_directory( root );
+    std::sort( begin(dirs), end(dirs) );
+    for( const string &d : dirs )
+    {
+      if( is_dot_name( d ) || !SpecUtils::is_file( SpecUtils::append_path( d, UserStatePackage::StateFileName ) ) )
+        continue;
+      UserLibrary::FoundItem item;
+      item.path = d;
+      item.isFolder = true;
+      answer.push_back( item );
+    }
+    return answer;
+  }//app_state_items(...)
+
+
+  UserLibrary::Validation app_state_validate( const UserLibrary::FoundItem &item )
+  {
+    UserLibrary::Validation answer;
+    try
+    {
+      const UserStatePackage::StateInfo info = UserStatePackage::readStateFolder( item.path, true );
+      answer.names.push_back( info.state.name.toUTF8() );
+      answer.status = UserLibrary::Status::Ok;
+    }catch( XmlUtils::FormatTooNew &e )
+    {
+      answer.status = UserLibrary::Status::NeedsNewer;
+      answer.message = e.what();
+    }catch( std::exception &e )
+    {
+      answer.status = UserLibrary::Status::Unreadable;
+      answer.message = e.what();
+    }
+
+    if( answer.names.empty() )
+    {
+      const string name = UserStatePackage::stateName( SpecUtils::append_path( item.path, UserStatePackage::StateFileName ) );
+      answer.names.push_back( name.empty() ? SpecUtils::filename( item.path ) : name );
+    }
+    return answer;
+  }//app_state_validate(...)
+#endif //USE_DB_TO_STORE_SPECTRA
+
+
   // -----------------------------------------------------------------------------------------------
   //  LLM knowledge skills: a folder with a SKILL.md (and optional `references/`).
   // -----------------------------------------------------------------------------------------------
@@ -1450,6 +1509,23 @@ const std::vector<AssetType> &assetTypes()
       answer.push_back( t );
     }
 
+#if( USE_DB_TO_STORE_SPECTRA )
+    {
+      AssetType t;
+      t.id = UserStatePackage::TypeId;
+      t.titleKey = "ul-type-app-state";
+      t.folder = UserStatePackage::PackageFolder;
+      t.databaseImport = true;
+      t.findItems = &app_state_items;
+      t.validate = &app_state_validate;
+      t.names = []( const FoundItem &item ){
+        const string name = UserStatePackage::stateName( SpecUtils::append_path( item.path, UserStatePackage::StateFileName ) );
+        return vector<string>{ name.empty() ? SpecUtils::filename( item.path ) : name };
+      };
+      answer.push_back( t );
+    }
+#endif
+
     {
       AssetType t;
       t.id = "llm_skill";
@@ -1558,7 +1634,7 @@ std::vector<Root> searchRoots( const std::string &typeId )
 {
   vector<Root> answer;
   const AssetType * const type = assetType( typeId );
-  if( !type )
+  if( !type || type->databaseImport )  //items of a database-import type are never installed as files
     return answer;
 
   vector<string> folders{ type->folder };
@@ -2678,16 +2754,25 @@ std::string sha256OfItem( const FoundItem &item )
   if( !item.isFolder )
     return sha256OfFile( item.path );
 
-  vector<string> lines;
+  vector<pair<string,string>> hashes;
   for( const string &f : list_files( item.path, {}, true ) )
-    lines.push_back( relativePath( item.path, f ) + "\t" + sha256OfFile( f ) + "\n" );
+    hashes.emplace_back( relativePath( item.path, f ), sha256OfFile( f ) );
+  return sha256OfFileHashes( std::move( hashes ) );
+}//sha256OfItem(...)
+
+
+std::string sha256OfFileHashes( std::vector<std::pair<std::string,std::string>> relPathAndSha256 )
+{
+  vector<string> lines;
+  for( const pair<string,string> &f : relPathAndSha256 )
+    lines.push_back( f.first + "\t" + f.second + "\n" );
   std::sort( begin(lines), end(lines) );
 
   string all;
   for( const string &l : lines )
     all += l;
   return sha256OfData( all.data(), all.size() );
-}//sha256OfItem(...)
+}//sha256OfFileHashes(...)
 
 
 int compareVersions( const std::string &lhs, const std::string &rhs, bool *numeric )
@@ -2735,6 +2820,26 @@ std::string interSpecVersion()
   return "0";
 #endif
 }
+
+
+std::string createdWith()
+{
+  string build;
+#if( BUILD_AS_ELECTRON_APP )
+  build = "desktop app";
+#elif( BUILD_AS_OSX_APP )
+  build = "macOS app";
+#elif( IOS )
+  build = "iOS app";
+#elif( ANDROID )
+  build = "Android app";
+#elif( BUILD_AS_WX_WIDGETS_APP )
+  build = "desktop app";
+#else
+  build = "local server";
+#endif
+  return "InterSpec " + interSpecVersion() + " (" + build + ")";
+}//createdWith()
 
 
 std::string nowIsoUtc()

@@ -26,6 +26,7 @@
 #include "InterSpec_config.h"
 
 #include <map>
+#include <set>
 #include <memory>
 #include <string>
 #include <vector>
@@ -123,6 +124,7 @@ protected:
 
   // By-type page
   Wt::WComboBox *m_typeSelect;
+  std::vector<std::string> m_typeIds;  ///< the type of each m_typeSelect entry
   Wt::WLineEdit *m_itemSearch;
   Wt::WPushButton *m_showMe;
   Wt::WContainerWidget *m_itemsList;
@@ -146,6 +148,7 @@ protected:
   std::map<std::string,bool> m_itemOverride;      ///< by source key
   std::map<std::string,std::string> m_changedSinceLast;  ///< source key -> previous version
   std::vector<std::string> m_movedSinceLast;      ///< package paths no longer found
+  std::set<std::string> m_expandedGroups;         ///< types whose (collapsed by default) group is open
   uint64_t m_candidatesRequest;
   bool m_creating;
 };//class UserLibraryWindow

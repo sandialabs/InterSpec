@@ -356,3 +356,26 @@
     max-width: none;
   }
 }
+
+
+/* Create page: a group that starts collapsed (saved app states - there may be hundreds). */
+.UserLibGroupToggle
+{
+  cursor: pointer;
+}
+
+.UserLibGroupToggle::before
+{
+  content: "\25B8\00A0";
+}
+
+.UserLibGroupToggle.Expanded::before
+{
+  content: "\25BE\00A0";
+}
+
+/* Import dialog: "Skip the states you already have" */
+.UserLibSkipCopies
+{
+  margin: 4px 0px 2px 0px;
+}

@@ -1805,6 +1805,11 @@ SpecMeasManager::~SpecMeasManager()
   if( m_nonSpecFileDialog )
     closeNonSpecFileDialog();
 
+#if( USE_DB_TO_STORE_SPECTRA )
+  // The window refers back to this manager.
+  closePrevSpectraAndStatesDb();
+#endif
+
   // The session is ending, so there is no need for the headers to write the files they track to
   //  temporary files when the SpecMeas objects are destructed (e.g., when `m_tempSpectrumInfoCache`
   //  is destructed below) - the headers would just delete the files right after.
@@ -7238,19 +7243,33 @@ void SpecMeasManager::startSaveSelected()
 void SpecMeasManager::browsePrevSpectraAndStatesDb()
 {
   // TODO: Make this be the same implementation as SpecMeasManager::showPreviousSpecFileUsesDialog; but to do that, need to make AutosavedSpectrumBrowser be a MVC widget so we dont put like a million elements into the DOM
-  DbFileBrowser *browser = AuxWindow::make<DbFileBrowser>( this, m_viewer, nullptr );
+
+  // An open window lists what was in the database when it was opened; replace it with a current one.
+  closePrevSpectraAndStatesDb();
+  m_dbFileBrowser = AuxWindow::make<DbFileBrowser>( this, m_viewer, nullptr );
 
   UndoRedoManager *undoRedo = m_viewer->undoRedoManager();
   if( undoRedo && undoRedo->canAddUndoRedoNow() )
   {
-    // Capture via observing_ptr so undo is a no-op if the browser was already closed.
-    Wt::Core::observing_ptr<DbFileBrowser> obsBrowser = browser;
-    undoRedo->addUndoRedoStep( [obsBrowser](){
-      if( obsBrowser )
-        obsBrowser->hide();
+    // Look the window up when undoing (see UndoRedoManager::addUndoRedoStep), rather than capture it.
+    undoRedo->addUndoRedoStep( [](){
+      InterSpec * const viewer = InterSpec::instance();
+      SpecMeasManager * const manager = viewer ? viewer->fileManager() : nullptr;
+      if( manager )
+        manager->closePrevSpectraAndStatesDb();
     }, nullptr, "Show browse previous spectra." );
   }//if( add undo )
 }//void browsePrevSpectraAndStatesDb()
+
+
+void SpecMeasManager::closePrevSpectraAndStatesDb()
+{
+  if( !m_dbFileBrowser )
+    return;
+
+  AuxWindow::deleteAuxWindow( m_dbFileBrowser.get() );
+  assert( !m_dbFileBrowser );
+}//void closePrevSpectraAndStatesDb()
 
 
 #endif //#if( USE_DB_TO_STORE_SPECTRA )

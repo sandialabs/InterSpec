@@ -743,8 +743,8 @@ set(headers
 )
 
 if(USE_DB_TO_STORE_SPECTRA)
-    list(APPEND sources src/DbFileBrowser.cpp)
-    list(APPEND headers InterSpec/DbFileBrowser.h)
+    list(APPEND sources src/DbFileBrowser.cpp src/UserStatePackage.cpp)
+    list(APPEND headers InterSpec/DbFileBrowser.h InterSpec/UserStatePackage.h)
 endif(USE_DB_TO_STORE_SPECTRA)
 
 

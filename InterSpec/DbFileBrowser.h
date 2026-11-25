@@ -25,6 +25,11 @@
 
 #include "InterSpec_config.h"
 
+#include <set>
+#include <map>
+#include <memory>
+#include <vector>
+
 #include <Wt/Core/observing_ptr.hpp>
 
 #include "InterSpec/AuxWindow.h"
@@ -35,8 +40,9 @@ class GroupBox;
 
 namespace Wt
 {
-  class WPushButton;
   class WTree;
+  class WCheckBox;
+  class WPushButton;
 }//namespace Wt
 
 namespace SpecUtils{ enum class SpectrumType : int; }
@@ -96,6 +102,43 @@ protected:
   void startEditSelected();
   
   void deleteSelected();
+
+  // The rest is only used with a button bar (the "Previous..." window): sizes, exporting states, and a
+  //  select mode to export or delete several states (or delete unsaved spectra) at once.
+
+  /** Shows a checkbox on each state (and unsaved spectrum) row, and Export/Delete buttons for them. */
+  void setSelectMode( const bool select );
+
+  /** Checks, or un-checks, every enabled checkbox. */
+  void setAllChecked( const bool checked );
+
+  /** Updates the summary text, the Export/Delete buttons, and what Export writes, from what is checked. */
+  void updateCheckedSummary();
+
+  void startDeleteChecked();
+  void deleteChecked();
+
+  /** Removes a node, and its descendants, from the tree and from every lookup. */
+  void removeTreeNode( Wt::WTreeNode *node );
+
+  /** The database ids of the spectrum files open in this session now (they can not be deleted). */
+  std::set<long long> openFileIds() const;
+
+  /** The checked top-level states (by tree row), and unsaved spectra. */
+  std::vector<Wt::WTreeNode *> checkedStateNodes() const;
+  std::vector<Wt::WTreeNode *> checkedFileNodes() const;
+
+  /** Bytes of the spectra of a state, or of a top-level state with its tags and auto-saved work. */
+  size_t stateBytes( const Wt::Dbo::ptr<UserState> &state, const bool withChildren ) const;
+
+  /** Bytes of the unsaved spectra still listed. */
+  size_t unsavedBytes() const;
+
+  /** The label of the "unsaved spectra" node, with how many there are and their size. */
+  void updateUnsavedNodeLabel();
+
+  /** Serves a package of saved states (see UserStatePackage), generated when requested. */
+  class ExportResource;
   
   std::map < Wt::WTreeNode *, Wt::Dbo::ptr < UserState > > m_UserStateLookup;
   std::map < Wt::WTreeNode *, Wt::Dbo::ptr < UserFileInDb > > m_UserFileInDbLookup;
@@ -122,6 +165,27 @@ protected:
   Wt::Core::observing_ptr<AuxWindow> m_editWindow;
   
   int m_nrows;
+
+  /** A button bar was given: rows can be edited, exported, and deleted. */
+  bool m_manageMode;
+
+  /** For the export resources only (they run off the session thread); never used by this widget. */
+  std::shared_ptr<DataBaseUtils::DbSession> m_exportSql;
+
+  std::map<long long,size_t> m_fileBytes;   ///< spectrum file id -> bytes stored
+  std::map<long long,size_t> m_stateBytes;  ///< top-level state id -> bytes, with its tags and auto-saved work
+
+  std::map<Wt::WTreeNode *,Wt::WCheckBox *> m_stateChecks;  ///< top-level state rows
+  std::map<Wt::WTreeNode *,Wt::WCheckBox *> m_fileChecks;   ///< unsaved spectrum rows
+  std::set<long long> m_openFileIds;        ///< spectrum files open in this session (not deletable)
+
+  Wt::WTreeNode *m_unsavedNode;
+  Wt::WCheckBox *m_unsavedAllCheck;
+  Wt::WCheckBox *m_selectModeCb;
+  Wt::WText *m_summaryTxt;
+  Wt::WContainerWidget *m_allNone;
+  Wt::WPushButton *m_exportBtn;
+  Wt::WPushButton *m_deleteBtn;
 };//class SnapshotBrowser
 
 

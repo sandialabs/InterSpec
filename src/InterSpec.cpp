@@ -6033,12 +6033,14 @@ void InterSpec::finishStoreStateInDb( const WString &name,
   
   if( parent )
   {
+    // Names are user text, shown in an XHTML message: escape them (a '&' would otherwise not parse).
     WString msg = WString::tr("db-new-tag");
-    passMessage( msg.arg(name).arg(parent.get()->name), WarningWidget::WarningMsgInfo );
+    passMessage( msg.arg( Wt::Utils::htmlEncode(name) ).arg( Wt::Utils::htmlEncode(parent.get()->name) ),
+                 WarningWidget::WarningMsgInfo );
   }else
   {
     WString msg = WString::tr("db-new-snapshot");
-    passMessage( msg.arg(name), WarningWidget::WarningMsgSave );
+    passMessage( msg.arg( Wt::Utils::htmlEncode(name) ), WarningWidget::WarningMsgSave );
   }
   
   // Connect to the new state; for a new tag, we stay connected to its parent state
@@ -6502,7 +6504,7 @@ void InterSpec::stateSave()
   try
   {
     saveStateToDb( state );
-    passMessage( WString::tr("db-updated-state").arg( state->name ), WarningWidget::WarningMsgSave );
+    passMessage( WString::tr("db-updated-state").arg( Wt::Utils::htmlEncode( state->name ) ), WarningWidget::WarningMsgSave );
   }catch( FileToLargeForDbException &e )
   {
     passMessage( e.message(), WarningWidget::WarningMsgHigh );
