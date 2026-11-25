@@ -2383,6 +2383,22 @@ void setLegacyEfficiencyFromResponse( DetectorPeakResponse &drf,
     throw runtime_error( "setLegacyEfficiencyFromResponse: the response gave fewer"
                          " than two positive efficiencies." );
 
+  // A total-efficiency curve the DRF already has (e.g., a GADRAS one) is per photon crossing its
+  //  stated disk: put it on the active face too, as the curve below is - else it is read against a
+  //  disk it was not quoted for.  (The full-energy curve this re-quotes is replaced just below.)
+  if( drf.totalEfficiencyCurve() && (drf.detectorDiameter() > 0.0f)
+      && (drf.geometryType() == DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic) )
+  {
+    try
+    {
+      drf.restateReferenceDisk( 2.0 * face_a_cm * PhysicalUnits::cm,
+                                activeFaceSetback( response->descriptor ) * PhysicalUnits::cm );
+    }catch( std::exception & )
+    {
+      //no valid full-energy curve to re-quote along with it (a DRF from geometry alone): nothing stated
+    }
+  }//if( the DRF has a total-efficiency curve )
+
   // setEfficiencyPoints resets the flags and the DRF source along with the curve, so carry the
   //  source across ourselves.
   const DetectorPeakResponse::DrfSource source = drf.drfSource();

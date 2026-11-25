@@ -7717,7 +7717,24 @@ void DetectorPeakResponse::restateReferenceDisk( const double diameter, const do
   const double ratio = static_cast<double>( m_detectorDiameter ) / diameter;
   const double factor = ratio * ratio;
 
-  const auto requoted = [factor]( const DetectorEfficiencyCurve &curve ) -> shared_ptr<const DetectorEfficiencyCurve> {
+  // The total-efficiency curve is intrinsic whatever the full-energy one is.  Kept as the measurement,
+  //  an absolute curve gives an intrinsic that moves by Omega_old(D)/Omega_new(D)
+  //  (#absoluteToIntrinsicMultiple), so the total moves by the same: both then stay exact at the
+  //  measured distance D, and their ratio - the peak-to-total - at every distance.
+  double total_factor = factor;
+  if( absolute )
+  {
+    total_factor = 1.0;
+    if( m_absoluteEfficiencyDistance >= 0.0 )
+    {
+      const double old_omega = fractionalSolidAngle( m_detectorDiameter, m_absoluteEfficiencyDistance + m_detectorSetback );
+      const double new_omega = fractionalSolidAngle( diameter, m_absoluteEfficiencyDistance + setback );
+      if( (old_omega > 0.0) && (new_omega > 0.0) )
+        total_factor = old_omega / new_omega;
+    }
+  }//if( absolute )
+
+  const auto requoted = []( const DetectorEfficiencyCurve &curve, const double factor ) -> shared_ptr<const DetectorEfficiencyCurve> {
     // scaledByConstant wraps a formula's parsed function but keeps its text, which is what gets
     //  serialized - so rewrite the formula itself, keeping the (separately held) uncertainty.
     if( curve.form() == kFunctialEfficienyForm )
@@ -7733,19 +7750,16 @@ void DetectorPeakResponse::restateReferenceDisk( const double diameter, const do
     return make_shared<DetectorEfficiencyCurve>( curve.scaledByConstant( factor ) );
   };//requoted
 
-  if( fabs(factor - 1.0) > 1.0e-12 )
-  {
-    // Build both before assigning either, so a throw leaves this DRF as it was.  An absolute curve
-    //  is the measurement itself - what it is divided by to give the intrinsic (#absoluteToIntrinsicMultiple)
-    //  follows the new disk on its own, keeping the efficiency at the measured distance exact.
-    shared_ptr<const DetectorEfficiencyCurve> fep = absolute ? m_efficiency : requoted( *m_efficiency );
-    shared_ptr<const DetectorEfficiencyCurve> total = m_totalEfficiency;
-    if( total && total->isValid() )
-      total = requoted( *total );
-
-    m_efficiency = fep;
-    m_totalEfficiency = total;
-  }//if( the disk changes size )
+  // Build both before assigning either, so a throw leaves this DRF as it was.  An absolute curve
+  //  is the measurement itself - what it is divided by to give the intrinsic (#absoluteToIntrinsicMultiple)
+  //  follows the new disk on its own, keeping the efficiency at the measured distance exact.
+  const bool requote_fep = !absolute && (fabs(factor - 1.0) > 1.0e-12);
+  const bool requote_total = m_totalEfficiency && m_totalEfficiency->isValid() && (fabs(total_factor - 1.0) > 1.0e-12);
+  const shared_ptr<const DetectorEfficiencyCurve> fep = requote_fep ? requoted( *m_efficiency, factor ) : m_efficiency;
+  const shared_ptr<const DetectorEfficiencyCurve> total
+                                  = requote_total ? requoted( *m_totalEfficiency, total_factor ) : m_totalEfficiency;
+  m_efficiency = fep;
+  m_totalEfficiency = total;
 
   m_detectorDiameter = static_cast<float>( diameter );
   m_detectorSetback = setback;

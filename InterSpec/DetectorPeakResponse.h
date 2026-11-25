@@ -1496,7 +1496,9 @@ public:
    flat-disk model multiplies them back by that disk's solid angle, the far-field absolute
    efficiency - and anything an attached response answers - is unchanged; only the near-field
    flat-disk shape follows the new disk.  A FarFieldAbsolute curve is left as it is (it is the
-   measurement); only the disk changes, so the efficiency at its measured distance stays exact.
+   measurement); only the disk changes, so the efficiency at its measured distance stays exact - and
+   the total-efficiency curve (intrinsic, for either) is re-quoted so it does too, which keeps the
+   peak-to-total at every distance.
 
    A formula curve is rewritten as "factor*(formula)", so the factor survives serialization.  The
    (fractional) uncertainties and the measured points are unaffected.  Use

@@ -609,8 +609,9 @@ namespace CeeLoUtils
 
   /** Puts @p drf on its attached response's active crystal face (#activeFaceRadius,
    #activeFaceSetback), if it is not already: re-quotes the stored curves against that disk with
-   DetectorPeakResponse::restateReferenceDisk, which leaves every far-field efficiency - and the
-   response itself - unchanged.  Called wherever a response is attached to a detector whose stated
+   DetectorPeakResponse::restateReferenceDisk, which leaves the response itself unchanged, and every
+   far-field efficiency of an intrinsic curve (an absolute curve, and its total, stay exact at the
+   distance it was measured at instead).  Called wherever a response is attached to a detector whose stated
    diameter came from somewhere else (a GADRAS Efficiency.csv, a diameter-only characterization, an
    import), so that one disk serves the response, the stored curve, and the flat-disk model.
 
