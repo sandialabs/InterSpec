@@ -581,7 +581,7 @@ BOOST_AUTO_TEST_CASE( database_rows_merge_and_cache )
   {
     DataBaseUtils::DbTransaction transaction( *sql );
     Wt::Dbo::ptr<InterSpecUser> user = sql->session()->add(
-                       std::make_unique<InterSpecUser>( "drf-library-test", InterSpecUser::Desktop ) );
+                       std::make_unique<InterSpecUser>( "drf-library-test", InterSpecDeviceType::Desktop ) );
     transaction.commit();
     user_id = user.id();
   }

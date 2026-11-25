@@ -64,12 +64,14 @@
 #endif
 
 #include "3rdparty/date/include/date/date.h"
+#include "external_libs/SpecUtils/3rdparty/nlohmann/json.hpp"
 
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/PopupDiv.h"
 #include "SpecUtils/DateTime.h"
 #include "InterSpec/InterSpec.h"
 #include "SpecUtils/Filesystem.h"
+#include "SpecUtils/StringAlgo.h"
 #include "InterSpec/InterSpecUser.h"
 #include "InterSpec/DataBaseUtils.h"
 #include "InterSpec/DetectorPeakResponse.h"
@@ -424,6 +426,38 @@ UserState::UserState()
     showingPeakLabels( 0 ), showingWindows( 0 )
 {
 }
+
+
+void UserState::addProvenanceEvent( std::string &provenance, const std::string &event,
+                                    const std::vector<std::pair<std::string,std::string>> &details )
+{
+  nlohmann::json events = nlohmann::json::array();
+  nlohmann::json entry = nlohmann::json::object();
+  if( !SpecUtils::trim_copy( provenance ).empty() )
+  {
+    try
+    {
+      nlohmann::json previous = nlohmann::json::parse( provenance );
+      if( previous.is_array() )
+        events = std::move( previous );
+      else
+        entry["previous"] = provenance;
+    }catch( std::exception & )
+    {
+      entry["previous"] = provenance;
+    }
+  }//if( there is already a provenance )
+
+  const auto now = chrono::time_point_cast<chrono::microseconds>( chrono::system_clock::now() );
+  entry["event"] = event;
+  entry["utc"] = SpecUtils::to_extended_iso_string( now ) + "Z";
+  for( const pair<string,string> &detail : details )
+    entry[detail.first] = detail.second;
+  events.push_back( std::move( entry ) );
+
+  // Details may come from files from elsewhere: replace, rather than throw on, invalid UTF-8.
+  provenance = events.dump( -1, ' ', false, nlohmann::json::error_handler_t::replace );
+}//void UserState::addProvenanceEvent(...)
 
 
 void UserState::removeFromDatabase( Wt::Dbo::ptr<UserState> state,
@@ -890,7 +924,7 @@ InterSpecUser::InterSpecUser()
 InterSpecUser::InterSpecUser( const std::string &username,
                               InterSpecUser::DeviceType type )
  : m_userName( username ),
-   m_deviceType( type ),
+   m_deviceType( static_cast<int>( type ) ),
    m_accessCount( 0 ),
    m_spectraFilesOpened( 0 ),
    m_firstAccessUTC( boost::posix_time::second_clock::universal_time() )
@@ -898,14 +932,40 @@ InterSpecUser::InterSpecUser( const std::string &username,
 }//InterSpecUser::InterSpecUser(...)
 
 
+Wt::Dbo::ptr<InterSpecUser> InterSpecUser::findForLogin( Wt::Dbo::Session &session,
+                                                       const std::string &userName )
+{
+  // The old per-device names only count with the device type they were made with, so a user that is
+  //  really called, e.g., "bob_phone" is never taken for "bob".
+  const Dbo::collection<Dbo::ptr<InterSpecUser>> users = session.find<InterSpecUser>()
+    .where( "userName = ? OR (userName = ? AND deviceType = ?) OR (userName = ? AND deviceType = ?)" )
+    .bind( userName )
+    .bind( userName + "_phone" ).bind( static_cast<int>( InterSpecDeviceType::Phone ) )
+    .bind( userName + "_tablet" ).bind( static_cast<int>( InterSpecDeviceType::Tablet ) )
+    .orderBy( "currentAccessStartUTC DESC, previousAccessUTC DESC, id DESC" )
+    .limit( 1 );
+
+  for( const Dbo::ptr<InterSpecUser> &user : users )
+    return user;
+
+  return Dbo::ptr<InterSpecUser>();
+}//findForLogin(...)
+
+
 const std::string &InterSpecUser::userName() const
 {
   return m_userName;
 }
 
-int InterSpecUser::deviceType() const
+InterSpecUser::DeviceType InterSpecUser::deviceType() const
 {
-  return m_deviceType;
+  switch( m_deviceType )
+  {
+    case static_cast<int>( InterSpecDeviceType::Phone ):  return InterSpecDeviceType::Phone;
+    case static_cast<int>( InterSpecDeviceType::Tablet ): return InterSpecDeviceType::Tablet;
+    default: break;
+  }
+  return InterSpecDeviceType::Desktop;
 }
 
 

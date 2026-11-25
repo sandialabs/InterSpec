@@ -28,6 +28,7 @@
 #include <chrono>
 #include <string>
 #include <vector>
+#include <utility>
 
 #include <Wt/WAny.h>
 #include <boost/date_time.hpp>
@@ -129,7 +130,7 @@ class InterSpecUser;
 //The database this InterSpec is using; if higher than database registry, will
 //  automatically update tables at next execution
 //  See DataBaseVersionUpgrade.cpp/.h
-#define DB_SCHEMA_VERSION 15
+#define DB_SCHEMA_VERSION 16
 
 
 namespace Wt
@@ -239,6 +240,20 @@ public:
 };//class UserOption
 
 
+/** The kind of device a session is on (from InterSpecApp::isPhone / isTablet).
+
+ At namespace scope (rather than in InterSpecUser), with a fixed underlying type, so other headers can declare
+ it (`enum class InterSpecDeviceType : int;`) without including this one.  The values are stored in the
+ database (InterSpecUser's "deviceType" column), so must not change.
+ */
+enum class InterSpecDeviceType : int
+{
+  Desktop = 0,
+  Phone = 1,
+  Tablet = 2
+};
+
+
 /** The user information in the database.
  
  This stores preferences, saved states, previously opened spectra, and use statistics.
@@ -253,12 +268,7 @@ class InterSpecUser
   //  the main gui thread or when you have a active DataBaseUtils::DbTransaction
   //  in order to avoid potential multithreading issue.
 public:
-  enum DeviceType
-  {
-    Desktop = 0x0,
-    PhoneDevice = 0x1,
-    TabletDevice = 0x2
-  };
+  using DeviceType = InterSpecDeviceType;
 
   /** The file name of the default preferences XML file.  File name is relative
       to InterSpec::dataDirectory(), and has a default value of
@@ -276,10 +286,21 @@ public:
   //InterSpecUser(): constructor for a new user.  No preferences will be
   //  associated for this user.
   InterSpecUser( const std::string &username, DeviceType type );
+
+  /** The user to use for `userName`: before database schema 16, InterSpec gave phones and tablets their
+   own user ("<userName>_phone", "<userName>_tablet"); the database upgrade merges those
+   into "<userName>" on non-web builds (see DataBaseVersionUpgrade), but if that has not happened (e.g.,
+   it failed), this returns the most recently used of them, so the user carries on where they were.
+   Returns a null pointer if there is no such user.  Must be called within a transaction.
+   */
+  static Wt::Dbo::ptr<InterSpecUser> findForLogin( Wt::Dbo::Session &session, const std::string &userName );
   
   const std::string &userName() const;
   
-  int deviceType() const;
+  /** The device the user was made on, on web deployments; on other builds Desktop since schema 16, as a user
+   is for every device.  Only used to recognize the per-device users older versions made.
+   */
+  DeviceType deviceType() const;
   
   /** The number of new InterSpec sessions that has been created for this user. */
   int accessCount() const;
@@ -359,7 +380,7 @@ protected:
   
     
   std::string m_userName;
-  int m_deviceType;
+  int m_deviceType;  //an InterSpecDeviceType, as stored in the database
   int m_accessCount;
   int m_spectraFilesOpened;
   boost::posix_time::ptime m_firstAccessUTC;
@@ -808,6 +829,12 @@ struct UserState
    */
   static void removeFromDatabase( Wt::Dbo::ptr<UserState> state,
                                  DataBaseUtils::DbSession &session );
+
+  /** Appends an event to a `provenance` value (a JSON array of objects): `{"event": event, "utc": <now>,
+   <details>...}`.  A `provenance` that is not a JSON array is kept, as the "previous" value of the event.
+   */
+  static void addProvenanceEvent( std::string &provenance, const std::string &event,
+                                  const std::vector<std::pair<std::string,std::string>> &details );
   
   Wt::Dbo::ptr<InterSpecUser> user;
     
@@ -872,6 +899,12 @@ struct UserState
   // Note: we are including the whole color theme definition here, and not a link to the theme in
   //   the database.  
   std::string colorThemeJson;
+
+  /** Where this state came from, if not made in this database: a JSON array of events, oldest first (e.g.,
+   imported from a package, or merged in from another user by the schema 16 upgrade); see
+   #addProvenanceEvent.  Empty for states made here.  Not shown to the user; added in schema 16.
+   */
+  std::string provenance;
   
   template<class Action>
   void persist( Action &a )
@@ -932,6 +965,7 @@ struct UserState
     Wt::Dbo::field( a, detectionSensitivityToolUri, "DetectionSensitivityToolUri" );
     Wt::Dbo::field( a, simpleMdaUri, "SimpleMdaUri" );
     Wt::Dbo::field( a, decayBatchUri, "DecayBatchUri" );
+    Wt::Dbo::field( a, provenance, "Provenance" );
   }//void persist( Action &a )
 };//struct UserState
 

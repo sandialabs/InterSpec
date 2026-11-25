@@ -715,10 +715,13 @@ InterSpec::InterSpec()
   }//if( no username )
 
   
+#if( BUILD_FOR_WEB_DEPLOYMENT )
+  // Web deployments keep a user per device type (as all builds did before database schema 16).
   if( app->isPhone() )
     username += "_phone";
   else if( app->isTablet() )
     username += "_tablet";
+#endif
 
 // Set up the session; open the database.
   m_sql.reset( new DataBaseUtils::DbSession() );
@@ -727,19 +730,30 @@ InterSpec::InterSpec()
   // Try to find the user in the database, if not, make a new entry
   {//begin interacting with DB
     DataBaseUtils::DbTransaction transaction( *m_sql );
+#if( BUILD_FOR_WEB_DEPLOYMENT )
     m_user = m_sql->session()->find< InterSpecUser >().where( "userName = ?" )
                          .bind( username ).limit(1).resultValue();
+#else
+    // One user for all device types; the database upgrade merged the "_phone"/"_tablet" users older
+    //  versions made, and if that has not happened, this picks the one last used.
+    m_user = InterSpecUser::findForLogin( *m_sql->session(), username );
+#endif
     
     if( m_user )
     {
       
     }else
     {
-      InterSpecUser::DeviceType type = InterSpecUser::Desktop;
+      // Only web deployments still make users per device type; elsewhere a user is for every device, so is
+      //  marked as a desktop one, so it is never taken for a per-device user older versions made (see
+      //  DataBaseVersionUpgrade::mergeDeviceSplitUsers).
+      InterSpecDeviceType type = InterSpecDeviceType::Desktop;
+#if( BUILD_FOR_WEB_DEPLOYMENT )
       if( app->isPhone() )
-        type = InterSpecUser::PhoneDevice;
+        type = InterSpecDeviceType::Phone;
       else if( app->isTablet() )
-        type = InterSpecUser::TabletDevice;
+        type = InterSpecDeviceType::Tablet;
+#endif
     
       m_user = m_sql->session()->add( std::make_unique<InterSpecUser>( username, type ) );
     }//if( m_user ) / else
