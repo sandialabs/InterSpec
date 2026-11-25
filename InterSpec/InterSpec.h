@@ -1317,15 +1317,13 @@ public:
                                      const bool dataDisplayChanged );
 protected:
 
-  //doFinishupSetSpectrumWork(...): intended to do things like calculate the
-  //  continuum in the background, or guess and load the detector, from a
-  //  background thread (in the WServer thread pool).  The reason this function
-  //  is necessary is so that after doing these standard operations, the
-  //  modified and modifiedSinceDecode statuses can be reset since we shouldnt
-  //  consider these standard things modifications.
-  //  Note that the WApplication::UpdateLock is not taken while the workers are
-  //  doing their thing, so you should explicitly do this if necassarry, or call
-  //  this function from within the main loop.
+  //doFinishupSetSpectrumWork(...): runs the workers (e.g., guessing the detector response, or
+  //  checking for parse warnings) on a thread pool, from a background thread (in the WServer
+  //  thread pool), and waits for them to finish.
+  //  The workers must not modify `meas` themselves: the WApplication::UpdateLock is not held while
+  //  they run, so any change to `meas` must be posted to the session (WServer::post), and if it is
+  //  not a user modification, that posted function should keep the modified/modifiedSinceDecode
+  //  flags as they were (see loadDetectorResponseFunction).
   static void doFinishupSetSpectrumWork( std::shared_ptr<SpecMeas> meas,
                             std::vector<std::function<void(void)> > workers );
   

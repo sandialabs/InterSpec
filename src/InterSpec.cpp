@@ -13031,29 +13031,16 @@ void InterSpec::doFinishupSetSpectrumWork( std::shared_ptr<SpecMeas> meas,
 {
   if( !meas || workers.empty() )
     return;
-  
-  bool modified, modifiedSinceDecode;
-  
-  {//begin codeblock to access meas
-    std::lock_guard<std::recursive_mutex> scoped_lock( meas->mutex() );
-    modified = meas->modified();
-    modifiedSinceDecode = meas->modified_since_decode();
-  }//end codeblock to access meas
-  
-  {
-    SpecUtilsAsync::ThreadPool pool;
-    for( size_t i = 0; i < workers.size(); ++i )
-      pool.post( workers[i] );
-    pool.join();
-  }
-  
-  {//begin codeblock to access meas
-    std::lock_guard<std::recursive_mutex> scoped_lock( meas->mutex() );
-    if( !modified )
-      meas->reset_modified();
-    if( !modifiedSinceDecode )
-      meas->reset_modified_since_decode();
-  }//end codeblock to access meas
+
+  // The workers do not modify `meas` (changes go through `WServer::post` to the session, which keeps
+  //  the modified flags itself - see `loadDetectorResponseFunction`), so the modified flags are not
+  //  saved and restored around them: the session thread may legitimately modify `meas` (e.g., the user
+  //  adds a peak) while they run - especially while they wait on the database - and restoring the
+  //  flags would discard that change, so it would never be auto-saved.
+  SpecUtilsAsync::ThreadPool pool;
+  for( size_t i = 0; i < workers.size(); ++i )
+    pool.post( workers[i] );
+  pool.join();
 }//void InterSpec::doFinishupSetSpectrumWork( std::function<void(void)> workers )
 
 
@@ -13204,7 +13191,9 @@ void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
           {
             auto drfcopy = std::make_shared<DetectorPeakResponse>( *drf );
             const long long userId = m_user.id();
-            std::function<void(void)> worker = [drfcopy, userId, sql = m_sql](){
+            // A database session of the worker's own: Dbo sessions (and their pointers) are not thread safe.
+            auto worker_sql = std::make_shared<DataBaseUtils::DbSession>( *m_sql );
+            std::function<void(void)> worker = [drfcopy, userId, sql = worker_sql](){
               DrfSelect::updateLastUsedTimeOrAddToDb( drfcopy, userId, sql );
             };
             WServer::instance()->ioService().boost::asio::io_service::post( worker );
@@ -13229,8 +13218,10 @@ void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
             const long long db_user_id = m_user.id();
             const string gadras_paths = DrfSelect::gadrasDrfSearchPaths( this );
             const WidgetUtils::WidgetHandle viewerHandle( this );
+            // A database session of the worker's own: Dbo sessions (and their pointers) are not thread safe.
+            auto worker_sql = std::make_shared<DataBaseUtils::DbSession>( *m_sql );
             std::function<void()> worker = [meas, type, serial_num, manufacturer, model, doLoadDefault,
-                                            sql = m_sql, db_user_id, gadras_paths, viewerHandle, sessionId](){
+                                            sql = worker_sql, db_user_id, gadras_paths, viewerHandle, sessionId](){
               loadDetectorResponseFunction( meas, type, serial_num, manufacturer, model, doLoadDefault,
                                             sql, db_user_id, gadras_paths, viewerHandle, sessionId );
             };

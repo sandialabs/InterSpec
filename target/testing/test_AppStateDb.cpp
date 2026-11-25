@@ -34,6 +34,8 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include <thread>
+#include <chrono>
 
 #define BOOST_TEST_MODULE TestAppStateDb
 #include <boost/test/included/unit_test.hpp>
@@ -1029,6 +1031,9 @@ BOOST_FIXTURE_TEST_CASE( ReconnectAfterSwitchingViaFileManager, StateFixture )
   m_manager->removeFromSpectrumInfoCache( fromState, false );
   const weak_ptr<SpecMeas> weakFromState = fromState;
   fromState.reset();
+  // The background work displaying it started (e.g., looking up its detector response) may hold it a moment longer.
+  for( int i = 0; (i < 5000) && !weakFromState.expired(); ++i )
+    std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
   BOOST_REQUIRE_MESSAGE( weakFromState.expired(), "File from state is still referenced elsewhere" );
 
   displayViaFileManager( stateHeader );
