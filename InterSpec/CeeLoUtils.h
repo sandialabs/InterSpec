@@ -194,6 +194,10 @@ namespace CeeLoUtils
    query with the flat-disk solid angle and cannot answer off-axis at all, despite the import having
    handed us both halves of a proper transfer.
 
+   Once attached, the DRF is put on the response's active crystal face (#restateOnActiveFace): its
+   curve is re-quoted onto that disk and its diameter, setback and hash change, while every far-field
+   efficiency stays what it was.
+
    A no-op (returning false) when the DRF already carries a response, states no geometry, is
    fixed-geometry, or cannot produce a usable anchor.  Never throws.
    */
@@ -216,15 +220,13 @@ namespace CeeLoUtils
 
    That footing is a disk the caller names - the one the efficiency curve in question is (or will
    be) quoted against, i.e. the DRF's stated #DetectorPeakResponse::detectorDiameter, which the
-   flat-disk model multiplies back in - defaulting to the OBJECT disk, `transverse_half_extent()`,
-   which is what Make Detector Response states for a geometry it fits.  Quoting a curve against one
-   disk and reading it back with another scales every efficiency by the ratio of the two (~2.7% for
-   the nai3x3 golden's crystal vs object disk, 2.0x for the czt_box).  It is therefore NOT in
-   general what DetectorPeakResponse::intrinsicEfficiencyEval reports: that quotes the intrinsic
-   against the CRYSTAL disk (#crystalHalfExtent), since "intrinsic" means per photon crossing the
-   crystal face - and that is deliberate: a curve transfer must preserve the ABSOLUTE efficiency,
-   which is what a measurement sees, rather than agree about a convention.  Pinned in
-   test_CeeLoDrfIntegration's `curve_anchor_covariance_flows_to_drf`.
+   flat-disk model multiplies back in - defaulting to the active crystal face (#activeFaceRadius),
+   which is what Make Detector Response states for a geometry it fits, and what
+   DetectorPeakResponse::intrinsicEfficiencyEval quotes against.  Quoting a curve against one disk
+   and reading it back with another scales every efficiency by the ratio of the two.  A curve
+   transfer anchors on the DRF's own stated disk, whatever it is, since it must preserve the
+   ABSOLUTE efficiency, which is what a measurement sees, rather than agree about a convention.
+   Pinned in test_CeeLoDrfIntegration's `curve_anchor_covariance_flows_to_drf`.
 
    Sub-millisecond per evaluation; the ray quadrature is built once
    per distinct distance.  Not thread-safe (build one per thread); the geometry is copied in.
@@ -233,7 +235,7 @@ namespace CeeLoUtils
   {
   public:
     /** @param footing_diameter_cm The disk (cm) #intrinsicFactor quotes the far field against; <= 0
-     for the object disk, 2*`transverse_half_extent()`. */
+     for the active crystal face, 2*#activeFaceRadius. */
     explicit GeometryKernel( const ceelo::GeometryDescriptor &geom, int n_rays = 2048,
                              double footing_diameter_cm = -1.0 );
     ~GeometryKernel();
@@ -247,8 +249,8 @@ namespace CeeLoUtils
 
     /** g(E,d) = K(E,d) * Omega_disk(d_far,a) / K(E,d_far), `a` the footing disk's radius:
      absolute efficiency at `face_dist_cm` divided by this is the far-field intrinsic efficiency on
-     that footing (see above) - not DetectorPeakResponse::intrinsicEfficiencyEval's crystal-disk
-     one.  Reduces to the footing disk's solid angle fraction far from the detector. */
+     that footing (see above) - DetectorPeakResponse::intrinsicEfficiencyEval's, with the default
+     (active-face) footing.  Reduces to the footing disk's solid angle fraction far from the detector. */
     double intrinsicFactor( double energy_keV, double face_dist_cm );
 
     /** d ln(g)/d(d) at `face_dist_cm`, per cm (central difference) - about -2/d far from the
@@ -351,12 +353,12 @@ namespace CeeLoUtils
   double farFieldDistanceCm( const ceelo::GeometryDescriptor &gd );
   Eigen::Vector3d farFieldSourcePosition( const ceelo::GeometryDescriptor &gd );
 
-  /** The solid-angle fraction of the CRYSTAL disk (#crystalHalfExtent) at #farFieldDistanceCm: what a
-   response's far-field absolute efficiency is divided by to give its intrinsic efficiency ("per
-   photon crossing the crystal face") - the one definition intrinsicEfficiencyEval and
+  /** The solid-angle fraction of the active crystal face's disk (#activeFaceRadius) at
+   #farFieldDistanceCm: what a response's far-field absolute efficiency is divided by to give its
+   intrinsic efficiency - the one definition intrinsicEfficiencyEval and
    setLegacyEfficiencyFromResponse share.
    */
-  double farFieldCrystalSolidAngle( const ceelo::GeometryDescriptor &gd );
+  double farFieldActiveFaceSolidAngle( const ceelo::GeometryDescriptor &gd );
 
   /** Worker threads for a detector Monte Carlo run from the GUI: all but two cores with 8 or more,
    all but one with 2-7, so the session and the rest of the machine stay responsive.
@@ -574,26 +576,50 @@ namespace CeeLoUtils
 
   //====================== MC response -> legacy DRF curve =====================
 
-  /** The half-extent of the CRYSTAL alone, in cm - `descriptor.dimensions_cm[0]`, falling
-   back to `transverse_half_extent()` when that is unset or non-positive.
+  /** The radius, in cm, of the disk with the area of the ACTIVE crystal's front face: for a cylinder
+   the crystal radius less the side dead layer; for a box the equal-area radius of its active face,
+   `sqrt( (2*half_x - 2*side) * (2*half_y - 2*side) / pi )`.  Falls back to the un-thinned crystal
+   when the dead layer would leave nothing, and to `transverse_half_extent()` when the descriptor
+   gives no crystal dimensions.  A rounded (bulletized) front edge and a bore hole do not enter:
+   they lower the intrinsic efficiency quoted against this disk, which is what they physically do.
 
-   This is the disk every INTRINSIC efficiency in InterSpec is quoted against, and the one
-   `DetectorPeakResponse::m_detectorDiameter` records, so that `efficiency()` multiplying by
-   `fractionalSolidAngle(m_detectorDiameter, ...)` undoes exactly what the intrinsic was
-   divided by.
+   This is the disk every INTRINSIC efficiency of a geometry-modeled detector is quoted against -
+   `DetectorPeakResponse::intrinsicEfficiencyEval`, a curve sampled from a response, and the
+   diameter Make Detector Response records for a geometry it fits - so the "intrinsic" efficiency
+   is per photon arriving at the detector face over the active crystal: the far-field full-energy
+   efficiency divided by this disk's solid angle.  End-cap, gap, and dead-layer losses are in it.
 
    Deliberately NOT `ceelo::GeometryDescriptor::transverse_half_extent()`, whose own header
    says not to use it as a physical radius: it sums the side dead layer, every endcap layer
-   and the collimator onto the crystal, and for a box it is the half-DIAGONAL.  Measured
-   (a/a_crystal)^2 on the shipped goldens, 2026-09-18: 1.03 for a canned 3x3 NaI, 1.09 for
-   an HPGe coax, 1.11 for a Detective-X, 2.00 for the CZT box, and 2.37 with a 2 cm lead
-   collar.  Quoting an intrinsic efficiency against that disk makes the detector look that
-   factor less efficient than it is.
-
+   and the collimator onto the crystal, and for a box it is the half-DIAGONAL.
    `transverse_half_extent()` remains the right scale for a far-field DISTANCE, which is
    about the whole object rather than the crystal.
    */
-  double crystalHalfExtent( const ceelo::GeometryDescriptor &descriptor );
+  double activeFaceRadius( const ceelo::GeometryDescriptor &descriptor );
+
+  /** The distance, in cm, from the detector face to the ACTIVE crystal's front face: the attenuator
+   shells' front thicknesses (`endcap_front_offset_cm()`) plus the front dead layer.  The setback
+   that pairs with #activeFaceRadius.
+
+   Not where a source is placed (`endcap_front_offset_cm()` is, correctly, since the dead layer is
+   inside the crystal solid) - only what a flat-disk solid angle, or splitting an efficiency into
+   "solid angle x intrinsic", measures distance to.
+   */
+  double activeFaceSetback( const ceelo::GeometryDescriptor &descriptor );
+
+  /** Puts @p drf on its attached response's active crystal face (#activeFaceRadius,
+   #activeFaceSetback), if it is not already: re-quotes the stored curves against that disk with
+   DetectorPeakResponse::restateReferenceDisk, which leaves every far-field efficiency - and the
+   response itself - unchanged.  Called wherever a response is attached to a detector whose stated
+   diameter came from somewhere else (a GADRAS Efficiency.csv, a diameter-only characterization, an
+   import), so that one disk serves the response, the stored curve, and the flat-disk model.
+
+   Setback differences under 0.02 mm (e.g. the 0.01 mm minimum layer a GADRAS geometry with no
+   setback is given) are left alone.  Only for a far-field (intrinsic or absolute) DRF with a
+   response attached; otherwise, or on any failure, does nothing.  Returns whether @p drf was
+   changed (its hash then changes too).  Never throws.
+   */
+  bool restateOnActiveFace( DetectorPeakResponse &drf );
 
 
   /** Fills @p drf's ordinary (non-CeeLo) intrinsic efficiency curve by sampling
@@ -613,7 +639,8 @@ namespace CeeLoUtils
    crystal K-edge so the interpolated curve never bridges one.  The per-point MC
    sigma is carried into `EnergyEffPoint::efficiencyUncert`.
 
-   The detector diameter (the crystal's), setback (the response's endcap offset), geometry type and
+   The detector diameter and setback (the active crystal face's - #activeFaceRadius,
+   #activeFaceSetback), geometry type and
    energy range are taken from the response, so the flat-disk model places the crystal where the
    response does; @p drf's DRF-source is preserved across the call.
 

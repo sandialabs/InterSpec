@@ -49,8 +49,9 @@ spectrum is displayed: it survives loading the next file. `drf_list` shows it at
 - `seed_from` starts from the current DRF, a library DRF, a detector file that describes a
   geometry (ANGLE .outx/.detx, GADRAS Detector.dat, an InterSpec DRF XML or N42), or the
   workspace's own description (`{"source": "workspace"}`, to change one part of it).
-- Check the result's `problems`, `derived` (volumes, the diameter the DRF is quoted against, the
-  face-to-crystal distance) and `check` (what was assumed). `drf_geometry_image` draws it - look.
+- Check the result's `problems`, `derived` (volumes, the diameter the DRF is quoted against - the
+  active crystal's, less the side dead layer - the face-to-crystal and face-to-active-crystal
+  distances) and `check` (what was assumed). `drf_geometry_image` draws it - look.
 
 ### 2. Add each calibration spectrum - `drf_add_foreground`
 

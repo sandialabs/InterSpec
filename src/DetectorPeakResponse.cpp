@@ -1594,21 +1594,20 @@ DetectorPeakResponse::EffEval DetectorPeakResponse::intrinsicEfficiencyEval( con
   if( m_ceeloResponse )
   {
     // Intrinsic = absolute / geometric solid angle, in the true far field of the
-    //  parameterized response.  Two DIFFERENT radii, deliberately:
+    //  parameterized response (the near-field effects - where in the crystal gammas interact,
+    //  side entry - all vanish there, so the setback drops out).  Two DIFFERENT radii, deliberately:
     //   - the far-field DISTANCE is set by `transverse_half_extent()`, which is about the
     //     whole object (crystal + dead layer + endcaps + any collimator) - that is the
     //     scale the inverse-square limit has to clear;
-    //   - the SOLID ANGLE is the CRYSTAL's, because "intrinsic" means per photon crossing
-    //     the crystal face.  This used to use the transverse extent for both, which put it
-    //     at odds with CeeLoUtils::setLegacyEfficiencyFromResponse - the function that
-    //     builds the stored curve, and that sets #m_detectorDiameter, which #efficiency
-    //     multiplies back in.  The two disagreed by (a/a_crystal)^2: 1.03x for a canned
-    //     3x3 NaI, 1.09x for an HPGe coax, 2.00x for the CZT box (a box's transverse
-    //     half-extent is its half-DIAGONAL) and 2.37x with a 2 cm lead collar.
+    //   - the SOLID ANGLE is the ACTIVE crystal face's (CeeLoUtils::activeFaceRadius: less the
+    //     side dead layer; the equal-area circle for a box), so "intrinsic" is per photon
+    //     arriving at the detector face over the active crystal - the disk
+    //     CeeLoUtils::setLegacyEfficiencyFromResponse and Make Detector Response record as
+    //     #m_detectorDiameter, which #efficiency multiplies back in.
     const Eigen::Vector3d pos = CeeLoUtils::farFieldSourcePosition( m_ceeloResponse->descriptor );
     const ceelo::EffResult res = m_ceeloResponse->eps_fep_at( energy, pos,
                                                               *ceeloCache().quadrature( pos ) );
-    const double omega = CeeLoUtils::farFieldCrystalSolidAngle( m_ceeloResponse->descriptor );
+    const double omega = CeeLoUtils::farFieldActiveFaceSolidAngle( m_ceeloResponse->descriptor );
 
     answer.value = (omega > 0.0) ? (res.value / omega) : 0.0;
     answer.sigma = (omega > 0.0) ? (res.sigma / omega) : 0.0;
@@ -6859,9 +6858,9 @@ double DetectorPeakResponse::modeledCrystalDiameter() const
   if( isFixedGeometry() )
     return 0.0;
 
-  // The crystal disk is what #intrinsicEfficiencyEval quotes a response's intrinsic against
+  // The active crystal face is what #intrinsicEfficiencyEval quotes a response's intrinsic against
   if( m_ceeloResponse )
-    return 2.0 * CeeLoUtils::crystalHalfExtent( m_ceeloResponse->descriptor ) * PhysicalUnits::cm;
+    return 2.0 * CeeLoUtils::activeFaceRadius( m_ceeloResponse->descriptor ) * PhysicalUnits::cm;
 
   return m_detectorDiameter;
 }//modeledCrystalDiameter()
@@ -6873,7 +6872,7 @@ double DetectorPeakResponse::modeledCrystalSetback() const
     return 0.0;
 
   if( m_ceeloResponse )
-    return m_ceeloResponse->descriptor.endcap_front_offset_cm() * PhysicalUnits::cm;
+    return CeeLoUtils::activeFaceSetback( m_ceeloResponse->descriptor ) * PhysicalUnits::cm;
 
   return m_detectorSetback;
 }//modeledCrystalSetback()
@@ -7695,6 +7694,65 @@ void DetectorPeakResponse::setDetectorDiameter( const float diameter )
 }
 
 
+void DetectorPeakResponse::restateReferenceDisk( const double diameter, const double setback )
+{
+  const bool absolute = (m_geomType == EffGeometryType::FarFieldAbsolute);
+  if( (m_geomType != EffGeometryType::FarFieldIntrinsic) && !absolute )
+    throw runtime_error( "restateReferenceDisk: a fixed-geometry efficiency has no reference disk." );
+
+  if( !m_efficiency || !m_efficiency->isValid() )
+    throw runtime_error( "restateReferenceDisk: no efficiency curve to re-quote." );
+
+  if( !(m_detectorDiameter > 0.0f) )
+    throw runtime_error( "restateReferenceDisk: the current diameter is not positive." );
+
+  if( !(diameter > 0.0) || IsInf(diameter) || IsNan(diameter) )
+    throw runtime_error( "restateReferenceDisk: the new diameter must be greater than zero." );
+
+  if( (setback < 0.0) || IsInf(setback) || IsNan(setback) )
+    throw runtime_error( "restateReferenceDisk: the setback must be non-negative." );
+
+  // Per photon crossing the disk, so the curve scales inversely with its area: the far-field
+  //  efficiency, curve x (pi r^2 / 4 pi d^2), is then the same number.
+  const double ratio = static_cast<double>( m_detectorDiameter ) / diameter;
+  const double factor = ratio * ratio;
+
+  const auto requoted = [factor]( const DetectorEfficiencyCurve &curve ) -> shared_ptr<const DetectorEfficiencyCurve> {
+    // scaledByConstant wraps a formula's parsed function but keeps its text, which is what gets
+    //  serialized - so rewrite the formula itself, keeping the (separately held) uncertainty.
+    if( curve.form() == kFunctialEfficienyForm )
+    {
+      char factor_str[64];
+      snprintf( factor_str, sizeof(factor_str), "%.9g", factor );
+      auto answer = make_shared<DetectorEfficiencyCurve>( curve );
+      answer->setRawFields( kFunctialEfficienyForm, curve.energyUnits(), {},
+                            string(factor_str) + "*(" + curve.formula() + ")", {}, {} );
+      return answer;
+    }//if( a formula )
+
+    return make_shared<DetectorEfficiencyCurve>( curve.scaledByConstant( factor ) );
+  };//requoted
+
+  if( fabs(factor - 1.0) > 1.0e-12 )
+  {
+    // Build both before assigning either, so a throw leaves this DRF as it was.  An absolute curve
+    //  is the measurement itself - what it is divided by to give the intrinsic (#absoluteToIntrinsicMultiple)
+    //  follows the new disk on its own, keeping the efficiency at the measured distance exact.
+    shared_ptr<const DetectorEfficiencyCurve> fep = absolute ? m_efficiency : requoted( *m_efficiency );
+    shared_ptr<const DetectorEfficiencyCurve> total = m_totalEfficiency;
+    if( total && total->isValid() )
+      total = requoted( *total );
+
+    m_efficiency = fep;
+    m_totalEfficiency = total;
+  }//if( the disk changes size )
+
+  m_detectorDiameter = static_cast<float>( diameter );
+  m_detectorSetback = setback;
+  computeHash();
+}//restateReferenceDisk(...)
+
+
 void DetectorPeakResponse::setAbsoluteEfficiencyDistance( const double distance )
 {
   if( m_geomType != DetectorPeakResponse::EffGeometryType::FarFieldAbsolute )
@@ -8134,7 +8192,7 @@ std::string DetectorPeakResponse::responseAngleSeriesJSON( const double distance
 
   // The chart's dashed far-field reference is the stored curve, which is quoted against the stated
   //  diameter - so the intrinsic view divides by that disk's solid angle, but with the crystal where
-  //  the response actually puts it (its endcap offset, which the stated setback need not match), so
+  //  the response actually puts it (its active face, which the stated setback need not match), so
   //  a near-field departure from the reference is the response's physics, not a bookkeeping offset.
   //  For a DRF whose curve was sampled from its response the two placements are the same.
   const double diam = detectorDiameter();

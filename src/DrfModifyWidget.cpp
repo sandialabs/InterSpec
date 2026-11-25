@@ -2448,6 +2448,11 @@ std::shared_ptr<DetectorPeakResponse> DrfModifyWidget::buildWorkingDrf( const bo
     }//if( !working->isValid() || anchor_removed )
 
     working->setCeeloResponse( resp );
+
+    // A curve quoted against some other diameter (a diameter-only characterization the response
+    //  was just generated for) is put on the active crystal face the response quotes its intrinsic
+    //  against; a no-op for a curve sampled from the response just above.
+    CeeLoUtils::restateOnActiveFace( *working );
   }else if( includeMcResponse && !m_geometryModeled )
   {
     working->setCeeloResponse( nullptr );  //Flat Disk: detach any geometry-modeled response

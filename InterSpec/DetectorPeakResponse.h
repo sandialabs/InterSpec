@@ -852,8 +852,9 @@ public:
 
    Identical to `efficiencyEval( energy, distance ).value`, so it honours any response
    attached to this DRF: a Monte-Carlo characterization (#ceeloResponse), or the EFFTRAN
-   curve-transfer response CeeLoUtils::attachCurveTransferResponse gives every
-   geometry-bearing DRF at load.  With no response attached this is the legacy flat-disk
+   curve-transfer response CeeLoUtils::attachCurveTransferResponse gives a geometry-bearing DRF
+   when it is imported (a GADRAS Detector.dat, an ANGLE file, ...) - not when a saved one is read
+   back.  With no response attached this is the legacy flat-disk
    value - #flatDiskEfficiency - bit for bit.
 
    Note this is therefore NOT in general
@@ -890,25 +891,25 @@ public:
 
 
   /** The crystal placement #efficiency actually models: with a #ceeloResponse attached, the
-   response's crystal disk (CeeLoUtils::crystalHalfExtent) recessed by the response's endcap offset
-   (`endcap_front_offset_cm()`); otherwise the stated #detectorDiameter and #detectorSetback.  Zero
-   for a fixed-geometry DRF.
+   response's active crystal face - CeeLoUtils::activeFaceRadius, recessed by
+   CeeLoUtils::activeFaceSetback (the endcap layers plus the front dead layer); otherwise the stated
+   #detectorDiameter and #detectorSetback.  Zero for a fixed-geometry DRF.
 
-   The two can disagree - a response's geometry is its own statement of where the crystal is, while
-   the stated diameter and setback are what the legacy curve (#flatDiskEfficiency) was quoted
-   against - so anything that splits an efficiency into "intrinsic x solid angle", or places a
-   flat-disk approximation beside a response-modeled efficiency, must use these rather than the
-   stated values.
+   A detector that has a response attached by InterSpec states these same values (see
+   CeeLoUtils::restateOnActiveFace), but one saved before that, or edited since, need not - and the
+   stated diameter and setback are what the legacy curve (#flatDiskEfficiency) was quoted against -
+   so anything that splits an efficiency into "intrinsic x solid angle", or places a flat-disk
+   approximation beside a response-modeled efficiency, must use these rather than the stated values.
    */
   double modeledCrystalDiameter() const;
   double modeledCrystalSetback() const;
 
   /** The fraction of gammas from an on-axis point source `distance` (PhysicalUnits) from the
-   detector FACE that strike the modeled crystal face: `fractionalSolidAngle( modeledCrystalDiameter(),
+   detector FACE that strike the modeled (active) crystal face: `fractionalSolidAngle( modeledCrystalDiameter(),
    distance + modeledCrystalSetback() )`.  1.0 for a fixed-geometry DRF.
 
    Pairs with #intrinsicEfficiencyEval, which quotes a response's intrinsic efficiency against the
-   same crystal disk: the product is #efficiency exactly for a legacy DRF, and in the far field for
+   same active-face disk: the product is #efficiency exactly for a legacy DRF, and in the far field for
    a response-backed one.
    */
   double geometricEfficiency( const double distance ) const;
@@ -1487,7 +1488,25 @@ public:
   
   /** Throws exception if this is a fixed geometry detector, or if diameter is negative or zero. Recomputes hash. */
   void setDetectorDiameter( const float diameter );
-  
+
+  /** Re-quotes the stored curves against another reference disk without changing any far-field
+   efficiency: the full-energy intrinsic curve (and any total-efficiency curve) is multiplied by
+   (current diameter / @p diameter)^2, and the stated diameter and setback become @p diameter and
+   @p setback (both PhysicalUnits).  Since the curves are per photon crossing the disk, and the
+   flat-disk model multiplies them back by that disk's solid angle, the far-field absolute
+   efficiency - and anything an attached response answers - is unchanged; only the near-field
+   flat-disk shape follows the new disk.  A FarFieldAbsolute curve is left as it is (it is the
+   measurement); only the disk changes, so the efficiency at its measured distance stays exact.
+
+   A formula curve is rewritten as "factor*(formula)", so the factor survives serialization.  The
+   (fractional) uncertainties and the measured points are unaffected.  Use
+   CeeLoUtils::restateOnActiveFace to put a geometry-modeled detector on its active crystal face.
+
+   Throws std::runtime_error unless this is a valid far-field (intrinsic or absolute) DRF with a
+   positive diameter, or for a non-positive @p diameter or negative @p setback.  Recomputes the hash.
+   */
+  void restateReferenceDisk( const double diameter, const double setback );
+
   /** Throws exception if this is not a FarFieldAbsolute detector, or if diameter is negative or zero. Recomputes hash. */
   void setAbsoluteEfficiencyDistance( const double distance );
 

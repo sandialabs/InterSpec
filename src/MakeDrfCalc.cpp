@@ -176,7 +176,8 @@ std::vector<MakeDrfFit::EffFitPoint> intrinsicFitPoints( const MeasuredDrfPoints
 
   // The kernel quotes the far field against the diameter the fitted curve will be stored with, so
   //  the DRF's flat-disk evaluation reads the points back (for Make Detector Response's geometry
-  //  mode that is the object disk; for a re-fit of an existing DRF, whatever diameter it states).
+  //  mode that is the active crystal face; for a re-fit of an existing DRF, whatever diameter it
+  //  states).
   std::unique_ptr<CeeLoUtils::GeometryKernel> kernel;
   if( use_kernel )
     kernel.reset( new CeeLoUtils::GeometryKernel( *geom.geometry, 2048, geom.diameter / PhysicalUnits::cm ) );
@@ -270,10 +271,11 @@ std::shared_ptr<DetectorPeakResponse> assembleDrf( const std::string &name,
   // Before any response is made: they are given it (the fitted equation is one element's).
   drf->setEfficiencyMultiple( geom.efficiencyMultiple );
 
-  // The flat-disk setback: entered directly, or implied by the geometry's front layers
+  // The flat-disk setback: entered directly, or implied by the geometry - its front layers and front
+  //  dead layer, to the active crystal face the diameter is (see CeeLoUtils::activeFaceSetback)
   double setback = geom.setback;
   if( far_field && geom.geometry )
-    setback = geom.geometry->endcap_front_offset_cm() * PhysicalUnits::cm;
+    setback = CeeLoUtils::activeFaceSetback( *geom.geometry ) * PhysicalUnits::cm;
   if( far_field && (setback > 0.0) )
     drf->setDetectorSetback( setback );
 
@@ -410,6 +412,11 @@ std::shared_ptr<DetectorPeakResponse> assembleDrf( const std::string &name,
       cerr << "MakeDrfCalc::assembleDrf: could not build the curve-transfer response: " << e.what() << endl;
     }
   }//if( mcResponse ) / else if( geometry )
+
+  // Make Detector Response states the active crystal face for a geometry it fits, so this is a no-op
+  //  from there; any other caller's diameter is re-quoted onto it, keeping the response and every
+  //  far-field efficiency as they are.
+  CeeLoUtils::restateOnActiveFace( *drf );
 
   if( !drf->isValid() )
     throw runtime_error( "DRF wasnt valid after creation" );

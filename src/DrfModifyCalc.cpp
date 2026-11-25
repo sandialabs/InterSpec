@@ -633,6 +633,10 @@ bool applyResolvingTimeChange( DetectorPeakResponse &working, const double origT
       working.setCeeloResponse( nullptr );
       const shared_ptr<const DetectorPeakResponse> drf_ptr( shared_ptr<const void>(), &working );  //not owning
       working.setCeeloResponse( MakeDrfCalc::curveTransferResponse( drf_ptr, geometry ) );
+
+      // A detector saved stating another disk (Make Detector Response used to state the end-cap's)
+      //  is put on the active crystal face its response quotes the intrinsic against.
+      CeeLoUtils::restateOnActiveFace( working );
     }catch( std::exception &e )
     {
       problems.push_back( Problem( "dmw-err-pileup-reground", e.what() ) );
@@ -660,6 +664,7 @@ bool applyResolvingTimeChange( DetectorPeakResponse &working, const double origT
     CeeLoUtils::groundResponseToFacePoints( *copy, CeeLoUtils::groundingPoints( new_measured->points() ),
                                             /*curve_derived=*/false, CeeLoUtils::measuredPointGroundingOptions() );
     working.setCeeloResponse( copy );
+    CeeLoUtils::restateOnActiveFace( working );   //as for the curve transfer, above
   }catch( std::exception &e )
   {
     problems.push_back( Problem( "dmw-err-pileup-reground", e.what() ) );

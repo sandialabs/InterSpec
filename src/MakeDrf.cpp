@@ -3937,10 +3937,31 @@ void MakeDrf::applyGeometryModeChoice()
     m_geomSeeded = true;
   }else if( !full )
   {
-    // ...and back-fill the diameter from the geometry
-    const double d = m_mcTool->geometryInput()->enteredDiameter();
+    // ...and back-fill the diameter and setback from the geometry: its active crystal face, which is
+    //  what a DRF fit to this geometry would state (see #geometryChoice) - else the entered crystal
+    //  diameter, for a form not yet complete enough to describe a detector.
+    double d = 0.0, setback = -1.0;
+    try
+    {
+      if( m_mcTool->geometryValid() )
+      {
+        const ceelo::GeometryDescriptor gd = m_mcTool->geometryDescriptor();
+        d = 2.0 * CeeLoUtils::activeFaceRadius( gd ) * PhysicalUnits::cm;
+        setback = CeeLoUtils::activeFaceSetback( gd ) * PhysicalUnits::cm;
+      }
+    }catch( std::exception & )
+    {
+      d = 0.0;
+      setback = -1.0;
+    }
+
+    if( !(d > 0.0) )
+      d = m_mcTool->geometryInput()->enteredDiameter();
     if( d > 0.0 )
       m_detDiameter->setText( WString::fromUTF8( PhysicalUnits::printToBestLengthUnits(d) ) );
+    if( setback >= 0.0 )
+      m_detSetback->setText( (setback > 0.0)
+                  ? WString::fromUTF8( PhysicalUnits::printToBestLengthUnitsCompact( setback, 4 ) ) : WString() );
   }
 
   m_diameterDiv->setHidden( full );
@@ -4108,9 +4129,12 @@ MakeDrfCalc::GeometryChoice MakeDrf::geometryChoice() const
     if( !m_mcTool->geometryValid() )
       throw runtime_error( WString::tr("md-err-geometry-invalid").toUTF8() );
 
+    // The DRF is quoted against the active crystal face - less the side dead layer (the equal-area
+    //  circle for a box), the endcap layers and front dead layer in front of it - as everything
+    //  else that reads an intrinsic efficiency off a geometry does (CeeLoUtils::activeFaceRadius).
     const ceelo::GeometryDescriptor gd = m_mcTool->geometryDescriptor();
-    choice.diameter = 2.0 * gd.transverse_half_extent() * PhysicalUnits::cm;
-    choice.setback = gd.endcap_front_offset_cm() * PhysicalUnits::cm;
+    choice.diameter = 2.0 * CeeLoUtils::activeFaceRadius( gd ) * PhysicalUnits::cm;
+    choice.setback = CeeLoUtils::activeFaceSetback( gd ) * PhysicalUnits::cm;
 
     // The full geometry counts only once it is more than the fabricated diameter guess (see
     //  DetectorGeometryInput::generationReady); until then it is a flat disk like diameter mode.

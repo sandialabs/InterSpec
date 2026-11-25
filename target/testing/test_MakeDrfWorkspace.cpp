@@ -897,8 +897,24 @@ BOOST_AUTO_TEST_CASE( full_geometry_fit )
 
   const MakeDrfCalc::GeometryChoice choice = ws.geometryChoice();
   BOOST_CHECK( choice.geometry == geom.descriptor );
-  BOOST_CHECK_CLOSE( choice.setback, 6.0*PhysicalUnits::mm, 1.0E-6 );
-  BOOST_CHECK_GT( choice.diameter, 7.0*PhysicalUnits::cm );  //the endcap's, not the crystal's
+  // The active crystal face - not the endcap's width, which is what this used to state: the
+  //  crystal less its side dead layer, 6 mm of endcap layers plus the 0.7 mm front dead layer back
+  BOOST_CHECK_CLOSE( choice.setback, 6.7*PhysicalUnits::mm, 1.0E-6 );
+  BOOST_CHECK_CLOSE( choice.diameter, 6.0*PhysicalUnits::cm, 1.0E-6 );  //no side dead layer given
+  BOOST_CHECK_LT( choice.diameter, 2.0*geom.descriptor->transverse_half_extent()*PhysicalUnits::cm );
+
+  // ...and with a side dead layer, the crystal less twice it
+  {
+    ceelo::GeometryDescriptor with_side = *geom.descriptor;
+    with_side.dead_layer = ceelo::DeadLayerConfig{ 0.07, 0.09, 0.0 };
+    Workspace::Geometry side_geom;
+    side_geom.descriptor = make_shared<const ceelo::GeometryDescriptor>( with_side );
+    Workspace side_ws;
+    side_ws.setGeometry( side_geom );
+    const MakeDrfCalc::GeometryChoice side_choice = side_ws.geometryChoice();
+    BOOST_CHECK_CLOSE( side_choice.diameter, (6.0 - 2.0*0.09)*PhysicalUnits::cm, 1.0E-6 );
+    BOOST_CHECK_CLOSE( side_choice.setback, 6.7*PhysicalUnits::mm, 1.0E-6 );
+  }
 
   // The areas are a smooth curve's, whatever they would be for this detector: the fit puts each
   //  point on the geometry's footing, and the DRF made of it must give each back at its distance.

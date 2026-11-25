@@ -53,6 +53,7 @@
 #include "InterSpec/MassAttenuationTool.h"
 
 #include "cross_sections/CrossSectionData.h"
+#include "io/DetectorResponse.h"
 
 using namespace std;
 
@@ -780,6 +781,14 @@ BOOST_AUTO_TEST_CASE( test_shipped_gadras_drfs_unchanged )
   const string base = SpecUtils::append_path( g_data_dir, "GenericGadrasDetectors" );
   BOOST_REQUIRE_MESSAGE( SpecUtils::is_directory(base), "Missing " + base );
 
+  // 2026-11-24: "HPGe 10%" moves, deliberately - CeeLoUtils::restateOnActiveFace puts it on its
+  //  active crystal face (its 1.2 mm dead layer makes that 52.9 mm across and 6.2 mm back, vs the
+  //  55.3 mm / 5 mm GADRAS states), re-quoting its Efficiency.csv curve x1.093 so every far-field
+  //  efficiency is unchanged.  The other twelve are bit-for-bit what they were (verified on macOS,
+  //  whose clang gives different hashes than the Linux values below for all of them).  Its entry is
+  //  0 - warned about, not checked - until it is re-recorded with --record-gadras-hashes on Linux
+  //  (the old Linux value was 15868306160279589289).
+  //
   // name -> hash, re-recorded 2026-11-11 (--record-gadras-hashes): the baseline had gone stale in
   //  committed code, with 12 of 13 differing at 1a691640.  The CeeLo response work since 11-02 (side & back incidence responses, the full-spectrum approximation,
   //  the side & back near-field table) changes the response each of these DRFs carries; the drift
@@ -823,7 +832,7 @@ BOOST_AUTO_TEST_CASE( test_shipped_gadras_drfs_unchanged )
   //  (parameter 10), so no geometry can be built for it, it carries no CeeLo response, and it keeps
   //  the flat-disk treatment.  If that data file is ever corrected, this hash moves too.
   static const std::map<string,uint64_t> sm_expected = {
-    { "HPGe 10%", 15868306160279589289ull },
+    { "HPGe 10%", 0ull },  //restated 2026-11-24 - see above; record on Linux
     { "HPGe 20%", 15963005348349011949ull },
     { "HPGe 40%", 11793998863736797277ull },
     { "LaBr 10%", 2569978972837259952ull },
@@ -872,6 +881,15 @@ BOOST_AUTO_TEST_CASE( test_shipped_gadras_drfs_unchanged )
     const auto pos = sm_expected.find( name );
     BOOST_REQUIRE_MESSAGE( pos != end(sm_expected),
                            name + " is not in the recorded set - add it" );
+
+    // Zero: deliberately changed and not yet re-recorded on the platform the others were
+    if( pos->second == 0 )
+    {
+      BOOST_WARN_MESSAGE( false, name + ": no recorded hash - re-record with --record-gadras-hashes"
+                                 " (currently " + std::to_string(hash) + ")" );
+      checked += 1;
+      continue;
+    }
     BOOST_CHECK_MESSAGE( hash == pos->second,
                         name + ": hash changed, " + std::to_string(pos->second)
                         + " -> " + std::to_string(hash)
@@ -883,6 +901,77 @@ BOOST_AUTO_TEST_CASE( test_shipped_gadras_drfs_unchanged )
     BOOST_CHECK_MESSAGE( checked >= 13, "Only checked " + std::to_string(checked)
                          + " shipped detectors" );
 }//test_shipped_gadras_drfs_unchanged
+
+
+/** Every shipped GADRAS detector that gets a response is put on its active crystal face, so the
+ stored curve, the response's intrinsic efficiency, and the flat-disk model share one disk.
+
+ The geometry's radius is the equal-area one of GADRAS's width x height face (see
+ CeeLoUtils::buildGadrasGeometry), which is also the diameter GADRAS states, so all but "HPGe 10%"
+ already agree; its 1.2 mm dead layer (front and sides) makes its active face 2.4 mm narrower and
+ 1.2 mm further back, and CeeLoUtils::restateOnActiveFace re-quotes its curve onto that.
+ */
+BOOST_AUTO_TEST_CASE( test_shipped_gadras_drfs_on_active_face )
+{
+  BOOST_REQUIRE_MESSAGE( !g_data_dir.empty(), "Need --datadir" );
+  const string base = SpecUtils::append_path( g_data_dir, "GenericGadrasDetectors" );
+  BOOST_REQUIRE_MESSAGE( SpecUtils::is_directory(base), "Missing " + base );
+
+  size_t checked = 0;
+  for( const string &dir : SpecUtils::ls_directories_in_directory( base ) )
+  {
+    const string name = SpecUtils::filename( dir );
+    if( !SpecUtils::is_file( SpecUtils::append_path(dir, "Efficiency.csv") ) )
+      continue;
+
+    DetectorPeakResponse drf;
+    BOOST_REQUIRE_NO_THROW( drf.fromGadrasDirectory( dir ) );
+    const shared_ptr<const ceelo::DetectorResponse> resp = drf.ceeloResponse();
+    if( !resp )
+      continue;   //"HPGe 40%": no crystal length, so no geometry and no response
+
+    const ceelo::GeometryDescriptor &gd = resp->descriptor;
+    const double face_diam = 2.0 * CeeLoUtils::activeFaceRadius( gd ) * PhysicalUnits::cm;
+    const double face_setback = CeeLoUtils::activeFaceSetback( gd ) * PhysicalUnits::cm;
+
+    BOOST_CHECK_MESSAGE( std::fabs( drf.detectorDiameter() - face_diam ) <= 1.0e-5*face_diam,
+                         name + ": states a " + std::to_string(drf.detectorDiameter()/PhysicalUnits::mm)
+                         + " mm diameter, but its active face is "
+                         + std::to_string(face_diam/PhysicalUnits::mm) + " mm" );
+    BOOST_CHECK_MESSAGE( std::fabs( drf.detectorSetback() - face_setback ) <= 0.002*PhysicalUnits::cm,
+                         name + ": states a " + std::to_string(drf.detectorSetback()/PhysicalUnits::mm)
+                         + " mm setback, but its active face is "
+                         + std::to_string(face_setback/PhysicalUnits::mm) + " mm back" );
+
+    // The stored curve IS the response's far-field intrinsic, inside the anchored range, to the
+    //  transfer's interpolation between its anchor samples (1.1% for "HPGe 10%" at 1332 keV) - a
+    //  curve on another disk would be off by the area ratio, 9% for "HPGe 10%" before it was restated
+    for( const float energy : { 122.0f, 662.0f, 1332.0f } )
+    {
+      const double curve = drf.farFieldIntrinsicEfficiency( energy );
+      const double resp_int = drf.intrinsicEfficiencyEval( energy ).value;
+      BOOST_CHECK_MESSAGE( std::fabs( resp_int / curve - 1.0 ) < 0.02,
+                           name + " at " + std::to_string(energy) + " keV: response intrinsic "
+                           + std::to_string(resp_int) + " vs stored curve " + std::to_string(curve) );
+    }
+
+    if( name == "HPGe 10%" )
+    {
+      // The one with a dead layer: restated, so it no longer states GADRAS's equal-area width or
+      //  setback, but the active face inside them - 1.2 mm in from each
+      BOOST_REQUIRE( gd.dead_layer.has_value() );
+      BOOST_CHECK_GT( gd.dead_layer->side, 0.05 );
+      BOOST_CHECK_CLOSE( drf.detectorDiameter(),
+                         2.0 * (gd.dimensions_cm.at(0) - gd.dead_layer->side) * PhysicalUnits::cm, 1.0e-4 );
+      BOOST_CHECK_CLOSE( drf.detectorSetback(),
+                         (gd.endcap_front_offset_cm() + gd.dead_layer->front) * PhysicalUnits::cm, 1.0e-6 );
+    }
+
+    checked += 1;
+  }//for( loop over shipped detectors )
+
+  BOOST_CHECK_GE( checked, 12u );
+}//test_shipped_gadras_drfs_on_active_face
 
 
 /** A Detector.dat with no Efficiency.csv beside it.

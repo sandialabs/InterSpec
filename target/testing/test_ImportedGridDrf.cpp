@@ -413,8 +413,10 @@ BOOST_AUTO_TEST_CASE( MockPairImports )
   BOOST_CHECK_CLOSE( corrected.bore->depth, 3.5, 1.0e-6 );
   BOOST_CHECK( imported.to_xml_string() != corrected.to_xml_string() );
 
-  // The crystal sits the endcap-front offset behind the face (the GADRAS setback convention).
-  BOOST_CHECK_CLOSE( drf->detectorSetback(), imported.endcap_front_offset_cm() * PhysicalUnits::cm, 1.0e-4 );
+  // The active crystal face sits the endcap-front offset plus the front dead layer behind the face,
+  //  and the DRF is quoted against that face's diameter (CeeLoUtils::activeFaceRadius).
+  BOOST_CHECK_CLOSE( drf->detectorSetback(), CeeLoUtils::activeFaceSetback( imported ) * PhysicalUnits::cm, 1.0e-4 );
+  BOOST_CHECK_CLOSE( drf->detectorDiameter(), 2.0 * CeeLoUtils::activeFaceRadius( imported ) * PhysicalUnits::cm, 1.0e-4 );
 
   // On the grid's own lattice - file energies, rows and columns - the DRF answers the file.
   const DetEffG2kPar::ParEfficiency par_eff( DetEffG2kPar::parseParFile( det_eff_path( "mock.par" ) ) );

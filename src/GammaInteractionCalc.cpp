@@ -1189,8 +1189,8 @@ void ShieldingSourceChi2Fcn::resolveVolumetricEffMethod()
 
     case VolumetricEffMethod::EffTran:
     {
-      // A curve-transfer response may already be attached to the DRF - InterSpec builds one at load
-      //  for any geometry-bearing DRF (CeeLoUtils::attachCurveTransferResponse).  Rebuilding an
+      // A curve-transfer response may already be attached to the DRF - InterSpec builds one when a
+      //  geometry-bearing DRF is imported (CeeLoUtils::attachCurveTransferResponse).  Rebuilding an
       //  equivalent one here would repeat that work on every create(), i.e. on every interactive
       //  chart update.  Reuse it - unless it is an imported .par grid, which is not a transfer of
       //  the DRF's curve (asking for EFFTRAN on such a DRF means wanting a real one).
@@ -4691,8 +4691,8 @@ void ShieldingSourceChi2Fcn::modelCrystalPlacement( double &diameter, double &se
 
   if( (pointSourceEffModel() == ShieldingSourceFitCalc::PointEffModel::Response) && m_volEffResponse )
   {
-    diameter = 2.0 * CeeLoUtils::crystalHalfExtent( m_volEffResponse->descriptor ) * PhysicalUnits::cm;
-    setback = m_volEffResponse->descriptor.endcap_front_offset_cm() * PhysicalUnits::cm;
+    diameter = 2.0 * CeeLoUtils::activeFaceRadius( m_volEffResponse->descriptor ) * PhysicalUnits::cm;
+    setback = CeeLoUtils::activeFaceSetback( m_volEffResponse->descriptor ) * PhysicalUnits::cm;
     return;
   }
 

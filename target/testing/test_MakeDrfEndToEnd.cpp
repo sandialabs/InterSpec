@@ -389,8 +389,8 @@ MakeDrfCalc::GeometryChoice full_geometry()
 {
   MakeDrfCalc::GeometryChoice geom;
   geom.geometry = make_shared<const ceelo::GeometryDescriptor>( synthetic_nai_descriptor() );
-  geom.diameter = 2.0 * geom.geometry->transverse_half_extent() * PhysicalUnits::cm;
-  geom.setback = geom.geometry->endcap_front_offset_cm() * PhysicalUnits::cm;
+  geom.diameter = 2.0 * CeeLoUtils::activeFaceRadius( *geom.geometry ) * PhysicalUnits::cm;  //as Make DRF states it
+  geom.setback = CeeLoUtils::activeFaceSetback( *geom.geometry ) * PhysicalUnits::cm;
   return geom;
 }
 
