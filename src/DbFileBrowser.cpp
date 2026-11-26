@@ -368,7 +368,8 @@ SnapshotBrowser::get_user_states_collection( Dbo::ptr<InterSpecUser> user,
     const char *stateQueryTxt = "A.InterSpecUser_id = ? AND A.StateType = ? AND A.SnapshotTagParent_id IS NULL";
     query = session->session()->query<Dbo::ptr<UserState> >(
               "SELECT DISTINCT A FROM UserState A JOIN UserFileInDb B "
-              "ON (A.ForegroundId = B.id OR A.BackgroundId = B.id OR A.SecondForegroundId = B.id) "
+              "ON (A.ForegroundId = B.id OR A.BackgroundId = B.id OR A.SecondForegroundId = B.id"
+              " OR B.OtherFileOfState_id = A.id) "
               "AND B.UUID = ? "
               "LEFT JOIN UserState C "
               "ON (C.ForegroundId = B.id OR C.BackgroundId = B.id OR C.SecondForegroundId = B.id) "
@@ -530,6 +531,18 @@ SnapshotBrowser::SnapshotBrowser( SpecMeasManager *manager,
     Wt::WTreeNode *root = m_snapshotTable->treeRoot();
     
     DataBaseUtils::DbTransaction transaction( *m_session );
+
+    // The other (not displayed) files of all the states, looked up once
+    m_otherFiles.clear();
+    if( user )
+    {
+      Dbo::collection<Dbo::ptr<UserFileInDb>> other_files = m_session->session()->find<UserFileInDb>()
+        .where( "InterSpecUser_id = ? AND OtherFileOfState_id IS NOT NULL" )
+        .bind( user.id() )
+        .orderBy( "id" );
+      for( const Dbo::ptr<UserFileInDb> &file : other_files )
+        m_otherFiles[file->otherFileOfState.id()].push_back( file );
+    }//if( user )
 
     if( m_manageMode && user )
     {
@@ -1024,8 +1037,6 @@ void SnapshotBrowser::addSpectraNodes(Dbo::collection< Dbo::ptr<UserState> >::co
   //add in foreground/background/2ndfore
   typedef Dbo::collection< Dbo::ptr<UserFileInDb> > Spectras;
   
-  const int secondsOffset = wApp->environment().timeZoneOffset().count() * 60;
-  
   for( int i = 0; i < 3; i++ )
   {
     //loop through each SpecUtils::SpectrumType because sometimes there can be one spectra that is in multiple types
@@ -1035,8 +1046,6 @@ void SnapshotBrowser::addSpectraNodes(Dbo::collection< Dbo::ptr<UserState> >::co
                                   .bind( (*versionIterator)->backgroundId )
                                   .bind( (*versionIterator)->secondForegroundId );
     
-    string pre = "";
-    string post = "";
     SpecUtils::SpectrumType spectratype = SpecUtils::SpectrumType(i);
     
     for( Dbo::collection< Dbo::ptr<UserFileInDb> >::const_iterator spectraIterator = spectras.begin();
@@ -1057,61 +1066,64 @@ void SnapshotBrowser::addSpectraNodes(Dbo::collection< Dbo::ptr<UserState> >::co
         continue;
       }
       
-      if( m_header && !m_header->m_uuid.empty() && (*spectraIterator)->uuid==m_header->m_uuid)
-      {
-        //bold the spectra that is pulled in
-        pre = "<b>";
-        post = "</b>";
-      } //!m_uuid.empty() && (*spectraIterator)->uuid==m_uuid
-      else
-      { //default look is not bolded
-        pre = "";
-        post = "";
-      } //default look is not bolded
-      
-      // The file name may come from someone else's package (see UserStatePackage): shown as text.
-      const auto nodeTxt = pre + " " + Wt::Utils::htmlEncode( (*spectraIterator)->filename )
-                           + " <i>(" + descriptionText(spectratype)+")</i>" + post;
-      Wt::WTreeNode *spectraNode = versionNode->addChildNode( std::make_unique<Wt::WTreeNode>( nodeTxt ) );
-      
-      // Hack in letting user double click on row to load just the spectrum
-      auto label = spectraNode->label();
-      WContainerWidget *rowDiv = label ? dynamic_cast<WContainerWidget *>( label->parent() ) : nullptr;
-      if( rowDiv )
-      {
-        rowDiv->doubleClicked().connect( this, [this,spectraNode](){
-          const set<WTreeNode *> sets = m_snapshotTable->selectedNodes();
-          if( !sets.empty() && ((*begin(sets)) == spectraNode) )
-            loadSpectraSelected();
-#if( PERFORM_DEVELOPER_CHECKS )
-          else
-            log_developer_error( __func__, "Got double click on SnapshotBrowser spectrum but that wasnt what was selected." );
-#endif
-        } );
-      }//if( rowDive )
-      
-      
-      
-      if( m_header && !m_header->m_uuid.empty() )
-      {
-        //disable all child spectra tree nodes, so the user can only select the snapshot
-        //spectraNode->disable();
-      } //!m_uuid.empty()
-      
-      const Wt::WDateTime serializeTime = (*spectraIterator)->serializeTime.addSecs(secondsOffset);
-      WString tooltip = serializeTime.toString(DATE_TIME_FORMAT_STR);
-      if( !((*spectraIterator)->description).empty() )
-        tooltip += " -- " + (*spectraIterator)->description;
-      
-      spectraNode->setToolTip( tooltip );
-      
-      //Add to lookup table (also the HEAD)
-      m_UserFileInDbLookup[spectraNode] = *spectraIterator;
+      addSpectrumNode( versionNode, *spectraIterator, WString::fromUTF8( descriptionText(spectratype) ) );
       break;
     } //iterate through the spectra contained in this snapshot
   } //for( int i = 0; i < 3; i++ ) -- loop through SpecUtils::SpectrumType
   
+  // The other files of the state (open, but not displayed, when it was saved)
+  const map<long long,vector<Dbo::ptr<UserFileInDb>>>::const_iterator other_pos = m_otherFiles.find( versionIterator->id() );
+  if( other_pos != end(m_otherFiles) )
+  {
+    for( const Dbo::ptr<UserFileInDb> &file : other_pos->second )
+      addSpectrumNode( versionNode, file, WString::tr("sb-other-file-label") );
+  }
 } //void SnapshotBrowser::addSpectraNodes(Dbo::collection< Dbo::ptr<UserState> >::const_iterator versionIterator, Wt::WTreeNode *versionNode)
+
+
+void SnapshotBrowser::addSpectrumNode( Wt::WTreeNode *stateNode, const Wt::Dbo::ptr<UserFileInDb> &file,
+                                       const Wt::WString &roleTxt )
+{
+  if( !file )
+    return;
+  
+  // Bold the spectrum that is pulled in
+  const bool isHeaderFile = (m_header && !m_header->m_uuid.empty() && (file->uuid == m_header->m_uuid));
+  const string pre = isHeaderFile ? "<b>" : "";
+  const string post = isHeaderFile ? "</b>" : "";
+  
+  // The file name may come from someone else's package (see UserStatePackage): shown as text.
+  const auto nodeTxt = pre + " " + Wt::Utils::htmlEncode( file->filename )
+                       + " <i>(" + Wt::Utils::htmlEncode( roleTxt.toUTF8() ) + ")</i>" + post;
+  Wt::WTreeNode *spectraNode = stateNode->addChildNode( std::make_unique<Wt::WTreeNode>( nodeTxt ) );
+  
+  // Hack in letting user double click on row to load just the spectrum
+  auto label = spectraNode->label();
+  WContainerWidget *rowDiv = label ? dynamic_cast<WContainerWidget *>( label->parent() ) : nullptr;
+  if( rowDiv )
+  {
+    rowDiv->doubleClicked().connect( this, [this,spectraNode](){
+      const set<WTreeNode *> sets = m_snapshotTable->selectedNodes();
+      if( !sets.empty() && ((*begin(sets)) == spectraNode) )
+        loadSpectraSelected();
+#if( PERFORM_DEVELOPER_CHECKS )
+      else
+        log_developer_error( __func__, "Got double click on SnapshotBrowser spectrum but that wasnt what was selected." );
+#endif
+    } );
+  }//if( rowDive )
+  
+  const int secondsOffset = wApp->environment().timeZoneOffset().count() * 60;
+  const Wt::WDateTime serializeTime = file->serializeTime.addSecs(secondsOffset);
+  WString tooltip = serializeTime.toString(DATE_TIME_FORMAT_STR);
+  if( !(file->description).empty() )
+    tooltip += " -- " + file->description;
+  
+  spectraNode->setToolTip( tooltip );
+  
+  //Add to lookup table (also the HEAD)
+  m_UserFileInDbLookup[spectraNode] = file;
+}//void addSpectrumNode(...)
 
 //Updates the buttons when a row is selected
 void SnapshotBrowser::selectionChanged()
@@ -1426,10 +1438,10 @@ void SnapshotBrowser::deleteSelected()
       name = state->name.toUTF8();
       transaction.commit();
     }
-    if( m_viewer->currentAppStateDbId() == state_id )
-      m_viewer->resetCurrentAppStateDbId();
-      
     UserState::removeFromDatabase( state, *m_session );
+
+    // Open files of the state (connected or not) shouldnt hold on to it anymore.
+    m_viewer->disconnectFilesFromState( state_id );
     
     removeTreeNode( row );
     if( is_top_level )
@@ -1540,7 +1552,14 @@ size_t SnapshotBrowser::stateBytes( const Wt::Dbo::ptr<UserState> &state, const 
   }
 
   size_t answer = 0;
-  const set<long long> ids{ state->foregroundId, state->backgroundId, state->secondForegroundId };
+  set<long long> ids{ state->foregroundId, state->backgroundId, state->secondForegroundId };
+  const map<long long,vector<Dbo::ptr<UserFileInDb>>>::const_iterator other_pos = m_otherFiles.find( state.id() );
+  if( other_pos != end(m_otherFiles) )
+  {
+    for( const Dbo::ptr<UserFileInDb> &file : other_pos->second )
+      ids.insert( file.id() );
+  }
+  
   for( const long long id : ids )
   {
     const map<long long,size_t>::const_iterator pos = m_fileBytes.find( id );
@@ -1770,10 +1789,8 @@ void SnapshotBrowser::deleteChecked()
     const long long state_id = state.id();
     try
     {
-      if( m_viewer->currentAppStateDbId() == state_id )
-        m_viewer->resetCurrentAppStateDbId();
-
       UserState::removeFromDatabase( state, *m_session );
+      m_viewer->disconnectFilesFromState( state_id );  //(open files of the state shouldnt hold on to it)
       removeTreeNode( node );
       m_stateBytes.erase( state_id );
       m_nrows -= 1;

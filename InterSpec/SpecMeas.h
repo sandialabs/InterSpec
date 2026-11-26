@@ -453,10 +453,12 @@ public:
   //peaksHaveBeenAdded(): marks this SpecUtils::SpecFile object as
   void setModified();
 
-  /** The database UserState table id of the top-level user-saved state this file is connected to (i.e., the
-   state the "Store" menu item will update), or -1 if not connected to a state.
+  /** The database UserState table id of the top-level user-saved state this file belongs to (i.e., the
+   state the "Store" menu item will update when this file is the foreground), or -1 if not part of a state.
 
-   The connection is to the file, regardless of which sample numbers are displayed.
+   Every file of a state (its foreground, background, secondary, and other not-displayed files) holds the
+   states id, whether or not it is currently displayed; the app is connected to the state whenever one of
+   them is the foreground.  The connection is to the file, regardless of which sample numbers are displayed.
    This quantity is set when the user loads or saves the application state; it is not written to N42 files,
    and is not copied by #uniqueCopyContents.
    */

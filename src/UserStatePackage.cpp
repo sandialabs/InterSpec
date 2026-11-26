@@ -75,7 +75,7 @@ namespace
 
   // At most this many tags (plus auto-saved work) per state, and spectrum files per state.
   const size_t ns_max_children = 2000;
-  const size_t ns_max_files_per_state = 3;
+  const size_t ns_max_files_per_state = 3 + UserState::sm_maxOtherFiles;
 
   const string ns_empty_string;
 
@@ -625,10 +625,12 @@ namespace
 
     set<string> used_names;
     map<long long,string> id_to_path;
-    for( const int id : { state->foregroundId, state->backgroundId, state->secondForegroundId } )
-    {
-      if( (id < 0) || id_to_path.count( id ) )
-        continue;
+
+    // Adds the file (if not already added), and returns its path
+    const auto add_file = [&]( const long long id ) -> string {
+      const map<long long,string>::const_iterator prev = id_to_path.find( id );
+      if( prev != end(id_to_path) )
+        return prev->second;
 
       const Wt::Dbo::ptr<UserFileInDb> file = session.find<UserFileInDb>().where( "id = ?" ).bind( id );
       if( !file || !file->user || (file->user.id() != userId) || file->filedata.empty() )
@@ -651,15 +653,24 @@ namespace
       id_to_path[id] = sf.path;
       answer.files.emplace_back( prefix + sf.path, sf.data );
       info.files.push_back( sf );
-    }//for( loop over the state's spectrum files )
 
-    const auto path_of = [&id_to_path]( const int id ) -> string {
-      const map<long long,string>::const_iterator pos = id_to_path.find( id );
-      return (pos == end(id_to_path)) ? string() : pos->second;
-    };
-    info.foregroundFile = path_of( state->foregroundId );
-    info.backgroundFile = path_of( state->backgroundId );
-    info.secondForegroundFile = path_of( state->secondForegroundId );
+      return sf.path;
+    };//add_file lambda
+
+    info.foregroundFile = (state->foregroundId >= 0) ? add_file( state->foregroundId ) : string();
+    info.backgroundFile = (state->backgroundId >= 0) ? add_file( state->backgroundId ) : string();
+    info.secondForegroundFile = (state->secondForegroundId >= 0) ? add_file( state->secondForegroundId ) : string();
+
+    // The state's other (not displayed) files, in the order they are loaded.  (Copied out before any other
+    //  queries are made, which could reset the collection's statement.)
+    Wt::Dbo::collection<Wt::Dbo::ptr<UserFileInDb>> other_query = state->otherFiles.find().orderBy( "id" );
+    const vector<Wt::Dbo::ptr<UserFileInDb>> other_files( other_query.begin(), other_query.end() );
+    for( const Wt::Dbo::ptr<UserFileInDb> &file : other_files )
+    {
+      if( id_to_path.count( file.id() ) )
+        continue;  //Shouldnt happen: an other file is never also a displayed one
+      info.otherFiles.push_back( add_file( file.id() ) );
+    }
 
     answer.files.emplace_back( prefix + StateFileName, make_shared<const string>( toStateXml( info ) ) );
   }//add_state_files(...)
@@ -733,17 +744,40 @@ namespace
 
     Wt::Dbo::ptr<UserState> dbstate = session.add( std::move( entry ) );
 
-    map<string,long long> path_to_id;
+    // The displayed files are added first, then the other files in the order listed (so the order of the
+    //  new row ids keeps the order they are loaded in).
+    vector<const SpectrumFile *> ordered;
     for( const SpectrumFile &f : info.files )
     {
+      if( std::find( begin(info.otherFiles), end(info.otherFiles), f.path ) == end(info.otherFiles) )
+        ordered.push_back( &f );
+    }
+    for( const string &path : info.otherFiles )
+    {
+      for( const SpectrumFile &f : info.files )
+      {
+        if( f.path == path )
+          ordered.push_back( &f );
+      }
+    }//for( const string &path : info.otherFiles )
+
+    map<string,long long> path_to_id;
+    for( const SpectrumFile *fptr : ordered )
+    {
+      const SpectrumFile &f = *fptr;
       if( !f.data )
         throw runtime_error( "The spectrum file '" + f.path + "' was not read." );
       if( (f.data->size() + 1) > UserFileInDb::sm_maxFileSizeBytes )
-        throw FileToLargeForDbException( f.data->size() + 1, UserFileInDb::sm_maxFileSizeBytes );
+        throw FileToLargeForDbException( f.data->size() + 1, UserFileInDb::sm_maxFileSizeBytes, f.info.filename );
+
+      const bool is_other = (std::find( begin(info.otherFiles), end(info.otherFiles), f.path ) != end(info.otherFiles));
 
       std::unique_ptr<UserFileInDb> file = std::make_unique<UserFileInDb>( f.info );
       file->user = user;
       file->snapshotParent.reset();
+      file->otherFileOfState.reset();  //(the copied value may be from another session)
+      if( is_other )
+        file->otherFileOfState = dbstate;
       file->isPartOfSaveState = true;
       file->uuid = file->uuid.substr( 0, UserFileInDb::sm_maxUuidLength );
       file->sessionID = sessionId.substr( 0, UserFileInDb::sm_maxSessionIdLength );
@@ -854,6 +888,7 @@ std::map<long long,size_t> stateBytes( Wt::Dbo::Session &session, const long lon
     .where( "InterSpecUser_id = ?" ).bind( userId );
 
   map<long long,set<long long>> files_of;  //top-level state id -> file ids
+  map<long long,long long> top_of;          //state id -> the top-level state it is exported with
   for( const Row &row : rows )
   {
     const long long id = std::get<0>( row ), parent = std::get<1>( row );
@@ -868,6 +903,7 @@ std::map<long long,size_t> stateBytes( Wt::Dbo::Session &session, const long lon
     if( top < 0 )
       continue;
 
+    top_of[id] = top;
     set<long long> &ids = files_of[top];
     for( const int file_id : { std::get<3>( row ), std::get<4>( row ), std::get<5>( row ) } )
     {
@@ -875,6 +911,18 @@ std::map<long long,size_t> stateBytes( Wt::Dbo::Session &session, const long lon
         ids.insert( file_id );
     }
   }//for( loop over rows )
+
+  // The other (not displayed) files of the states
+  typedef std::tuple<long long,long long> OtherRow;  //state id, file id
+  const Wt::Dbo::collection<OtherRow> others = session.query<OtherRow>(
+      "SELECT OtherFileOfState_id, id FROM UserFileInDb" )
+    .where( "InterSpecUser_id = ? AND OtherFileOfState_id IS NOT NULL" ).bind( userId );
+  for( const OtherRow &row : others )
+  {
+    const map<long long,long long>::const_iterator pos = top_of.find( std::get<0>( row ) );
+    if( pos != end(top_of) )
+      files_of[pos->second].insert( std::get<1>( row ) );
+  }//for( loop over other files )
 
   map<long long,size_t> answer;
   for( const pair<const long long,set<long long>> &state : files_of )
@@ -1364,6 +1412,14 @@ std::string toStateXml( const StateInfo &info )
   if( !info.secondForegroundFile.empty() )
     XmlUtils::append_string_node( base, "SecondForegroundFile", info.secondForegroundFile );
 
+  if( !info.otherFiles.empty() )
+  {
+    rapidxml::xml_node<char> *others = doc.allocate_node( rapidxml::node_element, "OtherFiles" );
+    base->append_node( others );
+    for( const string &path : info.otherFiles )
+      XmlUtils::append_string_node( others, "OtherFile", path );
+  }
+
   rapidxml::xml_node<char> *files = doc.allocate_node( rapidxml::node_element, "SpectrumFiles" );
   base->append_node( files );
   for( const SpectrumFile &f : info.files )
@@ -1455,23 +1511,46 @@ StateInfo fromStateXml( const std::string &xml )
       throw runtime_error( "A state lists too many spectrum files." );
   }//for( loop over spectrum files )
 
-  const auto file_ref = [base, &paths]( const char *name ) -> string {
-    const rapidxml::xml_node<char> * const node = base->first_node( name );
-    if( !node )
-      return "";
+  // Resolves a reference to one of the state's files, to the path as listed, so it matches the file exactly
+  const auto resolve_ref = [&paths]( const char *name, const rapidxml::xml_node<char> *node ) -> string {
     const string path = checked_relative_path( SpecUtils::xml_value_str( node ) );
     const map<string,string>::const_iterator pos = paths.find( UserLibrary::collisionKey( path ) );
     if( pos == end(paths) )
       throw runtime_error( string( name ) + " '" + path + "' is not one of the state's spectrum files." );
-    return pos->second;  //as listed, so it matches the file exactly
+    return pos->second;
+  };
+
+  const auto file_ref = [base, &resolve_ref]( const char *name ) -> string {
+    const rapidxml::xml_node<char> * const node = base->first_node( name );
+    return node ? resolve_ref( name, node ) : string();
   };
   info.foregroundFile = file_ref( "ForegroundFile" );
   info.backgroundFile = file_ref( "BackgroundFile" );
   info.secondForegroundFile = file_ref( "SecondForegroundFile" );
 
+  const auto is_displayed = [&info]( const string &path ) -> bool {
+    return (path == info.foregroundFile) || (path == info.backgroundFile) || (path == info.secondForegroundFile);
+  };
+
+  const rapidxml::xml_node<char> * const others = base->first_node( "OtherFiles" );
+  for( const rapidxml::xml_node<char> *other = others ? others->first_node( "OtherFile" ) : nullptr;
+       other; other = other->next_sibling( "OtherFile" ) )
+  {
+    const string path = resolve_ref( "OtherFile", other );
+    if( is_displayed( path ) )
+      throw runtime_error( "The other file '" + path + "' is also a displayed file of the state." );
+    if( std::find( begin(info.otherFiles), end(info.otherFiles), path ) != end(info.otherFiles) )
+      throw runtime_error( "The other file '" + path + "' is listed twice." );
+    info.otherFiles.push_back( path );
+
+    if( info.otherFiles.size() > UserState::sm_maxOtherFiles )
+      throw runtime_error( "A state lists too many other files." );
+  }//for( loop over other files )
+
   // A file nothing refers to would be added to the database where nothing could ever show, or remove, it.
-  info.files.erase( std::remove_if( begin(info.files), end(info.files), [&info]( const SpectrumFile &f ){
-      return (f.path != info.foregroundFile) && (f.path != info.backgroundFile) && (f.path != info.secondForegroundFile);
+  info.files.erase( std::remove_if( begin(info.files), end(info.files), [&info, &is_displayed]( const SpectrumFile &f ){
+      return !is_displayed( f.path )
+             && (std::find( begin(info.otherFiles), end(info.otherFiles), f.path ) == end(info.otherFiles));
     } ), end(info.files) );
 
   const rapidxml::xml_node<char> * const children = base->first_node( "Children" );
@@ -1538,6 +1617,7 @@ const std::vector<std::string> &fileColumnsNotExported()
   static const vector<string> columns{
     "id", "version",
     "InterSpecUser_id", "SnapshotParent_id",  // set on import
+    "OtherFileOfState_id",                    // written as the state's <OtherFiles>, and set on import
     "WriteProtected",                         // vestigial; always false
     "SessionID",                              // the importing session's
     "IsPartOfSaveState"                       // always true for a state's files

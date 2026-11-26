@@ -64,6 +64,7 @@
 #include "InterSpec/UserPreferences.h"
 #include "InterSpec/SpecMeasManager.h"
 #include "InterSpec/ZipArchive.h"
+#include "InterSpec/DbFileBrowser.h"
 #include "InterSpec/UserLibrary.h"
 #include "InterSpec/SpectraFileModel.h"
 #include "InterSpec/UserStatePackage.h"
@@ -139,7 +140,9 @@ struct FileRow
   long long int id = -1;
   bool partOfState = false;
   bool hasSnapshotParent = false;
+  long long int otherOf = -1;  //The state this is an other (not displayed) file of, or -1
   string uuid;
+  string filename;
   vector<unsigned char> data;
 };//struct FileRow
 
@@ -169,6 +172,27 @@ struct DbSnapshot
       if( (id_state.second.parent == parent) && (id_state.second.type == type) )
         answer.push_back( id_state.second );
     }
+    return answer;
+  }
+
+  /** The other (not displayed) files of a state, by id. */
+  vector<FileRow> otherFiles( const long long int state ) const
+  {
+    vector<FileRow> answer;
+    for( const auto &id_file : files )
+    {
+      if( id_file.second.otherOf == state )
+        answer.push_back( id_file.second );
+    }
+    return answer;
+  }
+
+  /** The uuids of the other files of a state. */
+  set<string> otherFileUuids( const long long int state ) const
+  {
+    set<string> answer;
+    for( const FileRow &f : otherFiles( state ) )
+      answer.insert( f.uuid );
     return answer;
   }
 
@@ -218,7 +242,9 @@ DbSnapshot snapshot()
     row.id = f.id();
     row.partOfState = f->isPartOfSaveState;
     row.hasSnapshotParent = !!f->snapshotParent;
+    row.otherOf = f->otherFileOfState ? f->otherFileOfState.id() : -1;
     row.uuid = f->uuid;
+    row.filename = f->filename;
     answer.files[row.id] = row;
   }//for( loop over files )
 
@@ -237,6 +263,18 @@ DbSnapshot snapshot()
 
   return answer;
 }//DbSnapshot snapshot()
+
+
+/** A files database data (N42), without the time it was written (its `n42DocDateTime`). */
+string without_write_time( const vector<unsigned char> &data )
+{
+  string answer( begin(data), end(data) );
+  const size_t pos = answer.find( " n42DocDateTime=\"" );
+  const size_t end_pos = (pos == string::npos) ? pos : answer.find( '"', pos + 17 );
+  if( end_pos != string::npos )
+    answer.erase( pos, end_pos + 1 - pos );
+  return answer;
+}//without_write_time(...)
 
 
 /** Checks the database invariants the state saving/loading code must maintain. */
@@ -282,6 +320,21 @@ void check_invariants( const DbSnapshot &snap, const bool allowMultipleAutoSaved
       BOOST_CHECK_MESSAGE( nauto <= 1, "State " << st.id << " has " << nauto << " auto-saved states" );
     }
   }//for( loop over states )
+
+  // The other (not displayed) files of each state
+  for( const auto &id_file : snap.files )
+  {
+    const FileRow &f = id_file.second;
+    if( f.otherOf < 0 )
+      continue;
+
+    BOOST_CHECK_MESSAGE( snap.states.count( f.otherOf ), "File " << f.id << " is an other file of missing state " << f.otherOf );
+    BOOST_CHECK_MESSAGE( !statesUsingFile.count( f.id ),
+                         "File " << f.id << " is an other file of state " << f.otherOf << ", and also displayed by a state" );
+    BOOST_CHECK_MESSAGE( !f.data.empty(), "Other file " << f.id << " has no data" );
+    BOOST_CHECK_MESSAGE( f.partOfState, "Other file " << f.id << " not marked as part of a state" );
+    statesUsingFile[f.id].insert( f.otherOf );
+  }//for( loop over files )
 
   for( const auto &file_states : statesUsingFile )
   {
@@ -491,6 +544,48 @@ public:
     const long long int id = link();
     BOOST_REQUIRE_MESSAGE( id >= 0, "Store As '" << name << "' did not connect to a state" );
     return id;
+  }
+
+  /** Like the "Store As..." menu item, also saving the given other (not displayed) files; returns the new
+   states id.
+   */
+  long long int storeAs( const string &name, const vector<shared_ptr<SpectraFileHeader>> &otherFiles )
+  {
+    m_interspec->finishStoreStateInDb( name, "", Wt::Dbo::ptr<UserState>(), otherFiles );
+    const long long int id = link();
+    BOOST_REQUIRE_MESSAGE( id >= 0, "Store As '" << name << "' did not connect to a state" );
+    return id;
+  }
+
+  /** Adds a file to the file manager, without displaying it; returns its header. */
+  shared_ptr<SpectraFileHeader> open( const string &filename )
+  {
+    const shared_ptr<SpecMeas> meas = make_file( filename );
+    const shared_ptr<SpectraFileHeader> header = m_manager->addFile( meas->filename(), meas );
+    BOOST_REQUIRE( header );
+    return header;
+  }
+
+  /** The header, in the file manager, of the open file with the given uuid; null if none. */
+  shared_ptr<SpectraFileHeader> headerWithUuid( const string &uuid )
+  {
+    SpectraFileModel * const model = m_manager->model();
+    for( int row = 0; row < model->rowCount(); ++row )
+    {
+      const shared_ptr<SpectraFileHeader> header = model->fileHeader( row );
+      if( header && (header->m_uuid == uuid) )
+        return header;
+    }
+    return nullptr;
+  }
+
+  /** The uuids of the open files that are not displayed. */
+  set<string> nonDisplayedUuids()
+  {
+    set<string> answer;
+    for( const shared_ptr<SpectraFileHeader> &header : m_interspec->nonDisplayedFiles() )
+      answer.insert( header->m_uuid );
+    return answer;
   }
 
   /** Like the "Tag..." menu item. */
@@ -1243,6 +1338,542 @@ BOOST_FIXTURE_TEST_CASE( LoadNewestAutoSavedWork, StateFixture )
 
 
 // ---------------------------------------------------------------------------------------------
+//  Other files: files open, but not displayed, saved with a state (`UserState::otherFiles`)
+// ---------------------------------------------------------------------------------------------
+
+// "Store As..." with other files saves them with the state; loading the state brings them back into
+//  memory, not displayed, and every file of the state belongs to it.
+BOOST_FIXTURE_TEST_CASE( OtherFilesRoundTrip, StateFixture )
+{
+  show( "fore.n42", {1} );
+  show( "back.n42", {1}, SpecUtils::SpectrumType::Background );
+  const shared_ptr<SpectraFileHeader> effA = open( "effA.n42" );
+  const shared_ptr<SpectraFileHeader> effB = open( "effB.n42" );
+  const shared_ptr<SpectraFileHeader> notSaved = open( "not_saved.n42" );
+  BOOST_CHECK_EQUAL( m_interspec->nonDisplayedFiles().size(), 3 );
+
+  const long long int state = storeAs( "Efficiency", { effA, effB } );
+  DbSnapshot snap = snapshot();
+  check_invariants( snap );
+  BOOST_CHECK( (snap.otherFileUuids( state ) == set<string>{ "effA.n42-uuid", "effB.n42-uuid" }) );
+  BOOST_CHECK_EQUAL( effA->dbStateId(), state );
+  BOOST_CHECK_EQUAL( effB->dbStateId(), state );
+  BOOST_CHECK_EQUAL( m_interspec->measurment( SpecUtils::SpectrumType::Background )->dbStateId(), state );
+  BOOST_CHECK_EQUAL( notSaved->dbStateId(), -1 );
+
+  show( "other.n42", {1} );
+  BOOST_CHECK_EQUAL( link(), -1 );
+
+  const DbSnapshot beforeLoad = snapshot();
+  load( state );
+  check_same_states( beforeLoad, snapshot() ); // Loading a state doesnt change the database
+  BOOST_CHECK_EQUAL( link(), state );
+  BOOST_CHECK_EQUAL( m_manager->model()->rowCount(), 4 );
+  BOOST_CHECK( (nonDisplayedUuids() == set<string>{ "effA.n42-uuid", "effB.n42-uuid" }) );
+  for( const shared_ptr<SpectraFileHeader> &header : m_interspec->nonDisplayedFiles() )
+    BOOST_CHECK_EQUAL( header->dbStateId(), state );
+  BOOST_CHECK_EQUAL( m_interspec->stateMemberFiles( state ).size(), 2 );
+
+  // Order of the other files is kept
+  const vector<shared_ptr<SpectraFileHeader>> others = m_interspec->nonDisplayedFiles();
+  BOOST_REQUIRE_EQUAL( others.size(), 2 );
+  BOOST_CHECK_EQUAL( others[0]->m_uuid, "effA.n42-uuid" );
+  BOOST_CHECK_EQUAL( others[1]->m_uuid, "effB.n42-uuid" );
+
+  // Opening one of the other files finds the state it is part of (the "resume your previous work" prompt)
+  BOOST_CHECK_EQUAL( SnapshotBrowser::num_saved_states( m_interspec, m_interspec->sql(), others[1] ), 1 );
+  BOOST_CHECK_EQUAL( SnapshotBrowser::num_saved_states( m_interspec, m_interspec->sql(), notSaved ), 0 );
+
+  check_invariants( snapshot() );
+}//OtherFilesRoundTrip
+
+
+// "Store" saves the states other files that are open, rewriting their rows in place; one the user closed
+//  is no longer part of the state, and a newly opened file isnt added to it.
+BOOST_FIXTURE_TEST_CASE( StoreDropsRemovedMember, StateFixture )
+{
+  show( "fore.n42", {1} );
+  const long long int state = storeAs( "Group", { open( "effA.n42" ), open( "effB.n42" ) } );
+  show( "other.n42", {1} );
+  load( state );
+
+  DbSnapshot snap = snapshot();
+  map<string,long long int> rowOfUuid;
+  for( const FileRow &f : snap.otherFiles( state ) )
+    rowOfUuid[f.uuid] = f.id;
+  BOOST_REQUIRE_EQUAL( rowOfUuid.size(), 2 );
+
+  m_manager->removeFile( headerWithUuid( "effB.n42-uuid" ), false );
+  open( "new.n42" );
+  BOOST_CHECK_EQUAL( link(), state );
+  m_interspec->stateSave();
+
+  snap = snapshot();
+  check_invariants( snap );
+  const vector<FileRow> others = snap.otherFiles( state );
+  BOOST_REQUIRE_EQUAL( others.size(), 1 );
+  BOOST_CHECK_EQUAL( others[0].uuid, "effA.n42-uuid" );
+  BOOST_CHECK_EQUAL( others[0].id, rowOfUuid["effA.n42-uuid"] );    // Rewritten in place
+  BOOST_CHECK( !snap.files.count( rowOfUuid["effB.n42-uuid"] ) );   // The closed files row is gone
+  BOOST_CHECK_EQUAL( headerWithUuid( "new.n42-uuid" )->dbStateId(), -1 );
+}//StoreDropsRemovedMember
+
+
+// Making one of the states other files the foreground keeps us connected; "Store" then saves it as the
+//  foreground, and the previous foreground as an other file - each file keeping its own row.
+BOOST_FIXTURE_TEST_CASE( MemberAsForegroundStaysConnected, StateFixture )
+{
+  show( "fore.n42", {1} );
+  const long long int state = storeAs( "Group", { open( "effA.n42" ) } );
+  show( "other.n42", {1} );
+  load( state );
+
+  DbSnapshot snap = snapshot();
+  const int foreRow = snap.states.at(state).fg;
+  BOOST_REQUIRE_EQUAL( snap.otherFiles( state ).size(), 1 );
+  const long long int effRow = snap.otherFiles( state ).front().id;
+
+  const shared_ptr<SpectraFileHeader> effHeader = headerWithUuid( "effA.n42-uuid" );
+  BOOST_REQUIRE( effHeader );
+  m_interspec->saveStateAtForegroundChange( false );
+  displayViaFileManager( effHeader );
+  BOOST_CHECK_EQUAL( foreground()->uuid(), "effA.n42-uuid" );
+  BOOST_CHECK_EQUAL( link(), state );
+  BOOST_CHECK( (nonDisplayedUuids() == set<string>{ "fore.n42-uuid" }) );
+
+  addPeak( 554.3 );
+  m_interspec->stateSave();
+
+  snap = snapshot();
+  check_invariants( snap );
+  BOOST_CHECK_EQUAL( snap.states.at(state).fg, effRow );
+  BOOST_CHECK_EQUAL( snap.files.at( effRow ).uuid, "effA.n42-uuid" );
+  BOOST_REQUIRE_EQUAL( snap.otherFiles( state ).size(), 1 );
+  BOOST_CHECK_EQUAL( snap.otherFiles( state ).front().id, foreRow );
+  BOOST_CHECK_EQUAL( snap.files.at( foreRow ).uuid, "fore.n42-uuid" );
+  BOOST_CHECK( snap.children( state, UserState::kUserStateAutoSavedWork ).empty() );
+
+  show( "temp.n42", {1} );
+  load( state );
+  BOOST_CHECK_EQUAL( foreground()->uuid(), "effA.n42-uuid" );
+  BOOST_CHECK_EQUAL( npeaks(), 1 );
+  BOOST_CHECK( (nonDisplayedUuids() == set<string>{ "fore.n42-uuid" }) );
+}//MemberAsForegroundStaysConnected
+
+
+// "Store As..." with only some of the connected states other files: the files not saved no longer belong
+//  to the old state (so they cant re-connect to it, and shrink it on "Store").
+BOOST_FIXTURE_TEST_CASE( StoreAsSubsetDisconnectsUnselected, StateFixture )
+{
+  show( "fore.n42", {1} );
+  const long long int stateX = storeAs( "X", { open( "D.n42" ), open( "E.n42" ) } );
+  const DbSnapshot storedX = snapshot();
+
+  const long long int stateY = storeAs( "Y", { headerWithUuid( "D.n42-uuid" ) } );
+  BOOST_CHECK( stateY != stateX );
+  BOOST_CHECK_EQUAL( link(), stateY );
+  BOOST_CHECK_EQUAL( headerWithUuid( "D.n42-uuid" )->dbStateId(), stateY );
+  BOOST_CHECK_EQUAL( headerWithUuid( "E.n42-uuid" )->dbStateId(), -1 );
+  BOOST_CHECK( (m_interspec->stateMemberFiles( stateY ).size() == 1) );
+
+  DbSnapshot snap = snapshot();
+  check_invariants( snap );
+  BOOST_CHECK( (snap.otherFileUuids( stateX ) == set<string>{ "D.n42-uuid", "E.n42-uuid" }) );
+  BOOST_CHECK( (snap.otherFileUuids( stateY ) == set<string>{ "D.n42-uuid" }) );
+
+  // Now from an unconnected foreground, saving D with a new state takes it from Y; so Y's remaining file
+  //  (fore.n42, not displayed now) no longer belongs to Y either.
+  show( "C.n42", {1} );
+  BOOST_CHECK_EQUAL( link(), -1 );
+  const long long int stateZ = storeAs( "Z", { headerWithUuid( "D.n42-uuid" ) } );
+  BOOST_CHECK_EQUAL( headerWithUuid( "D.n42-uuid" )->dbStateId(), stateZ );
+  BOOST_CHECK_EQUAL( headerWithUuid( "fore.n42-uuid" )->dbStateId(), -1 );
+
+  snap = snapshot();
+  check_invariants( snap );
+  BOOST_CHECK( (snap.otherFileUuids( stateY ) == set<string>{ "D.n42-uuid" }) ); // Y is untouched
+
+  // And X is untouched by all of this
+  BOOST_CHECK_EQUAL( snap.states.at(stateX).fg, storedX.states.at(stateX).fg );
+  BOOST_CHECK_EQUAL( snap.otherFiles( stateX ).size(), storedX.otherFiles( stateX ).size() );
+  for( const FileRow &f : storedX.otherFiles( stateX ) )
+    BOOST_CHECK( snap.files.count( f.id ) && (snap.files.at( f.id ).data == f.data) && (snap.files.at( f.id ).otherOf == stateX) );
+}//StoreAsSubsetDisconnectsUnselected
+
+
+// A tag, and auto-saved work, get their own copies of the states other files; explicitly storing removes
+//  the auto-saved work, including its other files.
+BOOST_FIXTURE_TEST_CASE( TagAndAutoSavedWorkCopyMembers, StateFixture )
+{
+  show( "fore.n42", {1} );
+  const long long int state = storeAs( "Group", { open( "effA.n42" ), open( "effB.n42" ) } );
+
+  tag( "Tag" );
+  DbSnapshot snap = snapshot();
+  check_invariants( snap );
+  const vector<StateRow> tags = snap.children( state, UserState::kUserSaved );
+  BOOST_REQUIRE_EQUAL( tags.size(), 1 );
+  BOOST_CHECK( (snap.otherFileUuids( tags[0].id ) == set<string>{ "effA.n42-uuid", "effB.n42-uuid" }) );
+  for( const FileRow &f : snap.otherFiles( tags[0].id ) )
+  {
+    for( const FileRow &g : snap.otherFiles( state ) )
+    {
+      BOOST_CHECK( f.id != g.id );
+      if( f.uuid == g.uuid )  //The same file, written at a different time
+        BOOST_CHECK( without_write_time( f.data ) == without_write_time( g.data ) );
+    }
+  }//for( loop over the tags other files )
+  BOOST_CHECK_EQUAL( headerWithUuid( "effA.n42-uuid" )->dbStateId(), state ); // Still the parents
+
+  addPeak( 554.3 );
+  m_interspec->saveStateAtForegroundChange( false );
+  snap = snapshot();
+  check_invariants( snap );
+  const vector<StateRow> autoSaved = snap.children( state, UserState::kUserStateAutoSavedWork );
+  BOOST_REQUIRE_EQUAL( autoSaved.size(), 1 );
+  BOOST_CHECK_EQUAL( snap.otherFiles( autoSaved[0].id ).size(), 2 );
+
+  // Load the auto-saved work (so the file headers refer to its rows), then store: the auto-saved work, and
+  //  its rows, are removed, and the headers dont hand out the removed rows.
+  show( "other.n42", {1} );
+  load( autoSaved[0].id );
+  BOOST_CHECK_EQUAL( link(), state );
+  BOOST_CHECK_EQUAL( m_interspec->stateMemberFiles( state ).size(), 2 );
+  m_interspec->stateSave();
+
+  snap = snapshot();
+  check_invariants( snap );
+  BOOST_CHECK( snap.children( state, UserState::kUserStateAutoSavedWork ).empty() );
+  BOOST_CHECK_EQUAL( snap.otherFiles( state ).size(), 2 );
+  for( const shared_ptr<SpectraFileHeader> &header : m_interspec->stateMemberFiles( state ) )
+  {
+    // The header must not hold on to a row that no longer exists (a deleted row becomes transient)
+    const Wt::Dbo::ptr<UserFileInDb> row = header->dbEntry();
+    BOOST_CHECK( !row || row.isTransient() || snap.files.count( row.id() ) );
+    BOOST_CHECK_NO_THROW( header->saveToDatabase( header->parseFile() ) );
+  }
+  check_invariants( snapshot() );
+}//TagAndAutoSavedWorkCopyMembers
+
+
+// Changes to one of the states other files (e.g., made while it was the foreground) are auto-saved; just
+//  loading a state with other files isnt a change.
+BOOST_FIXTURE_TEST_CASE( ModifiedMemberTriggersAutoSave, StateFixture )
+{
+  show( "fore.n42", {1} );
+  const long long int state = storeAs( "Group", { open( "effA.n42" ) } );
+  show( "other.n42", {1} );
+  load( state );
+
+  m_interspec->saveStateAtForegroundChange( false );
+  BOOST_CHECK( snapshot().children( state, UserState::kUserStateAutoSavedWork ).empty() );
+
+  const shared_ptr<SpecMeas> member = headerWithUuid( "effA.n42-uuid" )->parseFile();
+  BOOST_REQUIRE( member && !member->modified() );
+  member->setModified();
+  m_interspec->saveStateAtForegroundChange( false );
+
+  const DbSnapshot snap = snapshot();
+  const vector<StateRow> autoSaved = snap.children( state, UserState::kUserStateAutoSavedWork );
+  BOOST_REQUIRE_EQUAL( autoSaved.size(), 1 );
+  BOOST_CHECK( (snap.otherFileUuids( autoSaved[0].id ) == set<string>{ "effA.n42-uuid" }) );
+  BOOST_CHECK( !member->modified() ); // Its work has been saved
+  check_invariants( snap );
+}//ModifiedMemberTriggersAutoSave
+
+
+// End-of-session states: when connected, they include the states other open files (which come back, still
+//  belonging to the state, when resumed); when not connected, they dont include other open files.
+BOOST_FIXTURE_TEST_CASE( EndOfSessionWithOtherFiles, StateFixture )
+{
+  show( "unconnected.n42", {1} );
+  open( "loose.n42" );
+  m_interspec->saveStateForEndOfSession();
+  DbSnapshot snap = snapshot();
+  vector<StateRow> eos = snap.children( -1, UserState::kEndOfSessionTemp );
+  BOOST_REQUIRE_EQUAL( eos.size(), 1 );
+  BOOST_CHECK( snap.otherFiles( eos[0].id ).empty() );
+
+  show( "fore.n42", {1} );
+  const long long int state = storeAs( "Group", { open( "effA.n42" ) } );
+  m_interspec->saveStateForEndOfSession();
+  snap = snapshot();
+  check_invariants( snap );
+  eos = snap.children( state, UserState::kEndOfSessionTemp );
+  BOOST_REQUIRE_EQUAL( eos.size(), 1 );
+  BOOST_CHECK( (snap.otherFileUuids( eos[0].id ) == set<string>{ "effA.n42-uuid" }) );
+
+  show( "other.n42", {1} );
+  load( eos[0].id );
+  BOOST_CHECK_EQUAL( link(), state );
+  BOOST_CHECK( (nonDisplayedUuids() == set<string>{ "effA.n42-uuid" }) );
+  BOOST_CHECK_EQUAL( headerWithUuid( "effA.n42-uuid" )->dbStateId(), state );
+}//EndOfSessionWithOtherFiles
+
+
+// One of the states other files that has been removed from memory (written to a temporary file) still
+//  belongs to the state, and is saved with it.
+BOOST_FIXTURE_TEST_CASE( EvictedMemberIsSaved, StateFixture )
+{
+  show( "fore.n42", {1} );
+  const shared_ptr<SpectraFileHeader> effHeader = open( "effA.n42" );
+  const long long int state = storeAs( "Group", { effHeader } );
+
+  {
+    shared_ptr<SpecMeas> meas = effHeader->measurementIfInMemory();
+    BOOST_REQUIRE( meas );
+    m_manager->removeFromSpectrumInfoCache( meas, false );
+    const weak_ptr<SpecMeas> weak = meas;
+    meas.reset();
+    for( int i = 0; (i < 5000) && !weak.expired(); ++i )
+      std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
+    BOOST_REQUIRE_MESSAGE( weak.expired(), "Other file is still referenced elsewhere" );
+  }
+  BOOST_REQUIRE( !effHeader->measurementIfInMemory() );
+  BOOST_CHECK_EQUAL( effHeader->dbStateId(), state );
+  BOOST_CHECK_EQUAL( m_interspec->stateMemberFiles( state ).size(), 1 );
+
+  m_interspec->stateSave();
+  const DbSnapshot snap = snapshot();
+  check_invariants( snap );
+  BOOST_CHECK( (snap.otherFileUuids( state ) == set<string>{ "effA.n42-uuid" }) );
+  BOOST_CHECK_EQUAL( effHeader->dbStateId(), state );
+
+  // Read back in from its temporary file, it keeps its own name (not the temporary files path)
+  BOOST_REQUIRE_EQUAL( snap.otherFiles( state ).size(), 1 );
+  BOOST_CHECK_EQUAL( snap.otherFiles( state ).front().filename, "effA.n42" );
+  BOOST_CHECK_EQUAL( effHeader->parseFile()->filename(), "effA.n42" );
+}//EvictedMemberIsSaved
+
+
+// Deleting a state (through another database session, like the "Previous..." window) removes its other
+//  files; the open files that referred to those rows still save to the database fine.
+BOOST_FIXTURE_TEST_CASE( DeletingStateRemovesOtherRows, StateFixture )
+{
+  show( "fore.n42", {1} );
+  const long long int state = storeAs( "Group", { open( "effA.n42" ), open( "effB.n42" ) } );
+  tag( "Tag" );
+  show( "other.n42", {1} );
+  load( state );
+  BOOST_REQUIRE_EQUAL( snapshot().otherFiles( state ).size(), 2 );
+
+  {
+    DataBaseUtils::DbSession other;
+    Wt::Dbo::ptr<UserState> dbstate;
+    {
+      DataBaseUtils::DbTransaction transaction( other );
+      dbstate = other.session()->find<UserState>().where( "id = ?" ).bind( state ).resultValue();
+      transaction.commit();
+    }
+    BOOST_REQUIRE( dbstate );
+    BOOST_REQUIRE_NO_THROW( UserState::removeFromDatabase( dbstate, other ) );
+  }
+
+  DbSnapshot snap = snapshot();
+  BOOST_CHECK( snap.states.empty() );
+  for( const auto &id_file : snap.files )
+    BOOST_CHECK_MESSAGE( !id_file.second.partOfState, "State file " << id_file.first << " left behind" );
+  check_invariants( snap );
+
+  for( const string uuid : { "effA.n42-uuid", "effB.n42-uuid" } )
+  {
+    const shared_ptr<SpectraFileHeader> header = headerWithUuid( uuid );
+    BOOST_REQUIRE( header );
+    const shared_ptr<SpecMeas> meas = header->parseFile();
+    meas->setModified();
+    BOOST_CHECK_NO_THROW( header->saveToDatabase( meas ) );
+  }
+
+  snap = snapshot();
+  BOOST_CHECK_EQUAL( snap.numStandaloneFilesWithUuid( "effA.n42-uuid" ), 1 );
+  check_invariants( snap );
+}//DeletingStateRemovesOtherRows
+
+
+// An other file too large for the database fails "Store As..." (leaving nothing behind), but is just left
+//  out of auto-saved work.
+BOOST_FIXTURE_TEST_CASE( TooLargeMember, StateFixture )
+{
+  show( "fore.n42", {1} );
+  const shared_ptr<SpecMeas> big = make_large_file( "big.n42" );
+  const shared_ptr<SpectraFileHeader> bigHeader = m_manager->addFile( big->filename(), big );
+  BOOST_REQUIRE( bigHeader );
+
+  m_interspec->finishStoreStateInDb( "TooBig", "", Wt::Dbo::ptr<UserState>(), { bigHeader, open( "effA.n42" ) } );
+  BOOST_CHECK_EQUAL( link(), -1 );
+  BOOST_CHECK_EQUAL( bigHeader->dbStateId(), -1 );
+  touchAppSession();
+  DbSnapshot snap = snapshot();
+  BOOST_CHECK( snap.states.empty() );
+  check_invariants( snap );
+
+  // A file of the state, that has become too large (simulated by just marking it as part of the state)
+  const long long int state = storeAs( "Small", { headerWithUuid( "effA.n42-uuid" ) } );
+  big->setDbStateId( state );
+  addPeak( 554.3 );
+  m_interspec->saveStateAtForegroundChange( false );
+  touchAppSession();
+  snap = snapshot();
+  check_invariants( snap );
+  const vector<StateRow> autoSaved = snap.children( state, UserState::kUserStateAutoSavedWork );
+  BOOST_REQUIRE_EQUAL( autoSaved.size(), 1 );
+  BOOST_CHECK( (snap.otherFileUuids( autoSaved[0].id ) == set<string>{ "effA.n42-uuid" }) );
+
+  // But "Store" fails, and changes nothing
+  const DbSnapshot stored = snapshot();
+  addPeak( 776.5 );
+  m_interspec->stateSave();
+  touchAppSession();
+  snap = snapshot();
+  check_same_states( stored, snap );
+  BOOST_CHECK_EQUAL( link(), state );
+  check_invariants( snap );
+}//TooLargeMember
+
+
+// A file of the state that failed to load isnt "removed" by the user, so "Store" keeps its stored copy
+//  (rather than silently dropping it); only files the user removed are dropped.
+BOOST_FIXTURE_TEST_CASE( StoreKeepsMemberThatFailedToLoad, StateFixture )
+{
+  show( "fore.n42", {1} );
+  const long long int state = storeAs( "Group", { open( "effA.n42" ), open( "effB.n42" ) } );
+  show( "other.n42", {1} );
+
+  // Corrupt effB's stored data, so it cant be loaded
+  long long int bad_row = -1;
+  for( const FileRow &f : snapshot().otherFiles( state ) )
+  {
+    if( f.uuid == "effB.n42-uuid" )
+      bad_row = f.id;
+  }
+  BOOST_REQUIRE( bad_row >= 0 );
+  {
+    std::shared_ptr<DataBaseUtils::DbSession> sql = m_interspec->sql();
+    DataBaseUtils::DbTransaction transaction( *sql );
+    sql->session()->execute( "UPDATE UserFileInDbData SET fileData = ? WHERE UserFileInDb_id = ?" )
+      .bind( std::vector<unsigned char>{ 'b', 'a', 'd', 0 } ).bind( bad_row );
+    transaction.commit();
+  }
+  const vector<unsigned char> bad_data = snapshot().files.at( bad_row ).data;
+
+  load( state );  // Loads, but without effB
+  BOOST_CHECK_EQUAL( link(), state );
+  BOOST_CHECK( (nonDisplayedUuids() == set<string>{ "effA.n42-uuid" }) );
+
+  addPeak( 554.3 );
+  m_interspec->stateSave();
+
+  DbSnapshot snap = snapshot();
+  check_invariants( snap );
+  BOOST_CHECK( (snap.otherFileUuids( state ) == set<string>{ "effA.n42-uuid", "effB.n42-uuid" }) );
+  BOOST_REQUIRE( snap.files.count( bad_row ) );
+  BOOST_CHECK( snap.files.at( bad_row ).data == bad_data );  // Kept as it was
+
+  // Removing effA (by the user), then storing, drops it - and still keeps effB
+  m_manager->removeFile( headerWithUuid( "effA.n42-uuid" ), false );
+  m_interspec->stateSave();
+  snap = snapshot();
+  check_invariants( snap );
+  BOOST_CHECK( (snap.otherFileUuids( state ) == set<string>{ "effB.n42-uuid" }) );
+}//StoreKeepsMemberThatFailedToLoad
+
+
+// An end-of-session state leaves out a file of the state it cant save (here, one whose temporary file has
+//  gone); resuming that end-of-session state, and then storing, keeps the states copy of the file.
+BOOST_FIXTURE_TEST_CASE( StoreAfterResumingPartialEndOfSessionKeepsFiles, StateFixture )
+{
+  show( "fore.n42", {1} );
+  const shared_ptr<SpectraFileHeader> effHeader = open( "effA.n42" );
+  const long long int state = storeAs( "Group", { effHeader, open( "effB.n42" ) } );
+
+  {// Remove effA from memory, and then its temporary file
+    shared_ptr<SpecMeas> meas = effHeader->measurementIfInMemory();
+    BOOST_REQUIRE( meas );
+    m_manager->removeFromSpectrumInfoCache( meas, false );
+    const weak_ptr<SpecMeas> weak = meas;
+    meas.reset();
+    for( int i = 0; (i < 5000) && !weak.expired(); ++i )
+      std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
+    BOOST_REQUIRE( weak.expired() );
+    for( int i = 0; (i < 5000) && !SpecUtils::is_file( effHeader->m_fileSystemLocation ); ++i )
+      std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );  //(written on another thread)
+    BOOST_REQUIRE( SpecUtils::is_file( effHeader->m_fileSystemLocation ) );
+    SpecUtils::remove_file( effHeader->m_fileSystemLocation );
+  }
+  BOOST_CHECK_EQUAL( effHeader->dbStateId(), state );
+
+  m_interspec->saveStateForEndOfSession();
+  DbSnapshot snap = snapshot();
+  vector<StateRow> eos = snap.children( state, UserState::kEndOfSessionTemp );
+  BOOST_REQUIRE_EQUAL( eos.size(), 1 );
+  BOOST_CHECK( (snap.otherFileUuids( eos[0].id ) == set<string>{ "effB.n42-uuid" }) );  // effA couldnt be read
+
+  show( "other.n42", {1} );
+  load( eos[0].id );
+  BOOST_CHECK_EQUAL( link(), state );
+  m_interspec->stateSave();
+
+  snap = snapshot();
+  check_invariants( snap );
+  BOOST_CHECK( (snap.otherFileUuids( state ) == set<string>{ "effA.n42-uuid", "effB.n42-uuid" }) );
+}//StoreAfterResumingPartialEndOfSessionKeepsFiles
+
+
+// Storing after loading a tag, made after a file was removed (but the state not stored), keeps the states
+//  copy of that file: the removal was never stored.
+BOOST_FIXTURE_TEST_CASE( StoreAfterLoadingTagKeepsUnstoredRemoval, StateFixture )
+{
+  show( "fore.n42", {1} );
+  const long long int state = storeAs( "Group", { open( "effA.n42" ), open( "effB.n42" ) } );
+  m_manager->removeFile( headerWithUuid( "effB.n42-uuid" ), false );
+  tag( "Without effB" );
+
+  const vector<StateRow> tags = snapshot().children( state, UserState::kUserSaved );
+  BOOST_REQUIRE_EQUAL( tags.size(), 1 );
+  BOOST_CHECK( (snapshot().otherFileUuids( tags[0].id ) == set<string>{ "effA.n42-uuid" }) );
+
+  show( "other.n42", {1} );
+  load( tags[0].id );
+  BOOST_CHECK_EQUAL( link(), state );
+  m_interspec->stateSave();
+
+  const DbSnapshot snap = snapshot();
+  check_invariants( snap );
+  BOOST_CHECK( (snap.otherFileUuids( state ) == set<string>{ "effA.n42-uuid", "effB.n42-uuid" }) );
+
+  load( state );
+  BOOST_CHECK( (nonDisplayedUuids() == set<string>{ "effA.n42-uuid", "effB.n42-uuid" }) );
+}//StoreAfterLoadingTagKeepsUnstoredRemoval
+
+
+// Two open copies of the same file (same UUID) are each saved, and each keeps its own row on "Store".
+BOOST_FIXTURE_TEST_CASE( TwoCopiesOfAFileAsOtherFiles, StateFixture )
+{
+  show( "fore.n42", {1} );
+  const shared_ptr<SpectraFileHeader> copy1 = open( "eff.n42" );
+  const shared_ptr<SpectraFileHeader> copy2 = open( "eff.n42" );
+  BOOST_REQUIRE( copy1 != copy2 );
+  const long long int state = storeAs( "Group", { copy1, copy2 } );
+
+  DbSnapshot snap = snapshot();
+  vector<FileRow> others = snap.otherFiles( state );
+  BOOST_REQUIRE_EQUAL( others.size(), 2 );
+  const set<long long int> rows{ others[0].id, others[1].id };
+
+  m_interspec->stateSave();
+  snap = snapshot();
+  check_invariants( snap );
+  others = snap.otherFiles( state );
+  BOOST_REQUIRE_EQUAL( others.size(), 2 );
+  BOOST_CHECK( (set<long long int>{ others[0].id, others[1].id } == rows) );  // Rewritten in place
+
+  show( "other.n42", {1} );
+  load( state );
+  BOOST_CHECK_EQUAL( m_interspec->nonDisplayedFiles().size(), 2 );
+}//TwoCopiesOfAFileAsOtherFiles
+
+
+// ---------------------------------------------------------------------------------------------
 //  Exporting saved states to a package, and importing them (UserStatePackage)
 // ---------------------------------------------------------------------------------------------
 namespace
@@ -1514,6 +2145,79 @@ BOOST_FIXTURE_TEST_CASE( ExportImportRoundTrip, StateFixture )
   check_invariants( snapshot() );
   std::filesystem::remove_all( dir );
 }//ExportImportRoundTrip
+
+
+// A states other files (and those of its tag) are exported, and imported back as other files.
+BOOST_FIXTURE_TEST_CASE( ExportImportRoundTripWithOtherFiles, StateFixture )
+{
+  show( "fore.n42", {1} );
+  const long long int state = storeAs( "Group", { open( "effA.n42" ), open( "effB.n42" ) } );
+  tag( "Tag" );
+
+  const long long user_id = m_interspec->user().id();
+  DataBaseUtils::DbSession dbsession;
+
+  // The sizes include the other files
+  {
+    DataBaseUtils::DbTransaction transaction( dbsession );
+    const map<long long,size_t> file_bytes = UserStatePackage::spectrumFileBytes( *dbsession.session(), user_id );
+    const map<long long,size_t> state_bytes = UserStatePackage::stateBytes( *dbsession.session(), user_id, file_bytes );
+    transaction.commit();
+    const UserStatePackage::StateFiles files = UserStatePackage::stateFiles( dbsession, user_id, state );
+    size_t spectra_bytes = 0, num_spectra = 0;
+    for( const auto &f : files.files )
+    {
+      if( SpecUtils::iends_with( f.first, ".n42" ) )
+      {
+        spectra_bytes += f.second->size() + 1;  //the database copy is null-terminated
+        num_spectra += 1;
+      }
+    }//for( const auto &f : files.files )
+    BOOST_CHECK_EQUAL( num_spectra, 6 );  //3 for the state, and 3 for its tag
+    BOOST_REQUIRE( state_bytes.count( state ) );
+    BOOST_CHECK_EQUAL( state_bytes.at( state ), spectra_bytes );
+  }
+
+  std::ostringstream zip;
+  BOOST_REQUIRE_NO_THROW( UserStatePackage::writePackage( dbsession, user_id, { state }, zip ) );
+  const string dir = unzip_to_temp( zip.str(), "otherfiles" );
+  const UserLibrary::Manifest manifest
+                  = UserLibrary::Manifest::fromJson( read_text_file( SpecUtils::append_path( dir, UserLibrary::ManifestFileName ) ) );
+  BOOST_REQUIRE_EQUAL( manifest.items.size(), 1 );
+  const string folder = SpecUtils::append_path( dir, manifest.items[0].path );
+
+  UserStatePackage::StateInfo info;
+  BOOST_REQUIRE_NO_THROW( info = UserStatePackage::readStateFolder( folder, true ) );
+  BOOST_CHECK_EQUAL( info.files.size(), 3 );
+  BOOST_CHECK_EQUAL( info.otherFiles.size(), 2 );
+  BOOST_REQUIRE_EQUAL( info.children.size(), 1 );
+  BOOST_CHECK_EQUAL( info.children[0].otherFiles.size(), 2 );
+
+  UserStatePackage::ImportSource source;
+  source.packageFile = "otherfiles.state.ispkg";
+  source.packageId = manifest.id;
+  source.packageName = manifest.name;
+  vector<long long> imported;
+  BOOST_REQUIRE_NO_THROW( imported = UserStatePackage::importStates( { info }, dbsession, user_id, "test-session", source ) );
+  BOOST_REQUIRE_EQUAL( imported.size(), 1 );
+
+  const DbSnapshot snap = snapshot();
+  check_invariants( snap );
+  BOOST_CHECK( (snap.otherFileUuids( imported[0] ) == set<string>{ "effA.n42-uuid", "effB.n42-uuid" }) );
+  const vector<StateRow> tags = snap.children( imported[0], UserState::kUserSaved );
+  BOOST_REQUIRE_EQUAL( tags.size(), 1 );
+  BOOST_CHECK_EQUAL( snap.otherFiles( tags[0].id ).size(), 2 );
+  check_same_package_files( UserStatePackage::stateFiles( dbsession, user_id, state ),
+                            UserStatePackage::stateFiles( dbsession, user_id, imported[0] ), true );
+
+  // Loading the imported copy brings back its other files
+  show( "other.n42", {1} );
+  load( imported[0] );
+  BOOST_CHECK_EQUAL( link(), imported[0] );
+  BOOST_CHECK( (nonDisplayedUuids() == set<string>{ "effA.n42-uuid", "effB.n42-uuid" }) );
+
+  std::filesystem::remove_all( dir );
+}//ExportImportRoundTripWithOtherFiles
 
 
 // Whether the user already has a state is by name and times; removing the original makes it new again.
@@ -1798,11 +2502,15 @@ BOOST_AUTO_TEST_CASE( ExportedFieldsCoverSchema )
   // "state.xml" really has an element for each exported column.
   UserStatePackage::StateInfo info;
   info.state.stateType = UserState::kUserSaved;
-  UserStatePackage::SpectrumFile file;
+  UserStatePackage::SpectrumFile file, other;
   file.path = "spectra/a.n42";
+  other.path = "spectra/b.n42";
   info.files.push_back( file );
+  info.files.push_back( other );
   info.foregroundFile = info.backgroundFile = info.secondForegroundFile = file.path;
+  info.otherFiles.push_back( other.path );
   const string xml = UserStatePackage::toStateXml( info );
+  BOOST_CHECK( xml.find( "<OtherFile>spectra/b.n42</OtherFile>" ) != string::npos );
   for( const string &c : UserStatePackage::stateColumnsExported() )
   {
     const string elem = SpecUtils::iends_with( c, "Id" ) ? c.substr( 0, c.size() - 2 ) + "File" : c;  //ForegroundId -> ForegroundFile
@@ -1816,6 +2524,7 @@ BOOST_AUTO_TEST_CASE( ExportedFieldsCoverSchema )
   // And reads back to the same.
   const UserStatePackage::StateInfo back = UserStatePackage::fromStateXml( xml );
   BOOST_CHECK_EQUAL( UserStatePackage::toStateXml( back ), xml );
+  BOOST_CHECK( (back.otherFiles == vector<string>{ other.path }) );
 }//ExportedFieldsCoverSchema
 
 
@@ -2113,13 +2822,16 @@ BOOST_AUTO_TEST_CASE( StateXmlReferencesAndChildren )
   UserStatePackage::StateInfo info;
   info.state.stateType = UserState::kUserSaved;
   info.state.name = "Hand made";
-  UserStatePackage::SpectrumFile fore, extra;
+  UserStatePackage::SpectrumFile fore, extra, other;
   fore.path = "spectra/Fore.n42";
   fore.info.filename = "Fore.n42";
   extra.path = "spectra/extra.n42";
   extra.info.filename = "extra.n42";
-  info.files = { fore, extra };
+  other.path = "spectra/other.n42";
+  other.info.filename = "other.n42";
+  info.files = { fore, extra, other };
   info.foregroundFile = fore.path;
+  info.otherFiles = { other.path };
   UserStatePackage::StateInfo tag;
   tag.folder = "tags/A";
   info.children = { tag };
@@ -2130,9 +2842,23 @@ BOOST_AUTO_TEST_CASE( StateXmlReferencesAndChildren )
 
   const UserStatePackage::StateInfo read = UserStatePackage::fromStateXml( xml );
   BOOST_CHECK_EQUAL( read.foregroundFile, "spectra/Fore.n42" );
-  BOOST_REQUIRE_EQUAL( read.files.size(), 1 );
+  BOOST_REQUIRE_EQUAL( read.files.size(), 2 );  //The unreferenced "extra" file is dropped; the other file kept
   BOOST_CHECK_EQUAL( read.files[0].path, "spectra/Fore.n42" );
+  BOOST_CHECK_EQUAL( read.files[1].path, "spectra/other.n42" );
+  BOOST_CHECK( (read.otherFiles == vector<string>{ "spectra/other.n42" }) );
   BOOST_REQUIRE_EQUAL( read.children.size(), 1 );
+
+  // An other file must be one of the state's files, listed once, and not also a displayed file
+  const string other_elem = "<OtherFile>spectra/other.n42</OtherFile>";
+  BOOST_REQUIRE( xml.find( other_elem ) != string::npos );
+  for( const string &bad : { string( "<OtherFile>spectra/missing.n42</OtherFile>" ),
+                             other_elem + "<OtherFile>SPECTRA/Other.n42</OtherFile>",
+                             other_elem + "<OtherFile>spectra/Fore.n42</OtherFile>" } )
+  {
+    string bad_xml = xml;
+    SpecUtils::ireplace_all( bad_xml, other_elem.c_str(), bad.c_str() );
+    BOOST_CHECK_THROW( UserStatePackage::fromStateXml( bad_xml ), std::exception );
+  }
 
   string twice = xml;
   SpecUtils::ireplace_all( twice, "<Child>tags/A</Child>", "<Child>tags/A</Child><Child>TAGS/a</Child>" );

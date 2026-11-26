@@ -50,7 +50,8 @@ namespace DataBaseUtils
  \verbatim
    app_states/<state name>/
      state.xml               the state's database fields, and its spectrum files' fields
-     spectra/<file>.n42      each spectrum file, as stored in the database (N42-2012, with InterSpec's info)
+     spectra/<file>.n42      each spectrum file, as stored in the database (N42-2012, with InterSpec's info);
+                             the displayed files, and the other files open (not displayed) when it was saved
      tags/<tag name>/...     each tag, laid out the same way (state.xml, spectra/)
      autosaved/...           the state's auto-saved work, if it has any
  \endverbatim
@@ -109,6 +110,11 @@ namespace UserStatePackage
      */
     std::string foregroundFile, backgroundFile, secondForegroundFile;
 
+    /** The `path` of each of the state's other files (open, but not displayed, when it was saved; see
+     `UserState::otherFiles`), in the order they are loaded.  Never also a displayed file.
+     */
+    std::vector<std::string> otherFiles;
+
     std::vector<SpectrumFile> files;
 
     /** Tags and auto-saved work of a top-level state, oldest first; always empty for those themselves. */
@@ -129,8 +135,8 @@ namespace UserStatePackage
   std::map<long long,size_t> spectrumFileBytes( Wt::Dbo::Session &session, const long long userId );
 
   /** For each of a user's top-level saved states (by `UserState` id): the bytes of its spectrum files and
-   those of its tags and auto-saved work (what exporting it carries), counting each file once.  Uses
-   two queries for all states.  Must be called within a transaction.
+   those of its tags and auto-saved work (what exporting it carries, including their other, not displayed,
+   files), counting each file once.  Uses three queries for all states.  Must be called within a transaction.
    */
   std::map<long long,size_t> stateBytes( Wt::Dbo::Session &session, const long long userId,
                                          const std::map<long long,size_t> &fileBytes );

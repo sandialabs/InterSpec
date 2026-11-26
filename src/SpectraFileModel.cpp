@@ -241,6 +241,7 @@ SpectraFileHeader::SpectraFileHeader( bool keepInMemmory,
   m_modifiedSinceDecode = false;
   m_candidateForSavingToDb = true;
   m_userStateDbId = -1;
+  m_userStateDbIdSetDirectly = false;
   m_app = wApp;
   if( m_app )
     m_appId = m_app->sessionId();
@@ -1101,7 +1102,9 @@ void SpectraFileHeader::saveToFileSystemImmediately( SpecMeas *meas ) const
       throw runtime_error( "You must pass in a SpecMeas object to save.");
 
     // Keep the database state connection, so it can be restored when the file is parsed back in.
-    m_userStateDbId = meas->dbStateId();
+    if( !m_userStateDbIdSetDirectly )
+      m_userStateDbId = meas->dbStateId();
+    m_userStateDbIdSetDirectly = false;
     
     std::shared_ptr<SpecMeas> from_mem = measurementIfInMemory();
     if( from_mem && from_mem.get() != meas )
@@ -1195,6 +1198,7 @@ void SpectraFileHeader::saveToFileSystem( std::shared_ptr<SpecMeas> measurment )
       m_fileSystemLocation = tempfile;
       
       m_userStateDbId = info->dbStateId();
+      m_userStateDbIdSetDirectly = false;
     }
     
     success = true;
@@ -1276,6 +1280,7 @@ void SpectraFileHeader::setMeasurmentInfo( std::shared_ptr<SpecMeas> info )
   RecursiveLock lock( m_mutex);
 
   m_userStateDbId = -1;  // Only valid while a (previous) measurement is not in memory
+  m_userStateDbIdSetDirectly = false;
   m_uploadTime = WDateTime::currentDateTime();
 
   refreshDisplayInfo( info );
@@ -1475,7 +1480,23 @@ std::shared_ptr<SpecMeas> SpectraFileHeader::parseFile() const
   bool success = false;
   auto info = std::make_shared<SpecMeas>();
 
-  success = info->load_N42_file( filesystemlocation);
+  // Parse from the data, rather than with `SpecMeas::load_N42_file(...)`, which would set the files name to
+  //  the temporary files path; this way the files own name (written in InterSpec's part of the N42) is kept.
+  try
+  {
+    std::vector<char> data;
+    SpecUtils::load_file_data( filesystemlocation.c_str(), data );
+    success = !data.empty() && info->load_N42_from_data( &data.front(), (&data.front()) + data.size() );
+  }catch( std::exception & )
+  {
+    success = false;
+  }
+
+  if( success && info->filename().empty() )
+  {
+    RecursiveLock lock( m_mutex );
+    info->set_filename( m_displayName );
+  }
 
   if( !success )
   {
@@ -1500,6 +1521,7 @@ std::shared_ptr<SpecMeas> SpectraFileHeader::parseFile() const
       // Restore mappings of sample numbers in this file, to UserState indexes in the database
       info->setDbStateId( m_userStateDbId );
       m_userStateDbId = -1;
+      m_userStateDbIdSetDirectly = false;
       
       if( m_aboutToBeDeletedConnection.isConnected() )
         m_aboutToBeDeletedConnection.disconnect();
@@ -1518,6 +1540,28 @@ std::shared_ptr<SpecMeas> SpectraFileHeader::measurementIfInMemory() const
 {
   return m_weakMeasurmentPtr.lock();
 }//std::shared_ptr<SpecMeas> measurementIfInMemory()
+
+
+long long int SpectraFileHeader::dbStateId() const
+{
+  RecursiveLock lock( m_mutex );
+  const std::shared_ptr<SpecMeas> meas = m_cachedMeasurement ? m_cachedMeasurement : m_weakMeasurmentPtr.lock();
+  return meas ? meas->dbStateId() : m_userStateDbId;
+}//long long int dbStateId() const
+
+
+void SpectraFileHeader::setDbStateId( const long long int stateId )
+{
+  RecursiveLock lock( m_mutex );
+  const std::shared_ptr<SpecMeas> meas = m_cachedMeasurement ? m_cachedMeasurement : m_weakMeasurmentPtr.lock();
+  if( meas )
+    meas->setDbStateId( stateId );
+  else
+  {
+    m_userStateDbId = (stateId < 0) ? -1 : stateId;
+    m_userStateDbIdSetDirectly = true;
+  }
+}//void setDbStateId( const long long int stateId )
 
 
 int SpectraFileHeader::numSamples() const

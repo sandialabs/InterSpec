@@ -25,6 +25,7 @@
 
 #include <set>
 #include <map>
+#include <cmath>
 #include <random>
 #include <string>
 #include <vector>
@@ -47,27 +48,38 @@
 #include <Wt/Dbo/backend/Sqlite3.h>
 #include <Wt/Test/WTestEnvironment.h>
 
+#include "SpecUtils/SpecFile.h"
 #include "SpecUtils/Filesystem.h"
 #include "SpecUtils/StringAlgo.h"
+#include "SpecUtils/EnergyCalibration.h"
 
+#include "InterSpec/PeakDef.h"
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/PeakModel.h"
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/InterSpecUser.h"
 #include "InterSpec/DataBaseUtils.h"
+#include "InterSpec/PhysicalUnits.h"
+#include "InterSpec/SpecMeasManager.h"
 #include "InterSpec/UserPreferences.h"
+#include "InterSpec/SpectraFileModel.h"
+#include "InterSpec/UserStatePackage.h"
+#include "InterSpec/DetectorPeakResponse.h"
 #include "InterSpec/DataBaseVersionUpgrade.h"
 
 using namespace std;
 
-/** Tests of the database schema 16 upgrade: the `UserState.Provenance` column, and (non-web builds) merging
- the per-device users older versions made - "<name>", "<name>_phone", and "<name>_tablet" - into one user.
+/** Tests of upgrading the database to schema 16: the `UserState.Provenance` and `UserFileInDb.OtherFileOfState_id`
+ columns, restoring InterSpec v1.0.12's kEndOfSessionHEAD states (StateType 4) to user-saved states, and
+ (non-web builds) merging the per-device users older versions made - "<name>", "<name>_phone", and
+ "<name>_tablet" - into one user.
 
- The schema-15 databases in test_data/db_upgrade/ were made by driving real InterSpec 15 sessions as different
- OS users and devices (generate_v15_fixtures.cpp, next to them, has how).  The central check is that every row
- of every table comes through the upgrade unchanged, except for exactly the changes the merge is meant to
- make - so no user data can quietly go missing.
+ The databases in test_data/db_upgrade/ were made by driving real InterSpec sessions as different OS users and
+ devices: v11_* by the InterSpec v1.0.12 release, v12_* by v1.0.14 (both built with Wt 3, as released), and
+ v15_* by a development version (the generate_v*_fixtures.cpp next to them have how).  The central check is
+ that every row of every table comes through the upgrade unchanged, except for exactly the changes the
+ upgrade is meant to make - so no user data can quietly go missing - and that the app can then use it all.
  */
 
 #if( USE_DB_TO_STORE_SPECTRA && USE_SQLITE3_DB && !BUILD_FOR_WEB_DEPLOYMENT )
@@ -75,6 +87,9 @@ using namespace std;
 namespace
 {
 string g_datadir, g_testfiledir, g_app_root;
+
+/** The fixture database the "AppSessionsOnFixture" test case uses ("--fixture=<name>"). */
+string g_app_fixture;
 
 void set_dirs()
 {
@@ -92,6 +107,8 @@ void set_dirs()
       g_datadir = arg.substr( 10 );
     else if( SpecUtils::istarts_with( arg, "--testfiledir=" ) )
       g_testfiledir = arg.substr( 14 );
+    else if( SpecUtils::istarts_with( arg, "--fixture=" ) )
+      g_app_fixture = arg.substr( 10 );
   }
   SpecUtils::ireplace_all( g_datadir, "%20", " " );
   SpecUtils::ireplace_all( g_testfiledir, "%20", " " );
@@ -365,6 +382,19 @@ void check_integrity( const Dump &dump )
       uses[f] += 1;
   }//for( loop over states )
 
+  // The states other (not displayed) files, once the schema 16 column is there
+  if( std::find( begin(files.columns), end(files.columns), "OtherFileOfState_id" ) != end(files.columns) )
+  {
+    for( const auto &id_row : files.rows )
+    {
+      const string state = id_row.second.at( files.col( "OtherFileOfState_id" ) );
+      if( state == "NULL" )
+        continue;
+      BOOST_CHECK_MESSAGE( states.has( state ), "File " << id_row.first << " is an other file of missing state " << state );
+      uses[id_row.first] += 1;
+    }
+  }//if( the files have the OtherFileOfState_id column )
+
   for( const auto &id_row : files.rows )
   {
     if( id_row.second.at( files.col( "IsPartOfSaveState" ) ) == "1" )
@@ -583,17 +613,21 @@ BOOST_AUTO_TEST_CASE( SingleUserUpgradeOnlyAddsColumn )
     if( name_table.first == "InterSpecRegistry" )
       continue;
 
+    // The columns schema 16 adds, which are NULL for every existing row
+    static const map<string,string> added{ { "UserState", "Provenance" }, { "UserFileInDb", "OtherFileOfState_id" } };
+
     const Table &b = name_table.second, &a = after.at( name_table.first );
-    if( name_table.first == "UserState" )
+    const map<string,string>::const_iterator added_pos = added.find( name_table.first );
+    if( added_pos != end(added) )
     {
       vector<string> columns = b.columns;
-      columns.push_back( "Provenance" );
+      columns.push_back( added_pos->second );
       BOOST_CHECK( a.columns == columns );
       BOOST_REQUIRE_EQUAL( a.rows.size(), b.rows.size() );
       for( const auto &id_row : b.rows )
       {
-        check_same_row( before, after, "UserState", id_row.first, {} );
-        BOOST_CHECK_EQUAL( a.value( id_row.first, "Provenance" ), "NULL" );
+        check_same_row( before, after, name_table.first, id_row.first, {} );
+        BOOST_CHECK_EQUAL( a.value( id_row.first, added_pos->second ), "NULL" );
       }
     }else
     {
@@ -1054,7 +1088,12 @@ BOOST_AUTO_TEST_CASE( NoBackupNoMerge )
   const Dump after = dump_db( db.path );
   BOOST_CHECK_EQUAL( after.at( "InterSpecRegistry" ).rows.begin()->second.at( 0 ), "16" );  // the schema is upgraded
   BOOST_CHECK( after.at( "InterSpecUser" ).rows == before.at( "InterSpecUser" ).rows );      // but no user merged
-  BOOST_CHECK( after.at( "UserFileInDb" ).rows == before.at( "UserFileInDb" ).rows );
+  BOOST_REQUIRE_EQUAL( after.at( "UserFileInDb" ).rows.size(), before.at( "UserFileInDb" ).rows.size() );
+  for( const auto &id_row : before.at( "UserFileInDb" ).rows )  //(the upgrade adds a column)
+  {
+    check_same_row( before, after, "UserFileInDb", id_row.first, {} );
+    BOOST_CHECK_EQUAL( after.at( "UserFileInDb" ).value( id_row.first, "OtherFileOfState_id" ), "NULL" );
+  }
   BOOST_CHECK( after.at( "UserOption" ).rows == before.at( "UserOption" ).rows );
   BOOST_CHECK_EQUAL( after.at( "UserState" ).rows.size(), before.at( "UserState" ).rows.size() );
 
@@ -1066,6 +1105,128 @@ BOOST_AUTO_TEST_CASE( NoBackupNoMerge )
   BOOST_CHECK( ids.count( "mobile" ) && !ids.count( "mobile_tablet" ) && !ids.count( "dev_phone" ) );
   BOOST_CHECK( SpecUtils::is_file( db.backupPath() ) );
 }//NoBackupNoMerge
+
+
+// The upgraded schema is what a new database gets: the same columns in every table, and the same foreign keys
+//  for the spectrum files (including that deleting a state cascades to its other files).
+BOOST_AUTO_TEST_CASE( UpgradedSchemaMatchesFresh )
+{
+  TempDb db( "v15_single_user.sqlite" );
+  DataBaseVersionUpgrade::checkAndUpgradeVersion( db.path );
+
+  const string fresh_path = SpecUtils::append_path( db.dir, "fresh.db" );
+  {
+    const auto session = open_db( fresh_path );
+    Wt::Dbo::Transaction transaction( *session );
+    session->createTables();
+    transaction.commit();
+  }
+
+  const auto query_strings = []( const string &path, const string &sql ) -> set<string> {
+    const auto session = open_db( path );
+    Wt::Dbo::Transaction transaction( *session );
+    const Wt::Dbo::collection<string> values = session->query<string>( sql ).resultList();
+    const set<string> answer( values.begin(), values.end() );
+    transaction.commit();
+    return answer;
+  };
+
+  const set<string> tables = query_strings( fresh_path, "SELECT name FROM sqlite_master WHERE type = 'table'" );
+  BOOST_REQUIRE( tables.count( "UserState" ) && tables.count( "UserFileInDb" ) );
+  for( const string &table : tables )
+  {
+    const string sql = "SELECT name FROM pragma_table_info('" + table + "')";
+    BOOST_CHECK_MESSAGE( query_strings( db.path, sql ) == query_strings( fresh_path, sql ),
+                         "Table " << table << " has different columns once upgraded" );
+  }
+
+  const string fk_sql = "SELECT \"table\" || '|' || \"from\" || '|' || \"to\" || '|' || on_delete"
+                        " FROM pragma_foreign_key_list('UserFileInDb')";
+  const set<string> fresh_fks = query_strings( fresh_path, fk_sql );
+  BOOST_CHECK( fresh_fks.count( "UserState|OtherFileOfState_id|id|CASCADE" ) );
+  BOOST_CHECK( query_strings( db.path, fk_sql ) == fresh_fks );
+
+  // Deleting a state, in the upgraded database, deletes its other files
+  const Dump before = dump_db( db.path );
+  BOOST_REQUIRE( !before.at( "UserState" ).rows.empty() && !before.at( "UserFileInDb" ).rows.empty() );
+  const string state = before.at( "UserState" ).rows.begin()->first;
+  const string file = before.at( "UserFileInDb" ).rows.begin()->first;
+  execute( db.path, "UPDATE UserFileInDb SET OtherFileOfState_id = " + state + " WHERE id = " + file );
+  BOOST_CHECK_EQUAL( dump_db( db.path ).at( "UserFileInDb" ).value( file, "OtherFileOfState_id" ), state );
+  execute( db.path, "DELETE FROM UserState WHERE id = " + state );
+  BOOST_CHECK( !dump_db( db.path ).at( "UserFileInDb" ).has( file ) );
+
+  SpecUtils::remove_file( fresh_path );
+}//UpgradedSchemaMatchesFresh
+
+
+// A merged-away users end-of-session state is removed along with its other (not displayed) files.  (The
+//  fixtures predate other files, so the schema 16 columns are added as the upgrade does, and other files made.)
+BOOST_AUTO_TEST_CASE( MergeRemovesOtherFilesOfRemovedStates )
+{
+  TempDb db( "v15_split_users.sqlite" );
+  const Dump fixture = dump_db( db.path );
+  const map<string,string> ids = user_ids( fixture );
+  const string eos = std::to_string( int( UserState::kEndOfSessionTemp ) );
+
+  // An end-of-session state of a merged-away user, and one of a kept user
+  const Table &states = fixture.at( "UserState" );
+  string removed_state, kept_state;
+  for( const auto &id_row : states.rows )
+  {
+    if( id_row.second.at( states.col( "StateType" ) ) != eos )
+      continue;
+    const string user = id_row.second.at( states.col( "InterSpecUser_id" ) );
+    if( (user == ids.at( "mobile" )) && removed_state.empty() )
+      removed_state = id_row.first;
+    if( (user == ids.at( "solo" )) && kept_state.empty() )
+      kept_state = id_row.first;
+  }//for( loop over states )
+  BOOST_REQUIRE( !removed_state.empty() && !kept_state.empty() );
+
+  execute( db.path, "ALTER TABLE UserState ADD COLUMN Provenance text;" );
+  execute( db.path, "ALTER TABLE \"UserFileInDb\" ADD COLUMN \"OtherFileOfState_id\" bigint"
+                    " CONSTRAINT \"fk_UserFileInDb_OtherFileOfState\" REFERENCES \"UserState\" (\"id\")"
+                    " ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED;" );
+
+  map<string,string> other_file_of;  //state id -> the id of its other file
+  {
+    const auto session = open_db( db.path );
+    Wt::Dbo::Transaction transaction( *session );
+    for( const string &state_id : { removed_state, kept_state } )
+    {
+      const Wt::Dbo::ptr<UserState> state = session->load<UserState>( std::stoll( state_id ) );
+      std::unique_ptr<UserFileInDb> file = std::make_unique<UserFileInDb>();
+      file->user = state->user;
+      file->uuid = "other-file-" + state_id;
+      file->filename = "other.n42";
+      file->isPartOfSaveState = true;
+      file->otherFileOfState = state;
+      const Wt::Dbo::ptr<UserFileInDb> dbfile = session->add( std::move( file ) );
+
+      std::unique_ptr<UserFileInDbData> data = std::make_unique<UserFileInDbData>();
+      data->fileInfo = dbfile;
+      data->fileData.assign( 10, 'x' );
+      session->add( std::move( data ) );
+      session->flush();
+      other_file_of[state_id] = std::to_string( dbfile.id() );
+    }//for( loop over the two states )
+    transaction.commit();
+  }
+  check_integrity( dump_db( db.path ) );
+
+  DataBaseVersionUpgrade::checkAndUpgradeVersion( db.path );
+  const Dump after = dump_db( db.path );
+  check_integrity( after );
+
+  const Table &files = after.at( "UserFileInDb" ), &data = after.at( "UserFileInDbData" );
+  BOOST_CHECK( !after.at( "UserState" ).has( removed_state ) );
+  BOOST_CHECK( !files.has( other_file_of[removed_state] ) );
+  BOOST_CHECK( data.where( "UserFileInDb_id", other_file_of[removed_state] ).empty() );
+  BOOST_REQUIRE( files.has( other_file_of[kept_state] ) );
+  BOOST_CHECK_EQUAL( files.value( other_file_of[kept_state], "OtherFileOfState_id" ), kept_state );
+  BOOST_CHECK_EQUAL( data.where( "UserFileInDb_id", other_file_of[kept_state] ).size(), 1 );
+}//MergeRemovesOtherFilesOfRemovedStates
 
 
 // A backup that is not a good database (e.g., an interrupted copy) is made again, not trusted.
@@ -1119,6 +1280,582 @@ BOOST_AUTO_TEST_CASE( ProvenanceEvents )
   BOOST_REQUIRE( odd_events.is_array() && (odd_events.size() == 1) );
   BOOST_CHECK_EQUAL( odd_events[0].value( "previous", "" ), "not json" );
 }//ProvenanceEvents
+
+
+// ---------------------------------------------------------------------------------------------
+//  Every fixture: upgrading the databases that released, and development, versions wrote
+// ---------------------------------------------------------------------------------------------
+namespace
+{
+  /** The fixture databases, and the schema version each was written with. */
+  const vector<pair<string,int>> &all_fixtures()
+  {
+    static const vector<pair<string,int>> fixtures{
+      { "v11_single_user.sqlite", 11 }, { "v11_split_users.sqlite", 11 },  // InterSpec v1.0.12 (Wt 3)
+      { "v12_single_user.sqlite", 12 }, { "v12_split_users.sqlite", 12 },  // InterSpec v1.0.13 and v1.0.14 (Wt 3)
+      { "v15_single_user.sqlite", 15 }, { "v15_split_users.sqlite", 15 }   // unreleased Wt 4 development versions
+    };
+    return fixtures;
+  }
+
+
+  /** For each user of a fixture, the user it ends up part of; every split-users fixture has the same users
+   (see the generate_v*_fixtures.cpp).
+   */
+  map<string,string> merged_into( const Dump &before )
+  {
+    const map<string,string> ids = user_ids( before );
+    map<string,string> into;
+    for( const auto &name_id : ids )
+      into[name_id.second] = name_id.second;
+    if( ids.count( "mobile_tablet" ) )
+    {
+      into[ids.at( "mobile" )] = ids.at( "mobile_tablet" );
+      into[ids.at( "dev_phone" )] = ids.at( "dev" );
+      into[ids.at( "dev_tablet" )] = ids.at( "dev" );
+    }
+    return into;
+  }
+
+
+  /** For each table: its columns, and for each whether it may be left out of an INSERT (it is nullable, or
+   has a default).
+   */
+  map<string,map<string,bool>> schema_of( const string &path )
+  {
+    map<string,map<string,bool>> answer;
+    const auto session = open_db( path );
+    Wt::Dbo::Transaction transaction( *session );
+    const Wt::Dbo::collection<string> tables = session->query<string>(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'" ).resultList();
+    for( const string &table : vector<string>( tables.begin(), tables.end() ) )
+    {
+      typedef std::tuple<string,int,int> Col;  // name, notnull, has default
+      const Wt::Dbo::collection<Col> cols = session->query<Col>(
+          "SELECT name, \"notnull\", (dflt_value IS NOT NULL) FROM pragma_table_info(?)" ).bind( table ).resultList();
+      for( const Col &c : cols )
+        answer[table][std::get<0>( c )] = (!std::get<1>( c ) || std::get<2>( c ));
+    }
+    transaction.commit();
+    return answer;
+  }
+
+
+  /** Every foreign key, as "table|column|referenced table|referenced column|on delete". */
+  set<string> foreign_keys_of( const string &path )
+  {
+    set<string> answer;
+    const auto session = open_db( path );
+    Wt::Dbo::Transaction transaction( *session );
+    const Wt::Dbo::collection<string> keys = session->query<string>(
+        "SELECT m.name || '|' || f.\"from\" || '|' || f.\"table\" || '|' || f.\"to\" || '|' || f.on_delete"
+        " FROM sqlite_master m, pragma_foreign_key_list(m.name) f WHERE m.type = 'table'" ).resultList();
+    answer.insert( keys.begin(), keys.end() );
+    transaction.commit();
+    return answer;
+  }
+
+
+  /** A new database, made the way the app makes one (tables, and the schema version). */
+  string make_fresh_database( const string &dir )
+  {
+    const string path = SpecUtils::append_path( dir, "fresh.db" );
+    if( !SpecUtils::is_file( path ) )
+      DataBaseVersionUpgrade::checkAndUpgradeVersion( path );
+    BOOST_REQUIRE( SpecUtils::is_file( path ) );
+    return path;
+  }
+
+
+  /** Checks the upgraded database `path` has everything a new database has: every table and column, and
+   every foreign key - and that any column it has that a new database doesnt can be left out of an INSERT.
+   */
+  void check_schema_like_new( const string &path, const string &fresh_path )
+  {
+    const map<string,map<string,bool>> fresh = schema_of( fresh_path ), upgraded = schema_of( path );
+    for( const auto &table_cols : fresh )
+    {
+      const auto pos = upgraded.find( table_cols.first );
+      BOOST_REQUIRE_MESSAGE( pos != end(upgraded), "Upgraded database has no table " << table_cols.first );
+      for( const auto &col : table_cols.second )
+        BOOST_CHECK_MESSAGE( pos->second.count( col.first ), "Table " << table_cols.first << " has no column " << col.first );
+      for( const auto &col : pos->second )
+      {
+        if( !table_cols.second.count( col.first ) )
+          BOOST_CHECK_MESSAGE( col.second, "Table " << table_cols.first << " has an extra column " << col.first
+                               << " that inserts cant leave out" );
+      }
+    }//for( loop over new-database tables )
+
+    const set<string> fresh_keys = foreign_keys_of( fresh_path ), upgraded_keys = foreign_keys_of( path );
+    for( const string &key : fresh_keys )
+      BOOST_CHECK_MESSAGE( upgraded_keys.count( key ), "Upgraded database lacks foreign key " << key );
+    BOOST_CHECK( fresh_keys.count( "UserFileInDb|OtherFileOfState_id|UserState|id|CASCADE" ) );
+  }//check_schema_like_new(...)
+
+
+  /** Rows of `table` that belong to a user: a kept users rows are unchanged (but for `keptExcept` columns);
+   a merged-away users rows are either gone (duplicates of what the kept user has), or moved to the user
+   they were merged into (unchanged but for `movedExcept` columns).
+   */
+  void check_user_rows( const Dump &before, const Dump &after, const string &table, const map<string,string> &into,
+                        const set<string> &keptExcept, set<string> movedExcept )
+  {
+    movedExcept.insert( "InterSpecUser_id" );
+    const Table &b = before.at( table ), &a = after.at( table );
+    for( const auto &id_row : b.rows )
+    {
+      const string user = id_row.second.at( b.col( "InterSpecUser_id" ) );
+      const auto pos = into.find( user );
+      BOOST_REQUIRE_MESSAGE( pos != end(into), table << " row " << id_row.first << " has an unknown user " << user );
+      if( pos->second == user )
+      {
+        check_same_row( before, after, table, id_row.first, keptExcept );
+      }else if( a.has( id_row.first ) )
+      {
+        check_same_row( before, after, table, id_row.first, movedExcept );
+        BOOST_CHECK_EQUAL( a.value( id_row.first, "InterSpecUser_id" ), pos->second );
+      }
+    }//for( loop over rows )
+  }//check_user_rows(...)
+}//namespace
+
+
+// Each fixture - written by InterSpec v1.0.12 and v1.0.14 (Wt 3), and development versions - is upgraded to a
+//  database with everything a new database has, keeping every row of every table, changed only as intended:
+//  the merge of per-device users (moving rows to the kept user, removing the merged-away users end-of-session
+//  states, duplicate detector responses, and preferences), the added columns, and old StateType-4 states
+//  (InterSpec v1.0.12's kEndOfSessionHEAD) made user-saved states again.  A second upgrade changes nothing.
+BOOST_AUTO_TEST_CASE( EveryFixtureUpgradesKeepingTheData )
+{
+  for( const pair<string,int> &fixture : all_fixtures() )
+  {
+    BOOST_TEST_CONTEXT( "Fixture " << fixture.first )
+    {
+      TempDb db( fixture.first );
+      const string fresh_path = make_fresh_database( db.dir );
+
+      const Dump before = dump_db( db.path );
+      BOOST_REQUIRE_EQUAL( before.at( "InterSpecRegistry" ).rows.size(), 1 );
+      BOOST_CHECK_EQUAL( before.at( "InterSpecRegistry" ).rows.begin()->second.at( 0 ), std::to_string( fixture.second ) );
+
+      DataBaseVersionUpgrade::checkAndUpgradeVersion( db.path );
+      const Dump after = dump_db( db.path );
+      BOOST_CHECK_EQUAL( after.at( "InterSpecRegistry" ).rows.begin()->second.at( 0 ), "16" );
+      check_integrity( after );
+      check_schema_like_new( db.path, fresh_path );
+
+      const map<string,string> into = merged_into( before );
+      set<string> merged_away, kept_users;
+      for( const auto &from_to : into )
+      {
+        if( from_to.first != from_to.second )
+          merged_away.insert( from_to.first );
+        kept_users.insert( from_to.second );
+      }
+
+      // --- Users: just the kept ones
+      const Table &a_users = after.at( "InterSpecUser" );
+      BOOST_CHECK_EQUAL( a_users.rows.size(), kept_users.size() );
+      for( const string &user : kept_users )
+        BOOST_CHECK_MESSAGE( a_users.has( user ), "Kept user " << user << " is missing" );
+
+      // --- States: all kept but the merged-away users end-of-session states; old kEndOfSessionHEAD states
+      //  (a parent-less StateType 4) become user-saved states again
+      const Table &b_states = before.at( "UserState" ), &a_states = after.at( "UserState" );
+      const string eos = std::to_string( int( UserState::kEndOfSessionTemp ) );
+      const string head = std::to_string( int( UserState::kUserStateAutoSavedWork ) );  //(was kEndOfSessionHEAD)
+      const string user_saved = std::to_string( int( UserState::kUserSaved ) );
+      set<string> removed_states, removed_files;
+      size_t num_heads = 0;
+      for( const auto &id_row : b_states.rows )
+      {
+        const string &id = id_row.first;
+        const string user = id_row.second.at( b_states.col( "InterSpecUser_id" ) );
+        const string type = id_row.second.at( b_states.col( "StateType" ) );
+        const bool parentless = (id_row.second.at( b_states.col( "SnapshotTagParent_id" ) ) == "NULL");
+        if( merged_away.count( user ) && (type == eos) )
+        {
+          removed_states.insert( id );
+          BOOST_CHECK_MESSAGE( !a_states.has( id ), "End-of-session state " << id << " of a merged-away user remains" );
+          for( const char *c : { "ForegroundId", "BackgroundId", "SecondForegroundId" } )
+          {
+            const string f = id_row.second.at( b_states.col( c ) );
+            if( (f != "NULL") && (f != "-1") )
+              removed_files.insert( f );
+          }
+          continue;
+        }//if( a merged-away users end-of-session state )
+
+        check_same_row( before, after, "UserState", id, { "InterSpecUser_id", "Provenance", "StateType" } );
+        BOOST_CHECK_EQUAL( a_states.value( id, "InterSpecUser_id" ), into.at( user ) );
+        if( (type == head) && parentless )
+        {
+          num_heads += 1;
+          BOOST_CHECK_EQUAL( a_states.value( id, "StateType" ), user_saved );
+        }else
+        {
+          BOOST_CHECK_EQUAL( a_states.value( id, "StateType" ), type );
+        }
+        if( !merged_away.count( user ) )
+          BOOST_CHECK_EQUAL( a_states.value( id, "Provenance" ), "NULL" );
+        else
+          BOOST_CHECK( a_states.value( id, "Provenance" ) != "NULL" );
+      }//for( loop over states )
+      BOOST_CHECK_EQUAL( a_states.rows.size() + removed_states.size(), b_states.rows.size() );
+      if( fixture.first == "v11_split_users.sqlite" )  //(its users sessions ended while in a stored state)
+        BOOST_CHECK_MESSAGE( num_heads > 0, "Expected the v1.0.12 fixture to have kEndOfSessionHEAD states" );
+      else if( fixture.second > 11 )
+        BOOST_CHECK_EQUAL( num_heads, 0 );
+
+      // --- Spectrum files: all but those of the removed states, byte-for-byte
+      const Table &b_files = before.at( "UserFileInDb" ), &a_files = after.at( "UserFileInDb" );
+      for( const auto &id_row : b_files.rows )
+      {
+        if( removed_files.count( id_row.first ) )
+        {
+          BOOST_CHECK_MESSAGE( !a_files.has( id_row.first ), "File " << id_row.first << " of a removed state remains" );
+          continue;
+        }
+        check_same_row( before, after, "UserFileInDb", id_row.first, { "InterSpecUser_id" } );
+        BOOST_CHECK_EQUAL( a_files.value( id_row.first, "InterSpecUser_id" ),
+                           into.at( id_row.second.at( b_files.col( "InterSpecUser_id" ) ) ) );
+        BOOST_CHECK_EQUAL( a_files.value( id_row.first, "OtherFileOfState_id" ), "NULL" );
+      }//for( loop over files )
+
+      const Table &b_data = before.at( "UserFileInDbData" ), &a_data = after.at( "UserFileInDbData" );
+      for( const auto &key_row : b_data.rows )  //(keyed by the whole row - it has no id column)
+      {
+        const bool removed = removed_files.count( key_row.second.at( b_data.col( "UserFileInDb_id" ) ) );
+        BOOST_CHECK_MESSAGE( a_data.has( key_row.first ) != removed, "Spectrum data of file "
+                             << key_row.second.at( b_data.col( "UserFileInDb_id" ) ) << (removed ? " remains" : " changed") );
+      }
+
+      // --- Everything else that belongs to a user
+      check_user_rows( before, after, "DetectorPeakResponse", into, { "m_lastUsedUtc" }, { "m_lastUsedUtc" } );
+      check_user_rows( before, after, "UseDrfPref", into, {}, { "DrfIndex" } );
+      check_user_rows( before, after, "ColorThemeInfo", into, {}, {} );
+      check_user_rows( before, after, "ShieldingSourceModel", into, {}, {} );
+      check_user_rows( before, after, "UserOption", into, {}, {} );
+      for( const auto &key_row : before.at( "shielding_source_model" ).rows )
+        BOOST_CHECK( after.at( "shielding_source_model" ).has( key_row.first ) );
+
+      static const set<string> checked{ "InterSpecRegistry", "InterSpecUser", "UserState", "UserFileInDb",
+        "UserFileInDbData", "DetectorPeakResponse", "UseDrfPref", "ColorThemeInfo", "ShieldingSourceModel",
+        "shielding_source_model", "UserOption" };
+      for( const auto &name_table : before )
+        BOOST_CHECK_MESSAGE( checked.count( name_table.first ), "Table " << name_table.first << " is not checked" );
+
+      // --- A merge backs up the database first, exactly as it was
+      if( !merged_away.empty() )
+      {
+        BOOST_REQUIRE( SpecUtils::is_file( db.backupPath() ) );
+        BOOST_CHECK( equal_dumps( before, dump_db( db.backupPath() ) ) );
+      }
+
+      // --- And starting again changes nothing
+      DataBaseVersionUpgrade::checkAndUpgradeVersion( db.path );
+      BOOST_CHECK( equal_dumps( after, dump_db( db.path ) ) );
+
+      SpecUtils::remove_file( fresh_path );
+    }//BOOST_TEST_CONTEXT
+  }//for( loop over fixtures )
+}//EveryFixtureUpgradesKeepingTheData
+
+
+// A new database, made by the upgrade code (as the app does on first start), is stamped as the current
+//  version and has exactly what Wt::Dbo creates; starting again changes nothing.
+BOOST_AUTO_TEST_CASE( NewDatabaseThroughUpgrade )
+{
+  TempDb db( "v15_single_user.sqlite" );  //(for its temporary directory)
+  const string path = make_fresh_database( db.dir );
+  const Dump made = dump_db( path );
+  BOOST_REQUIRE_EQUAL( made.at( "InterSpecRegistry" ).rows.size(), 1 );
+  BOOST_CHECK_EQUAL( made.at( "InterSpecRegistry" ).rows.begin()->second.at( 0 ), std::to_string( DB_SCHEMA_VERSION ) );
+
+  const string dbo_path = SpecUtils::append_path( db.dir, "dbo.db" );
+  {
+    const auto session = open_db( dbo_path );
+    Wt::Dbo::Transaction transaction( *session );
+    session->createTables();
+    transaction.commit();
+  }
+  map<string,map<string,bool>> made_schema = schema_of( path );
+  made_schema.erase( "InterSpecRegistry" );
+  BOOST_CHECK( made_schema == schema_of( dbo_path ) );
+  BOOST_CHECK( foreign_keys_of( path ) == foreign_keys_of( dbo_path ) );
+
+  DataBaseVersionUpgrade::checkAndUpgradeVersion( path );
+  BOOST_CHECK( equal_dumps( made, dump_db( path ) ) );
+
+  SpecUtils::remove_file( path );
+  SpecUtils::remove_file( dbo_path );
+}//NewDatabaseThroughUpgrade
+
+
+// An upgrade interrupted part way through the version 16 step (some of its columns added, but the version not
+//  yet updated) completes when started again; and a development database stamped as version 16 before all of
+//  that steps changes existed gets them.
+BOOST_AUTO_TEST_CASE( InterruptedAndEarlyVersion16Upgrades )
+{
+  const string add_provenance = "ALTER TABLE UserState ADD COLUMN Provenance text;";
+  const string add_other = "ALTER TABLE \"UserFileInDb\" ADD COLUMN \"OtherFileOfState_id\" bigint"
+                           " CONSTRAINT \"fk_UserFileInDb_OtherFileOfState\" REFERENCES \"UserState\" (\"id\")"
+                           " ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED;";
+
+  for( const vector<string> &already : { vector<string>{ add_provenance }, vector<string>{ add_other },
+                                         vector<string>{ add_provenance, add_other } } )
+  {
+    BOOST_TEST_CONTEXT( "Already done: " << already.size() << " statement(s), first '" << already.front() << "'" )
+    {
+      TempDb v15( "v15_single_user.sqlite" );  //(the version just before 16)
+      const string fresh_path = make_fresh_database( v15.dir );
+      for( const string &sql : already )
+        execute( v15.path, sql );
+      const Dump before = dump_db( v15.path );
+      DataBaseVersionUpgrade::checkAndUpgradeVersion( v15.path );
+      const Dump after = dump_db( v15.path );
+      BOOST_CHECK_EQUAL( after.at( "InterSpecRegistry" ).rows.begin()->second.at( 0 ), "16" );
+      check_schema_like_new( v15.path, fresh_path );
+      check_integrity( after );
+      for( const auto &id_row : before.at( "UserState" ).rows )
+        check_same_row( before, after, "UserState", id_row.first, {} );
+      SpecUtils::remove_file( fresh_path );
+    }//BOOST_TEST_CONTEXT
+  }//for( loop over what was already done )
+
+  // A development database stamped 16 before `OtherFileOfState_id` was added to the step (and with a
+  //  v1.0.12-style kEndOfSessionHEAD state, as the step also converts those)
+  {
+    TempDb db( "v15_single_user.sqlite" );
+    const string fresh_path = make_fresh_database( db.dir );
+    execute( db.path, add_provenance );
+    execute( db.path, "UPDATE InterSpecRegistry SET schema_version = 16" );
+    const Dump stamped = dump_db( db.path );
+    string top_state;
+    for( const auto &id_row : stamped.at( "UserState" ).rows )
+    {
+      if( (id_row.second.at( stamped.at( "UserState" ).col( "SnapshotTagParent_id" ) ) == "NULL")
+          && (id_row.second.at( stamped.at( "UserState" ).col( "StateType" ) ) == std::to_string( int(UserState::kUserSaved) )) )
+        top_state = id_row.first;
+    }
+    BOOST_REQUIRE( !top_state.empty() );
+    execute( db.path, "UPDATE UserState SET StateType = 4 WHERE id = " + top_state );
+
+    DataBaseVersionUpgrade::checkAndUpgradeVersion( db.path );
+    const Dump after = dump_db( db.path );
+    BOOST_CHECK_EQUAL( after.at( "InterSpecRegistry" ).rows.begin()->second.at( 0 ), "16" );
+    check_schema_like_new( db.path, fresh_path );
+    BOOST_CHECK_EQUAL( after.at( "UserState" ).value( top_state, "StateType" ), std::to_string( int(UserState::kUserSaved) ) );
+    check_integrity( after );
+    SpecUtils::remove_file( fresh_path );
+  }
+}//InterruptedAndEarlyVersion16Upgrades
+
+
+namespace
+{
+  /** A 16-channel, single-record spectrum file (as the fixture generators make). */
+  shared_ptr<SpecMeas> tiny_file( const string &filename )
+  {
+    auto counts = make_shared<vector<float>>( 16, 5.0f );
+    auto cal = make_shared<SpecUtils::EnergyCalibration>();
+    cal->set_polynomial( 16, {0.0f, 187.5f}, {} );
+
+    auto m = make_shared<SpecUtils::Measurement>();
+    m->set_gamma_counts( counts, 299.0f, 300.0f );
+    m->set_energy_calibration( cal );
+    m->set_sample_number( 1 );
+    m->set_source_type( SpecUtils::SourceType::Foreground );
+
+    auto meas = make_shared<SpecMeas>();
+    meas->add_measurement( m, false );
+    meas->cleanup_after_load( SpecUtils::SpecFile::CleanupAfterLoadFlags::StandardCleanup
+                             | SpecUtils::SpecFile::CleanupAfterLoadFlags::DontChangeOrReorderSamples );
+    meas->set_filename( filename );
+    meas->set_uuid( filename + "-uuid" );
+    return meas;
+  }//tiny_file(...)
+
+
+  /** The top-level state a state is, or is a child of. */
+  long long top_level_of( const Table &states, string id )
+  {
+    while( states.value( id, "SnapshotTagParent_id" ) != "NULL" )
+      id = states.value( id, "SnapshotTagParent_id" );
+    return std::stoll( id );
+  }
+}//namespace
+
+
+// Run once per fixture (as its own process, as the apps database can only be set once; the fixture is given
+//  as "--fixture=<name>"): the fixture is upgraded, then every remaining user signs in, and every one of their
+//  saved states (tags, auto-saved work, and end-of-session states too) loads, connecting to its top-level state.
+//  Then the new kinds of work are done on the upgraded data: "Store As..." with other files, "Store" over a
+//  state the old version wrote, "Tag...", deleting a state, exporting and importing one - and every detector
+//  response the old version stored loads.
+BOOST_AUTO_TEST_CASE( AppSessionsOnFixture )
+{
+  set_dirs();
+  if( g_app_fixture.empty() )
+  {
+    BOOST_TEST_MESSAGE( "No --fixture=<name> given; nothing to do." );
+    return;
+  }
+
+  static TempDb db( g_app_fixture, true );  //the apps database for the rest of the process
+  DataBaseUtils::setPreferenceDatabaseFile( db.path );
+  DataBaseVersionUpgrade::checkAndUpgradeVersion();
+  const Dump upgraded = dump_db( db.path );
+  BOOST_CHECK_EQUAL( upgraded.at( "InterSpecRegistry" ).rows.begin()->second.at( 0 ), "16" );
+
+  const Table &users = upgraded.at( "InterSpecUser" ), &states = upgraded.at( "UserState" );
+  const Table &files = upgraded.at( "UserFileInDb" );
+  const string user_saved = std::to_string( int(UserState::kUserSaved) );
+
+  string worker;  //A user with a top-level state, to do new work with
+  for( const auto &id_row : users.rows )
+  {
+    const string name = text( id_row.second.at( users.col( "userName" ) ) );
+    BOOST_TEST_CONTEXT( "User " << name )
+    {
+      Session s( name, "" );
+      BOOST_REQUIRE_EQUAL( s.userName(), name );
+
+      // Every state of the user loads (end-of-session states too)
+      for( const auto &state_row : states.rows )
+      {
+        if( state_row.second.at( states.col( "InterSpecUser_id" ) ) != id_row.first )
+          continue;
+
+        const string fg = state_row.second.at( states.col( "ForegroundId" ) );
+        std::shared_ptr<DataBaseUtils::DbSession> sql = s.m_viewer->sql();
+        Wt::Dbo::ptr<UserState> state;
+        {
+          DataBaseUtils::DbTransaction transaction( *sql );
+          state = sql->session()->find<UserState>().where( "id = ?" ).bind( std::stoll( state_row.first ) ).resultValue();
+          transaction.commit();
+        }
+        BOOST_REQUIRE( state );
+
+        BOOST_TEST_CONTEXT( "State " << state_row.first << " '" << text( state_row.second.at( states.col( "Name" ) ) ) << "'" )
+        {
+          BOOST_REQUIRE_NO_THROW( s.m_viewer->loadStateFromDb( state ) );
+          const shared_ptr<SpecMeas> fore = s.m_viewer->measurment( SpecUtils::SpectrumType::Foreground );
+          BOOST_REQUIRE( fore );
+          BOOST_CHECK_EQUAL( fore->filename(), text( files.value( fg, "Filename" ) ) );
+
+          const long long top = top_level_of( states, state_row.first );
+          if( states.value( std::to_string( top ), "StateType" ) == user_saved )
+            BOOST_CHECK_EQUAL( s.m_viewer->currentAppStateDbId(), top );
+          else
+            BOOST_CHECK_EQUAL( s.m_viewer->currentAppStateDbId(), -1 );  //An end-of-session state with no parent
+
+          if( worker.empty() && (top == std::stoll( state_row.first )) && (state_row.second.at( states.col( "StateType" ) ) == user_saved) )
+            worker = name;
+        }//BOOST_TEST_CONTEXT
+      }//for( loop over states )
+
+      // Every detector response the user has loads, and gives an efficiency
+      std::shared_ptr<DataBaseUtils::DbSession> sql = s.m_viewer->sql();
+      DataBaseUtils::DbTransaction transaction( *sql );
+      const Wt::Dbo::collection<Wt::Dbo::ptr<DetectorPeakResponse>> drfs = sql->session()->find<DetectorPeakResponse>()
+        .where( "InterSpecUser_id = ?" ).bind( std::stoll( id_row.first ) );
+      for( const Wt::Dbo::ptr<DetectorPeakResponse> &drf : drfs )
+      {
+        BOOST_CHECK_MESSAGE( drf->isValid(), "Detector response '" << drf->name() << "' isnt valid" );
+        const double eff = drf->isValid() ? drf->efficiency( 661.7f, 25.0*PhysicalUnits::cm ) : 0.0;
+        BOOST_CHECK_MESSAGE( std::isfinite( eff ) && (eff > 0.0), "Detector response '" << drf->name() << "' gives efficiency " << eff );
+      }
+      transaction.commit();
+    }//BOOST_TEST_CONTEXT
+  }//for( loop over users )
+
+  BOOST_REQUIRE_MESSAGE( !worker.empty(), "No user with a stored state" );
+
+  // New work, on top of the old versions data
+  {
+    Session s( worker, "" );
+    std::shared_ptr<DataBaseUtils::DbSession> sql = s.m_viewer->sql();
+    const auto find_state = [&]( const long long id ) -> Wt::Dbo::ptr<UserState> {
+      DataBaseUtils::DbTransaction transaction( *sql );
+      Wt::Dbo::ptr<UserState> state = sql->session()->find<UserState>().where( "id = ?" ).bind( id ).resultValue();
+      transaction.commit();
+      BOOST_REQUIRE( state );
+      return state;
+    };
+
+    // The first of the users top-level states, as written by the old version
+    long long old_state = -1;
+    for( const auto &state_row : states.rows )
+    {
+      if( (old_state < 0) && (state_row.second.at( states.col( "InterSpecUser_id" ) ) == user_ids( upgraded ).at( worker ))
+          && (state_row.second.at( states.col( "SnapshotTagParent_id" ) ) == "NULL")
+          && (state_row.second.at( states.col( "StateType" ) ) == user_saved) )
+        old_state = std::stoll( state_row.first );
+    }
+    BOOST_REQUIRE( old_state >= 0 );
+
+    // "Store" over it
+    BOOST_REQUIRE_NO_THROW( s.m_viewer->loadStateFromDb( find_state( old_state ) ) );
+    BOOST_REQUIRE_EQUAL( s.m_viewer->currentAppStateDbId(), old_state );
+    const string fore_name = s.m_viewer->measurment( SpecUtils::SpectrumType::Foreground )->filename();
+    PeakDef peak( 1000.0, 20.0, 1000.0 );
+    peak.continuum()->setRange( 900.0, 1100.0 );
+    s.m_viewer->peakModel()->addNewPeak( peak );
+    const size_t npeaks = s.m_viewer->peakModel()->npeaks();
+    s.m_viewer->stateSave();
+    check_integrity( dump_db( db.path ) );
+
+    // "Store As..." with an other file, then "Store", and "Tag..."
+    const shared_ptr<SpecMeas> other = tiny_file( "after_upgrade.n42" );
+    const shared_ptr<SpectraFileHeader> other_header = s.m_viewer->fileManager()->addFile( other->filename(), other );
+    s.m_viewer->finishStoreStateInDb( "After upgrade", "", Wt::Dbo::ptr<UserState>(), { other_header } );
+    const long long new_state = s.m_viewer->currentAppStateDbId();
+    BOOST_REQUIRE( (new_state >= 0) && (new_state != old_state) );
+    s.m_viewer->stateSave();
+    s.m_viewer->finishStoreStateInDb( "After upgrade - tag", "", find_state( new_state ) );
+    Dump now = dump_db( db.path );
+    check_integrity( now );
+    BOOST_CHECK_EQUAL( now.at( "UserFileInDb" ).where( "OtherFileOfState_id", std::to_string( new_state ) ).size(), 1 );
+    const vector<string> new_children = now.at( "UserState" ).where( "SnapshotTagParent_id", std::to_string( new_state ) );
+    BOOST_REQUIRE_EQUAL( new_children.size(), 1 );
+    BOOST_CHECK_EQUAL( now.at( "UserFileInDb" ).where( "OtherFileOfState_id", new_children.front() ).size(), 1 );
+
+    // The old state, as stored over, loads with its work
+    BOOST_REQUIRE_NO_THROW( s.m_viewer->loadStateFromDb( find_state( old_state ) ) );
+    BOOST_CHECK_EQUAL( s.m_viewer->measurment( SpecUtils::SpectrumType::Foreground )->filename(), fore_name );
+    BOOST_CHECK_EQUAL( s.m_viewer->peakModel()->npeaks(), npeaks );
+
+    // Export the old state, and import it back as a copy
+    DataBaseUtils::DbSession export_session;
+    const long long user_id = s.m_viewer->user().id();
+    const UserStatePackage::StateFiles package = UserStatePackage::stateFiles( export_session, user_id, old_state );
+    const string folder = SpecUtils::append_path( db.dir, "exported_state" );
+    for( const auto &path_data : package.files )
+    {
+      const string path = SpecUtils::append_path( folder, path_data.first );
+      std::filesystem::create_directories( std::filesystem::path( path ).parent_path() );
+      std::ofstream out( path.c_str(), ios::out | ios::binary );
+      out.write( path_data.second->data(), static_cast<std::streamsize>( path_data.second->size() ) );
+    }
+    UserStatePackage::StateInfo info;
+    BOOST_REQUIRE_NO_THROW( info = UserStatePackage::readStateFolder( folder, true ) );
+    vector<long long> imported;
+    BOOST_REQUIRE_NO_THROW( imported = UserStatePackage::importStates( { info }, export_session, user_id, "test" ) );
+    BOOST_REQUIRE_EQUAL( imported.size(), 1 );
+    BOOST_REQUIRE_NO_THROW( s.m_viewer->loadStateFromDb( find_state( imported.front() ) ) );
+    BOOST_CHECK_EQUAL( s.m_viewer->measurment( SpecUtils::SpectrumType::Foreground )->filename(), fore_name );
+    std::filesystem::remove_all( folder );
+
+    // Delete the new state (and its tag)
+    BOOST_REQUIRE_NO_THROW( UserState::removeFromDatabase( find_state( new_state ), *sql ) );
+    now = dump_db( db.path );
+    check_integrity( now );
+    BOOST_CHECK( !now.at( "UserState" ).has( std::to_string( new_state ) ) );
+    BOOST_CHECK( now.at( "UserFileInDb" ).where( "OtherFileOfState_id", std::to_string( new_state ) ).empty() );
+  }
+}//AppSessionsOnFixture
 
 #else
 

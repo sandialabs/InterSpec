@@ -39,6 +39,7 @@
 #include <boost/iostreams/device/back_inserter.hpp>
 
 
+#include <Wt/Utils.h>
 #include <Wt/Dbo/Dbo.h>
 #include <Wt/WString.h>
 #include <Wt/WSpinBox.h>
@@ -397,16 +398,24 @@ void mapDbClasses( Wt::Dbo::Session *session )
 }//void mapDbClasses( Wt::Dbo::Session *session )
 
 
-FileToLargeForDbException::FileToLargeForDbException( const size_t saveSize, const size_t limit )
+FileToLargeForDbException::FileToLargeForDbException( const size_t saveSize, const size_t limit,
+                                                      const std::string &filename )
   : std::exception(),
-    m_msg{ message().toUTF8() },
     m_saveSize( saveSize ),
-    m_limit( limit )
+    m_limit( limit ),
+    m_filename( filename ),
+    m_msg{ message().toUTF8() }
 {
 }
 
 Wt::WString FileToLargeForDbException::message() const
 {
+  if( !m_filename.empty() )
+    return WString::tr( "err-save-file-to-large-for-db" )
+      .arg( Wt::Utils::htmlEncode( m_filename ) )
+      .arg( static_cast<int>(m_saveSize/1024) )
+      .arg( static_cast<int>(m_limit/1024) );
+
   return WString::tr( "err-save-to-large-for-db" )
     .arg( static_cast<int>(m_saveSize/1024) )
     .arg( static_cast<int>(m_limit/1024) );
@@ -519,6 +528,10 @@ void UserState::removeFromDatabase( Wt::Dbo::ptr<UserState> state,
       if( !dbfile )
         continue;
       
+      // Another session (e.g., the apps, while the "Previous..." window is open) may have written this row
+      //  since this session cached it; deleting a stale version would fail.
+      dbfile.reread();
+      
 #if( PERFORM_DEVELOPER_CHECKS )
       if( nother_states != 0 )
       {
@@ -532,7 +545,24 @@ void UserState::removeFromDatabase( Wt::Dbo::ptr<UserState> state,
       if( nother_states == 0 )
         dbfile.remove();
     }//for( const long long int dbid : file_indices )
-    
+
+    // The other (not displayed) files of the state.  These are removed explicitly, before the state, as
+    //  otherwise the database would cascade-delete them, and Wt::Dbo then fail to delete its cached copies.
+    const vector<Dbo::ptr<UserFileInDb>> otherFiles( state->otherFiles.begin(), state->otherFiles.end() );
+    for( Dbo::ptr<UserFileInDb> dbfile : otherFiles )
+    {
+      if( file_indices.count( dbfile.id() ) )
+        continue; //Already removed above (shouldnt happen)
+
+      dbfile.reread(); //(as above, in case another session has written it since)
+
+      // A row also used by another state (shouldnt happen) is just unlinked from this one.
+      if( UserFileInDb::numStatesUsingFile( *session.session(), dbfile.id(), state.id() ) == 0 )
+        dbfile.remove();
+      else
+        dbfile.modify()->otherFileOfState.reset();
+    }//for( const Dbo::ptr<UserFileInDb> &dbfile : otherFiles )
+
     state.remove();
   }catch( std::exception &e )
   {
@@ -633,8 +663,9 @@ size_t UserFileInDb::numStatesUsingFile( Wt::Dbo::Session &session,
     return 0;
   
   Dbo::collection<Dbo::ptr<UserState>> states = session.find<UserState>()
-    .where( "(ForegroundId = ? OR BackgroundId = ? OR SecondForegroundId = ?) AND id <> ?" )
-    .bind( fileId ).bind( fileId ).bind( fileId ).bind( excludeStateId );
+    .where( "(ForegroundId = ? OR BackgroundId = ? OR SecondForegroundId = ?"
+            " OR id = (SELECT OtherFileOfState_id FROM UserFileInDb WHERE id = ?)) AND id <> ?" )
+    .bind( fileId ).bind( fileId ).bind( fileId ).bind( fileId ).bind( excludeStateId );
   
   return states.size();
 }//size_t numStatesUsingFile(...)
@@ -744,7 +775,7 @@ void UserFileInDbData::setFileData( std::shared_ptr<const SpecMeas> spectrumFile
 #endif
     
   if( memsize > pre_mem_size_size )
-    throw FileToLargeForDbException( memsize, pre_mem_size_size );
+    throw FileToLargeForDbException( memsize, pre_mem_size_size, spectrumFile->filename() );
 
   fileData.reserve( reserved_size );
     
@@ -782,7 +813,7 @@ void UserFileInDbData::setFileData( std::shared_ptr<const SpecMeas> spectrumFile
   if( actual > UserFileInDb::sm_maxFileSizeBytes )
   {
     fileData.clear();
-    throw FileToLargeForDbException( actual, UserFileInDb::sm_maxFileSizeBytes );
+    throw FileToLargeForDbException( actual, UserFileInDb::sm_maxFileSizeBytes, spectrumFile->filename() );
   }//if( file is too big to save to database )
 }//void UserFileInDbData::setFileData( std::shared_ptr<SpecMeas> spectrumFile )
 

@@ -3773,7 +3773,9 @@ namespace
 }//namespace
 
 
-void InterSpec::saveStateToDb( Wt::Dbo::ptr<UserState> entry )
+std::vector<std::shared_ptr<SpecMeas>> InterSpec::saveStateToDb( Wt::Dbo::ptr<UserState> entry,
+                                   const std::vector<std::shared_ptr<SpectraFileHeader>> &otherFileHeaders,
+                                   const bool skipUnstorableOtherFiles )
 {
   if( !entry || (entry->user != m_user) || !m_user.session() )
     throw runtime_error( "Invalid input to saveStateToDb()" );
@@ -3782,14 +3784,86 @@ void InterSpec::saveStateToDb( Wt::Dbo::ptr<UserState> entry )
   //  auto-saved work, and end-of-session states always get their own new copies of the files.
   //  A state never writes to a file row that belongs to another state.
   const bool isHead = ((entry->stateType == UserState::kUserSaved) && !entry->snapshotTagParent);
-  
+
+  // A spectrum file to write to the database for this state, along with its serialization.
+  struct FileToWrite
+  {
+    std::shared_ptr<const SpecMeas> meas;
+    std::unique_ptr<UserFileInDbData> data;
+    long long int rolePrevId = -1;  //This states previous row for the same role (fg/bg/sec), if any
+    bool isOther = false;           //An other (not displayed) file of the state
+    Dbo::ptr<UserFileInDb> row;     //The row written to
+  };//struct FileToWrite
+
+  // Serialize the spectra before changing anything in the database, as this is what is most likely
+  //  to fail (e.g., a file too large to store); `Wt::Dbo` doesnt cleanly undo changes to already
+  //  persisted objects when a transaction is rolled back.
+  const auto serialize = []( const std::shared_ptr<const SpecMeas> &meas ) -> std::unique_ptr<UserFileInDbData> {
+    std::unique_ptr<UserFileInDbData> data = std::make_unique<UserFileInDbData>();
+    data->setFileData( meas, UserFileInDbData::sm_defaultSerializationFormat ); //throws if file too large
+    return data;
+  };//serialize lambda
+
+  // The other files are prepared first (and so before any database changes), so the errors about them
+  //  reach the user as-is.  Files not in memory are read back in from their temporary files.
+  vector<std::shared_ptr<SpecMeas>> otherFiles;
+  vector<std::unique_ptr<UserFileInDbData>> otherData;
+  const size_t numDisplayed = set<std::shared_ptr<SpecMeas>>{ m_dataMeasurement, m_backgroundMeasurement,
+                                                            m_secondDataMeasurement, nullptr }.size() - 1;
+  for( const std::shared_ptr<SpectraFileHeader> &header : otherFileHeaders )
+  {
+    if( !header )
+      continue;
+
+    std::shared_ptr<SpecMeas> meas;
+    try
+    {
+      meas = header->parseFile();
+    }catch( std::exception &e )
+    {
+      Wt::log("error") << "saveStateToDb(): failed to read in '" << header->displayName().toUTF8() << "': " << e.what();
+      if( !skipUnstorableOtherFiles )
+        throw runtime_error( WString::tr("db-err-other-file-unreadable")
+                              .arg( Wt::Utils::htmlEncode( header->displayName().toUTF8() ) ).toUTF8() );
+      continue;
+    }//try / catch
+
+    if( !meas || (meas == m_dataMeasurement) || (meas == m_secondDataMeasurement)
+       || (meas == m_backgroundMeasurement)
+       || (std::find( begin(otherFiles), end(otherFiles), meas ) != end(otherFiles)) )
+      continue;
+
+    // The cap is on the total number of files of the state (so a displayed file becoming an other file, e.g.,
+    //  by no longer showing a background, doesnt push an existing state over it).
+    if( (otherFiles.size() + numDisplayed) >= (3 + UserState::sm_maxOtherFiles) )
+    {
+      if( !skipUnstorableOtherFiles )
+        throw runtime_error( WString::tr("db-err-too-many-other-files")
+                              .arg( static_cast<int>(3 + UserState::sm_maxOtherFiles) ).toUTF8() );
+      Wt::log("info") << "saveStateToDb(): only saving the first " << UserState::sm_maxOtherFiles
+                      << " other files with the state.";
+      break;
+    }//if( too many other files )
+
+    try
+    {
+      otherData.push_back( serialize( meas ) );
+      otherFiles.push_back( meas );
+    }catch( FileToLargeForDbException &e )
+    {
+      if( !skipUnstorableOtherFiles )
+        throw;
+      Wt::log("info") << "saveStateToDb(): not saving '" << meas->filename() << "' with the state: " << e.what();
+    }//try / catch
+  }//for( loop over other files )
+
   // The file rows written to; if saving fails, we will discard our changes to these (and `entry`)
   vector<Dbo::ptr<UserFileInDb>> touchedRows;
   vector<Dbo::ptr<UserFileInDbData>> touchedData;
-  
+
   // The file rows this state used before, but no longer does; removed after the state is committed.
   vector<long long int> unusedRowIds;
-  
+
   const auto discardChanges = [&](){
     discardFailedDbChanges( entry );
     for( Dbo::ptr<UserFileInDb> &row : touchedRows )
@@ -3797,7 +3871,7 @@ void InterSpec::saveStateToDb( Wt::Dbo::ptr<UserState> entry )
     for( Dbo::ptr<UserFileInDbData> &data : touchedData )
       discardFailedDbChanges( data );
   };//discardChanges
-  
+
   try
   {
     syncAllToolStateToForegroundSpecMeas();
@@ -3805,64 +3879,137 @@ void InterSpec::saveStateToDb( Wt::Dbo::ptr<UserState> entry )
     const std::shared_ptr<const SpecMeas> foreground = measurment( SpecUtils::SpectrumType::Foreground );
     const std::shared_ptr<const SpecMeas> second = measurment( SpecUtils::SpectrumType::SecondForeground );
     const std::shared_ptr<const SpecMeas> background = measurment( SpecUtils::SpectrumType::Background );
-    
-    // Serialize the spectra before changing anything in the database, as this is what is most likely
-    //  to fail (e.g., a file too large to store); `Wt::Dbo` doesnt cleanly undo changes to already
-    //  persisted objects when a transaction is rolled back.
-    const auto serialize = []( const std::shared_ptr<const SpecMeas> &meas ) -> std::unique_ptr<UserFileInDbData> {
-      if( !meas )
-        return nullptr;
-      std::unique_ptr<UserFileInDbData> data = std::make_unique<UserFileInDbData>();
-      data->setFileData( meas, UserFileInDbData::sm_defaultSerializationFormat ); //throws if file too large
-      return data;
-    };//serialize lambda
-    
-    std::unique_ptr<UserFileInDbData> foreData = serialize( foreground );
-    std::unique_ptr<UserFileInDbData> secondData = (second != foreground) ? serialize( second ) : nullptr;
-    std::unique_ptr<UserFileInDbData> backData = ((background != foreground) && (background != second))
-                                                 ? serialize( background ) : nullptr;
-    
+
+    // The files to write: each distinct displayed file once (the same file may fill more than one
+    //  role), then the other files.
+    vector<FileToWrite> toWrite;
+    const auto addDisplayed = [&]( const std::shared_ptr<const SpecMeas> &meas, const int rolePrevId ){
+      for( const FileToWrite &f : toWrite )
+      {
+        if( f.meas == meas )
+          return;
+      }
+      FileToWrite f;
+      f.meas = meas;
+      f.data = serialize( meas );
+      f.rolePrevId = rolePrevId;
+      toWrite.push_back( std::move(f) );
+    };//addDisplayed lambda
+
+    if( foreground )
+      addDisplayed( foreground, entry->foregroundId );
+    if( second )
+      addDisplayed( second, entry->secondForegroundId );
+    if( background )
+      addDisplayed( background, entry->backgroundId );
+
+    for( size_t i = 0; i < otherFiles.size(); ++i )
+    {
+      FileToWrite f;
+      f.meas = otherFiles[i];
+      f.data = std::move( otherData[i] );
+      f.isOther = true;
+      toWrite.push_back( std::move(f) );
+    }//for( size_t i = 0; i < otherFiles.size(); ++i )
+
     DataBaseUtils::DbTransaction transaction( *m_sql );
     Wt::Dbo::Session &session = *m_sql->session();
-    
+
     // A new state (i.e., from "Store As...", "Tag...", or auto-saving) is only added to the database
     //  now, after the spectra were successfully serialized.
     if( !entry.session() )
       entry = session.add( entry );
-    
+
     entry.modify()->serializeTime = WDateTime::currentDateTime();
-    
+
     if( !entry->creationTime.isValid() )
       entry.modify()->creationTime = entry->serializeTime;
-    
+
     session.flush(); //Make sure `entry` has been assigned an id
-    
+
     const string sessionId = wApp ? wApp->sessionId() : string();
-    set<long long int> claimedIds; //The file rows written for this state
-    
-    // Returns this states previous file row, `prevId`, if it may be updated in place.
-    const auto ownedRow = [&]( const long long int prevId ) -> Dbo::ptr<UserFileInDb> {
-      if( !isHead || (prevId < 0) || claimedIds.count(prevId) )
-        return Dbo::ptr<UserFileInDb>();
-      
-      const Dbo::ptr<UserFileInDb> row = session.find<UserFileInDb>().where( "id = ?" ).bind( prevId ).resultValue();
-      if( !row || (row->user != m_user) )
-        return Dbo::ptr<UserFileInDb>();
-      
-      // Due to historical bugs, a row may be shared with another state; if so, we'll make a new row
-      if( UserFileInDb::numStatesUsingFile( session, prevId, entry.id() ) > 0 )
-        return Dbo::ptr<UserFileInDb>();
-      
-      return row;
-    };//ownedRow lambda
-    
-    // Writes `meas` (already serialized into `serialized`) to either this states previous row (if allowed),
-    //  or a new row
-    const auto writeSpectrum = [&]( const long long int prevId,
-                                    const std::shared_ptr<const SpecMeas> &meas,
-                                    std::unique_ptr<UserFileInDbData> &serialized ) -> Dbo::ptr<UserFileInDb> {
-      assert( meas && serialized );
-      Dbo::ptr<UserFileInDb> row = ownedRow( prevId );
+
+    // The rows this state used before: its displayed files, and its other files.
+    set<long long int> prevFileIds;
+    for( const int id : { entry->foregroundId, entry->backgroundId, entry->secondForegroundId } )
+    {
+      if( id >= 0 )
+        prevFileIds.insert( id );
+    }
+
+    {//begin get previous other files
+      // (Copied out, before any other queries are made, which could reset the collections statement.)
+      const vector<Dbo::ptr<UserFileInDb>> prevOther( entry->otherFiles.begin(), entry->otherFiles.end() );
+      for( const Dbo::ptr<UserFileInDb> &row : prevOther )
+        prevFileIds.insert( row.id() );
+    }//end get previous other files
+
+    // When explicitly storing a state, its previous rows (that only it uses) are rewritten in place: matched
+    //  to the files by UUID (as files may change roles; e.g., an other file is now the foreground), and
+    //  otherwise by role (e.g., a different file is now the background).  Everything else gets new rows.
+    set<long long int> keptIds; //Previous rows, of files that arent open, kept as they are
+    if( isHead )
+    {
+      vector<Dbo::ptr<UserFileInDb>> pool;
+      for( const long long int id : prevFileIds )
+      {
+        const Dbo::ptr<UserFileInDb> row = session.find<UserFileInDb>().where( "id = ?" ).bind( id ).resultValue();
+
+        // Due to historical bugs, a row may be shared with another state; if so, we'll make a new row
+        if( row && (row->user == m_user) && (UserFileInDb::numStatesUsingFile( session, id, entry.id() ) == 0) )
+          pool.push_back( row );
+      }//for( const long long int id : prevFileIds )
+
+      for( FileToWrite &f : toWrite )
+      {
+        const string uuid = f.meas->uuid().substr( 0, UserFileInDb::sm_maxUuidLength );
+        for( auto iter = begin(pool); !uuid.empty() && (iter != end(pool)); ++iter )
+        {
+          if( (*iter)->uuid == uuid )
+          {
+            f.row = *iter;
+            pool.erase( iter );
+            break;
+          }
+        }//for( loop over previous rows )
+      }//for( FileToWrite &f : toWrite )
+
+      for( FileToWrite &f : toWrite )
+      {
+        for( auto iter = begin(pool); !f.row && (f.rolePrevId >= 0) && (iter != end(pool)); ++iter )
+        {
+          if( iter->id() == f.rolePrevId )
+          {
+            f.row = *iter;
+            pool.erase( iter );
+            break;
+          }
+        }//for( loop over previous rows )
+      }//for( FileToWrite &f : toWrite )
+
+      // The rows left are of this states files that are not open now.  Only those the user removed from the
+      //  file manager are dropped from the state; any others (e.g., a file that failed to load, or was left
+      //  out of the auto-saved work or end-of-session state it was resumed from) are kept as they were last
+      //  stored, as other files of the state.
+      const map<long long int,set<string>>::const_iterator removed_pos = m_removedStateFileUuids.find( entry.id() );
+      for( Dbo::ptr<UserFileInDb> &row : pool )
+      {
+        if( (removed_pos != end(m_removedStateFileUuids)) && removed_pos->second.count( row->uuid ) )
+          continue;
+
+        if( row->otherFileOfState != entry )
+        {
+          touchedRows.push_back( row );
+          row.modify()->otherFileOfState = entry;
+        }
+        keptIds.insert( row.id() );
+      }//for( Dbo::ptr<UserFileInDb> &row : pool )
+    }//if( isHead )
+
+    // Writes a file (already serialized) to the row picked for it, or a new row
+    const auto writeSpectrum = [&]( FileToWrite &f ){
+      assert( f.meas && f.data );
+      Dbo::ptr<UserFileInDb> row = f.row;
       Dbo::ptr<UserFileInDbData> data;
       if( row )
       {
@@ -3874,58 +4021,67 @@ void InterSpec::saveStateToDb( Wt::Dbo::ptr<UserState> entry )
         row = session.add( std::make_unique<UserFileInDb>() );
       }
       touchedRows.push_back( row );
-      
-      row.modify()->setInfoForSaveState( *meas, m_user, sessionId );
-      
+
+      UserFileInDb * const rowobj = row.modify();
+      rowobj->setInfoForSaveState( *f.meas, m_user, sessionId );
+      if( f.isOther )
+        rowobj->otherFileOfState = entry;
+      else
+        rowobj->otherFileOfState.reset();
+
       if( data )
       {
         UserFileInDbData *dataobj = data.modify();
-        dataobj->gzipCompressed = serialized->gzipCompressed;
-        dataobj->fileFormat = serialized->fileFormat;
-        dataobj->fileData = std::move( serialized->fileData );
+        dataobj->gzipCompressed = f.data->gzipCompressed;
+        dataobj->fileFormat = f.data->fileFormat;
+        dataobj->fileData = std::move( f.data->fileData );
       }else
       {
-        serialized->fileInfo = row;
-        data = session.add( std::move(serialized) );
+        f.data->fileInfo = row;
+        data = session.add( std::move(f.data) );
       }
       touchedData.push_back( data );
-      
+
       session.flush(); //So `row.id()` is valid
-      claimedIds.insert( row.id() );
-      
-      return row;
+      f.row = row;
     };//writeSpectrum lambda
-    
-    Dbo::ptr<UserFileInDb> dbforeground, dbsecond, dbbackground;
-    if( foreground )
-      dbforeground = writeSpectrum( entry->foregroundId, foreground, foreData );
-    
-    if( second )
-      dbsecond = (second == foreground) ? dbforeground : writeSpectrum( entry->secondForegroundId, second, secondData );
-    
-    if( background )
+
+    set<long long int> claimedIds; //The file rows written for this state
+    for( FileToWrite &f : toWrite )
     {
-      if( background == foreground )
-        dbbackground = dbforeground;
-      else if( background == second )
-        dbbackground = dbsecond;
-      else
-        dbbackground = writeSpectrum( entry->backgroundId, background, backData );
-    }//if( background )
-    
-    const int prevFileIds[3] = { entry->foregroundId, entry->backgroundId, entry->secondForegroundId };
-    
-    entry.modify()->foregroundId = dbforeground ? static_cast<int>( dbforeground.id() ) : -1;
-    entry.modify()->backgroundId = dbbackground ? static_cast<int>( dbbackground.id() ) : -1;
-    entry.modify()->secondForegroundId = dbsecond ? static_cast<int>( dbsecond.id() ) : -1;
-    
-    // File rows this state used to own, but no longer uses, will be removed once this state is committed
-    for( const int oldId : prevFileIds )
+      writeSpectrum( f );
+      claimedIds.insert( f.row.id() );
+    }
+
+    const auto rowIdOf = [&toWrite]( const std::shared_ptr<const SpecMeas> &meas ) -> int {
+      for( const FileToWrite &f : toWrite )
+      {
+        if( meas && (f.meas == meas) )
+          return static_cast<int>( f.row.id() );
+      }
+      return -1;
+    };//rowIdOf lambda
+
+    entry.modify()->foregroundId = rowIdOf( foreground );
+    entry.modify()->backgroundId = rowIdOf( background );
+    entry.modify()->secondForegroundId = rowIdOf( second );
+
+    // File rows this state used to own, but no longer uses, will be removed once this state is committed;
+    //  a no-longer-used other file is unlinked from the state now, so the state wont keep it if that fails.
+    for( const long long int oldId : prevFileIds )
     {
-      if( (oldId >= 0) && !claimedIds.count(oldId)
-         && (std::find( begin(unusedRowIds), end(unusedRowIds), oldId ) == end(unusedRowIds)) )
-        unusedRowIds.push_back( oldId );
-    }//for( const int oldId : prevFileIds )
+      if( claimedIds.count(oldId) || keptIds.count(oldId) )
+        continue;
+
+      unusedRowIds.push_back( oldId );
+
+      Dbo::ptr<UserFileInDb> old = session.find<UserFileInDb>().where( "id = ?" ).bind( oldId ).resultValue();
+      if( old && (old->otherFileOfState == entry) )
+      {
+        touchedRows.push_back( old );
+        old.modify()->otherFileOfState.reset();
+      }
+    }//for( const long long int oldId : prevFileIds )
     
     
     {
@@ -4297,8 +4453,16 @@ void InterSpec::saveStateToDb( Wt::Dbo::ptr<UserState> entry )
       if( meas )
         meas->reset_modified();
     }
+
+    for( const std::shared_ptr<SpecMeas> &meas : otherFiles )
+      meas->reset_modified();
+
+    // The files the user removed are no longer part of the state
+    m_removedStateFileUuids.erase( entry.id() );
   }//if( isHead )
-}//void saveStateToDb( Wt::Dbo::ptr<UserState> entry )
+
+  return otherFiles;
+}//saveStateToDb(...)
 
 
 void InterSpec::loadStateFromDb( Wt::Dbo::ptr<UserState> entry )
@@ -4309,7 +4473,13 @@ void InterSpec::loadStateFromDb( Wt::Dbo::ptr<UserState> entry )
     throw runtime_error( "UserState was invalid" );
 
   UndoRedoManager::BlockUndoRedoInserts undo_blocker;
-  
+
+  // The states other (not displayed) files, once loaded; kept in memory until they are connected to the state.
+  vector<std::shared_ptr<SpecMeas>> otherFiles;
+
+  // Any files removed (by the user) from previously open states no longer matter.
+  m_removedStateFileUuids.clear();
+
   try
   {
     // Store current work to the database (if applicable).  We pass in `entry`, so if it is the
@@ -4431,7 +4601,6 @@ void InterSpec::loadStateFromDb( Wt::Dbo::ptr<UserState> entry )
     const set<int> foregroundNums = csvToInts( entry->foregroundSampleNumsCsvIds );
     const set<int> secondNums     = csvToInts( entry->secondForegroundSampleNumsCsvIds );
     const set<int> backgroundNums = csvToInts( entry->backgroundSampleNumsCsvIds );
-    const set<int> otherSamples   = csvToInts( entry->otherSpectraCsvIds );
     
     
 #if( InterSpec_PHONE_ROTATE_FOR_TABS )
@@ -4473,23 +4642,42 @@ void InterSpec::loadStateFromDb( Wt::Dbo::ptr<UserState> entry )
     }//if( foreground )
     
     
-    //Load the other spectra the user had opened.  Note that they were not
-    //  write protected so they may have been changed or removed
-    //...should check to make sure that they are lazily loaded, so as to not
-    //  waste to much CPU.
-    // TODO: this isnt currently saved when creating a state; should make it an option in the save-state dialog
-    for( const int id : otherSamples )
-    {
-      try
+    // Put the other files of the state (open, but not displayed, when it was saved) back into memory,
+    //  without displaying them.  A file that fails to load doesnt fail loading the state.
+    {//begin load other files
+      // (Copied out, before any other queries are made, which could reset the collections statement.)
+      Dbo::collection<Dbo::ptr<UserFileInDb>> otherQuery = entry->otherFiles.find().orderBy( "id" );
+      const vector<Dbo::ptr<UserFileInDb>> otherRows( otherQuery.begin(), otherQuery.end() );
+      
+      vector<string> failedFiles;
+      for( const Dbo::ptr<UserFileInDb> &dbfile : otherRows )
       {
-        Dbo::ptr<UserFileInDb> dbfile;
-        std::shared_ptr<SpecMeas> meas;
-        std::shared_ptr<SpectraFileHeader> header;
-        dbfile = m_sql->session()->find<UserFileInDb>().where( "id = ?" ).bind( id );
-        if( dbfile )
-          m_fileManager->setDbEntry( dbfile, header, meas, 0 );
-      }catch(...){}
-    }//for( const int id : otherSamples )
+        try
+        {
+          if( !dbfile || dbfile->filedata.empty() )
+            throw runtime_error( "missing from database" );
+          
+          std::shared_ptr<SpecMeas> meas;
+          std::shared_ptr<SpectraFileHeader> otherHeader;
+          m_fileManager->setDbEntry( dbfile, otherHeader, meas, false );
+          if( meas )
+            otherFiles.push_back( meas );
+        }catch( std::exception &e )
+        {
+          Wt::log("error") << "loadStateFromDb(): failed to load other file '"
+                           << (dbfile ? dbfile->filename : string()) << "': " << e.what();
+          failedFiles.push_back( dbfile ? dbfile->filename : string() );
+        }//try / catch
+      }//for( const Dbo::ptr<UserFileInDb> &dbfile : otherRows )
+      
+      if( !failedFiles.empty() )
+      {
+        string names;
+        for( const string &name : failedFiles )
+          names += (names.empty() ? "" : ", ") + Wt::Utils::htmlEncode( name );
+        passMessage( WString::tr("db-err-loading-other-files").arg( names ), WarningWidget::WarningMsgHigh );
+      }//if( !failedFiles.empty() )
+    }//end load other files
     
     //Load the ShieldingSourceModel
     //  20250303: for a long time (10 years?) we've just stored the ShieldingSourceModel as part of
@@ -5002,8 +5190,15 @@ void InterSpec::loadStateFromDb( Wt::Dbo::ptr<UserState> entry )
     
     transaction.commit();
     
-    if( m_dataMeasurement )
-      m_dataMeasurement->setDbStateId( linkState ? linkState.id() : -1 );
+    // Every file of the state (displayed, or not) belongs to the state "Store" will update.
+    const long long int linkId = linkState ? linkState.id() : -1;
+    for( const std::shared_ptr<SpecMeas> &meas : { foreground, background, second } )
+    {
+      if( meas )
+        meas->setDbStateId( linkId );
+    }
+    for( const std::shared_ptr<SpecMeas> &meas : otherFiles )
+      meas->setDbStateId( linkId );
     
     updateSaveWorkspaceMenu();
     
@@ -5014,6 +5209,8 @@ void InterSpec::loadStateFromDb( Wt::Dbo::ptr<UserState> entry )
   {
     if( m_dataMeasurement )
       m_dataMeasurement->setDbStateId( -1 );
+    for( const std::shared_ptr<SpecMeas> &meas : otherFiles )
+      meas->setDbStateId( -1 );
     
     updateSaveWorkspaceMenu();
     cerr << "\n\n\n\nloadStateFromDb(...) caught: " << e.what() << endl;
@@ -5050,10 +5247,123 @@ long long int InterSpec::currentAppStateDbId()
 
 void InterSpec::resetCurrentAppStateDbId()
 {
+  const long long int stateId = currentAppStateDbId();
   if( m_dataMeasurement )
     m_dataMeasurement->setDbStateId( -1 );
-  updateSaveWorkspaceMenu();
+  disconnectFilesFromState( stateId ); //Also updates the menu
 }//void resetCurrentAppStateDbId()
+
+
+std::vector<std::shared_ptr<SpectraFileHeader>> InterSpec::nonDisplayedFiles()
+{
+  vector<std::shared_ptr<SpectraFileHeader>> answer;
+  SpectraFileModel * const model = m_fileManager ? m_fileManager->model() : nullptr;
+  if( !model )
+    return answer;
+  
+  const int nrows = model->rowCount();
+  for( int row = 0; row < nrows; ++row )
+  {
+    const std::shared_ptr<SpectraFileHeader> header = model->fileHeader( row );
+    if( !header )
+      continue;
+    
+    const std::shared_ptr<SpecMeas> meas = header->measurementIfInMemory();
+    if( meas && ((meas == m_dataMeasurement) || (meas == m_backgroundMeasurement)
+                 || (meas == m_secondDataMeasurement)) )
+      continue;
+    
+    answer.push_back( header );
+  }//for( int row = 0; row < nrows; ++row )
+  
+  return answer;
+}//nonDisplayedFiles()
+
+
+std::vector<std::shared_ptr<SpectraFileHeader>> InterSpec::stateMemberFiles( const long long int stateId )
+{
+  vector<std::shared_ptr<SpectraFileHeader>> answer;
+  if( stateId < 0 )
+    return answer;
+  
+  for( const std::shared_ptr<SpectraFileHeader> &header : nonDisplayedFiles() )
+  {
+    if( header->dbStateId() == stateId )
+      answer.push_back( header );
+  }
+  
+  return answer;
+}//stateMemberFiles(...)
+
+
+void InterSpec::disconnectFilesFromState( const long long int stateId )
+{
+  SpectraFileModel * const model = (m_fileManager && (stateId >= 0)) ? m_fileManager->model() : nullptr;
+  const int nrows = model ? model->rowCount() : 0;
+  for( int row = 0; row < nrows; ++row )
+  {
+    const std::shared_ptr<SpectraFileHeader> header = model->fileHeader( row );
+    if( header && (header->dbStateId() == stateId) )
+      header->setDbStateId( -1 );
+  }//for( int row = 0; row < nrows; ++row )
+  
+  for( const std::shared_ptr<SpecMeas> &meas : { m_dataMeasurement, m_backgroundMeasurement, m_secondDataMeasurement } )
+  {
+    if( meas && (stateId >= 0) && (meas->dbStateId() == stateId) )
+      meas->setDbStateId( -1 );
+  }
+  
+  updateSaveWorkspaceMenu();
+}//void disconnectFilesFromState( const long long int stateId )
+
+
+void InterSpec::stateFileRemoved( const std::shared_ptr<SpectraFileHeader> &header )
+{
+  const long long int stateId = header ? header->dbStateId() : -1;
+  if( (stateId >= 0) && !header->m_uuid.empty() )
+    m_removedStateFileUuids[stateId].insert( header->m_uuid );
+}//void stateFileRemoved( const std::shared_ptr<SpectraFileHeader> &header )
+
+
+void InterSpec::setStateMembership( const long long int stateId,
+                                    const std::vector<std::shared_ptr<SpecMeas>> &savedOtherFiles,
+                                    const long long int previousStateId )
+{
+  vector<std::shared_ptr<SpecMeas>> saved = savedOtherFiles;
+  for( const std::shared_ptr<SpecMeas> &meas : { m_dataMeasurement, m_backgroundMeasurement, m_secondDataMeasurement } )
+  {
+    if( meas )
+      saved.push_back( meas );
+  }
+  
+  // The states the files belonged to, before this save
+  set<long long int> formerStates;
+  if( previousStateId >= 0 )
+    formerStates.insert( previousStateId );
+  for( const std::shared_ptr<SpecMeas> &meas : saved )
+  {
+    if( meas->dbStateId() >= 0 )
+      formerStates.insert( meas->dbStateId() );
+  }
+  formerStates.erase( stateId );
+  
+  for( const std::shared_ptr<SpecMeas> &meas : saved )
+    meas->setDbStateId( stateId );
+  
+  if( !formerStates.empty() )
+  {
+    SpectraFileModel * const model = m_fileManager ? m_fileManager->model() : nullptr;
+    const int nrows = model ? model->rowCount() : 0;
+    for( int row = 0; row < nrows; ++row )
+    {
+      const std::shared_ptr<SpectraFileHeader> header = model->fileHeader( row );
+      if( header && formerStates.count( header->dbStateId() ) )
+        header->setDbStateId( -1 );
+    }//for( int row = 0; row < nrows; ++row )
+  }//if( !formerStates.empty() )
+  
+  updateSaveWorkspaceMenu();
+}//void setStateMembership(...)
 
 
 Wt::Dbo::ptr<UserState> InterSpec::connectedUserState()
@@ -5955,7 +6265,8 @@ void InterSpec::handlePeakInfoClose()
 #if( USE_DB_TO_STORE_SPECTRA )
 void InterSpec::finishStoreStateInDb( const WString &name,
                                       const WString &desc,
-                                      Dbo::ptr<UserState> parent )
+                                      Dbo::ptr<UserState> parent,
+                                      const std::vector<std::shared_ptr<SpectraFileHeader>> &otherFiles )
 {
   if( name.empty() )
   {
@@ -5966,6 +6277,11 @@ void InterSpec::finishStoreStateInDb( const WString &name,
   
   Dbo::ptr<UserState> answer;
   
+  // The state we were connected to before; for "Store As...", its files we dont save with the new state will
+  //  no longer belong to it (see #setStateMembership).
+  const long long int previousStateId = currentAppStateDbId();
+  vector<std::shared_ptr<SpecMeas>> savedOtherFiles;
+  
   try
   {
     {//Making sure we get the main parent
@@ -5974,6 +6290,9 @@ void InterSpec::finishStoreStateInDb( const WString &name,
         parent = parent->snapshotTagParent;
       transaction.commit();
     }
+    
+    // A tag gets the other open files of its parent state, so loading it gives the state as it was.
+    const vector<std::shared_ptr<SpectraFileHeader>> toSave = parent ? stateMemberFiles( parent.id() ) : otherFiles;
     
     std::unique_ptr<UserState> state = std::make_unique<UserState>();
     state->user = m_user;
@@ -5986,7 +6305,7 @@ void InterSpec::finishStoreStateInDb( const WString &name,
     // `saveStateToDb` adds the state to the database only once everything has been successfully
     //  serialized, and if saving fails, the state isnt left in the database.
     answer = Dbo::ptr<UserState>( std::move(state) );
-    saveStateToDb( answer );
+    savedOtherFiles = saveStateToDb( answer, toSave, false );
   }catch( FileToLargeForDbException &e )
   {
     passMessage( e.message(), WarningWidget::WarningMsgHigh );
@@ -6005,7 +6324,8 @@ void InterSpec::finishStoreStateInDb( const WString &name,
     const char *stateQueryTxt = "A.InterSpecUser_id = ? AND A.StateType = ? AND A.SnapshotTagParent_id IS NULL";
     query = m_sql->session()->query<Dbo::ptr<UserFileInDb>>(
               "SELECT ufd FROM UserFileInDb ufd"
-              " LEFT JOIN UserState us ON ufd.id IN (us.ForegroundId, us.BackgroundId, us.SecondForegroundId)"
+              " LEFT JOIN UserState us ON (ufd.id IN (us.ForegroundId, us.BackgroundId, us.SecondForegroundId)"
+              "                            OR us.id = ufd.OtherFileOfState_id)"
               " WHERE us.id IS NULL AND ufd.IsPartOfSaveState = 1 AND ufd.InterSpecUser_id = ?" ).bind( m_user.id() );
     
     const size_t num_dangling = query.size();
@@ -6043,10 +6363,12 @@ void InterSpec::finishStoreStateInDb( const WString &name,
     passMessage( msg.arg( Wt::Utils::htmlEncode(name) ), WarningWidget::WarningMsgSave );
   }
   
-  // Connect to the new state; for a new tag, we stay connected to its parent state
-  if( m_dataMeasurement )
-    m_dataMeasurement->setDbStateId( parent ? parent.id() : answer.id() );
-  updateSaveWorkspaceMenu();
+  // Connect to the new state; for a new tag, we stay connected to its parent state (and the files
+  //  belonging to it are unchanged).
+  if( parent )
+    updateSaveWorkspaceMenu();
+  else
+    setStateMembership( answer.id(), savedOtherFiles, previousStateId );
 }//void finishStoreStateInDb()
 
 
@@ -6503,7 +6825,9 @@ void InterSpec::stateSave()
   
   try
   {
-    saveStateToDb( state );
+    // Saves the states other files that are still open; any the user has closed are no longer part of it.
+    const vector<std::shared_ptr<SpecMeas>> saved = saveStateToDb( state, stateMemberFiles( state.id() ), false );
+    setStateMembership( state.id(), saved, state.id() );
     passMessage( WString::tr("db-updated-state").arg( Wt::Utils::htmlEncode( state->name ) ), WarningWidget::WarningMsgSave );
   }catch( FileToLargeForDbException &e )
   {
@@ -6525,37 +6849,92 @@ void InterSpec::stateSaveAs()
   window->finished().connect( window, [window](){ AuxWindow::deleteAuxWindow( window ); } );
   window->setClosable( false );
   window->disableCollapse(); //Not sure why the property flags dont get this
-  WGridLayout *layout = window->stretcher();
-    
-  WLineEdit *edit = new WLineEdit();
+  
+  // The contents are laid out with CSS (not a WGridLayout), so the dialog grows when the list of other
+  //  files is shown.
+  WContainerWidget *contents = window->contents();
+  contents->addStyleClass( "StoreStateAs" );
+  
+  WContainerWidget *fields = contents->addNew<WContainerWidget>();
+  fields->addStyleClass( "StoreStateAsFields" );
+  
+  fields->addNew<WText>( WString::tr("Name") );
+  WLineEdit *edit = fields->addNew<WLineEdit>();
   edit->setPlaceholderText( WString::tr("db-name-empty-txt") );
   
 #if( BUILD_AS_OSX_APP || IOS )
   edit->setAttributeValue( "autocorrect", "off" );
   edit->setAttributeValue( "spellcheck", "off" );
 #endif
-
   
-  WText *label = new WText( WString::tr("Name") );
-  layout->addWidget( std::unique_ptr<WWidget>(label), 2, 0 );
-  layout->addWidget( std::unique_ptr<WWidget>(edit), 2, 1 );
-
   if( !!m_dataMeasurement && m_dataMeasurement->filename().size() )
     edit->setText( m_dataMeasurement->filename() );
-
-  WTextArea *summary = new WTextArea();
-  label = new WText( WString::tr("Desc.") );
+  
+  fields->addNew<WText>( WString::tr("Desc.") );
+  WTextArea *summary = fields->addNew<WTextArea>();
   summary->setPlaceholderText( WString::tr("db-dec-empty-txt") );
-  layout->addWidget( std::unique_ptr<WWidget>(label), 3, 0 );
-  layout->addWidget( std::unique_ptr<WWidget>(summary), 3, 1 );
-
-  layout->setColumnStretch( 1, 1 );
-  layout->setRowStretch( 3, 1 );
-
-  label = new WText( WString::tr("db-dec-export-msg") );
+  
+  WText *label = contents->addNew<WText>( WString::tr("db-dec-export-msg") );
   label->setInline( false );
-  label->setTextAlignment( Wt::AlignmentFlag::Center );
-  layout->addWidget( std::unique_ptr<WWidget>(label), 4, 1 );
+  label->addStyleClass( "StoreStateAsMsg" );
+  
+  // Optionally also save the other open (not displayed) files with the state.  If we are connected to a
+  //  state that has other files, start with exactly those selected, so storing keeps the group together;
+  //  otherwise the option starts off, with all files selected once it is turned on.
+  typedef std::pair<WCheckBox *, std::weak_ptr<SpectraFileHeader>> FileCheckBox_t;
+  auto fileCheckBoxes = std::make_shared<vector<FileCheckBox_t>>();
+  WCheckBox *saveOthersCb = nullptr;
+  
+  const vector<std::shared_ptr<SpectraFileHeader>> others = nonDisplayedFiles();
+  if( !others.empty() )
+  {
+    const vector<std::shared_ptr<SpectraFileHeader>> members = stateMemberFiles( currentAppStateDbId() );
+    
+    saveOthersCb = contents->addNew<WCheckBox>( WString::tr("db-save-other-files-cb").arg( static_cast<int>(others.size()) ) );
+    saveOthersCb->setInline( false );
+    saveOthersCb->setToolTip( WString::tr("db-save-other-files-tt") );
+    saveOthersCb->setChecked( !members.empty() );
+    
+    WContainerWidget *filesDiv = contents->addNew<WContainerWidget>();
+    filesDiv->addStyleClass( "StoreOtherFiles" );
+    filesDiv->setHidden( members.empty() );
+    
+    if( others.size() > 1 )
+    {
+      WContainerWidget *btnsDiv = filesDiv->addNew<WContainerWidget>();
+      btnsDiv->addStyleClass( "StoreOtherFilesBtns" );
+      WPushButton *allBtn = btnsDiv->addNew<WPushButton>( WString::tr("db-other-files-all") );
+      allBtn->addStyleClass( "LinkBtn" );
+      WPushButton *noneBtn = btnsDiv->addNew<WPushButton>( WString::tr("db-other-files-none") );
+      noneBtn->addStyleClass( "LinkBtn" );
+      
+      const auto setAll = [fileCheckBoxes]( const bool checked ){
+        for( const FileCheckBox_t &cb : *fileCheckBoxes )
+          cb.first->setChecked( checked );
+      };
+      allBtn->clicked().connect( std::bind( setAll, true ) );
+      noneBtn->clicked().connect( std::bind( setAll, false ) );
+    }//if( others.size() > 1 )
+    
+    WContainerWidget *listDiv = filesDiv->addNew<WContainerWidget>();
+    listDiv->addStyleClass( "StoreOtherFilesList" );
+    for( const std::shared_ptr<SpectraFileHeader> &header : others )
+    {
+      const int nsamples = header->numSamples();
+      const WString txt = (nsamples > 1) ? WString::tr("db-other-file-label").arg( header->displayName() ).arg( nsamples )
+                                         : header->displayName();
+      WCheckBox *cb = listDiv->addNew<WCheckBox>( txt ); //Plain text, as the name is user data
+      cb->setInline( false );
+      cb->setChecked( members.empty()
+                      || (std::find( begin(members), end(members), header ) != end(members)) );
+      fileCheckBoxes->push_back( FileCheckBox_t{ cb, header } );
+    }//for( const std::shared_ptr<SpectraFileHeader> &header : others )
+    
+    saveOthersCb->changed().connect( [saveOthersCb, filesDiv, window](){
+      filesDiv->setHidden( !saveOthersCb->isChecked() );
+      window->resizeToFitOnScreen();
+    } );
+  }//if( !others.empty() )
   
   WPushButton *closeButton = window->addCloseButtonToFooter( WString::tr("Cancel"));
   closeButton->clicked().connect( window, [window](){ AuxWindow::deleteAuxWindow( window ); } );
@@ -6564,7 +6943,20 @@ void InterSpec::stateSaveAs()
   WidgetUtils::applyButtonRole( save, WidgetUtils::ButtonRole::Affirm );
   save->setIcon( "InterSpec_resources/images/disk2.png" );
 
-  save->clicked().connect( this, [this, edit, summary, window](){ stateSaveAsFinish( edit, summary, window ); } );
+  save->clicked().connect( this, [this, edit, summary, window, saveOthersCb, fileCheckBoxes](){
+    vector<std::shared_ptr<SpectraFileHeader>> otherFiles;
+    if( saveOthersCb && saveOthersCb->isChecked() )
+    {
+      for( const FileCheckBox_t &cb : *fileCheckBoxes )
+      {
+        const std::shared_ptr<SpectraFileHeader> header = cb.second.lock();
+        if( header && cb.first->isChecked() )
+          otherFiles.push_back( header );
+      }
+    }//if( saving other files )
+    
+    stateSaveAsFinish( edit, summary, window, otherFiles );
+  } );
 
   window->setMinimumSize(WLength(450), WLength(250));
 
@@ -6664,7 +7056,8 @@ void InterSpec::stateSaveTagFinish( WLineEdit *nameedit, AuxWindow *window )
 
 void InterSpec::stateSaveAsFinish( WLineEdit *nameedit,
                                       WTextArea *descriptionarea,
-                                      AuxWindow *window )
+                                      AuxWindow *window,
+                                      const std::vector<std::shared_ptr<SpectraFileHeader>> &otherFiles )
 {
   // Note: `finishStoreStateInDb(...)` --> `saveStateToDb(...)` will create new database entries for
   //  the spectrum files of the new state - it never writes to entries of other states.
@@ -6673,7 +7066,7 @@ void InterSpec::stateSaveAsFinish( WLineEdit *nameedit,
   const WString name = nameedit->text();
   const WString description = descriptionarea ? descriptionarea->text() : WString();
   
-  finishStoreStateInDb( name, description, Dbo::ptr<UserState>() );
+  finishStoreStateInDb( name, description, Dbo::ptr<UserState>(), otherFiles );
     
   //close window
   AuxWindow::deleteAuxWindow(window);
@@ -6719,9 +7112,21 @@ void InterSpec::saveStateAtForegroundChange( const bool doAsync, const long long
       saveRelActAutoStateToForegroundSpecMeas();
 #endif
       
-      // We will only save a state if the foreground file has been modified since it was stored, or last
-      //  auto-saved; we wont remove any previous auto-saved work, until we have saved newer work.
-      if( m_dataMeasurement->modified() )
+      // The states other files that are open; work on them (e.g., while they were the foreground) is
+      //  saved with the state too.  (A file that was removed from memory, and read back in, no longer
+      //  knows it was modified - but its changes are saved whenever the foreground changes.)
+      const vector<std::shared_ptr<SpectraFileHeader>> members = stateMemberFiles( parentState.id() );
+      bool memberModified = false;
+      for( const std::shared_ptr<SpectraFileHeader> &header : members )
+      {
+        const std::shared_ptr<SpecMeas> meas = header->measurementIfInMemory();
+        memberModified = memberModified || (meas && meas->modified());
+      }
+      
+      // We will only save a state if the foreground file (or other files of the state) has been modified
+      //  since it was stored, or last auto-saved; we wont remove any previous auto-saved work, until we
+      //  have saved newer work.
+      if( m_dataMeasurement->modified() || memberModified )
       {
         vector<Dbo::ptr<UserState>> prevAutoSaved;
         {//begin interaction with database
@@ -6746,9 +7151,10 @@ void InterSpec::saveStateAtForegroundChange( const bool doAsync, const long long
         state->description = desc;
         state->snapshotTagParent = parentState;
         
-        // Added to the database by `saveStateToDb`, only if saving succeeds (otherwise throws)
+        // Added to the database by `saveStateToDb`, only if saving succeeds (otherwise throws).  An other
+        //  file too large for the database is left out, rather than keeping all the work from being saved.
         Wt::Dbo::ptr<UserState> dbstate( std::move(state) );
-        saveStateToDb( dbstate );
+        const vector<std::shared_ptr<SpecMeas>> savedMembers = saveStateToDb( dbstate, members, true );
         
         // The current work is now saved in the database (as the auto-saved work of the connected
         //  state), so mark the files as unmodified, so we wont save the same work again (e.g., when the
@@ -6758,6 +7164,8 @@ void InterSpec::saveStateAtForegroundChange( const bool doAsync, const long long
           if( meas )
             meas->reset_modified();
         }
+        for( const std::shared_ptr<SpecMeas> &meas : savedMembers )
+          meas->reset_modified();
         
         // Now that newer work is saved, remove the previous auto-saved work; a failure here just
         //  leaves the older work in the database.
@@ -6909,9 +7317,12 @@ void InterSpec::saveStateForEndOfSession()
     state->description = desc;
     state->snapshotTagParent = parentState;
     
-    // Added to the database by `saveStateToDb`, only if saving succeeds (otherwise throws)
+    // Added to the database by `saveStateToDb`, only if saving succeeds (otherwise throws).  When connected
+    //  to a state, its other open files are saved too (so resuming the session brings them back).
+    const vector<std::shared_ptr<SpectraFileHeader>> members = parentState ? stateMemberFiles( parentState.id() )
+                                                     : vector<std::shared_ptr<SpectraFileHeader>>{};
     Wt::Dbo::ptr<UserState> dbstate( std::move(state) );
-    saveStateToDb( dbstate );
+    saveStateToDb( dbstate, members, true );
 
     Wt::log("debug") << "Saved end of session app state to database";
   }catch( std::exception &e )

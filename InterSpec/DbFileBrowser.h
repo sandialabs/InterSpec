@@ -144,6 +144,9 @@ protected:
   std::map < Wt::WTreeNode *, Wt::Dbo::ptr < UserFileInDb > > m_UserFileInDbLookup;
   
   void addSpectraNodes(Wt::Dbo::collection< Wt::Dbo::ptr<UserState> >::const_iterator versionIterator, Wt::WTreeNode *versionNode);
+
+  /** Adds a node for one of a states spectrum files; `roleTxt` is e.g. "Foreground", or "not displayed". */
+  void addSpectrumNode( Wt::WTreeNode *stateNode, const Wt::Dbo::ptr<UserFileInDb> &file, const Wt::WString &roleTxt );
   
   std::shared_ptr<SpecMeas> retrieveMeas( const int dbid );
   
@@ -174,6 +177,9 @@ protected:
 
   std::map<long long,size_t> m_fileBytes;   ///< spectrum file id -> bytes stored
   std::map<long long,size_t> m_stateBytes;  ///< top-level state id -> bytes, with its tags and auto-saved work
+
+  /** State id -> its other (not displayed) files, ordered by id (see `UserState::otherFiles`). */
+  std::map<long long,std::vector<Wt::Dbo::ptr<UserFileInDb>>> m_otherFiles;
 
   std::map<Wt::WTreeNode *,Wt::WCheckBox *> m_stateChecks;  ///< top-level state rows
   std::map<Wt::WTreeNode *,Wt::WCheckBox *> m_fileChecks;   ///< unsaved spectrum rows

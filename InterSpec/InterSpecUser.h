@@ -93,10 +93,17 @@ class InterSpecUser;
  background, and secondary spectrum, as well as any of their fit peaks, the Activity/Shielding source
  model, energy calibration, and Rel. Eff. tool states.  It also stores displayed sample numbers, current
  user options, spectrum energy range and some other things.  The user gets to name the state, and add a
- description.
- - The app is then "connected" to that state: the foreground `SpecMeas` holds the state's id
- (`SpecMeas::dbStateId()`), regardless of which of its samples are displayed.  If the user switches to
- another foreground file, and later back to this one, they are again connected.
+ description.  The user may also choose to save other spectrum files that are open, but not displayed
+ (`UserState::otherFiles`); loading the state brings these back into memory, without displaying them.
+ - The app is then "connected" to that state: every file of the state (foreground, background, secondary,
+ and other files) holds the state's id (`SpecMeas::dbStateId()`), regardless of which of its samples are
+ displayed.  Whenever one of these files is the foreground, the app is connected; if the user switches to
+ another foreground file, and later back to one of the state's files, they are again connected.
+ - The files of the connected state are those open files holding its id; saving the state, or any of its
+ children (tag, auto-saved work, end-of-session), saves the displayed files plus the state's other open files.
+ A file of the state that the user removed from the file manager is no longer part of it, once the state is
+ next stored; a file of the state that isnt open for any other reason (e.g., it failed to load) keeps its
+ stored copy.
  - While connected, the user can save over the state (via the "Store" menu item), which updates the
  stored state in the database to current values (including the currently displayed sample numbers).
  - While connected, users can also create a "tag" state, which creates a immutable tag in the database,
@@ -421,10 +428,13 @@ public:
   UserFileInDb();
   
   Wt::Dbo::ptr<InterSpecUser> user;
-  
-  /** TODO: (20241028) After v1.0.13 release, add a link to UserState, so lifetime can be more-better managed. */
-  //Wt::Dbo::ptr<UserState> state;
-  
+
+  /** The state this row is one of the "other" files of: a file that was open, but not displayed, when the
+   state was saved (see `UserState::otherFiles`).  Null for every other row, including a states displayed
+   foreground/background/secondary files, which the state refers to by id.
+   */
+  Wt::Dbo::ptr<UserState> otherFileOfState;
+
   std::string uuid;
   std::string filename;
   std::string description;
@@ -457,8 +467,8 @@ public:
   
   Wt::Dbo::collection<Wt::Dbo::ptr<ShieldingSourceModel> > modelsUsedWith;
   
-  /** Returns the number of `UserState` rows, other than `excludeStateId`, whose foreground, background, or
-   secondary foreground is the `UserFileInDb` with id `fileId`.
+  /** Returns the number of `UserState` rows, other than `excludeStateId`, whose foreground, background,
+   secondary foreground, or one of whose other (not displayed) files, is the `UserFileInDb` with id `fileId`.
 
    Must be called within an active transaction.
    */
@@ -493,7 +503,10 @@ public:
     
     Wt::Dbo::belongsTo( a, snapshotParent, "SnapshotParent", Wt::Dbo::OnDeleteCascade );
     Wt::Dbo::hasMany( a, snapshots, Wt::Dbo::ManyToOne, "SnapshotParent" );
-    
+
+    // Added in DB_SCHEMA_VERSION 16
+    Wt::Dbo::belongsTo( a, otherFileOfState, "OtherFileOfState", Wt::Dbo::OnDeleteCascade );
+
     Wt::Dbo::hasMany( a, filedata, Wt::Dbo::ManyToOne, "UserFileInDb" );
 //    Wt::Dbo::hasOne( a, filedata, "UserFileInDb" );
     Wt::Dbo::hasMany( a, modelsUsedWith,
@@ -556,11 +569,17 @@ public:
 class FileToLargeForDbException : public std::exception
 {
 public:
-  const std::string m_msg;
+  // Note: declared before `m_msg`, so they are initialized before it (it is made from them).
   const size_t m_saveSize, m_limit;
 
-  FileToLargeForDbException( const size_t saveSize, const size_t limit );
-  
+  /** The name of the file that was too large; may be empty. */
+  const std::string m_filename;
+
+  const std::string m_msg;
+
+  FileToLargeForDbException( const size_t saveSize, const size_t limit,
+                             const std::string &filename = std::string() );
+
   virtual const char* what() const noexcept
   {
     return m_msg.c_str();
@@ -821,7 +840,13 @@ struct UserState
   //UserState(): default constructor, initializes values to reasonable defaults
   UserState();
   
-  /** Removes a state, and all of its tags and associated files, from the database.
+  /** A state may hold at most this many other (not displayed) files (see #otherFiles) - or rather, at most
+   `3 + sm_maxOtherFiles` files in all, counting its displayed ones.
+   */
+  static constexpr size_t sm_maxOtherFiles = 100;
+
+  /** Removes a state, and all of its tags and associated files (including its other files), from the
+   database.
 
    Files that are (erroneously) also referenced by another state are not removed.
 
@@ -857,7 +882,18 @@ struct UserState
   int backgroundId;
   int secondForegroundId;
   int shieldSourceModelId;
-  std::string otherSpectraCsvIds; //!< TODO: This doesnt look to be used; should add option to save all other open files to the database when saving a state; noting which are part of saved app states or not
+
+  /** Never written, or used; the other files of a state are #otherFiles.  Still mapped to the database, as
+   the (not null) column exists in all databases.
+   */
+  std::string otherSpectraCsvIds;
+
+  /** The spectrum files that were open, but not displayed, when the state was saved; loading the state puts
+   them back into memory (but does not display them).  Each belongs to only this state (see
+   `UserFileInDb::otherFileOfState`).  Added in DB_SCHEMA_VERSION 16.
+   */
+  Wt::Dbo::collection< Wt::Dbo::ptr<UserFileInDb> > otherFiles;
+
   std::string foregroundSampleNumsCsvIds;
   std::string secondForegroundSampleNumsCsvIds;
   std::string backgroundSampleNumsCsvIds;
@@ -913,8 +949,8 @@ struct UserState
       
     Wt::Dbo::belongsTo( a, snapshotTagParent, "SnapshotTagParent", Wt::Dbo::OnDeleteCascade );
     Wt::Dbo::hasMany( a, snapshotTags, Wt::Dbo::ManyToOne, "SnapshotTagParent" );
-      
-      
+    Wt::Dbo::hasMany( a, otherFiles, Wt::Dbo::ManyToOne, "OtherFileOfState" );
+
     Wt::Dbo::field( a, stateType, "StateType" );
     Wt::Dbo::field( a, name, "Name", 127 );
     Wt::Dbo::field( a, description, "Description", 255 );

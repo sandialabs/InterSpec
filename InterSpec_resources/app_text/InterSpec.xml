@@ -472,6 +472,7 @@
     <p style="font-size: x-small;">{1}</p>
   </message>
   <message id="err-save-to-large-for-db">File is larger than allowed to be saved to database (is {1} kb, allowed {2} kb).</message>
+  <message id="err-save-file-to-large-for-db">The file '{1}' is larger than allowed to be saved to database (is {2} kb, allowed {3} kb).</message>
   <message id="err-no-roi-to-add-peak">There was no ROI to add peak to.</message>
   <message id="err-no-add-peak-to-data-roi">Sorry, cant add peaks to a ROI with a data defined peak.</message>
   <message id="err-add-peak-no-improve">Adding a peak did not improve overall ROI fit - not adding one.</message>
@@ -497,6 +498,14 @@
     as a separate file, use the &quot;Export File&quot; menu option
   </message>
   <message id="db-Tag">Tag</message>
+  <message id="db-save-other-files-cb">Also save other open files ({1})</message>
+  <message id="db-save-other-files-tt">Saves the selected spectrum files, that are open but not displayed, with the state too; loading the state brings them back as open (but not displayed) files.</message>
+  <message id="db-other-files-all">All</message>
+  <message id="db-other-files-none">None</message>
+  <message id="db-other-file-label">{1} ({2} samples)</message>
+  <message id="db-err-other-file-unreadable">Could not read the file '{1}' to save it with the state.</message>
+  <message id="db-err-too-many-other-files">A state can hold at most {1} spectrum files.</message>
+  <message id="db-err-loading-other-files">Could not load these files of the state: {1}</message>
   <message id="db-saved-state-msg">Saved state '{1}'</message>
 
 

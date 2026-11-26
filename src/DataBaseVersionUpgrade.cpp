@@ -81,6 +81,9 @@ namespace DataBaseVersionUpgrade
    */
   void addDrfExtraColumn( std::shared_ptr<Wt::Dbo::Session> sqlSession );
 
+  /** The schema changes of the version 16 upgrade step; safe to run again (see definition). */
+  void applyVersion16Changes( std::shared_ptr<Wt::Dbo::Session> sqlSession );
+
 #if( !BUILD_FOR_WEB_DEPLOYMENT && USE_SQLITE3_DB )
   /** If there are per-device users to merge (into a database InterSpec can upgrade), copies the database to
    #userMergeBackupPath now - before the schema upgrade, so the copy is the database exactly as it was.
@@ -156,6 +159,12 @@ namespace DataBaseVersionUpgrade
 
     if( version == DB_SCHEMA_VERSION )
     {
+      // A development database stamped as version 16 before all of the version 16 changes existed;
+      //  (re-)apply them - they each check whether they are needed.
+      std::shared_ptr<Wt::Dbo::Session> sqlSession = getSession( database );
+      if( !tableHasColumn( "UserFileInDb", "OtherFileOfState_id", sqlSession ) )
+        applyVersion16Changes( sqlSession );
+
       std::cerr<<"No need to update database, everything in sync"<<std::endl;
       return version;
     } //no need to update database
@@ -397,8 +406,8 @@ namespace DataBaseVersionUpgrade
       std::shared_ptr<Wt::Dbo::Session> sqlSession = getSession( database );
 
       // Holds the Batch Decay tool's URI-encoded state so it can be saved/restored with app state.
-      //  The following has only been checked for SQLite3; ADD COLUMN appends after the last column,
-      //  which Dbo needs.
+      //  The following has only been checked for SQLite3.  (Column order doesnt matter to Dbo, which
+      //  names the columns in every statement.)
       const char *sql_statement = "ALTER TABLE UserState ADD COLUMN DecayBatchUri text;";
       executeSQL( sql_statement, sqlSession );
 
@@ -410,10 +419,7 @@ namespace DataBaseVersionUpgrade
     {
       std::shared_ptr<Wt::Dbo::Session> sqlSession = getSession( database );
 
-      // Where a state came from, if not made in this database (see `UserState::provenance`).
-      //  ADD COLUMN appends after the last column, which Dbo needs.
-      if( !tableHasColumn( "UserState", "Provenance", sqlSession ) )
-        executeSQL( "ALTER TABLE UserState ADD COLUMN Provenance text;", sqlSession );
+      applyVersion16Changes( sqlSession );
 
       version = 16;
       setDBVersion( version, sqlSession );
@@ -539,6 +545,42 @@ namespace DataBaseVersionUpgrade
       return false;
     }
   }//bool tableHasColumn( const string &table, const string &column, shared_ptr<Session> )
+
+
+  /** The changes of DB_SCHEMA_VERSION 16 (other than the per-device user merge, see #mergeDeviceSplitUsers).
+   Each checks whether it is needed, so this is safe to run again.
+   */
+  void applyVersion16Changes( std::shared_ptr<Wt::Dbo::Session> sqlSession )
+  {
+    // Where a state came from, if not made in this database (see `UserState::provenance`).
+    if( !tableHasColumn( "UserState", "Provenance", sqlSession ) )
+      executeSQL( "ALTER TABLE UserState ADD COLUMN Provenance text;", sqlSession );
+
+    // The state a spectrum file is one of the other (open, but not displayed) files of (see
+    //  `UserFileInDb::otherFileOfState`).  Equivalent to the foreign key Wt::Dbo makes for a new database
+    //  (which it writes as a table constraint, that ADD COLUMN can not take).  Dbo makes no index for it.
+    if( !tableHasColumn( "UserFileInDb", "OtherFileOfState_id", sqlSession ) )
+    {
+#if( USE_MYSQL_DB && !USE_SQLITE3_DB )
+      executeSQL( "ALTER TABLE UserFileInDb ADD COLUMN OtherFileOfState_id bigint;", sqlSession );
+      executeSQL( "ALTER TABLE UserFileInDb ADD CONSTRAINT fk_UserFileInDb_OtherFileOfState"
+                  " FOREIGN KEY (OtherFileOfState_id) REFERENCES UserState (id) ON DELETE CASCADE;", sqlSession );
+#else
+      executeSQL( "ALTER TABLE \"UserFileInDb\" ADD COLUMN \"OtherFileOfState_id\" bigint"
+                  " CONSTRAINT \"fk_UserFileInDb_OtherFileOfState\" REFERENCES \"UserState\" (\"id\")"
+                  " ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED;", sqlSession );
+#endif
+    }//if( !tableHasColumn( "UserFileInDb", "OtherFileOfState_id", sqlSession ) )
+
+    // InterSpec v1.0.12 and earlier marked the stored state a session ended in as `kEndOfSessionHEAD`
+    //  (StateType 4), and turned it back into a user-saved state at the start of the next session;
+    //  v1.0.13 re-used the value 4 for auto-saved work without converting these, so a database last used by
+    //  v1.0.12 can have a stored state that is now taken to be auto-saved work, and hidden from the user.
+    //  Auto-saved work always has a parent state, so a parent-less StateType 4 is such a state.
+    executeSQL( "UPDATE UserState SET StateType = " + std::to_string( int(UserState::kUserSaved) )
+                + " WHERE StateType = " + std::to_string( int(UserState::kUserStateAutoSavedWork) )
+                + " AND SnapshotTagParent_id IS NULL;", sqlSession );
+  }//void applyVersion16Changes( std::shared_ptr<Wt::Dbo::Session> sqlSession )
 
 
   void addDrfExtraColumn( std::shared_ptr<Wt::Dbo::Session> sqlSession )
@@ -681,6 +723,14 @@ namespace DataBaseVersionUpgrade
         session.execute( "DELETE FROM UserFileInDbData WHERE UserFileInDb_id = ?" ).bind( file_id );
         session.execute( "DELETE FROM UserFileInDb WHERE id = ?" ).bind( file_id );
       }//for( loop over the states files )
+
+      // The states other (not displayed) files belong only to it; deleted explicitly, rather than relying on
+      //  the foreign key cascade.
+      for( const long long file_id : query_ids( session, "SELECT id FROM UserFileInDb WHERE OtherFileOfState_id = ?", stateId ) )
+      {
+        session.execute( "DELETE FROM UserFileInDbData WHERE UserFileInDb_id = ?" ).bind( file_id );
+        session.execute( "DELETE FROM UserFileInDb WHERE id = ?" ).bind( file_id );
+      }
 
       session.execute( "DELETE FROM UserState WHERE id = ?" ).bind( stateId );
     }//remove_state_rows(...)

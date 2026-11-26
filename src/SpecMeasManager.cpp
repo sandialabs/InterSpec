@@ -5633,6 +5633,11 @@ void SpecMeasManager::removeFile( const std::shared_ptr<SpectraFileHeader> &head
   if( !index.isValid() )
     return;
 
+#if( USE_DB_TO_STORE_SPECTRA )
+  // If the file is part of a saved state, "Store"-ing that state now drops it.
+  m_viewer->stateFileRemoved( header );
+#endif
+
   const std::shared_ptr<SpecMeas> meas = header->measurementIfInMemory();
   if( meas )
   {
