@@ -184,7 +184,7 @@ div.DrfChartTooltip {
 
 /* A measured point the curve was not fit to: hollow (its stroke takes the point's color, inline) */
 .DrfChart .drf-eff-marker.unused {
-  fill: var(--d3spec-chart-area-color, var(--d3spec-background-color, var(--interspec-background-color, #fff)));
+  fill: var(--d3spec-chart-area-color, var(--d3spec-background-color, var(--interspec-background-color, white)));
   stroke: var(--d3spec-fore-line-color, #B02B2C);
   stroke-width: 1.5px;
 }
@@ -219,7 +219,7 @@ div.DrfChartTooltip {
 }
 
 .DrfChart .drf-offscale-marker.unused {
-  fill: var(--d3spec-chart-area-color, var(--d3spec-background-color, var(--interspec-background-color, #fff)));
+  fill: var(--d3spec-chart-area-color, var(--d3spec-background-color, var(--interspec-background-color, white)));
 }
 
 .DrfChart .drf-offscale-label,
@@ -231,7 +231,7 @@ div.DrfChartTooltip {
 
 /* The axis break where an off-scale lane starts */
 .DrfChart .drf-axis-break rect {
-  fill: var(--d3spec-chart-area-color, var(--d3spec-background-color, var(--interspec-background-color, #fff)));
+  fill: var(--d3spec-chart-area-color, var(--d3spec-background-color, var(--interspec-background-color, white)));
   stroke: none;
 }
 
@@ -242,7 +242,7 @@ div.DrfChartTooltip {
 
 /* The key to the point markers (shown only with hollow or off-scale markers) */
 .DrfChart .drf-marker-key-bg {
-  fill: var(--d3spec-chart-area-color, var(--d3spec-background-color, var(--interspec-background-color, #fff)));
+  fill: var(--d3spec-chart-area-color, var(--d3spec-background-color, var(--interspec-background-color, white)));
   fill-opacity: 0.85;
   stroke: var(--d3spec-axis-color, black);
   stroke-opacity: 0.3;
@@ -255,6 +255,6 @@ div.DrfChartTooltip {
 
 .DrfChart .drf-key-marker.unused,
 .DrfChart .drf-marker-key .drf-offscale-marker.unused {
-  fill: var(--d3spec-chart-area-color, var(--d3spec-background-color, var(--interspec-background-color, #fff)));
+  fill: var(--d3spec-chart-area-color, var(--d3spec-background-color, var(--interspec-background-color, white)));
   stroke: var(--d3spec-axis-color, black);
 }

@@ -3394,6 +3394,19 @@ BOOST_AUTO_TEST_CASE( angle_extended_source_cross_validation )
 }//angle_extended_source_cross_validation
 
 
+/** Options for comparing the analytic summing factors with ANGLE's: angular correlation off.
+ ANGLE's corrections leave it out - with it off all seven lines of the unit-test geometry sit at a
+ uniform 0.98-0.99 of ANGLE's, with it on they spread (Co-60 0.97, Y-88 1.00, Cs-134 0.95).  These
+ providers know no geometry either, so with it on they get the collinear W(0) (Co-60 ~1.11), which
+ over-states the correlation this close in. */
+static ceelo::AnalyticCascadeOptions angle_comparable_cascade_options()
+{
+  ceelo::AnalyticCascadeOptions opts;
+  opts.apply_angular_correlation = false;
+  return opts;
+}
+
+
 /** Cross-check InterSpec's analytic true-coincidence-summing (TCS) factors
  against ANGLE's own <cascadeSummingCorrections> for the RACCOONS contact
  geometry, where summing is large (factors ~0.7-0.8, plus a summing-IN line
@@ -3510,7 +3523,7 @@ BOOST_AUTO_TEST_CASE( angle_cascade_summing_cross_validation )
       windows.push_back( ceelo::PeakWindow{ e, 1.5 } );
 
     const vector<ceelo::AnalyticPeakResult> res =
-          ceelo::compute_cascade_analytic( casc, windows, provider, ceelo::AnalyticCascadeOptions{} );
+          ceelo::compute_cascade_analytic( casc, windows, provider, angle_comparable_cascade_options() );
     BOOST_REQUIRE_EQUAL( res.size(), nc.energies.size() );
 
     for( size_t i = 0; i < res.size(); ++i )
@@ -3651,7 +3664,7 @@ BOOST_AUTO_TEST_CASE( angle_cascade_summing_unit_test )
       windows.push_back( ceelo::PeakWindow{ e, 1.5 } );
 
     const vector<ceelo::AnalyticPeakResult> res =
-          ceelo::compute_cascade_analytic( casc, windows, provider, ceelo::AnalyticCascadeOptions{} );
+          ceelo::compute_cascade_analytic( casc, windows, provider, angle_comparable_cascade_options() );
     BOOST_REQUIRE_EQUAL( res.size(), nc.energies.size() );
 
     for( size_t i = 0; i < res.size(); ++i )
@@ -3677,14 +3690,14 @@ BOOST_AUTO_TEST_CASE( angle_cascade_summing_unit_test )
                       << "%  max=" << 100.0*errs.back() << "%  (n=" << errs.size() << ")" );
 
   // The summing-IN line (Cs-134 1365 keV) is the sharpest cross-check of the
-  //  cascade combinatorics + W(theta) correlations, and (being a ratio fed by
+  //  cascade combinatorics, and (being a ratio fed by
   //  our own efficiencies) is nearly independent of the absolute efficiency
   //  model - it should match ANGLE tightly.
   const vector<ceelo::DecayCascade> cs134 =
         ceelo::cascade_adapter::build_cascades( db, "Cs134", ceelo::cascade_adapter::CascadeOptions{} );
   const vector<ceelo::AnalyticPeakResult> cs134_res =
         ceelo::compute_cascade_analytic( cs134, { ceelo::PeakWindow{ 1365.2, 1.5 } },
-                                         provider, ceelo::AnalyticCascadeOptions{} );
+                                         provider, angle_comparable_cascade_options() );
   BOOST_REQUIRE_EQUAL( cs134_res.size(), 1u );
   BOOST_CHECK_GT( cs134_res[0].summing_factor, 1.0 );  //summing-IN raises the peak
 
@@ -3692,7 +3705,8 @@ BOOST_AUTO_TEST_CASE( angle_cascade_summing_unit_test )
   //  factor is a ratio of our own efficiencies, so most of any crystal-shape
   //  error cancels here - modeling the fillet and rounded bore tip only moves
   //  this median 1.25% -> 0.75% (and the endcap-offset fix moved it back to
-  //  ~1.45%, which is that cancellation working as advertised).  Gated at 2%
+  //  ~1.45%, which is that cancellation working as advertised; 1.3% now, with the angular
+  //  correlation off as in ANGLE).  Gated at 2%
   //  rather than at the measured
   //  value: it is a genuine accuracy check, but the regression detector for
   //  that geometry is the max-error gate in angle_efficiency_cross_validation.
