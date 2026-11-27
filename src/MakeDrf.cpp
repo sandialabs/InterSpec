@@ -108,6 +108,7 @@
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/DataBaseUtils.h"
 #include "InterSpec/MakeDrfSrcDef.h"
+#include "InterSpec/MakeDrfPeakEditWindow.h"
 #include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/ShieldingSelect.h"
 #include "InterSpec/SpecMeasManager.h"
@@ -827,7 +828,10 @@ namespace
     WCheckBox *m_background;
     WText *m_backgroundTxt;
     WCheckBox *m_allNoneSome;
+    WText *m_peakCountTxt;  ///< "(using N of M peaks)", in the title bar, after the title
     Wt::Signal<> m_srcInfoUpdated;
+    Wt::Signal<DrfPeak *> m_peakPreviewShown;
+    Wt::Signal<DrfSpecFileSample *> m_editPeaksRequested;
     DetectorPeakResponse::EffGeometryType m_geometry_type;
 
     /** The spectrum the peaks are of - the sum over the sample numbers and detectors, if more than one. */
@@ -850,10 +854,10 @@ namespace
             title = m->title();
         }//
       }//for( const int sample : samples )
-      
-      
-      string filename = m_meas->filename();
-      filename = SpecUtils::filename( filename );
+
+      // The title is XHTML: escape the spectrum title and file name, which could have '&', '<', etc.
+      title = Wt::Utils::htmlEncode( title );
+      const string filename = Wt::Utils::htmlEncode( SpecUtils::filename( m_meas->filename() ) );
       if( m_meas->sample_numbers().size()==1 && !title.empty() )
       {
         title = filename + (filename.empty() ? "" : ": ") + title;
@@ -889,7 +893,11 @@ namespace
         npeaksused += ((p && p->useForEffFit()) ? 1 : 0);
       }
       
-      title += WString::tr("dsfs-using-num-peaks").arg(npeaksused).arg(npeaks).toUTF8();
+      const WString peakCount = WString::tr("dsfs-using-num-peaks").arg(npeaksused).arg(npeaks);
+      if( m_peakCountTxt )
+        m_peakCountTxt->setText( peakCount );
+      else
+        title += peakCount.toUTF8();
       
       if( m_allNoneSome )
       {
@@ -902,6 +910,18 @@ namespace
       }//if( m_allNoneSome )
       
       setTitle( WString::fromUTF8(title) );
+
+      // A long title is cut short with an ellipsis (see MakeDrf.css), so give it the whole thing as
+      //  a tooltip.  WPanel doesnt expose its title widget, but it is the title bar's only other WText.
+      for( WWidget *w : titleBarWidget()->children() )
+      {
+        WText * const titleTxt = dynamic_cast<WText *>( w );
+        if( titleTxt && (titleTxt != m_peakCountTxt) )
+        {
+          titleTxt->addStyleClass( "DrfSpecFileSampleTitle" );
+          titleTxt->setToolTip( WString::fromUTF8( plainTitle() ) + peakCount, Wt::TextFormat::Plain );
+        }
+      }//for( WWidget *w : titleBarWidget()->children() )
     }//void updateTitle()
     
     
@@ -936,6 +956,7 @@ namespace
       m_background( nullptr ),
       m_backgroundTxt( nullptr ),
       m_allNoneSome( nullptr ),
+      m_peakCountTxt( nullptr ),
       m_geometry_type( DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic )
     {
       const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
@@ -999,20 +1020,11 @@ namespace
       int npeaks = 0;
       for( auto peak : *peaks )
       {
-        // Wt4: the DrfPeak ctor ignores its (commented-out) parent arg, so `new DrfPeak(...)`
-        //  would be orphaned (leaked + never rendered).  addNew<> constructs and parents it to m_peaks.
-        DrfPeak *p = m_peaks->addNew<DrfPeak>( peak, m_livetime, summed_meas );
+        addPeakRow( peak, npeaks );
         ++npeaks;
-        p->m_useForEffCb->changed().connect( this, &DrfSpecFileSample::refreshSourcesVisible );
-        p->m_useForEffCb->changed().connect( this, &DrfSpecFileSample::storeUseFlags );
-        if( p->m_userBr )
-        {
-          p->m_userBr->changed().connect( this, &DrfSpecFileSample::refreshSourcesVisible );
-          p->m_userBr->enterPressed().connect( this, &DrfSpecFileSample::refreshSourcesVisible );
-        }
       }//for( auto peak : *peaks )
-      
-      
+
+
       if( npeaks > 1 )
       {
         m_allNoneSome = titleBarWidget()->addNew<WCheckBox>( WString::tr("dsfs-all-peaks-cb") );
@@ -1021,7 +1033,15 @@ namespace
         m_allNoneSome->checked().connect( this, &DrfSpecFileSample::handleUserToggleAllNoneSum );
         m_allNoneSome->unChecked().connect( this, &DrfSpecFileSample::handleUserToggleAllNoneSum );
       }
-      
+
+      WPushButton *editPeaksBtn = titleBarWidget()->addNew<WPushButton>( WString::tr("dsfs-edit-peaks-btn") );
+      editPeaksBtn->setStyleClass( "LinkBtn DrfSpecFileEditPeaksBtn" );
+      editPeaksBtn->clicked().preventPropagation();
+      editPeaksBtn->clicked().connect( this, [this](){ m_editPeaksRequested.emit( this ); } );
+
+      m_peakCountTxt = titleBarWidget()->addNew<WText>();
+      m_peakCountTxt->addStyleClass( "DrfSpecFileSampleCount" );
+
       
       refreshSourcesVisible();
       
@@ -1533,6 +1553,140 @@ namespace
 
     std::shared_ptr<const SpecUtils::Measurement> summedMeasurement() const { return m_summedMeas; }
 
+    /** The file the peaks are of; non-const, as the peaks may be edited in it. */
+    std::shared_ptr<SpecMeas> fileMeasurement() { return m_meas; }
+
+    /** Emitted when the preview chart of one of the peaks is shown. */
+    Wt::Signal<DrfPeak *> &peakPreviewShown() { return m_peakPreviewShown; }
+
+    /** Emitted when the user clicks to edit this sample's peaks. */
+    Wt::Signal<DrfSpecFileSample *> &editPeaksRequested() { return m_editPeaksRequested; }
+
+
+    /** Adds a row for `peak`, at position `index` among the peak rows. */
+    DrfPeak *addPeakRow( const shared_ptr<const PeakDef> &peak, const int index )
+    {
+      // Wt4: the DrfPeak ctor ignores its (commented-out) parent arg; insertNew<> constructs and
+      //  parents it to m_peaks.
+      DrfPeak *p = m_peaks->insertNew<DrfPeak>( index, peak, m_livetime, m_summedMeas );
+      p->m_useForEffCb->changed().connect( this, &DrfSpecFileSample::refreshSourcesVisible );
+      p->m_useForEffCb->changed().connect( this, &DrfSpecFileSample::storeUseFlags );
+      if( p->m_userBr )
+      {
+        p->m_userBr->changed().connect( this, &DrfSpecFileSample::refreshSourcesVisible );
+        p->m_userBr->enterPressed().connect( this, &DrfSpecFileSample::refreshSourcesVisible );
+        p->setIsBackground( m_background->isChecked() );
+      }
+      p->m_peakPreviewShow.connect( this, [this]( DrfPeak *shown ){ m_peakPreviewShown.emit( shown ); } );
+
+      return p;
+    }//DrfPeak *addPeakRow(...)
+
+
+    /** Brings the peak rows up to date with the peaks in the file, after they were edited (see
+     MakeDrfPeakEditWindow), then re-fits.
+
+     Edits replace peaks (refits, ROI changes), so a row whose peak is gone takes the new peak it
+     became: one with the same source (down to the gamma line), within the row's old ROI - keeping
+     whether it is used, and any branching ratio entered.  Rows with no such peak are removed (e.g.,
+     the ROI was dragged to nothing, or narrowed so a peak was dropped from it).
+     */
+    void syncPeaksFromFile()
+    {
+      const shared_ptr<const SpecMeas> const_meas = m_meas;
+      const shared_ptr<const deque<shared_ptr<const PeakDef>>> file_peaks = const_meas->peaks( m_samples );
+      vector<shared_ptr<const PeakDef>> unclaimed;
+      if( file_peaks )
+        unclaimed.insert( end(unclaimed), begin(*file_peaks), end(*file_peaks) );
+
+      const vector<DrfPeak *> rows = peaks();
+      vector<DrfPeak *> unmatched_rows;
+      for( DrfPeak *row : rows )
+      {
+        const auto pos = std::find( begin(unclaimed), end(unclaimed), row->m_peak );
+        if( pos != end(unclaimed) )
+          unclaimed.erase( pos );
+        else
+          unmatched_rows.push_back( row );
+      }//for( DrfPeak *row : rows )
+
+      // The energy of the line a peak is assigned to; negative if none.
+      auto line_energy = []( const PeakDef &p ) -> double {
+        try
+        {
+          return p.hasSourceGammaAssigned() ? p.gammaParticleEnergy() : -1.0;
+        }catch( std::exception & )
+        {
+          return -1.0;
+        }
+      };
+
+      // Every (row, peak) pairing that could be right, closest first: a row cant then take the new
+      //  peak of a neighbor that is nearer to that neighbor than to it.
+      struct Pairing
+      {
+        double dist;
+        size_t row, peak;
+      };
+
+      vector<Pairing> pairings;
+      for( size_t row_index = 0; row_index < unmatched_rows.size(); ++row_index )
+      {
+        const PeakDef &old_peak = *unmatched_rows[row_index]->m_peak;
+        const double old_line = line_energy( old_peak );
+
+        for( size_t peak_index = 0; peak_index < unclaimed.size(); ++peak_index )
+        {
+          const PeakDef &p = *unclaimed[peak_index];
+          if( (p.parentNuclide() == old_peak.parentNuclide())
+             && (p.xrayElement() == old_peak.xrayElement())
+             && (p.reaction() == old_peak.reaction())
+             && (p.sourceGammaType() == old_peak.sourceGammaType())
+             && (fabs( line_energy(p) - old_line ) < 0.01)
+             && (p.mean() >= old_peak.lowerX()) && (p.mean() <= old_peak.upperX()) )
+          {
+            pairings.push_back( { fabs( p.mean() - old_peak.mean() ), row_index, peak_index } );
+          }
+        }//for( loop over unclaimed peaks )
+      }//for( loop over unmatched rows )
+
+      std::stable_sort( begin(pairings), end(pairings),
+                        []( const Pairing &lhs, const Pairing &rhs ){ return lhs.dist < rhs.dist; } );
+
+      vector<bool> row_matched( unmatched_rows.size(), false ), peak_taken( unclaimed.size(), false );
+      for( const Pairing &pairing : pairings )
+      {
+        if( row_matched[pairing.row] || peak_taken[pairing.peak] )
+          continue;
+
+        unmatched_rows[pairing.row]->setPeak( unclaimed[pairing.peak] );
+        row_matched[pairing.row] = peak_taken[pairing.peak] = true;
+      }//for( const Pairing &pairing : pairings )
+
+      for( size_t row_index = 0; row_index < unmatched_rows.size(); ++row_index )
+      {
+        if( !row_matched[row_index] )
+          m_peaks->removeWidget( unmatched_rows[row_index] );
+      }
+
+      // Peaks no row took - e.g., ones a Cancel put back after their rows were removed - get a row,
+      //  in order of energy
+      for( size_t peak_index = 0; peak_index < unclaimed.size(); ++peak_index )
+      {
+        if( peak_taken[peak_index] )
+          continue;
+
+        const shared_ptr<const PeakDef> &peak = unclaimed[peak_index];
+        const vector<DrfPeak *> current = peaks();
+        int index = 0;
+        while( (index < static_cast<int>(current.size())) && (current[index]->m_peak->mean() < peak->mean()) )
+          ++index;
+        addPeakRow( peak, index );
+      }//for( loop over unclaimed peaks )
+
+      refreshSourcesVisible(); //updates the title, and emits m_srcInfoUpdated, so the fit is redone
+    }//void syncPeaksFromFile()
+
 
     /** A plain-text title for the sample (no markup): #locationLabel, then the spectrum title, if any. */
     std::string plainTitle() const
@@ -1693,9 +1847,9 @@ namespace
         addStyleClass( "SingleSample" );
       }else
       {
-        auto t = WString::fromUTF8( meas->filename() );
-        if( !t.empty() )
-          setTitle( t );
+        const string filename = meas->filename();
+        if( !filename.empty() )
+          setTitle( WString::fromUTF8( Wt::Utils::htmlEncode( filename ) ) ); //the title is XHTML
       }
     }//DrfSpecFile(...)
     
@@ -2300,10 +2454,10 @@ MakeDrf::MakeDrf( InterSpec *viewer )
 
     for( DrfSpecFileSample *fs : fileWidget->fileSamples() )
     {
-      for( DrfPeak *p : fs->peaks() )
-        p->m_peakPreviewShow.connect( this, [this]( DrfPeak *a1 ){ peakPreviewShown( a1 ); } );
+      fs->peakPreviewShown().connect( this, &MakeDrf::peakPreviewShown );
+      fs->editPeaksRequested().connect( this, &MakeDrf::showSamplePeakEditor );
     }
-    
+
   }//for( loop over opened files )
   
   if( added.size() == 1 )
@@ -2341,6 +2495,9 @@ MakeDrf::~MakeDrf()
 
   if( m_saveAsWindow )
     AuxWindow::deleteAuxWindow( m_saveAsWindow.get() );
+
+  if( m_peakEditWindow )
+    AuxWindow::deleteAuxWindow( m_peakEditWindow.get() );
 }//~MakeDrf()
 
 
@@ -4407,6 +4564,51 @@ void MakeDrf::peakPreviewShown( DrfPeak *peak )
     }//for( DrfSpecFileSample *fs : fileWidget->fileSamples() )
   }//for( auto w : m_files->children() )
 }//void peakPreviewShown( DrfPeak *peak )
+
+
+void MakeDrf::showSamplePeakEditor( DrfSpecFileSample *sample )
+{
+  assert( sample );
+  if( !sample || !sample->fileMeasurement() || !sample->summedMeasurement() )
+    return;
+
+  if( m_peakEditWindow )
+    AuxWindow::deleteAuxWindow( m_peakEditWindow.get() );
+
+  MakeDrfPeakEditWindow * const window
+             = AuxWindow::make<MakeDrfPeakEditWindow>( m_interspec, sample->fileMeasurement(),
+                                                        sample->samples(), sample->summedMeasurement(),
+                                                        WString::fromUTF8( sample->plainTitle() ) );
+  m_peakEditWindow = window;
+
+  const Wt::Core::observing_ptr<DrfSpecFileSample> samplePtr( sample );
+  window->peaksEdited().connect( this, [this,samplePtr](){
+    if( samplePtr )
+      handleSamplePeaksEdited( samplePtr.get() );
+  } );
+}//void showSamplePeakEditor( DrfSpecFileSample *sample )
+
+
+void MakeDrf::handleSamplePeaksEdited( DrfSpecFileSample *sample )
+{
+  const shared_ptr<SpecMeas> meas = sample->fileMeasurement();
+  const shared_ptr<PeakModel> peakModel = m_interspec->peakModel();
+
+  // The displayed foreground was edited through the main PeakModel already; if this spectrum is shown
+  //  as the background or secondary, the main PeakModel has to be told its peaks changed, so the main
+  //  chart redraws them.
+  for( const SpecUtils::SpectrumType type : { SpecUtils::SpectrumType::Background,
+                                              SpecUtils::SpectrumType::SecondForeground } )
+  {
+    if( peakModel && (m_interspec->measurment( type ) == meas)
+        && (m_interspec->displayedSamples( type ) == sample->samples()) )
+    {
+      peakModel->setPeakFromSpecMeas( meas, sample->samples(), type );
+    }
+  }//for( Background and SecondForeground )
+
+  sample->syncPeaksFromFile();
+}//void handleSamplePeaksEdited( DrfSpecFileSample *sample )
 
 
 void MakeDrf::fitFwhmEqn( std::vector< std::shared_ptr<const PeakDef> > peaks )

@@ -14,6 +14,10 @@
   <message id="dsfs-back-peak-txt">These peaks will be subtracted from other samples</message>
   <message id="dsfs-is-background-cb">Is Background?</message>
   <message id="dsfs-all-peaks-cb">All Peaks</message>
+  <message id="dsfs-edit-peaks-btn">Edit Peaks...</message>
+  <message id="md-pe-window-title">Peaks of {1}</message>
+  <message id="md-pe-cancel-tt">Puts the peaks back to how they were when this window was opened.</message>
+  <message id="md-pe-instructions">Drag the edge of a ROI to change its extent; right-click a peak to refit it, or to change its continuum or skew type.  Changes are kept with the spectrum, and are used for the detector response as you make them.</message>
   
   <message id="md-det-diam">Det. Diameter</message>
   <message id="md-det-setback">Det. Setback</message>

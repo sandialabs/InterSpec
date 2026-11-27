@@ -3162,9 +3162,14 @@ void D3SpectrumDisplayDiv::performExistingRoiEdgeDragWork( double new_lower_ener
         // Prefer the foreground's DRF/prefs - they are what the user has characterized - but if
         //  the foreground doesnt provide them, and we are dragging a ROI on the background or
         //  secondary spectrum, fall back to that spectrums own DRF/prefs.
-        const shared_ptr<const SpecMeas> fore_meas = viewer
+        shared_ptr<const SpecMeas> fore_meas = viewer
           ? viewer->measurment( SpecUtils::SpectrumType::Foreground )
           : nullptr;
+
+        // A chart other than the main one (e.g., the Make Detector Response peak editor) may be
+        //  showing a spectrum while nothing is displayed in the main one; use its own file then.
+        if( !fore_meas && m_peakModel )
+          fore_meas = m_peakModel->measurement( SpecUtils::SpectrumType::Foreground ).lock();
         const shared_ptr<const SpecMeas> drag_meas
           = (viewer && (spec_type != SpecUtils::SpectrumType::Foreground))
             ? viewer->measurment( spec_type )

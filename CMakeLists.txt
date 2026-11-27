@@ -501,6 +501,7 @@ set(sources
     src/DrfSelect.cpp
     src/DrfChart.cpp
     src/MakeDrf.cpp
+    src/MakeDrfPeakEditWindow.cpp
     src/MakeDrfSrcDef.cpp
     src/MakeDrfChart.cpp
     src/MakeDrfFit.cpp
@@ -676,6 +677,7 @@ set(headers
     InterSpec/DrfSelect.h
     InterSpec/DrfChart.h
     InterSpec/MakeDrf.h
+    InterSpec/MakeDrfPeakEditWindow.h
     InterSpec/MakeDrfSrcDef.h
     InterSpec/MakeDrfChart.h
     InterSpec/MakeDrfFit.h
