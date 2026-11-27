@@ -1356,6 +1356,23 @@ public:
    */
   void handleSpecMeasMetaInfoEdited( const std::shared_ptr<SpecMeas> &meas,
                                      const bool dataDisplayChanged );
+  
+  /** Applies an edit to a loaded file's meta-information (file name, titles, live time, ...), with undo/redo.
+   
+   Calls `redo` on `meas` now, then #handleSpecMeasMetaInfoEdited, and adds an undo/redo step that calls
+   `undo`/`redo` (and #handleSpecMeasMetaInfoEdited) on the file - re-reading it through its Spectrum Manager
+   entry if it was released from memory; once the file is removed from the Spectrum Manager, the step is
+   skipped over.  The step is held until the modal Spectrum Manager closes, if it is showing.
+   
+   The functions must not capture `meas` or any widgets.
+   
+   Returns false, after notifying the user, if `redo` throws (in which case no step is added).
+   */
+  bool applySpecMeasMetaEdit( const std::shared_ptr<SpecMeas> &meas,
+                              std::function<void(SpecMeas &)> redo,
+                              std::function<void(SpecMeas &)> undo,
+                              const bool dataDisplayChanged,
+                              const std::string &description );
 protected:
 
   //doFinishupSetSpectrumWork(...): runs the workers (e.g., guessing the detector response, or

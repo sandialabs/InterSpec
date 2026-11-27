@@ -188,6 +188,22 @@ public:
   void newFileFromSelection();
   void sumSelectedSpectra();
   std::shared_ptr<SpecMeas> selectedToSpecMeas() const;
+  
+  /** Renames `meas` (i.e., sets `SpecFile::filename()`), with undo/redo, and refreshes the displays.
+   
+   Line breaks and leading/trailing whitespace are removed, and a name that only differs from the current one
+   by these counts as unchanged.  Returns false if the name is empty, unchanged, or could not be set.
+   */
+  bool setFileName( const std::shared_ptr<SpecMeas> &meas, const std::string &name );
+  
+  /** Sets the title of every record (i.e., all detectors) of sample number `sample` of `meas`, with undo/redo
+   (which restores each records own previous title), and refreshes the displays.
+   
+   Line breaks and leading/trailing whitespace are removed; an empty title clears it.  If the title equals
+   (by these rules) the samples first non-empty title - what the displays show - nothing is changed, so
+   leaving an editor without edits never rewrites the records.  Returns false if nothing was changed.
+   */
+  bool setSampleTitle( const std::shared_ptr<SpecMeas> &meas, const int sample, const std::string &title );
   void unDisplay( SpecUtils::SpectrumType type );
   
   //the loadSelected() with second argument helps keep from having to parse
@@ -583,6 +599,17 @@ protected:
 private:
   Wt::WContainerWidget *createButtonBar();
   Wt::WContainerWidget *createTreeViewDiv();
+  
+  /** Which table columns the user wants shown (the "SpecMgrColumns" preference), indexed by
+   `SpectraFileModel::DisplayFields`.
+   */
+  std::vector<bool> shownColumns() const;
+  
+  /** Shows or hides a table column, saving the choice to the "SpecMgrColumns" preference. */
+  void setColumnShown( const int column, const bool shown );
+  
+  /** Sets the table column widths, and hides the columns the user doesnt want shown. */
+  void updateColumnLayout();
   void closeNonSpecFileDialog();
 
   /** Categorizes a file dropped on the app, when it could not be parsed as a spectrum file.

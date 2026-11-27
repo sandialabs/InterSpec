@@ -358,5 +358,16 @@
   <message id="sfm-col-n-dets">N-Det.</message>
   <message id="sfm-col-loaded">Dimuat</message>
   <message id="sfm-col-file-rid">RID File</message>
+  <message id="sfm-col-title">Judul</message>
+  <message id="sfm-col-gam-cps">CPS gam.</message>
+  <message id="sfm-col-neut-cps">CPS neut.</message>
+  <message id="sfm-col-src-type">Jenis spek.</message>
+  <message id="sfm-col-n-channels">Kanal</message>
+  <message id="sfm-col-instrument">Instrumen</message>
+  <message id="sfm-col-serial-num">No. seri</message>
+  <message id="sfm-col-location">Lokasi</message>
+  <message id="smm-tt-columns-menu">Pilih kolom yang ditampilkan tabel.</message>
+  <message id="smm-undo-rename-file">Ganti nama berkas spektrum</message>
+  <message id="smm-undo-set-title">Atur judul spektrum</message>
 </messages>
 

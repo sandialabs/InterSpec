@@ -106,10 +106,27 @@ public:
       closed and reopened in between. Instead, the lambdas must look the tool back up through
       `InterSpec::instance()` (or a captured `InterSpec*`) via its `showXxxTool()` / `closeXxxTool()`
       accessor, which is responsible for re-creating or finding the current instance.
+   
+   If `isValid` is provided, and returns false when the user undoes/redoes, the step is skipped over and the next
+   step is executed instead (e.g., pass a test that a captured `std::weak_ptr<SpecMeas>` hasnt expired, so edits to a
+   since-unloaded file dont swallow an undo/redo press).
    */
   void addUndoRedoStep( std::function<void()> undo,
                         std::function<void()> redo,
-                        const std::string &description );
+                        const std::string &description,
+                        std::function<bool()> isValid = nullptr );
+  
+  /** Same as #addUndoRedoStep, except if a #BlockGuiUndoRedo is active (e.g., the modal Spectrum Manager is
+   showing), the step is held and added (as its own step, not combined with others) once the last
+   #BlockGuiUndoRedo is destroyed, instead of being dropped.  The held steps go into the undo/redo history
+   of whatever foreground is showing at that point.
+   
+   Intended for edits whose effect outlives the blocking dialog (e.g., renaming a file from the Spectrum Manager).
+   */
+  void addUndoRedoStepAfterGuiBlock( std::function<void()> undo,
+                                     std::function<void()> redo,
+                                     const std::string &description,
+                                     std::function<bool()> isValid = nullptr );
   
   bool canUndo() const;
   bool canRedo() const;
@@ -235,7 +252,12 @@ protected:
     std::function<void()> m_redo;
     std::string m_description;
     std::chrono::time_point<std::chrono::system_clock> m_time;
+    /** If non-null, and returns false, the step is skipped over by undo/redo. */
+    std::function<bool()> m_isValid;
   };//struct UndoRedoStep
+  
+  /** Returns if `step` has a undo (or redo) function, and isnt invalidated by its #UndoRedoStep::m_isValid. */
+  static bool stepIsUsable( const UndoRedoStep &step, const bool undo );
 
   /** Emits `m_[undo|redo]MenuDisableUpdate` and `m_[undo|redo|MenuToolTipUpdate` signals
    to set the state that the menu items should be in.
@@ -335,6 +357,11 @@ protected:
    be added or executed; also menu items should be disabled.
    */
   size_t m_BlockGuiUndoRedo_counter;
+  
+  /** Steps passed to #addUndoRedoStepAfterGuiBlock while a #BlockGuiUndoRedo was active; added when the
+   last #BlockGuiUndoRedo is destroyed.
+   */
+  std::vector<UndoRedoStep> m_steps_after_gui_block;
   
   friend class PeakModelChange;
 };//class UndoRedoManager

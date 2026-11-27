@@ -43,11 +43,13 @@
 #include <Wt/WGridLayout.h>
 #include <Wt/WPushButton.h>
 #include <Wt/WApplication.h>
+#include <Wt/WInPlaceEdit.h>
 #include <Wt/WTableColumn.h>
 #include <Wt/WStringStream.h>
 #include <Wt/WContainerWidget.h>
 #include <Wt/WDoubleValidator.h>
 #include <Wt/WRegExpValidator.h>
+#include <Wt/WCssDecorationStyle.h>
 
 #if( !USE_GOOGLE_MAP && !USE_LEAFLET_MAP )
 #include <Wt/WAnchor.h>
@@ -122,7 +124,8 @@ CompactFileManager::CompactFileManager( SpecMeasManager *fileManager,
     m_rescaleByLiveTime{ nullptr },
     m_clearFileSelection{ nullptr },
     m_previousSampleTxt{ WString() },
-    m_titles{ nullptr },
+    m_titleRows{ nullptr },
+    m_titleEdits{ nullptr },
     m_summaryTables{ nullptr },
     m_showRidIdResult{ nullptr },
     m_showImage{ nullptr },
@@ -306,12 +309,23 @@ CompactFileManager::CompactFileManager( SpecMeasManager *fileManager,
     //m_sampleDivs[typeindex]->setHiddenKeepsGeometry( true );
 
 
-    // Titles come from the spectrum file, so display them as plain text
-    m_titles[typeindex] = wrapper->addNew<WText>( "", TextFormat::Plain );
-    m_titles[typeindex]->addStyleClass( "SpecTitle" );
-    m_titles[typeindex]->addStyleClass( "SelectableTxt" );
-    m_titles[typeindex]->setInline( false );
-    m_titles[typeindex]->hide();
+    // The title (shown as plain text); click it to edit - Enter or leaving the field saves, Esc cancels.
+    m_titleRows[typeindex] = wrapper->addNew<WContainerWidget>();
+    m_titleRows[typeindex]->addStyleClass( "SpecTitle" );
+    WText *titleLabel = m_titleRows[typeindex]->addNew<WText>( WString::tr("cfm-title-label") );
+    titleLabel->addStyleClass( "SpecTitleLabel" );
+    // Note: the default WInPlaceEdit constructor leaves its "is empty" state uninitialized.
+    m_titleEdits[typeindex] = m_titleRows[typeindex]->addNew<WInPlaceEdit>( WString() );
+    m_titleEdits[typeindex]->addStyleClass( "SpecTitleEdit" );
+    m_titleEdits[typeindex]->setButtonsEnabled( false );
+    m_titleEdits[typeindex]->setPlaceholderText( WString::tr("cfm-title-placeholder") );
+    m_titleEdits[typeindex]->textWidget()->addStyleClass( "SpecTitleTxt" );
+    m_titleEdits[typeindex]->textWidget()->decorationStyle().setCursor( Cursor::IBeam );
+    m_titleEdits[typeindex]->lineEdit()->addStyleClass( "SpecTitleInput" );
+    m_titleEdits[typeindex]->valueChanged().connect( this, [this, type]( const WString &title ){
+      handleTitleEdited( type, title );
+    } );
+    m_titleRows[typeindex]->hide();
 
     // Add in a empty div that flex-stretches to force the table down
     WContainerWidget *stretcher = wrapper->addNew<WContainerWidget>();
@@ -483,8 +497,8 @@ void CompactFileManager::handleFileChangeRequest( int row, SpecUtils::SpectrumTy
     std::shared_ptr<SpecMeas> blankptr;
     m_fullFileManager->displayFile( -1, blankptr, type, false, true, SpecMeasManager::VariantChecksToDo::None );
     
-    m_titles[typeindex]->setText("");
-    m_titles[typeindex]->hide();
+    m_titleEdits[typeindex]->setText( WString() );
+    m_titleRows[typeindex]->hide();
     
     m_summaryTables[typeindex]->clear();
     m_summaryTables[typeindex]->hide();
@@ -819,6 +833,50 @@ void CompactFileManager::handleUserIncrementSampleNum( SpecUtils::SpectrumType t
 }//void handleUserWantsNextSampleNum( SpecUtils::SpectrumType spectrum_type )
 
 
+void CompactFileManager::updateTitle( const SpecUtils::SpectrumType type,
+                                      const std::shared_ptr<const SpecMeas> &meas, const int sample )
+{
+  const int typeindex = static_cast<int>( type );
+  
+  string title;
+  if( meas )
+  {
+    for( const shared_ptr<const SpecUtils::Measurement> &m : meas->sample_measurements( sample ) )
+    {
+      if( m && !m->title().empty() )
+      {
+        title = m->title();
+        break;
+      }
+    }//for( loop over the samples records )
+  }//if( meas )
+  
+  const WString wtitle = WString::fromUTF8( title );
+  if( m_titleEdits[typeindex]->text() != wtitle )
+    m_titleEdits[typeindex]->setText( wtitle );
+  
+  m_titleRows[typeindex]->toggleStyleClass( "EmptyTitle", title.empty() );
+  m_titleRows[typeindex]->setToolTip( (title.size() > 70) ? wtitle : WString() );
+  m_titleRows[typeindex]->show();
+}//void updateTitle(...)
+
+
+void CompactFileManager::handleTitleEdited( const SpecUtils::SpectrumType type, const Wt::WString &title )
+{
+  const shared_ptr<SpecMeas> meas = m_interspec->measurment( type );
+  const set<int> &samples = m_interspec->displayedSamples( type );
+  if( !meas || (samples.size() != 1) )
+    return;
+  
+  const int sample = *begin(samples);
+  
+  // On success, the displays (including this title) are refreshed via the file model; otherwise
+  //  (e.g., only whitespace was added) show what the file actually has.
+  if( !m_fullFileManager->setSampleTitle( meas, sample, title.toUTF8() ) )
+    updateTitle( type, meas, sample );
+}//void handleTitleEdited(...)
+
+
 void CompactFileManager::handleDisplayChange( SpecUtils::SpectrumType spectrum_type,
                                   const std::shared_ptr<SpecMeas> meas,
                                   const set<int> &sample_numbers,
@@ -833,7 +891,8 @@ void CompactFileManager::handleDisplayChange( SpecUtils::SpectrumType spectrum_t
   // connection in the constructor, this guard should never fire under supported flows. Kept
   // to catch regressions if a future signal connection is added without a WObject receiver
   // (which is what produced this crash before the fix at the constructor).
-  if( !m_titles[typeindex]
+  if( !m_titleRows[typeindex]
+     || !m_titleEdits[typeindex]
      || !m_summaryTables[typeindex]
      || !m_sampleDivs[typeindex]
      || !m_selects[typeindex]
@@ -853,7 +912,7 @@ void CompactFileManager::handleDisplayChange( SpecUtils::SpectrumType spectrum_t
     return;
   }
 
-  m_titles[typeindex]->hide();
+  m_titleRows[typeindex]->hide();
   m_summaryTables[typeindex]->hide();
   
   const bool hideSamples = (!meas || (meas->sample_numbers().size() <= 1));
@@ -961,38 +1020,7 @@ void CompactFileManager::handleDisplayChange( SpecUtils::SpectrumType spectrum_t
     editVal << displayedNumber;
     m_displaySampleNumEdits[typeindex]->setText( editVal.str() );
     
-    // Set the title, if there is one
-    WString title;
-    const vector<string> &dets = meas->detector_names();
-    for( size_t i = 0; title.empty() && (i < dets.size()); ++i )
-    {
-      auto m = meas->measurement(displayedNumber, dets[i]);
-      if( m && !m->title().empty() )
-      {
-        string t = m->title();
-        SpecUtils::utf8_limit_str_size( t, 128 );  //128 chosen arbitrarily and not tested.
-        title = WString::fromUTF8( t );
-      }
-    }//for( loop over detectors to find title )
-
-    
-    m_titles[typeindex]->setText( title );
-      
-    if( title.empty() )
-    {
-      if( !m_titles[typeindex]->text().empty() )
-        m_titles[typeindex]->setText( WString() );
-    }else
-    {
-      WString titleTxt = WString::tr("cfm-title-with-name").arg( title );
-      m_titles[typeindex]->setText( titleTxt );
-      m_titles[typeindex]->show();
-    }
-        
-    if( title.narrow().length() > 70 )
-      m_titles[typeindex]->setToolTip( title );
-    else if( !m_titles[typeindex]->toolTip().empty() )
-      m_titles[typeindex]->setToolTip( "" );
+    updateTitle( spectrum_type, meas, displayedNumber );
   }else if( total_sample_nums.size() == sample_numbers.size() )
   {
     char buffer[64];

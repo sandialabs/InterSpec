@@ -136,6 +136,61 @@ namespace
                                 " database in mutliple sessions, becareful you"
                                 " dont over-write work in one session from"
                                 " another.";
+  
+  /** A file-system safe stem for naming a temporary file after a files display name, which the user
+   can edit, so may contain path separators, or characters not allowed in file names.
+   */
+  string temp_file_stem( const string &display_name )
+  {
+    string stem;
+    for( const char c : display_name )
+    {
+      const bool ok = ((c >= 'a') && (c <= 'z')) || ((c >= 'A') && (c <= 'Z'))
+                      || ((c >= '0') && (c <= '9')) || (c == '.') || (c == '-') || (c == '_');
+      stem += (ok ? c : '_');
+      if( stem.size() >= 64 )
+        break;
+    }
+    return stem;
+  }//temp_file_stem(...)
+  
+  
+  /** Count rate, or a negative value if `time` is not positive. */
+  double count_rate( const double counts, const double time )
+  {
+    return (time > 0.0) ? (counts / time) : -1.0;
+  }
+  
+  /** The source type all of a files samples share, or Unknown. */
+  SpecUtils::SourceType common_source_type( const SpectraFileHeader &header )
+  {
+    if( header.m_samples.empty() )
+      return SpecUtils::SourceType::Unknown;
+    
+    const SpecUtils::SourceType type = header.m_samples.front().spectra_type;
+    for( const SpectraHeader &sample : header.m_samples )
+    {
+      if( sample.spectra_type != type )
+        return SpecUtils::SourceType::Unknown;
+    }
+    
+    return type;
+  }//common_source_type(...)
+  
+  /** Unknown source type gives an empty string, to keep the table uncluttered. */
+  WString source_type_str( const SpecUtils::SourceType type )
+  {
+    switch( type )
+    {
+      case SpecUtils::SourceType::IntrinsicActivity: return WString::tr("intrinsic-activity");
+      case SpecUtils::SourceType::Calibration:       return WString::tr("Calibration");
+      case SpecUtils::SourceType::Background:        return WString::tr("Background");
+      case SpecUtils::SourceType::Foreground:        return WString::tr("Foreground");
+      case SpecUtils::SourceType::Unknown:           break;
+    }//switch( type )
+    
+    return WString();
+  }//source_type_str(...)
 }//namespace
 
 
@@ -144,6 +199,7 @@ namespace
 SpectraHeader::SpectraHeader()
 {
   live_time = real_time = 0.0;
+  gamma_live_time_ = neutron_live_time_ = 0.0f;
   contained_neutron_ = false;
   sample_number = -1;
   gamma_counts_ = neutron_counts_ = 0.0;
@@ -160,7 +216,9 @@ SpectraHeader::SpectraHeader( const std::vector<std::shared_ptr<const SpecUtils:
 
 void SpectraHeader::init( const std::vector<std::shared_ptr<const SpecUtils::Measurement>> &measurements )
 {
+  title.clear();
   live_time = real_time = 0.0;
+  gamma_live_time_ = neutron_live_time_ = 0.0f;
   contained_neutron_ = false;
   sample_number = -1;
   gamma_counts_ = neutron_counts_ = 0.0;
@@ -170,7 +228,12 @@ void SpectraHeader::init( const std::vector<std::shared_ptr<const SpecUtils::Mea
   for( const std::shared_ptr<const SpecUtils::Measurement> &m : measurements )
   {
     live_time += m->live_time();
-    real_time += m->live_time();
+    real_time += m->real_time();
+    if( m->num_gamma_channels() > 0 )
+      gamma_live_time_ += m->live_time();
+    neutron_live_time_ += m->neutron_live_time();
+    if( title.empty() )
+      title = m->title();
     contained_neutron_ |= m->contained_neutron();
     gamma_counts_ += m->gamma_count_sum();
     neutron_counts_ += m->neutron_counts_sum();
@@ -234,8 +297,10 @@ SpectraFileHeader::SpectraFileHeader( bool keepInMemmory,
   m_fileSystemLocation = "";
   m_totalLiveTime = m_totalRealTime = 0.0;
   m_totalGammaCounts = m_totalNeutronCounts = 0.0;
+  m_totalNeutronLiveTime = 0.0f;
   m_numDetectors = -1;
   m_hasNeutronDetector = false;
+  m_numChannels = 0;
   m_keepCache = keepInMemmory;
   m_user = viewer->user();
   m_modifiedSinceDecode = false;
@@ -1110,27 +1175,29 @@ void SpectraFileHeader::saveToFileSystemImmediately( SpecMeas *meas ) const
     if( from_mem && from_mem.get() != meas )
       throw runtime_error( "SpecMeas passed in is not the same as in memmorry");
 
-    if( !m_fileSystemLocation.empty() )
-    {
-      SpecUtils::remove_file( m_fileSystemLocation);
-      m_fileSystemLocation = "";
-    }//if( !m_fileSystemLocation.empty() )
-    
-    const string tempfile = SpecUtils::temp_file_name( m_displayName, InterSpecApp::tempDirectory());
-    m_fileSystemLocation = tempfile;
-    
+    const string tempfile = SpecUtils::temp_file_name( temp_file_stem( m_displayName ),
+                                                       InterSpecApp::tempDirectory() );
     {
 #ifdef _WIN32
-      const std::wstring wfilename = SpecUtils::convert_from_utf8_to_utf16(m_fileSystemLocation);
+      const std::wstring wfilename = SpecUtils::convert_from_utf8_to_utf16( tempfile );
       ofstream output( wfilename.c_str(), ios::binary | ios::out);
 #else
-      ofstream output( m_fileSystemLocation.c_str(), ios::binary | ios::out);
+      ofstream output( tempfile.c_str(), ios::binary | ios::out);
 #endif
       if( !output.is_open() )
-        throw runtime_error( "Couldnt open file for writing: " + m_fileSystemLocation);
+        throw runtime_error( "Couldnt open file for writing: " + tempfile );
       if( !meas->write_2012_N42( output ) )
-        throw runtime_error( "Failed to write 2012 N42 do to: " + m_fileSystemLocation);
+      {
+        output.close();
+        SpecUtils::remove_file( tempfile );
+        throw runtime_error( "Failed to write 2012 N42 do to: " + tempfile );
+      }
     }
+    
+    // Only replace the previous copy once the new one is written, so a failure doesnt lose the file.
+    if( !m_fileSystemLocation.empty() )
+      SpecUtils::remove_file( m_fileSystemLocation );
+    m_fileSystemLocation = tempfile;
 
 //#if( USE_DB_TO_STORE_SPECTRA )
 //    if( shouldSaveToDb() )
@@ -1191,7 +1258,8 @@ void SpectraFileHeader::saveToFileSystem( std::shared_ptr<SpecMeas> measurment )
     {
     }
 
-    const string tempfile = SpecUtils::temp_file_name( m_displayName, InterSpecApp::tempDirectory());
+    const string tempfile = SpecUtils::temp_file_name( temp_file_stem( m_displayName ),
+                                                       InterSpecApp::tempDirectory() );
 
     {
       RecursiveLock lock( m_mutex);
@@ -1329,6 +1397,15 @@ void SpectraFileHeader::refreshDisplayInfo( const std::shared_ptr<const SpecMeas
   m_totalNeutronCounts = info->neutron_counts_sum();
   m_numDetectors = static_cast<int>( info->detector_numbers().size());
   m_hasNeutronDetector = !info->neutron_detector_names().empty();
+  m_numChannels = info->num_gamma_channels();
+  m_serialNumber = info->instrument_id();
+  m_locationName = info->measurement_location_name();
+  
+  m_instrument = info->manufacturer();
+  if( !info->instrument_model().empty() )
+    m_instrument += (m_instrument.empty() ? "" : " ") + info->instrument_model();
+  if( m_instrument.empty() && (info->detector_type() != SpecUtils::DetectorType::Unknown) )
+    m_instrument = SpecUtils::detectorTypeToString( info->detector_type() );
   
   m_uuid = info->uuid();
   if( static_cast<int>(m_uuid.length()) > UserFileInDb::sm_maxUuidLength )
@@ -1339,6 +1416,7 @@ void SpectraFileHeader::refreshDisplayInfo( const std::shared_ptr<const SpecMeas
   // Incase we are updating an already filled out entity, clear out some variables we will fill in
   m_samples.clear();
   m_hasNeutronDetector = false;
+  m_totalNeutronLiveTime = 0.0f;
   m_spectrumTime = Wt::WDateTime();
   
   for( const int sample : sample_numbers )
@@ -1348,6 +1426,8 @@ void SpectraFileHeader::refreshDisplayInfo( const std::shared_ptr<const SpecMeas
       const std::shared_ptr<const SpecUtils::Measurement> meas = info->measurement( sample, detector);
       //This next line is not necessary, as long as we properly initialized 'info'
       m_hasNeutronDetector |= (meas && meas->contained_neutron());
+      if( meas )
+        m_totalNeutronLiveTime += meas->neutron_live_time();
       if( meas && (sample == (*sample_numbers.begin())) )
         m_spectrumTime = WDateTime::fromTime_t( std::chrono::system_clock::to_time_t( meas->start_time() ));
     }//for( const int detector : detector_numbers )
@@ -1397,6 +1477,27 @@ void SpectraFileHeader::refreshDisplayInfo( const std::shared_ptr<const SpecMeas
 //    SpecUtils::do_asyncronous_work( workers, false);
     pool.join();
   }//if( sample_numbers.size() < 250 ) / else
+  
+  // For multiple samples, only show a title they all share.
+  m_title.clear();
+  if( m_samples.size() == 1 )
+  {
+    m_title = m_samples.front().title;
+  }else
+  {
+    const vector<shared_ptr<const SpecUtils::Measurement>> meass = info->measurements();
+    for( size_t i = 0; i < meass.size(); ++i )
+    {
+      if( i == 0 )
+      {
+        m_title = meass[0]->title();
+      }else if( meass[i]->title() != m_title )
+      {
+        m_title.clear();
+        break;
+      }
+    }//for( loop over records )
+  }//if( single sample ) / else
 }//void refreshDisplayInfo( const std::shared_ptr<const SpecMeas> & )
 
 
@@ -1717,22 +1818,9 @@ int SpectraFileModel::rowCount( const Wt::WModelIndex &parent ) const
 Wt::cpp17::any SpectraFileModel::data( const Wt::WModelIndex &index,
                                    Wt::ItemDataRole role ) const
 {
-  if( role != Wt::ItemDataRole::Display )
-  {
-//    DisplayRole = 0,      //!< Role for textual representation
-//    DecorationRole = 1,   //!< Role for the url of an icon
-//    EditRole = 2,         //!< Role for the edited value
-//    StyleClassRole = 3,   //!< Role for the style class
-//    CheckStateRole = 4,
-//    ToolTipRole = 5,      //!< Role for a tooltip
-//    InternalPathRole = 6, //!< Role for an internal path activated when clicked
-//    UrlRole = 7,          //!< Role for a url activated when clicked
-//    LevelRole = 8,        //!< Level in aggregation, for header data.
-//    MarkerPenColorRole = 16,  //!< Marker pen color (for Chart::WCartesianChart)
-//    MarkerBrushColorRole = 17,//!< Marker brush color (for Chart::WCartesianChart)
-//    cerr << "\trole != Wt::ItemDataRole::Display: " << role << endl;
+  const bool editRole = (role == Wt::ItemDataRole::Edit);
+  if( (role != Wt::ItemDataRole::Display) && !(editRole && isEditable(index)) )
     return Wt::cpp17::any();
-  }//else cerr << "Asked for display role" << endl;
 
   const Level indexLevel = level(index);
 
@@ -1746,6 +1834,16 @@ Wt::cpp17::any SpectraFileModel::data( const Wt::WModelIndex &index,
   stringstream strm;
   strm.setf( ios::fixed);
 
+  // Formats a value with 1 decimal if close to an integer, otherwise `ndec` decimals
+  const auto streamValue = [&strm]( const double value, const int nIntDec, const int ndec ){
+    strm << setprecision( is_close_to_int(value) ? nIntDec : ndec ) << value;
+  };
+  
+  const auto streamRate = [&strm]( const double rate ){
+    if( rate >= 0.0 )
+      strm << setprecision( 2 ) << rate;
+  };
+  
   if( indexLevel == SampleLevel )
   {
     //the parent index will have a null pointer, but the index.internalPointer()
@@ -1786,14 +1884,15 @@ Wt::cpp17::any SpectraFileModel::data( const Wt::WModelIndex &index,
         strm << spectra_header.remarks;
       break;
         
+      case kTitle:
+        return Wt::cpp17::any( WString::fromUTF8( spectra_header.title ) );
+        
       case kNumDetectors:
         strm << spectra_header.detector_numbers_.size();
       break;
       
-      case kUploadTime:
-      break;
-      
-      case kRiidResult:
+      case kUploadTime:     case kRiidResult:   case kNumChannels:
+      case kInstrument:     case kSerialNumber: case kLocationName:
       break;
         
       case kNumMeasurements:
@@ -1801,39 +1900,37 @@ Wt::cpp17::any SpectraFileModel::data( const Wt::WModelIndex &index,
       break;
         
       case kLiveTime:
-        if( is_close_to_int(spectra_header.live_time) )
-          strm << setprecision(1) << spectra_header.live_time;
-        else
-          strm << setprecision(2) << spectra_header.live_time;
+        streamValue( spectra_header.live_time, 1, 2 );
       break;
         
       case kRealTime:
-        if( is_close_to_int(spectra_header.real_time) )
-          strm << setprecision(1) << spectra_header.real_time;
-        else
-          strm << setprecision(2) << spectra_header.real_time;
+        streamValue( spectra_header.real_time, 1, 2 );
       break;
         
       case kGammaCounts:
-        if( is_close_to_int(spectra_header.gamma_counts_) )
-          strm << setprecision(0) << spectra_header.gamma_counts_;
-        else
-          strm << setprecision(2) << spectra_header.gamma_counts_;
+        streamValue( spectra_header.gamma_counts_, 0, 2 );
+      break;
+        
+      case kGammaCps:
+        streamRate( count_rate( spectra_header.gamma_counts_, spectra_header.gamma_live_time_ ) );
       break;
         
       case kNeutronCounts:
         if( spectra_header.contained_neutron_ )
-        {
-          if( is_close_to_int(spectra_header.neutron_counts_) )
-            strm << setprecision(0) << spectra_header.neutron_counts_;
-          else
-            strm << setprecision(2) << spectra_header.neutron_counts_;
-        }//if( spectra_header.contained_neutron_ )
+          streamValue( spectra_header.neutron_counts_, 0, 2 );
+      break;
+        
+      case kNeutronCps:
+        if( spectra_header.contained_neutron_ )
+          streamRate( count_rate( spectra_header.neutron_counts_, spectra_header.neutron_live_time_ ) );
       break;
         
       case kSpectrumTime:
         strm << spectra_header.start_time.toString( DATE_TIME_FORMAT_STR);
       break;
+        
+      case kSourceType:
+        return Wt::cpp17::any( source_type_str( spectra_header.spectra_type ) );
         
       case NumDisplayFields:
       break;
@@ -1863,8 +1960,10 @@ Wt::cpp17::any SpectraFileModel::data( const Wt::WModelIndex &index,
   switch( field )
   {
     case kDisplayName:
-      strm << header->displayName().toUTF8();  //return Wt::cpp17::any( header->displayName() );
-    break;
+      return Wt::cpp17::any( header->displayName() );
+      
+    case kTitle:
+      return Wt::cpp17::any( WString::fromUTF8( header->m_title ) );
       
     case kUploadTime:
       strm << header->uploadTime().toString( DATE_TIME_FORMAT_STR);
@@ -1883,39 +1982,51 @@ Wt::cpp17::any SpectraFileModel::data( const Wt::WModelIndex &index,
     break;
       
     case kLiveTime:
-      if( is_close_to_int(header->totalLiveTime()) )
-        strm << setprecision(1) << header->totalLiveTime();
-      else
-        strm << setprecision(2) << header->totalLiveTime();
+      streamValue( header->totalLiveTime(), 1, 2 );
     break;
       
     case kRealTime:
-      if( is_close_to_int(header->totalRealTime()) )
-        strm << setprecision(1) << header->totalRealTime();
-      else
-        strm << setprecision(2) << header->totalRealTime();
+      streamValue( header->totalRealTime(), 1, 2 );
     break;
       
     case kGammaCounts:
-      if( is_close_to_int( header->totalGammaCounts() ) )
-        strm << setprecision(0) << header->totalGammaCounts();
-      else
-        strm << setprecision(2) << header->totalGammaCounts();
+      streamValue( header->totalGammaCounts(), 0, 2 );
+    break;
+      
+    case kGammaCps:
+      streamRate( count_rate( header->totalGammaCounts(), header->totalLiveTime() ) );
     break;
       
     case kNeutronCounts:
       if( header->hasNeutronDetector() )
-      {
-        if( is_close_to_int( header->totalNeutronCounts() ) )
-          strm << setprecision(0) << header->totalNeutronCounts();
-        else
-          strm << setprecision(2) << header->totalNeutronCounts();
-      }//if( header->hasNeutronDetector() )
+        streamValue( header->totalNeutronCounts(), 0, 2 );
+    break;
+      
+    case kNeutronCps:
+      if( header->hasNeutronDetector() )
+        streamRate( count_rate( header->totalNeutronCounts(), header->m_totalNeutronLiveTime ) );
     break;
       
     case kSpectrumTime:
       strm << header->spectrumTime().toString( DATE_TIME_FORMAT_STR);
     break;
+      
+    case kSourceType:
+      return Wt::cpp17::any( source_type_str( common_source_type( *header ) ) );
+      
+    case kNumChannels:
+      if( header->m_numChannels > 0 )
+        strm << header->m_numChannels;
+    break;
+      
+    case kInstrument:
+      return Wt::cpp17::any( WString::fromUTF8( header->m_instrument ) );
+      
+    case kSerialNumber:
+      return Wt::cpp17::any( WString::fromUTF8( header->m_serialNumber ) );
+      
+    case kLocationName:
+      return Wt::cpp17::any( WString::fromUTF8( header->m_locationName ) );
       
     case NumDisplayFields:
     break;
@@ -2147,13 +2258,21 @@ Wt::cpp17::any SpectraFileModel::headerData( int section, Orientation orientatio
     switch( field )
     {
       case kDisplayName:     return Wt::cpp17::any( WString::tr("sfm-col-file"));
+      case kTitle:           return Wt::cpp17::any( WString::tr("sfm-col-title"));
       case kNumMeasurements: return Wt::cpp17::any( WString::tr("sfm-col-n-samples"));
       case kLiveTime:        return Wt::cpp17::any( WString::tr("sfm-col-live-time"));
       case kRealTime:        return Wt::cpp17::any( WString::tr("sfm-col-real-time"));
       case kGammaCounts:     return Wt::cpp17::any( WString::tr("sfm-col-gam-count"));
+      case kGammaCps:        return Wt::cpp17::any( WString::tr("sfm-col-gam-cps"));
       case kNeutronCounts:   return Wt::cpp17::any( WString::tr("sfm-col-neut-count"));
+      case kNeutronCps:      return Wt::cpp17::any( WString::tr("sfm-col-neut-cps"));
       case kSpectrumTime:    return Wt::cpp17::any( WString::tr("sfm-col-time-taken"));
       case kNumDetectors:    return Wt::cpp17::any( WString::tr("sfm-col-n-dets"));
+      case kSourceType:      return Wt::cpp17::any( WString::tr("sfm-col-src-type"));
+      case kNumChannels:     return Wt::cpp17::any( WString::tr("sfm-col-n-channels"));
+      case kInstrument:      return Wt::cpp17::any( WString::tr("sfm-col-instrument"));
+      case kSerialNumber:    return Wt::cpp17::any( WString::tr("sfm-col-serial-num"));
+      case kLocationName:    return Wt::cpp17::any( WString::tr("sfm-col-location"));
       case kUploadTime:      return Wt::cpp17::any( WString::tr("sfm-col-loaded"));
       case kRiidResult:      return Wt::cpp17::any( WString::tr("sfm-col-file-rid"));
       case NumDisplayFields: break;
@@ -2200,6 +2319,19 @@ struct SortSpectraFileModel
       case SpectraFileModel::kSpectrumTime:    return (lhs->spectrumTime() < rhs->spectrumTime());
       case SpectraFileModel::kUploadTime:      return (lhs->uploadTime() < rhs->uploadTime());
       case SpectraFileModel::kRiidResult:      return (lhs->riidSummary() < rhs->riidSummary());
+      case SpectraFileModel::kTitle:           return (lhs->m_title < rhs->m_title);
+      case SpectraFileModel::kGammaCps:
+        return (count_rate( lhs->totalGammaCounts(), lhs->totalLiveTime() )
+                  < count_rate( rhs->totalGammaCounts(), rhs->totalLiveTime() ));
+      case SpectraFileModel::kNeutronCps:
+        return (count_rate( lhs->totalNeutronCounts(), lhs->m_totalNeutronLiveTime )
+                  < count_rate( rhs->totalNeutronCounts(), rhs->m_totalNeutronLiveTime ));
+      case SpectraFileModel::kSourceType:
+        return (common_source_type( *lhs ) < common_source_type( *rhs ));
+      case SpectraFileModel::kNumChannels:     return (lhs->m_numChannels < rhs->m_numChannels);
+      case SpectraFileModel::kInstrument:      return (lhs->m_instrument < rhs->m_instrument);
+      case SpectraFileModel::kSerialNumber:    return (lhs->m_serialNumber < rhs->m_serialNumber);
+      case SpectraFileModel::kLocationName:    return (lhs->m_locationName < rhs->m_locationName);
       case SpectraFileModel::NumDisplayFields: return false;
     }//switch( m_column )
 
@@ -2249,6 +2381,13 @@ void *SpectraFileModel::toRawIndex( const Wt::WModelIndex &index ) const
       case kSpectrumTime:    return (void *)&(header.m_spectrumTime);
       case kUploadTime:      return (void *)&(header.m_uploadTime);
       case kRiidResult:      return (void *)&(header.m_riidSummary);
+      case kTitle:           return (void *)&(header.m_title);
+      case kNumChannels:     return (void *)&(header.m_numChannels);
+      case kInstrument:      return (void *)&(header.m_instrument);
+      case kSerialNumber:    return (void *)&(header.m_serialNumber);
+      case kLocationName:    return (void *)&(header.m_locationName);
+      // Computed values have no member to point to; selection is by row (i.e., column 0), so ok.
+      case kGammaCps:        case kNeutronCps:  case kSourceType:
       case NumDisplayFields: return NULL;
     }//switch( column )
   }//if( !index.parent().isValid() )
@@ -2266,10 +2405,16 @@ void *SpectraFileModel::toRawIndex( const Wt::WModelIndex &index ) const
 
     switch( column )
     {
-      case kDisplayName:     case kUploadTime: case kRiidResult:
+      // The row selection is kept at column 0, so it needs an address, to survive a layout change.
+      case kDisplayName:     return (void *)&(measurement.remarks);
+        
+      case kUploadTime: case kRiidResult:
       case kNumMeasurements:  case kNumDetectors:
+      case kGammaCps:        case kNeutronCps: case kSourceType:
+      case kNumChannels:     case kInstrument: case kSerialNumber: case kLocationName:
         return NULL;
 
+      case kTitle:           return (void *)&(measurement.title);
       case kLiveTime:        return (void *)&(measurement.live_time);
       case kRealTime:        return (void *)&(measurement.real_time);
       case kGammaCounts:     return (void *)&(measurement.gamma_counts_);
@@ -2312,6 +2457,16 @@ WModelIndex SpectraFileModel::fromRawIndex( void *rawIndex ) const
       result = index( row, kNeutronCounts);
     else if( rawIndex == &(header.m_spectrumTime) )
       result = index( row, kSpectrumTime);
+    else if( rawIndex == &(header.m_title) )
+      result = index( row, kTitle);
+    else if( rawIndex == &(header.m_numChannels) )
+      result = index( row, kNumChannels);
+    else if( rawIndex == &(header.m_instrument) )
+      result = index( row, kInstrument);
+    else if( rawIndex == &(header.m_serialNumber) )
+      result = index( row, kSerialNumber);
+    else if( rawIndex == &(header.m_locationName) )
+      result = index( row, kLocationName);
   }//for( loop over file headers... )
 
   for( size_t i = 0; !result.isValid() && (i < m_spectra.size()); ++i )
@@ -2332,6 +2487,10 @@ WModelIndex SpectraFileModel::fromRawIndex( void *rawIndex ) const
         result = createIndex( row, kNeutronCounts, (void *)&spectra);
       else if( rawIndex == &(header.start_time) )
         result = createIndex( row, kSpectrumTime,  (void *)&spectra);
+      else if( rawIndex == &(header.title) )
+        result = createIndex( row, kTitle,         (void *)&spectra);
+      else if( rawIndex == &(header.remarks) )
+        result = createIndex( row, kDisplayName,   (void *)&spectra);
     }//for( int row = 0; row < nsamples; ++row )
   }//for( loop over sample-level items... )
 
@@ -2360,8 +2519,160 @@ WModelIndex SpectraFileModel::fromRawIndex( void *rawIndex ) const
 }//WModelIndex fromRawIndex( void *rawIndex ) const
 
 
-Wt::WFlags<Wt::ItemFlag> SpectraFileModel::flags( const WModelIndex &/*index*/ ) const
+Wt::WFlags<Wt::ItemFlag> SpectraFileModel::flags( const WModelIndex &index ) const
 {
-  return ItemFlag::Selectable;
+  WFlags<ItemFlag> answer = ItemFlag::Selectable;
+  if( isEditable( index ) )
+    answer |= ItemFlag::Editable;
+  return answer;
 }
+
+
+bool SpectraFileModel::isEditable( const Wt::WModelIndex &index ) const
+{
+  const DisplayFields column = DisplayFields( index.column() );
+  
+  switch( level( index ) )
+  {
+    case FileHeaderLevel:
+    {
+      const int row = index.row();
+      if( (row < 0) || (row >= static_cast<int>(m_spectra.size())) )
+        return false;
+      
+      // A multi-sample files title is per-sample, so is only editable on the sample rows.
+      return (column == kDisplayName)
+             || ((column == kTitle) && (m_spectra[row]->numSamples() == 1));
+    }//case FileHeaderLevel:
+      
+    case SampleLevel:
+      return (column == kTitle);
+      
+    case InvalidLevel:
+      break;
+  }//switch( level( index ) )
+  
+  return false;
+}//bool isEditable( const Wt::WModelIndex &index ) const
+
+
+bool SpectraFileModel::setData( const Wt::WModelIndex &index, const Wt::cpp17::any &value,
+                                Wt::ItemDataRole role )
+{
+  if( (role != ItemDataRole::Edit) || !isEditable( index ) )
+    return false;
+  
+  const Level indexLevel = level( index );
+  const int row = index.row();
+  
+  shared_ptr<SpectraFileHeader> header;
+  if( indexLevel == FileHeaderLevel )
+  {
+    header = m_spectra[row];
+  }else
+  {
+    const SpectraFileHeader * const parentHeader = (const SpectraFileHeader *)index.internalPointer();
+    for( const shared_ptr<SpectraFileHeader> &h : m_spectra )
+    {
+      if( h.get() == parentHeader )
+        header = h;
+    }
+    
+    if( !header || (row < 0) || (row >= static_cast<int>(header->m_samples.size())) )
+      return false;
+  }//if( indexLevel == FileHeaderLevel ) / else
+  
+  // Called by the item view while closing its editor, so dont let exceptions escape.
+  try
+  {
+    InterSpec * const viewer = InterSpec::instance();
+    SpecMeasManager * const manager = viewer ? viewer->fileManager() : nullptr;
+    const shared_ptr<SpecMeas> meas = header->parseFile();
+    if( !manager || !meas )
+      return false;
+    
+    const string text = Wt::asString( value ).toUTF8();
+    
+    if( index.column() == kDisplayName )
+      return manager->setFileName( meas, text );
+    
+    assert( index.column() == kTitle );
+    const set<int> &samples = meas->sample_numbers();
+    if( samples.empty() )
+      return false;
+    
+    const int sample = (indexLevel == SampleLevel) ? header->m_samples[row].sample_number : *begin(samples);
+    
+    return manager->setSampleTitle( meas, sample, text );
+  }catch( std::exception &e )
+  {
+    passMessage( WString::fromUTF8( e.what() ), WarningWidget::WarningMsgHigh );
+  }//try / catch
+  
+  return false;
+}//bool setData(...)
+
+
+const char *SpectraFileModel::columnKey( const DisplayFields field )
+{
+  switch( field )
+  {
+    case kDisplayName:     return "File";
+    case kTitle:           return "Title";
+    case kNumMeasurements: return "NumSamples";
+    case kLiveTime:        return "LiveTime";
+    case kRealTime:        return "RealTime";
+    case kGammaCounts:     return "GammaCounts";
+    case kGammaCps:        return "GammaCps";
+    case kNeutronCounts:   return "NeutronCounts";
+    case kNeutronCps:      return "NeutronCps";
+    case kSpectrumTime:    return "StartTime";
+    case kNumDetectors:    return "NumDets";
+    case kSourceType:      return "SourceType";
+    case kNumChannels:     return "NumChannels";
+    case kInstrument:      return "Instrument";
+    case kSerialNumber:    return "SerialNum";
+    case kLocationName:    return "Location";
+    case kRiidResult:      return "RidResult";
+    case kUploadTime:      return "LoadTime";
+    case NumDisplayFields: break;
+  }//switch( field )
+  
+  assert( 0 );
+  return "";
+}//const char *columnKey( const DisplayFields field )
+
+
+std::vector<bool> SpectraFileModel::visibleColumnsFromString( const std::string &keys )
+{
+  vector<bool> visible( NumDisplayFields, false );
+  visible[kDisplayName] = true;
+  
+  vector<string> fields;
+  SpecUtils::split( fields, keys, "," );
+  for( string field : fields )
+  {
+    SpecUtils::trim( field );
+    for( int i = 0; i < NumDisplayFields; ++i )
+    {
+      if( field == columnKey( DisplayFields(i) ) )
+        visible[i] = true;
+    }
+  }//for( string field : fields )
+  
+  return visible;
+}//visibleColumnsFromString(...)
+
+
+std::string SpectraFileModel::visibleColumnsToString( const std::vector<bool> &visible )
+{
+  string answer;
+  for( size_t i = kDisplayName + 1; (i < visible.size()) && (i < NumDisplayFields); ++i )
+  {
+    if( visible[i] )
+      answer += (answer.empty() ? "" : ",") + string( columnKey( DisplayFields(i) ) );
+  }
+  
+  return answer;
+}//visibleColumnsToString(...)
 
