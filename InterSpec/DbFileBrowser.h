@@ -104,7 +104,7 @@ protected:
   void deleteSelected();
 
   // The rest is only used with a button bar (the "Previous..." window): sizes, exporting states, and a
-  //  select mode to export or delete several states (or delete unsaved spectra) at once.
+  //  select mode to export or delete several states (and unsaved spectra) at once.
 
   /** Shows a checkbox on each state (and unsaved spectrum) row, and Export/Delete buttons for them. */
   void setSelectMode( const bool select );
@@ -137,7 +137,7 @@ protected:
   /** The label of the "unsaved spectra" node, with how many there are and their size. */
   void updateUnsavedNodeLabel();
 
-  /** Serves a package of saved states (see UserStatePackage), generated when requested. */
+  /** Serves a package of saved states, and of unsaved spectra (see UserStatePackage), generated when requested. */
   class ExportResource;
   
   std::map < Wt::WTreeNode *, Wt::Dbo::ptr < UserState > > m_UserStateLookup;
@@ -183,7 +183,7 @@ protected:
 
   std::map<Wt::WTreeNode *,Wt::WCheckBox *> m_stateChecks;  ///< top-level state rows
   std::map<Wt::WTreeNode *,Wt::WCheckBox *> m_fileChecks;   ///< unsaved spectrum rows
-  std::set<long long> m_openFileIds;        ///< spectrum files open in this session (not deletable)
+  std::set<long long> m_openFileIds;        ///< spectrum files open in this session (not exportable, or deletable)
 
   Wt::WTreeNode *m_unsavedNode;
   Wt::WCheckBox *m_unsavedAllCheck;

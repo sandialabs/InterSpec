@@ -55,22 +55,23 @@ Total Real Time: {5}</message>
   <message id="sb-unsaved-spectra-parent-node-label-size">Spectra opened, but not explicitly stored · {1}</message>
   <message id="sb-summary">Saved states: {1} · {2}</message>
   <message id="sb-summary-checked">Selected: {1} state(s), {2} spectra · {3}</message>
-  <message id="sb-export-too-large">Too large to export at once (at most {1}): select fewer states.</message>
+  <message id="sb-export-too-large">Too large to export at once (at most {1}): select fewer.</message>
+  <message id="sb-export-too-many">Too many spectra to export at once (at most {1}): select fewer.</message>
   <message id="sb-select-mode">Select</message>
   <message id="sb-tt-select-mode">Select several states (or unsaved spectra) to export or delete together</message>
   <message id="sb-select-all">All</message>
   <message id="sb-select-none">None</message>
   <message id="sb-tt-select-all-unsaved">Select all of these spectra</message>
-  <message id="sb-tt-file-open">Open in InterSpec now, so can not be deleted</message>
+  <message id="sb-tt-file-open">Open in InterSpec now, so can not be exported or deleted here</message>
   <message id="sb-export-checked">Export ({1})</message>
-  <message id="sb-tt-export-checked">Save the selected states, with their tags, as one file to open in another InterSpec (drop it onto InterSpec there)</message>
+  <message id="sb-tt-export-checked">Save the selected states (with their tags) and spectra as one file to open in another InterSpec (drop it onto InterSpec there)</message>
   <message id="sb-delete-checked">Delete ({1})</message>
   <message id="sb-delete">Delete</message>
   <message id="sb-confirm-delete-checked-title">Delete Selected</message>
   <message id="sb-confirm-delete-checked-msg">Delete {1} saved state(s), with their tags, and {2} spectrum file(s) ({3} in all)?  This can not be undone.</message>
   <message id="sb-deleted-checked">Deleted {1} saved state(s) and {2} spectrum file(s).</message>
   <message id="sb-not-deleted-in-use">{1} spectrum file(s) are in use, and were not deleted.</message>
-  <message id="sb-export-failed">Could not export the saved states: {1}</message>
+  <message id="sb-export-failed">Could not export: {1}</message>
 
   <!-- Edit dialog -->
   <message id="sb-edit-name-label">Name</message>

@@ -407,12 +407,16 @@ Wt::Dbo::ptr<UserFileInDb> SpectraFileHeader::writableDbEntry( bool &wasStateRow
     // When disconnecting from a saved states entry, reuse this files most recent standalone entry, if
     //  there is one, so that repeatedly working from a state (e.g., resuming the end-of-session state
     //  each time the app starts) doesnt keep adding entries to the database.
+    //  An entry imported from a package is never reused this way: it holds work from elsewhere, that the
+    //  user has not chosen to carry on from, which this would silently overwrite.
     if( wasStateRow && !uuid.empty() && m_user )
     {
       Dbo::collection<Dbo::ptr<UserFileInDb>> candidates = session.find<UserFileInDb>()
-        .where( "InterSpecUser_id = ? AND UUID = ? AND IsPartOfSaveState = 0 AND SnapshotParent_id IS NULL" )
+        .where( "InterSpecUser_id = ? AND UUID = ? AND IsPartOfSaveState = 0 AND SnapshotParent_id IS NULL"
+                " AND (SessionID IS NULL OR SessionID != ?)" )
         .bind( m_user.id() )
         .bind( uuid )
+        .bind( std::string( UserFileInDb::sm_importedSessionId ) )
         .orderBy( "id desc" )
         .limit( 5 );
       const vector<Dbo::ptr<UserFileInDb>> rows( candidates.begin(), candidates.end() );

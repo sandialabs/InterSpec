@@ -59,6 +59,16 @@ namespace DataBaseUtils
  Database row ids are not written; importing a state gives it, its tags, and every spectrum file new rows,
  owned by the importing user.  Everything else round-trips unchanged.
 
+ A spectrum file that is not part of any saved state (one InterSpec kept as it was opened and worked on;
+ "Spectra opened, but not explicitly stored" in the "Previous..." window) can be in a package too, as a
+ folder of its own:
+ \verbatim
+   app_spectra/<file name>/
+     spectrum.xml            the spectrum file's database fields
+     <file>.n42              the spectrum file, as stored in the database
+ \endverbatim
+ Importing it adds it back as such a spectrum (again a new row, not part of a state).
+
  Nothing here touches a widget; the database functions use the session passed in, and may be called off
  the session thread (with a session that only that thread uses).
  */
@@ -79,8 +89,25 @@ namespace UserStatePackage
   /** The version of "state.xml" written; a newer one is not read (XmlUtils::FormatTooNew). */
   extern const int StateXmlVersion;
 
+  /** "app_spectrum": the UserLibrary::AssetType id of a spectrum file that is not part of a saved state. */
+  extern const char * const SpectrumTypeId;
 
-  /** A spectrum file of a state: its `UserFileInDb` fields, and where it is in the state's folder. */
+  /** "app_spectra": the folder such spectrum files are in, in a package. */
+  extern const char * const SpectrumPackageFolder;
+
+  /** "spectrum.xml" */
+  extern const char * const SpectrumFileName;
+
+  /** ".spectrum.ispkg" */
+  extern const char * const SpectrumFileExtension;
+
+  /** The version of "spectrum.xml" written; a newer one is not read (XmlUtils::FormatTooNew). */
+  extern const int SpectrumXmlVersion;
+
+
+  /** A spectrum file of a state (or one that is not part of a state): its `UserFileInDb` fields, and where
+   it is in the state's (or its own) folder.
+   */
   struct SpectrumFile
   {
     /** In the state's folder, '/' separated, e.g. "spectra/Ba133.n42". */
@@ -170,15 +197,30 @@ namespace UserStatePackage
    */
   StateFiles stateFiles( DataBaseUtils::DbSession &session, const long long userId, const long long stateId );
 
-  /** The file name a package of these states is offered under: for one state, its name (e.g.
-   "My State.state.ispkg"); for several, the date (e.g. "user_states_20261124_InterSpec.ispkg").
+  /** The files of a spectrum file of the user that is not part of a saved state, as they go into a package:
+   "spectrum.xml", and its N42 file; `name` is the spectrum's file name.  Throws if there is no such file,
+   if it belongs to a saved state (those are exported with their state), or on a database error.
    */
-  std::string packageFileName( const std::vector<std::string> &stateNames );
+  StateFiles spectrumFiles( DataBaseUtils::DbSession &session, const long long userId, const long long fileId );
 
-  /** Writes a package of top-level user-saved states (with their tags and auto-saved work) to `output`.
-   Reads each state from the database in its own transaction.  Throws if a state can not be read, or if
-   the package would be larger than a package may be when imported.
+  /** The file name a package of these states, and spectrum files not part of a state, is offered under: for
+   one state its name (e.g. "My State.state.ispkg"), for one spectrum file its name (e.g.
+   "Ba133.spectrum.ispkg"); for several the date ("user_spectra_20261124_InterSpec.ispkg" if only spectrum
+   files, else "user_states_20261124_InterSpec.ispkg").
    */
+  std::string packageFileName( const std::vector<std::string> &stateNames,
+                               const std::vector<std::string> &spectrumNames = std::vector<std::string>() );
+
+  /** Writes a package of top-level user-saved states (with their tags and auto-saved work), and of spectrum
+   files that are not part of a state (see #spectrumFiles), to `output`.  Reads each from the database in
+   its own transaction.  Throws if one can not be read, if there are none, or if the package would be larger
+   than a package may be when imported.
+   */
+  void writePackage( DataBaseUtils::DbSession &session, const long long userId,
+                     const std::vector<long long> &stateIds,
+                     const std::vector<long long> &spectrumFileIds, std::ostream &output );
+
+  /** A package of just states. */
   void writePackage( DataBaseUtils::DbSession &session, const long long userId,
                      const std::vector<long long> &stateIds, std::ostream &output );
 
@@ -276,8 +318,47 @@ namespace UserStatePackage
 
 
   // ---------------------------------------------------------------------------------------------
+  //  Spectrum files that are not part of a state: reading, and importing
+  // ---------------------------------------------------------------------------------------------
+
+  /** Reads such a spectrum file's folder (its "spectrum.xml"), and checks its N42 file is inside the folder,
+   not too large, and (if `readFile`) readable (its contents then set as SpectrumFile::data).  Throws like
+   #readStateFolder.
+   */
+  SpectrumFile readSpectrumFolder( const std::string &folder, const bool readFile );
+
+  /** The file name of the spectrum in a "spectrum.xml" file; empty if it can not be read.  Never throws. */
+  std::string spectrumName( const std::string &spectrumXmlPath );
+
+  /** The user's copy of a spectrum file from a package: their spectrum file, not part of a state, with the
+   same UUID (i.e. made from the same original file).  `changes` is `Same` if it was saved at the same time,
+   else `Unknown` (see `localSavedLater`); if there are several, one saved at the same time, else the last
+   saved.  Must be called within a transaction.
+   */
+  LocalCopy findLocalSpectrumCopy( const SpectrumFile &file, Wt::Dbo::Session &session, const long long userId );
+
+  /** Adds the spectrum files in these folders (see #readSpectrumFolder) to the database as the user's, each
+   a new row that is not part of a state, keeping when it was last saved.  Each is read just before it is
+   added, in a transaction of its own; if one fails, those already added are removed again, and the error
+   thrown.  Returns the new `UserFileInDb` ids.
+
+   The rows are marked as imported (`UserFileInDb::sm_importedSessionId`): the user can open them and carry on
+   from them, but InterSpec never picks one to save other work on the same spectrum file into.
+   */
+  std::vector<long long> importSpectrumFolders( const std::vector<std::string> &folders,
+                                                DataBaseUtils::DbSession &session,
+                                                const long long userId );
+
+
+  // ---------------------------------------------------------------------------------------------
   //  The XML form (exposed for testing)
   // ---------------------------------------------------------------------------------------------
+
+  /** A spectrum file's "spectrum.xml": its path, and `UserFileInDb` fields (not its data). */
+  std::string toSpectrumXml( const SpectrumFile &file );
+
+  /** Parses "spectrum.xml" contents.  Throws like #readStateFolder. */
+  SpectrumFile fromSpectrumXml( const std::string &xml );
 
   /** A state's "state.xml": `info.state`'s fields, its spectrum files' fields (not their data), and the
    folders of `info.children`.
@@ -295,7 +376,9 @@ namespace UserStatePackage
   const std::vector<std::string> &stateColumnsNotExported();
   const std::vector<std::string> &fileColumnsNotExported();
 
-  /** The database columns of `UserState` and `UserFileInDb` that "state.xml" carries. */
+  /** The database columns of `UserState` and `UserFileInDb` that "state.xml" carries ("spectrum.xml"
+   carries the same `UserFileInDb` columns).
+   */
   const std::vector<std::string> &stateColumnsExported();
   const std::vector<std::string> &fileColumnsExported();
 }//namespace UserStatePackage

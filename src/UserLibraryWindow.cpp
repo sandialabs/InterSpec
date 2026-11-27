@@ -317,7 +317,7 @@ Wt::WString UserLibraryWindow::whereUsedLabel( const std::string &typeId )
     return WString::tr( "ul-show-make-drf" );
   if( typeId == "nuc_search_category" )
     return WString::tr( "ul-show-nuc-search" );
-  if( typeId == "app_state" )
+  if( (typeId == "app_state") || (typeId == "app_spectrum") )
     return WString::tr( "ul-show-app-state" );
 #if( USE_LLM_INTERFACE )
   if( typeId == "llm_skill" )
@@ -350,7 +350,8 @@ void UserLibraryWindow::showWhereUsed( const std::string &typeId )
   else if( typeId == "nuc_search_category" )
     viewer->showNuclideSearch();
 #if( USE_DB_TO_STORE_SPECTRA )
-  else if( (typeId == UserStatePackage::TypeId) && viewer->fileManager() )
+  else if( ((typeId == UserStatePackage::TypeId) || (typeId == UserStatePackage::SpectrumTypeId))
+           && viewer->fileManager() )
     viewer->fileManager()->browsePrevSpectraAndStatesDb();
 #endif
 #if( USE_LLM_INTERFACE )

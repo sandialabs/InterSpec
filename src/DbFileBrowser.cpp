@@ -98,18 +98,20 @@ namespace
 }//namespace
 
 
-/** Writes a package of saved states (UserStatePackage::writePackage) when requested.  Runs off the
- session thread, so it holds only plain values and a database session nothing else uses.
+/** Writes a package of saved states, and of spectrum files that are not part of a state
+ (UserStatePackage::writePackage), when requested.  Runs off the session thread, so it holds only plain
+ values and a database session nothing else uses.
  */
 class SnapshotBrowser::ExportResource : public Wt::WResource
 {
 public:
   ExportResource( std::shared_ptr<DataBaseUtils::DbSession> sql, const long long userId,
-                  std::vector<long long> stateIds, const std::string &filename )
+                  std::vector<long long> stateIds, std::vector<long long> fileIds, const std::string &filename )
     : WResource(),
       m_sql( std::move( sql ) ),
       m_userId( userId ),
       m_stateIds( std::move( stateIds ) ),
+      m_fileIds( std::move( fileIds ) ),
       m_sessionId( wApp ? wApp->sessionId() : string() )
   {
     suggestFileName( WString::fromUTF8( filename ), ContentDisposition::Attachment );
@@ -130,15 +132,15 @@ public:
       // Not "application/zip": browsers and download managers may unzip it, or add ".zip".
       response.setMimeType( "application/octet-stream" );
 
-      // Every state is read (and the package's size checked) before anything is written, so a
-      //  failure is still an error response.
-      UserStatePackage::writePackage( *m_sql, m_userId, m_stateIds, response.out() );
+      // Every state and spectrum file is read (and the package's size checked) before anything is written,
+      //  so a failure is still an error response.
+      UserStatePackage::writePackage( *m_sql, m_userId, m_stateIds, m_fileIds, response.out() );
     }catch( std::exception &e )
     {
       cerr << "SnapshotBrowser::ExportResource: " << e.what() << endl;
       response.setStatus( 500 );
       response.setMimeType( "text/plain" );
-      response.out() << "Could not export the saved states: " << e.what();
+      response.out() << "Could not export: " << e.what();
 
       const string msg = e.what();
       Wt::WServer * const server = Wt::WServer::instance();
@@ -158,6 +160,7 @@ private:
   const std::shared_ptr<DataBaseUtils::DbSession> m_sql;
   const long long m_userId;
   const std::vector<long long> m_stateIds;
+  const std::vector<long long> m_fileIds;  ///< spectrum files that are not part of a state
   const std::string m_sessionId;
 };//class SnapshotBrowser::ExportResource
 
@@ -761,6 +764,7 @@ SnapshotBrowser::SnapshotBrowser( SpecMeasManager *manager,
 
         // Export this state, with its tags: the package is made when the link is followed.
         auto resource = std::make_shared<ExportResource>( m_exportSql, user.id(), vector<long long>{ snapshot.id() },
+                                                  vector<long long>(),
                                                   UserStatePackage::packageFileName( { snapshot->name.toUTF8() } ) );
         WLink link( resource );
         link.setTarget( LinkTarget::NewWindow );
@@ -1619,11 +1623,28 @@ void SnapshotBrowser::updateCheckedSummary()
     return;
   }//if( !select )
 
+  // This window does not block the rest of the app: a spectrum opened since it was made (or since the boxes
+  //  last changed) can no longer be checked either - what would be exported is its copy in the database,
+  //  not the work now on screen.
+  const set<long long> open_now = openFileIds();
+  for( const pair<WTreeNode * const,WCheckBox *> &cb : m_fileChecks )
+  {
+    const map<WTreeNode *,Dbo::ptr<UserFileInDb>>::const_iterator file = m_UserFileInDbLookup.find( cb.first );
+    if( (file == end(m_UserFileInDbLookup)) || !file->second || !cb.second->isEnabled()
+        || !open_now.count( file->second.id() ) )
+      continue;
+
+    m_openFileIds.insert( file->second.id() );
+    cb.second->setChecked( false );
+    cb.second->disable();
+    cb.second->setToolTip( WString::tr("sb-tt-file-open") );
+  }//for( loop over the unsaved spectra's checkboxes )
+
   const vector<WTreeNode *> state_nodes = checkedStateNodes();
   const vector<WTreeNode *> file_nodes = checkedFileNodes();
 
-  vector<long long> state_ids;
-  vector<string> state_names;
+  vector<long long> state_ids, file_ids;
+  vector<string> state_names, file_names;
   size_t state_bytes = 0, file_bytes = 0;
   for( WTreeNode * const node : state_nodes )
   {
@@ -1640,13 +1661,19 @@ void SnapshotBrowser::updateCheckedSummary()
     const map<WTreeNode *,Dbo::ptr<UserFileInDb>>::const_iterator file = m_UserFileInDbLookup.find( node );
     if( (file == end(m_UserFileInDbLookup)) || !file->second )
       continue;
+    file_ids.push_back( file->second.id() );
+    file_names.push_back( file->second->filename );
     const map<long long,size_t>::const_iterator pos = m_fileBytes.find( file->second.id() );
     file_bytes += (pos == end(m_fileBytes)) ? size_t(0) : pos->second;
   }
 
-  // Larger than InterSpec accepts as one package: export fewer at a time.
-  const size_t max_bytes = UserLibraryPackage::Limits().maxTotalBytes;
-  const bool too_large = (state_bytes > max_bytes);
+  // Larger, or (each spectrum file is two files of a package, after the package's own) with more files, than
+  //  InterSpec accepts as one package: export fewer at a time.
+  const UserLibraryPackage::Limits limits;
+  const size_t max_bytes = limits.maxTotalBytes;
+  const size_t max_spectra = (limits.maxEntries - 1) / 2;
+  const bool too_large = ((state_bytes + file_bytes) > max_bytes);
+  const bool too_many = (file_ids.size() > max_spectra);
 
   WString summary = WString::tr("sb-summary-checked")
                       .arg( static_cast<int>( state_ids.size() ) )
@@ -1655,20 +1682,23 @@ void SnapshotBrowser::updateCheckedSummary()
   if( too_large )
     summary += WString::fromUTF8( " " ) + WString::tr("sb-export-too-large")
                                             .arg( WString::fromUTF8( UserStatePackage::bytesText( max_bytes ) ) );
+  else if( too_many )
+    summary += WString::fromUTF8( " " ) + WString::tr("sb-export-too-many").arg( static_cast<int>( max_spectra ) );
   m_summaryTxt->setText( summary );
 
   m_deleteBtn->setText( WString::tr("sb-delete-checked").arg( static_cast<int>( state_ids.size() + file_nodes.size() ) ) );
   m_deleteBtn->setEnabled( !state_ids.empty() || !file_nodes.empty() );
 
-  m_exportBtn->setText( WString::tr("sb-export-checked").arg( static_cast<int>( state_ids.size() ) ) );
-  m_exportBtn->setEnabled( !state_ids.empty() && !too_large );
+  const bool can_export = (!state_ids.empty() || !file_ids.empty()) && !too_large && !too_many;
+  m_exportBtn->setText( WString::tr("sb-export-checked").arg( static_cast<int>( state_ids.size() + file_ids.size() ) ) );
+  m_exportBtn->setEnabled( can_export );
 
-  // The export button gets a new resource for each set of states, so a resource never changes while
-  //  it may be serving a request.
-  if( !state_ids.empty() && !too_large && m_viewer->user() )
+  // The export button gets a new resource for each set of states and spectrum files, so a resource never
+  //  changes while it may be serving a request.
+  if( can_export && m_viewer->user() )
   {
-    auto resource = std::make_shared<ExportResource>( m_exportSql, m_viewer->user().id(), state_ids,
-                                                      UserStatePackage::packageFileName( state_names ) );
+    auto resource = std::make_shared<ExportResource>( m_exportSql, m_viewer->user().id(), state_ids, file_ids,
+                                                      UserStatePackage::packageFileName( state_names, file_names ) );
     WLink link( resource );
     link.setTarget( LinkTarget::NewWindow );
     m_exportBtn->setLink( link );

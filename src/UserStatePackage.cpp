@@ -33,6 +33,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include <cassert>
 #include <fstream>
 #include <sstream>
 #include <iostream>
@@ -72,6 +73,13 @@ namespace
 
   // A "state.xml" is small; anything near this is not one of ours.
   const size_t ns_max_state_xml_bytes = 32*1024*1024;
+
+  // A "spectrum.xml" holds one spectrum file's fields.
+  const size_t ns_max_spectrum_xml_bytes = 1024*1024;
+
+  // A spectrum file's name and description, as read from a package (they are shown wherever the file is listed).
+  const size_t ns_max_file_name_chars = 255;
+  const size_t ns_max_file_description_chars = 4096;
 
   // At most this many tags (plus auto-saved work) per state, and spectrum files per state.
   const size_t ns_max_children = 2000;
@@ -478,11 +486,24 @@ namespace
   }//read_fields(...)
 
 
-  /** A path in a "state.xml": relative, inside the state's folder, and within the package limits. */
-  string checked_relative_path( const string &path )
+  /** Reads a spectrum file's fields from its <SpectrumFile> element; its name and description (text shown
+   wherever the file is listed, and that a package from elsewhere could make any size) are bounded.
+   */
+  void read_file_fields( const rapidxml::xml_node<char> *node, UserFileInDb &info )
+  {
+    read_fields( node, file_fields(), info );
+    info.filename = limit_utf8_chars( info.filename, ns_max_file_name_chars );
+    info.description = limit_utf8_chars( info.description, ns_max_file_description_chars );
+  }//read_file_fields(...)
+
+
+  /** A path in a "state.xml" (or "spectrum.xml"; `xmlName`): relative, inside its folder, and within the
+   package limits.
+   */
+  string checked_relative_path( const string &path, const char * const xmlName )
   {
     if( path.empty() )
-      throw runtime_error( "Empty path in " + string( UserStatePackage::StateFileName ) + "." );
+      throw runtime_error( "Empty path in " + string( xmlName ) + "." );
     return UserLibraryPackage::checkEntryName( path, UserLibraryPackage::Limits() );
   }//checked_relative_path(...)
 
@@ -531,6 +552,63 @@ namespace
   }//check_n42(...)
 
 
+  /** Checks a spectrum file listed in a "state.xml" (or "spectrum.xml") is in `folder`, and is not too large;
+   if `readFile`, also that it is N42 InterSpec can read, and sets its contents as `f.data`.  Throws otherwise.
+   */
+  void check_spectrum_file( const string &folder, UserStatePackage::SpectrumFile &f, const bool readFile )
+  {
+    const string path = SpecUtils::append_path( folder, f.path );
+    if( !SpecUtils::is_file( path ) )
+      throw runtime_error( "The spectrum file '" + f.path + "' is missing." );
+    if( SpecUtils::file_size( path ) >= UserFileInDb::sm_maxFileSizeBytes )
+      throw runtime_error( "The spectrum file '" + f.path + "' is too large." );
+
+    if( !readFile )
+      return;
+
+    string data;
+    if( !read_whole_file( path, data, UserFileInDb::sm_maxFileSizeBytes ) )
+      throw runtime_error( "Could not read the spectrum file '" + f.path + "'." );
+    check_n42( data, f.path );
+    f.data = make_shared<const string>( std::move( data ) );
+  }//check_spectrum_file(...)
+
+
+  /** rapidxml parses recursively, so deep nesting (from a hostile file) is refused before it can exhaust the
+   stack; the files read here are only a few elements deep.  `what` names the file, for the message.
+   */
+  void check_xml_depth( const string &xml, const char *what )
+  {
+    int depth = 0;
+    for( size_t i = 0; (i + 1) < xml.size(); ++i )
+    {
+      if( xml[i] != '<' )
+        continue;
+      const char next = xml[i + 1];
+      if( next == '/' )
+        depth -= 1;
+      else if( (next != '!') && (next != '?') )
+      {
+        const size_t close = xml.find( '>', i );
+        const bool self_closing = (close != string::npos) && (close > i) && (xml[close - 1] == '/');
+        if( !self_closing && (++depth > 64) )
+          throw runtime_error( "Invalid " + string( what ) + ": nested too deeply." );
+      }
+    }//for( loop over characters )
+  }//check_xml_depth(...)
+
+
+  /** The name a spectrum file is given in a package: its file name, without its extension, made safe. */
+  string safe_spectrum_stem( const string &filename, const size_t max_bytes, const bool isFile )
+  {
+    string stem = SpecUtils::filename( filename );
+    const string ext = SpecUtils::file_extension( stem );
+    if( !ext.empty() && (ext.size() < stem.size()) )
+      stem = stem.substr( 0, stem.size() - ext.size() );
+    return safe_name( stem, "spectrum", max_bytes, isFile );
+  }//safe_spectrum_stem(...)
+
+
   UserStatePackage::StateInfo read_state_folder( const string &folder, const bool readFiles, const bool isChild )
   {
     using namespace UserStatePackage;
@@ -556,22 +634,7 @@ namespace
     }
 
     for( SpectrumFile &f : info.files )
-    {
-      const string path = SpecUtils::append_path( folder, f.path );
-      if( !SpecUtils::is_file( path ) )
-        throw runtime_error( "The spectrum file '" + f.path + "' is missing." );
-      if( SpecUtils::file_size( path ) >= UserFileInDb::sm_maxFileSizeBytes )
-        throw runtime_error( "The spectrum file '" + f.path + "' is too large." );
-
-      if( readFiles )
-      {
-        string data;
-        if( !read_whole_file( path, data, UserFileInDb::sm_maxFileSizeBytes ) )
-          throw runtime_error( "Could not read the spectrum file '" + f.path + "'." );
-        check_n42( data, f.path );
-        f.data = make_shared<const string>( std::move( data ) );
-      }
-    }//for( loop over spectrum files )
+      check_spectrum_file( folder, f, readFiles );
 
     vector<StateInfo> children;
     for( const StateInfo &child : info.children )
@@ -638,12 +701,7 @@ namespace
 
       const Wt::Dbo::ptr<UserFileInDbData> data = file->filedata.front();
 
-      string stem = SpecUtils::filename( file->filename );
-      const string ext = SpecUtils::file_extension( stem );
-      if( !ext.empty() && (ext.size() < stem.size()) )
-        stem = stem.substr( 0, stem.size() - ext.size() );
-
-      const string name = unique_name( safe_name( stem, "spectrum", ns_max_file_stem_bytes, true ), used_names ) + ".n42";
+      const string name = unique_name( safe_spectrum_stem( file->filename, ns_max_file_stem_bytes, true ), used_names ) + ".n42";
 
       SpectrumFile sf;
       sf.path = "spectra/" + name;
@@ -713,6 +771,55 @@ namespace
   }//without_local_preferences(...)
 
 
+  /** Adds a new copy of a spectrum file (read from a package) to the database, as the user's: part of a saved
+   state (if `partOfState`; and, if `otherFileOfState`, as that state's other - not displayed - file), or as a
+   spectrum file that is not part of any (`sessionId` is then not used: the row is marked as imported instead).
+   Flushes the session, so the returned row's id is valid.
+   */
+  Wt::Dbo::ptr<UserFileInDb> add_file_to_db( Wt::Dbo::Session &session, const UserStatePackage::SpectrumFile &f,
+                                             const Wt::Dbo::ptr<InterSpecUser> &user, const string &sessionId,
+                                             const bool partOfState,
+                                             const Wt::Dbo::ptr<UserState> &otherFileOfState )
+  {
+    assert( partOfState || !otherFileOfState );
+
+    if( !f.data )
+      throw runtime_error( "The spectrum file '" + f.path + "' was not read." );
+    if( (f.data->size() + 1) > UserFileInDb::sm_maxFileSizeBytes )
+      throw FileToLargeForDbException( f.data->size() + 1, UserFileInDb::sm_maxFileSizeBytes, f.info.filename );
+
+    std::unique_ptr<UserFileInDb> file = std::make_unique<UserFileInDb>( f.info );
+    file->user = user;
+    file->snapshotParent.reset();
+    file->otherFileOfState = otherFileOfState;  //(the copied value may be from another session)
+    file->isPartOfSaveState = partOfState;
+    file->uuid = file->uuid.substr( 0, UserFileInDb::sm_maxUuidLength );
+    // A spectrum file that is not part of a state is marked as imported, so saving work on a saved states copy
+    //  of the same file never picks it to write to (see SpectraFileHeader::writableDbEntry).
+    file->sessionID = partOfState ? sessionId.substr( 0, UserFileInDb::sm_maxSessionIdLength )
+                                  : string( UserFileInDb::sm_importedSessionId );
+    const Wt::Dbo::ptr<UserFileInDb> dbfile = session.add( std::move( file ) );
+
+    std::unique_ptr<UserFileInDbData> data = std::make_unique<UserFileInDbData>();
+    data->fileInfo = dbfile;
+    data->gzipCompressed = false;
+    data->fileFormat = UserFileInDbData::k2012N42;
+    data->fileData.reserve( f.data->size() + 1 );
+    data->fileData.assign( begin(*f.data), end(*f.data) );
+    data->fileData.push_back( 0 );  //the database copy is null-terminated (see UserFileInDbData::setFileData)
+    session.add( std::move( data ) );
+
+    session.flush();  //So `dbfile.id()` is valid
+
+    // `UserFileInDb::persist` sets SerializeTime to "now" whenever the row is written; put back when it
+    //  was really last saved.
+    session.execute( "UPDATE UserFileInDb SET SerializeTime = ? WHERE id = ?" )
+      .bind( f.info.serializeTime ).bind( dbfile.id() );
+
+    return dbfile;
+  }//add_file_to_db(...)
+
+
   /** Adds a state (read from a package) to the database, with a new copy of each of its spectrum files. */
   Wt::Dbo::ptr<UserState> add_state_to_db( Wt::Dbo::Session &session, const UserStatePackage::StateInfo &info,
                                            const Wt::Dbo::ptr<InterSpecUser> &user,
@@ -765,40 +872,9 @@ namespace
     for( const SpectrumFile *fptr : ordered )
     {
       const SpectrumFile &f = *fptr;
-      if( !f.data )
-        throw runtime_error( "The spectrum file '" + f.path + "' was not read." );
-      if( (f.data->size() + 1) > UserFileInDb::sm_maxFileSizeBytes )
-        throw FileToLargeForDbException( f.data->size() + 1, UserFileInDb::sm_maxFileSizeBytes, f.info.filename );
-
       const bool is_other = (std::find( begin(info.otherFiles), end(info.otherFiles), f.path ) != end(info.otherFiles));
-
-      std::unique_ptr<UserFileInDb> file = std::make_unique<UserFileInDb>( f.info );
-      file->user = user;
-      file->snapshotParent.reset();
-      file->otherFileOfState.reset();  //(the copied value may be from another session)
-      if( is_other )
-        file->otherFileOfState = dbstate;
-      file->isPartOfSaveState = true;
-      file->uuid = file->uuid.substr( 0, UserFileInDb::sm_maxUuidLength );
-      file->sessionID = sessionId.substr( 0, UserFileInDb::sm_maxSessionIdLength );
-      Wt::Dbo::ptr<UserFileInDb> dbfile = session.add( std::move( file ) );
-
-      std::unique_ptr<UserFileInDbData> data = std::make_unique<UserFileInDbData>();
-      data->fileInfo = dbfile;
-      data->gzipCompressed = false;
-      data->fileFormat = UserFileInDbData::k2012N42;
-      data->fileData.reserve( f.data->size() + 1 );
-      data->fileData.assign( begin(*f.data), end(*f.data) );
-      data->fileData.push_back( 0 );  //the database copy is null-terminated (see UserFileInDbData::setFileData)
-      session.add( std::move( data ) );
-
-      session.flush();  //So `dbfile.id()` is valid
-
-      // `UserFileInDb::persist` sets SerializeTime to "now" whenever the row is written; put back when it
-      //  was really last saved.
-      session.execute( "UPDATE UserFileInDb SET SerializeTime = ? WHERE id = ?" )
-        .bind( f.info.serializeTime ).bind( dbfile.id() );
-
+      const Wt::Dbo::ptr<UserFileInDb> dbfile = add_file_to_db( session, f, user, sessionId, true,
+                                                               is_other ? dbstate : Wt::Dbo::ptr<UserState>() );
       path_to_id[f.path] = dbfile.id();
     }//for( loop over spectrum files )
 
@@ -837,6 +913,12 @@ const char * const PackageFolder = "app_states";
 const char * const StateFileName = "state.xml";
 const char * const FileExtension = ".state.ispkg";
 const int StateXmlVersion = 1;
+
+const char * const SpectrumTypeId = "app_spectrum";
+const char * const SpectrumPackageFolder = "app_spectra";
+const char * const SpectrumFileName = "spectrum.xml";
+const char * const SpectrumFileExtension = ".spectrum.ispkg";
+const int SpectrumXmlVersion = 1;
 
 
 size_t StateInfo::numBytes() const
@@ -1005,6 +1087,48 @@ StateFiles stateFiles( DataBaseUtils::DbSession &dbsession, const long long user
 }//stateFiles(...)
 
 
+StateFiles spectrumFiles( DataBaseUtils::DbSession &dbsession, const long long userId, const long long fileId )
+{
+  DataBaseUtils::DbTransaction transaction( dbsession );
+  Wt::Dbo::Session &session = *dbsession.session();
+
+  StateFiles answer;
+  try
+  {
+    const Wt::Dbo::ptr<UserFileInDb> file = session.find<UserFileInDb>().where( "id = ?" ).bind( fileId );
+    if( !file || !file->user || (file->user.id() != userId) )
+      throw runtime_error( "There is no spectrum file with id " + std::to_string( fileId ) + "." );
+
+    // Exactly the spectrum files the "Previous..." window lists as not explicitly stored (so any it lets be
+    //  checked can be exported).
+    if( file->isPartOfSaveState || file->snapshotParent )
+      throw runtime_error( "The spectrum file '" + file->filename + "' is part of a saved state; export that state." );
+    if( file->filedata.empty() )
+      throw runtime_error( "The spectrum file '" + file->filename + "' has no data in the database." );
+
+    const Wt::Dbo::ptr<UserFileInDbData> data = file->filedata.front();
+
+    SpectrumFile sf;
+    sf.path = safe_spectrum_stem( file->filename, ns_max_file_stem_bytes, true ) + ".n42";
+    sf.info = *file;
+    sf.data = file_contents( *data );
+
+    answer.name = file->filename;
+    answer.folderName = safe_spectrum_stem( file->filename, ns_max_folder_bytes, false );
+    answer.files.emplace_back( SpectrumFileName, make_shared<const string>( toSpectrumXml( sf ) ) );
+    answer.files.emplace_back( sf.path, sf.data );
+
+    transaction.commit();
+  }catch( std::exception & )
+  {
+    transaction.rollback();
+    throw;
+  }
+
+  return answer;
+}//spectrumFiles(...)
+
+
 std::string folderSha256( const StateFiles &files )
 {
   vector<pair<string,string>> hashes;
@@ -1030,10 +1154,21 @@ std::string bytesText( const size_t bytes )
 }//bytesText(...)
 
 
-std::string packageFileName( const std::vector<std::string> &stateNames )
+std::string packageFileName( const std::vector<std::string> &stateNames,
+                             const std::vector<std::string> &spectrumNames )
 {
-  if( stateNames.size() == 1 )
+  if( (stateNames.size() == 1) && spectrumNames.empty() )
     return UserLibrary::sanitizeFileName( stateNames.front(), "InterSpec state" ) + FileExtension;
+
+  if( stateNames.empty() && (spectrumNames.size() == 1) )
+  {
+    // Without the spectrum file's own extension: "Ba133.n42.spectrum.ispkg" reads as an N42 file.
+    string stem = SpecUtils::filename( spectrumNames.front() );
+    const string ext = SpecUtils::file_extension( stem );
+    if( !ext.empty() && (ext.size() < stem.size()) )
+      stem = stem.substr( 0, stem.size() - ext.size() );
+    return UserLibrary::sanitizeFileName( valid_utf8( stem ), "InterSpec spectrum" ) + SpectrumFileExtension;
+  }
 
   const std::time_t t = std::time( nullptr );
   std::tm tm{};
@@ -1044,30 +1179,47 @@ std::string packageFileName( const std::vector<std::string> &stateNames )
 #endif
   char date[16] = { '\0' };
   std::strftime( date, sizeof(date), "%Y%m%d", &tm );
-  return string( "user_states_" ) + date + "_InterSpec.ispkg";
+  return string( stateNames.empty() ? "user_spectra_" : "user_states_" ) + date + "_InterSpec.ispkg";
 }//packageFileName(...)
 
 
 void writePackage( DataBaseUtils::DbSession &session, const long long userId,
                    const std::vector<long long> &stateIds, std::ostream &output )
 {
-  if( stateIds.empty() )
-    throw runtime_error( "No states to export." );
+  writePackage( session, userId, stateIds, vector<long long>(), output );
+}
+
+
+void writePackage( DataBaseUtils::DbSession &session, const long long userId,
+                   const std::vector<long long> &stateIds,
+                   const std::vector<long long> &spectrumFileIds, std::ostream &output )
+{
+  if( stateIds.empty() && spectrumFileIds.empty() )
+    throw runtime_error( "Nothing to export." );
 
   const UserLibraryPackage::Limits limits;
 
-  vector<StateFiles> states;
-  vector<string> folders, names;
-  set<string> used_folders;
-  size_t total_bytes = 0, num_entries = 1;
-  for( const long long id : stateIds )
+  // A saved state, or a spectrum file that is not part of one: an item of the package, in a folder of its own.
+  struct Entry
   {
-    StateFiles sf = stateFiles( session, userId, id );
-    const string folder = unique_name( sf.folderName, used_folders );
+    const char *type;
+    string folder;   //in the package, e.g. "app_states/My State"
+    StateFiles files;
+  };//struct Entry
 
-    for( const pair<string,shared_ptr<const string>> &f : sf.files )
+  vector<Entry> entries;
+  set<string> used_state_folders, used_spectrum_folders;
+  size_t total_bytes = 0, num_entries = 1;
+
+  const auto add_entry = [&]( const bool isState, StateFiles files ){
+    Entry entry;
+    entry.type = isState ? TypeId : SpectrumTypeId;
+    entry.folder = string( isState ? PackageFolder : SpectrumPackageFolder ) + "/"
+                   + unique_name( files.folderName, isState ? used_state_folders : used_spectrum_folders );
+
+    for( const pair<string,shared_ptr<const string>> &f : files.files )
     {
-      const string path = string( PackageFolder ) + "/" + folder + "/" + f.first;
+      const string path = entry.folder + "/" + f.first;
       if( path.size() > limits.maxPathLength )
         throw runtime_error( "The path '" + path + "' is too long for a package." );
 
@@ -1077,48 +1229,72 @@ void writePackage( DataBaseUtils::DbSession &session, const long long userId,
         throw runtime_error( "The path '" + path + "' would not be imported." );
     }
 
-    total_bytes += sf.numBytes();
-    num_entries += sf.files.size();
+    total_bytes += files.numBytes();
+    num_entries += files.files.size();
     if( total_bytes > limits.maxTotalBytes )
-      throw runtime_error( "The states are too large to export as one package ("
+      throw runtime_error( "Too large to export as one package ("
                            + std::to_string( total_bytes / (1024*1024) ) + " MB or more; at most "
                            + std::to_string( limits.maxTotalBytes / (1024*1024) ) + " MB); export fewer at a time." );
     if( num_entries > limits.maxEntries )
-      throw runtime_error( "The states have too many files to export as one package; export fewer at a time." );
+      throw runtime_error( "Too many files to export as one package; export fewer at a time." );
 
-    names.push_back( sf.name );
-    folders.push_back( folder );
-    states.push_back( std::move( sf ) );
-  }//for( loop over states )
+    entry.files = std::move( files );
+    entries.push_back( std::move( entry ) );
+  };//add_entry lambda
+
+  for( const long long id : stateIds )
+    add_entry( true, stateFiles( session, userId, id ) );
+  for( const long long id : spectrumFileIds )
+    add_entry( false, spectrumFiles( session, userId, id ) );
+
+  const size_t num_states = stateIds.size(), num_spectra = spectrumFileIds.size();
+  const string states_txt = "Saved states (" + std::to_string( num_states ) + ")";
+  const string spectra_txt = "Spectra (" + std::to_string( num_spectra ) + ")";
 
   UserLibrary::Manifest manifest;
   manifest.id = UserLibrary::newUuid();
-  manifest.name = (names.size() == 1) ? names.front()
-                                      : ("Saved states (" + std::to_string( names.size() ) + ")");
+  if( (num_states + num_spectra) == 1 )
+  {
+    manifest.name = valid_utf8( entries.front().files.name );  //(a spectrum's file name can be any bytes)
+    manifest.description = num_states ? "An InterSpec saved state."
+                                      : "A spectrum file, with the work done on it in InterSpec.";
+  }else if( !num_spectra )
+  {
+    manifest.name = states_txt;
+    manifest.description = std::to_string( num_states ) + " InterSpec saved states.";
+  }else if( !num_states )
+  {
+    manifest.name = spectra_txt;
+    manifest.description = std::to_string( num_spectra ) + " spectrum files, with the work done on them in InterSpec.";
+  }else
+  {
+    manifest.name = states_txt + ", and spectra (" + std::to_string( num_spectra ) + ")";
+    manifest.description = std::to_string( num_states ) + " InterSpec saved state(s), and "
+                           + std::to_string( num_spectra ) + " spectrum file(s) with the work done on them.";
+  }
+
   if( SpecUtils::trim_copy( manifest.name ).empty() )
-    manifest.name = "Saved state";
+    manifest.name = num_states ? "Saved state" : "Spectrum";
   manifest.version = "1";
   manifest.created = UserLibrary::nowIsoUtc();
   manifest.createdWith = UserLibrary::createdWith();
-  manifest.description = (names.size() == 1) ? string( "An InterSpec saved state." )
-                           : (std::to_string( names.size() ) + " InterSpec saved states.");
 
-  for( size_t i = 0; i < states.size(); ++i )
+  for( const Entry &entry : entries )
   {
     UserLibrary::ManifestItem item;
     item.itemId = UserLibrary::newUuid();
-    item.path = string( PackageFolder ) + "/" + folders[i];
-    item.type = TypeId;
-    item.sha256 = folderSha256( states[i] );
+    item.path = entry.folder;
+    item.type = entry.type;
+    item.sha256 = folderSha256( entry.files );
     manifest.items.push_back( item );
   }
 
   ZipArchive::ZipWriter zip( output );
   zip.add_file( UserLibrary::ManifestFileName, manifest.toJson() );
-  for( size_t i = 0; i < states.size(); ++i )
+  for( const Entry &entry : entries )
   {
-    for( const pair<string,shared_ptr<const string>> &f : states[i].files )
-      zip.add_file( string( PackageFolder ) + "/" + folders[i] + "/" + f.first, f.second ? *f.second : ns_empty_string );
+    for( const pair<string,shared_ptr<const string>> &f : entry.files.files )
+      zip.add_file( entry.folder + "/" + f.first, f.second ? *f.second : ns_empty_string );
   }
   zip.finish();
 }//writePackage(...)
@@ -1389,6 +1565,214 @@ std::vector<long long> importStateFolders( const std::vector<std::string> &folde
 }//importStateFolders(...)
 
 
+SpectrumFile readSpectrumFolder( const std::string &folder, const bool readFile )
+{
+  const string xml_path = SpecUtils::append_path( folder, SpectrumFileName );
+  string xml;
+  if( !read_whole_file( xml_path, xml, ns_max_spectrum_xml_bytes ) )
+    throw runtime_error( "Could not read " + string( SpectrumFileName ) + "." );
+
+  SpectrumFile file = fromSpectrumXml( xml );
+  check_spectrum_file( folder, file, readFile );
+
+  // The file name is what the spectrum is listed by; one without (not one InterSpec wrote) gets its file's.
+  if( SpecUtils::trim_copy( file.info.filename ).empty() )
+    file.info.filename = SpecUtils::filename( file.path );
+
+  return file;
+}//readSpectrumFolder(...)
+
+
+std::string spectrumName( const std::string &spectrumXmlPath )
+{
+  try
+  {
+    string xml;
+    if( !read_whole_file( spectrumXmlPath, xml, ns_max_spectrum_xml_bytes ) )
+      return "";
+    return valid_utf8( fromSpectrumXml( xml ).info.filename );  //(for display: a file name can be any bytes)
+  }catch( std::exception & )
+  {
+  }
+  return "";
+}//spectrumName(...)
+
+
+LocalCopy findLocalSpectrumCopy( const SpectrumFile &file, Wt::Dbo::Session &session, const long long userId )
+{
+  LocalCopy answer;
+
+  const string uuid = file.info.uuid.substr( 0, UserFileInDb::sm_maxUuidLength );  //as importing stores it
+  if( uuid.empty() )
+    return answer;
+
+  // The user's spectrum files made from the same original file, that are not part of a state.
+  const Wt::Dbo::collection<Wt::Dbo::ptr<UserFileInDb>> rows_query = session.find<UserFileInDb>()
+    .where( "InterSpecUser_id = ? AND UUID = ? AND IsPartOfSaveState = 0 AND SnapshotParent_id IS NULL" )
+    .bind( userId )
+    .bind( uuid );
+  const vector<Wt::Dbo::ptr<UserFileInDb>> rows( rows_query.begin(), rows_query.end() );
+
+  // An exact copy (saved at the same time) first, then the last saved.
+  Wt::Dbo::ptr<UserFileInDb> local;
+  bool same_saved = false;
+  for( const Wt::Dbo::ptr<UserFileInDb> &row : rows )
+  {
+    const bool row_same = same_time( row->serializeTime, file.info.serializeTime );
+    if( !local || (row_same && !same_saved)
+        || ((row_same == same_saved) && (row->serializeTime > local->serializeTime)) )
+    {
+      local = row;
+      same_saved = row_same;
+    }
+  }//for( loop over the user's copies )
+
+  if( !local )
+    return answer;
+
+  answer.changes = same_saved ? LocalCopy::Changes::Same : LocalCopy::Changes::Unknown;
+  answer.localId = local.id();
+  answer.localName = local->filename;
+  answer.localSaved = local->serializeTime;
+  answer.localSavedLater = !same_saved && local->serializeTime.isValid() && file.info.serializeTime.isValid()
+                           && (local->serializeTime > file.info.serializeTime);
+  return answer;
+}//findLocalSpectrumCopy(...)
+
+
+namespace
+{
+  /** Adds a spectrum file (from a package) as one that is not part of a state, in a transaction of its own;
+   returns its id.  Throws, having added nothing, on error.
+   */
+  long long import_spectrum( DataBaseUtils::DbSession &dbsession, const SpectrumFile &file, const long long userId )
+  {
+    // A session of its own, as for import_state.
+    DataBaseUtils::DbSession own_session( dbsession );
+    DataBaseUtils::DbTransaction transaction( own_session );
+    Wt::Dbo::Session &session = *own_session.session();
+    try
+    {
+      const Wt::Dbo::ptr<InterSpecUser> user = session.find<InterSpecUser>().where( "id = ?" ).bind( userId );
+      if( !user )
+        throw runtime_error( "Invalid user." );
+
+      const long long id = add_file_to_db( session, file, user, string(), false, Wt::Dbo::ptr<UserState>() ).id();
+      transaction.commit();
+      return id;
+    }catch( std::exception & )
+    {
+      transaction.rollback();
+      throw;
+    }
+  }//import_spectrum(...)
+
+
+  /** Removes spectrum files #import_spectrum added, when a later one of the same import fails; best effort. */
+  void remove_imported_spectra( DataBaseUtils::DbSession &dbsession, const vector<long long> &ids )
+  {
+    for( const long long id : ids )
+    {
+      try
+      {
+        DataBaseUtils::DbTransaction transaction( dbsession );
+        Wt::Dbo::ptr<UserFileInDb> file = dbsession.session()->find<UserFileInDb>().where( "id = ?" ).bind( id );
+        if( file && !UserFileInDb::isOwnedByState( file, *dbsession.session() ) )
+          file.remove();  //its UserFileInDbData goes with it (OnDeleteCascade)
+        transaction.commit();
+      }catch( std::exception &e )
+      {
+        cerr << "UserStatePackage: could not remove imported spectrum file " << id << ": " << e.what() << endl;
+      }
+    }//for( loop over spectrum files added )
+  }//remove_imported_spectra(...)
+}//namespace
+
+
+std::vector<long long> importSpectrumFolders( const std::vector<std::string> &folders,
+                                              DataBaseUtils::DbSession &dbsession,
+                                              const long long userId )
+{
+  vector<long long> answer;
+  try
+  {
+    for( const string &folder : folders )
+    {
+      const SpectrumFile file = readSpectrumFolder( folder, true );  //only this spectrum is in memory
+      answer.push_back( import_spectrum( dbsession, file, userId ) );
+    }
+  }catch( std::exception & )
+  {
+    remove_imported_spectra( dbsession, answer );
+    throw;
+  }
+  return answer;
+}//importSpectrumFolders(...)
+
+
+std::string toSpectrumXml( const SpectrumFile &file )
+{
+  rapidxml::xml_document<char> doc;
+
+  rapidxml::xml_node<char> *declaration = doc.allocate_node( rapidxml::node_declaration );
+  declaration->append_attribute( doc.allocate_attribute( "version", "1.0" ) );
+  declaration->append_attribute( doc.allocate_attribute( "encoding", "utf-8" ) );
+  doc.append_node( declaration );
+
+  rapidxml::xml_node<char> *base = doc.allocate_node( rapidxml::node_element, "InterSpecStoredSpectrum" );
+  doc.append_node( base );
+  XmlUtils::append_version_attrib( base, SpectrumXmlVersion );
+  XmlUtils::append_attrib( base, "DbSchemaVersion", std::to_string( DB_SCHEMA_VERSION ) );
+
+  rapidxml::xml_node<char> *node = doc.allocate_node( rapidxml::node_element, "SpectrumFile" );
+  base->append_node( node );
+  XmlUtils::append_attrib( node, "path", file.path );
+  write_fields( node, file_fields(), file.info );
+
+  string answer;
+  rapidxml::print( std::back_inserter( answer ), doc, 0 );
+  return answer;
+}//toSpectrumXml(...)
+
+
+SpectrumFile fromSpectrumXml( const std::string &xml )
+{
+  if( xml.empty() )
+    throw runtime_error( "Empty " + string( SpectrumFileName ) + "." );
+
+  check_xml_depth( xml, SpectrumFileName );
+
+  // rapidxml parses in place.  No whitespace trimming, so values are read back exactly as written.
+  vector<char> buffer( begin(xml), end(xml) );
+  buffer.push_back( '\0' );
+
+  rapidxml::xml_document<char> doc;
+  try
+  {
+    doc.parse<rapidxml::parse_default>( buffer.data() );
+  }catch( rapidxml::parse_error &e )
+  {
+    throw runtime_error( "Invalid " + string( SpectrumFileName ) + ": " + e.what() );
+  }
+
+  const rapidxml::xml_node<char> * const base = doc.first_node( "InterSpecStoredSpectrum" );
+  if( !base )
+    throw runtime_error( string( SpectrumFileName ) + " is not an InterSpec spectrum file's information." );
+
+  XmlUtils::check_xml_version( base, SpectrumXmlVersion );  //throws XmlUtils::FormatTooNew if too new
+
+  const rapidxml::xml_node<char> * const node = base->first_node( "SpectrumFile" );
+  if( !node || node->next_sibling( "SpectrumFile" ) )
+    throw runtime_error( string( SpectrumFileName ) + " must list exactly one spectrum file." );
+
+  const rapidxml::xml_attribute<char> * const path = node->first_attribute( "path" );
+  SpectrumFile file;
+  file.path = checked_relative_path( path ? SpecUtils::xml_value_str( path ) : string(), SpectrumFileName );
+  read_file_fields( node, file.info );
+  return file;
+}//fromSpectrumXml(...)
+
+
 std::string toStateXml( const StateInfo &info )
 {
   rapidxml::xml_document<char> doc;
@@ -1449,26 +1833,7 @@ StateInfo fromStateXml( const std::string &xml )
   if( xml.empty() )
     throw runtime_error( "Empty " + string( StateFileName ) + "." );
 
-  // rapidxml parses recursively, so refuse deep nesting (from a hostile file) before it can exhaust the stack;
-  //  "state.xml" is only a few elements deep.
-  {
-    int depth = 0;
-    for( size_t i = 0; (i + 1) < xml.size(); ++i )
-    {
-      if( xml[i] != '<' )
-        continue;
-      const char next = xml[i + 1];
-      if( next == '/' )
-        depth -= 1;
-      else if( (next != '!') && (next != '?') )
-      {
-        const size_t close = xml.find( '>', i );
-        const bool self_closing = (close != string::npos) && (close > i) && (xml[close - 1] == '/');
-        if( !self_closing && (++depth > 64) )
-          throw runtime_error( "Invalid " + string( StateFileName ) + ": nested too deeply." );
-      }
-    }//for( loop over characters )
-  }
+  check_xml_depth( xml, StateFileName );
 
   // rapidxml parses in place.  No whitespace trimming, so values are read back exactly as written.
   vector<char> buffer( begin(xml), end(xml) );
@@ -1501,10 +1866,10 @@ StateInfo fromStateXml( const std::string &xml )
   {
     const rapidxml::xml_attribute<char> * const path = file->first_attribute( "path" );
     SpectrumFile f;
-    f.path = checked_relative_path( path ? SpecUtils::xml_value_str( path ) : string() );
+    f.path = checked_relative_path( path ? SpecUtils::xml_value_str( path ) : string(), StateFileName );
     if( !paths.insert( make_pair( UserLibrary::collisionKey( f.path ), f.path ) ).second )
       throw runtime_error( "The spectrum file '" + f.path + "' is listed twice." );
-    read_fields( file, file_fields(), f.info );
+    read_file_fields( file, f.info );
     info.files.push_back( f );
 
     if( info.files.size() > ns_max_files_per_state )
@@ -1513,7 +1878,7 @@ StateInfo fromStateXml( const std::string &xml )
 
   // Resolves a reference to one of the state's files, to the path as listed, so it matches the file exactly
   const auto resolve_ref = [&paths]( const char *name, const rapidxml::xml_node<char> *node ) -> string {
-    const string path = checked_relative_path( SpecUtils::xml_value_str( node ) );
+    const string path = checked_relative_path( SpecUtils::xml_value_str( node ), StateFileName );
     const map<string,string>::const_iterator pos = paths.find( UserLibrary::collisionKey( path ) );
     if( pos == end(paths) )
       throw runtime_error( string( name ) + " '" + path + "' is not one of the state's spectrum files." );
@@ -1558,7 +1923,7 @@ StateInfo fromStateXml( const std::string &xml )
        child; child = child->next_sibling( "Child" ) )
   {
     StateInfo c;
-    c.folder = checked_relative_path( SpecUtils::xml_value_str( child ) );
+    c.folder = checked_relative_path( SpecUtils::xml_value_str( child ), StateFileName );
     for( const StateInfo &prev : info.children )
     {
       if( UserLibrary::collisionKey( prev.folder ) == UserLibrary::collisionKey( c.folder ) )
@@ -1619,8 +1984,8 @@ const std::vector<std::string> &fileColumnsNotExported()
     "InterSpecUser_id", "SnapshotParent_id",  // set on import
     "OtherFileOfState_id",                    // written as the state's <OtherFiles>, and set on import
     "WriteProtected",                         // vestigial; always false
-    "SessionID",                              // the importing session's
-    "IsPartOfSaveState"                       // always true for a state's files
+    "SessionID",                              // the importing session's; or the mark of an imported unstored spectrum
+    "IsPartOfSaveState"                       // whether a state's file ("state.xml"), or not ("spectrum.xml")
   };
   return columns;
 }//fileColumnsNotExported()

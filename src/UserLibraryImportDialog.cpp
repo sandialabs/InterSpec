@@ -105,8 +105,21 @@ namespace
                  "copy_badge_key, and DbItemInfo::changes, use these values" );
 #endif
 
-  /** The badge for a saved state the user already has a copy of (see UserStatePackage::LocalCopy::Changes). */
-  const char *copy_badge_key( const int changes, const bool localSavedLater )
+  /** Whether a database-import type is spectrum files that are not part of a saved state (else saved states). */
+  bool is_spectrum_type( const string &typeId )
+  {
+#if( USE_DB_TO_STORE_SPECTRA )
+    return (typeId == UserStatePackage::SpectrumTypeId);
+#else
+    return false;
+#endif
+  }//is_spectrum_type(...)
+
+
+  /** The badge for a saved state (or spectrum file) the user already has a copy of (see
+   UserStatePackage::LocalCopy::Changes).
+   */
+  const char *copy_badge_key( const int changes, const bool localSavedLater, const bool isSpectrum )
   {
     switch( changes )
     {
@@ -114,7 +127,7 @@ namespace
       case 3:  return "ul-import-copy-incoming";  //Incoming
       case 4:  return "ul-import-copy-both";      //Both
       case 5:  return localSavedLater ? "ul-import-copy-yours-later" : "ul-import-copy-this-later";  //Unknown
-      default: return "ul-import-state-have-db";  //Same
+      default: return isSpectrum ? "ul-import-spectrum-have-db" : "ul-import-state-have-db";  //Same
     }
   }//copy_badge_key(...)
 
@@ -315,8 +328,8 @@ void UserLibraryImportDialog::inspectionDone( std::shared_ptr<UserLibraryPackage
     return;
   }
 
-  // Saved app states: what they are, and whether the user already has them (a quick look, on this
-  //  thread, at each "state.xml" and the database).
+  // Saved app states, and spectrum files that are not part of one: what they are, and whether the user already
+  //  has them (a quick look, on this thread, at each "state.xml" / "spectrum.xml", and the database).
   m_dbItems.clear();
 #if( USE_DB_TO_STORE_SPECTRA )
   InterSpec * const viewer = InterSpec::instance();
@@ -324,13 +337,57 @@ void UserLibraryImportDialog::inspectionDone( std::shared_ptr<UserLibraryPackage
   const Wt::Dbo::ptr<InterSpecUser> user = viewer ? viewer->user() : Wt::Dbo::ptr<InterSpecUser>();
   const int tz_offset_secs = wApp ? (wApp->environment().timeZoneOffset().count() * 60) : 0;
 
+  // What the user's copy is, for display
+  const auto set_local_copy = [tz_offset_secs]( DbItemInfo &info, const UserStatePackage::LocalCopy &copy ){
+    info.alreadyHave = (copy.changes != UserStatePackage::LocalCopy::Changes::NoCopy);
+    info.changes = static_cast<int>( copy.changes );
+    info.localName = copy.localName;
+    if( copy.localSaved.isValid() )
+      info.localSaved = copy.localSaved.addSecs( tz_offset_secs ).toString( DATE_TIME_FORMAT_STR ).toUTF8();
+    info.localSavedLater = copy.localSavedLater;
+    info.tagsOnlyIncoming = copy.tagsOnlyIncoming;
+    info.tagsOnlyLocal = copy.tagsOnlyLocal;
+  };//set_local_copy lambda
+
   for( const UserLibraryPackage::IncomingItem &item : inspection->items )
   {
-    if( (item.typeId != UserStatePackage::TypeId)
+    const bool is_spectrum = (item.typeId == UserStatePackage::SpectrumTypeId);
+    if( ((item.typeId != UserStatePackage::TypeId) && !is_spectrum)
         || (item.validation.status != UserLibrary::Status::Ok) )
       continue;
 
     DbItemInfo info;
+    info.typeId = item.typeId;
+
+    // A spectrum file that is not part of a state: its name, and whether the user has it too.
+    if( is_spectrum )
+    {
+      try
+      {
+        const UserStatePackage::SpectrumFile file = UserStatePackage::readSpectrumFolder( item.found.path, false );
+        info.name = file.info.filename;
+        info.description = file.info.description;
+        info.numBytes = SpecUtils::file_size( SpecUtils::append_path( item.found.path, file.path ) );
+
+        const Wt::WDateTime saved = file.info.serializeTime;
+        if( saved.isValid() )
+          info.savedTime = saved.addSecs( tz_offset_secs ).toString( DATE_TIME_FORMAT_STR ).toUTF8();
+
+        if( sql && user )
+        {
+          DataBaseUtils::DbTransaction transaction( *sql );
+          set_local_copy( info, UserStatePackage::findLocalSpectrumCopy( file, *sql->session(), user.id() ) );
+          transaction.commit();
+        }
+      }catch( std::exception &e )
+      {
+        cerr << "UserLibraryImportDialog: reading spectrum file '" << item.relPath << "': " << e.what() << endl;
+      }
+
+      m_dbItems[item.relPath] = info;
+      continue;
+    }//if( is_spectrum )
+
     try
     {
       const UserStatePackage::StateInfo state = UserStatePackage::readStateFolder( item.found.path, false );
@@ -355,15 +412,7 @@ void UserLibraryImportDialog::inspectionDone( std::shared_ptr<UserLibraryPackage
       if( sql && user )
       {
         DataBaseUtils::DbTransaction transaction( *sql );
-        const UserStatePackage::LocalCopy copy = UserStatePackage::findLocalCopy( state, *sql->session(), user.id() );
-        info.alreadyHave = (copy.changes != UserStatePackage::LocalCopy::Changes::NoCopy);
-        info.changes = static_cast<int>( copy.changes );
-        info.localName = copy.localName;
-        if( copy.localSaved.isValid() )
-          info.localSaved = copy.localSaved.addSecs( tz_offset_secs ).toString( DATE_TIME_FORMAT_STR ).toUTF8();
-        info.localSavedLater = copy.localSavedLater;
-        info.tagsOnlyIncoming = copy.tagsOnlyIncoming;
-        info.tagsOnlyLocal = copy.tagsOnlyLocal;
+        set_local_copy( info, UserStatePackage::findLocalCopy( state, *sql->session(), user.id() ) );
         transaction.commit();
       }
     }catch( std::exception &e )
@@ -404,7 +453,7 @@ void UserLibraryImportDialog::render()
   m_keepExisting.clear();
   m_sensitiveConfirms.clear();
   m_dbImport.clear();
-  m_skipCopies = nullptr;
+  m_skipCopies.clear();
 
   const UserLibraryPackage::Inspection &insp = *m_inspection;
   const UserLibrary::Manifest &m = insp.manifest;
@@ -547,11 +596,13 @@ void UserLibraryImportDialog::render()
     group->addStyleClass( "UserLibGroup" );
     add_text( group, WString::tr( type.titleKey ), "UserLibGroupTitle" );
 
+    const bool spectra = is_spectrum_type( type.id );
+
     if( type.databaseImport )
     {
-      add_text( group, WString::tr( "ul-import-db-items" ), "UserLibItemNotes" );
+      add_text( group, WString::tr( spectra ? "ul-import-db-spectra" : "ul-import-db-items" ), "UserLibItemNotes" );
 
-      // States the user already has a copy of start unchecked; one box (re)checks, or unchecks, them all.
+      // Those the user already has a copy of start unchecked; one box (re)checks, or unchecks, them all.
       size_t num_copies = 0;
       for( const UserLibraryPackage::IncomingItem *item_ptr : of_type )
       {
@@ -561,21 +612,27 @@ void UserLibraryImportDialog::render()
 
       if( num_copies )
       {
-        m_skipCopies = group->addNew<WCheckBox>( WString::tr( "ul-import-skip-copies" ).arg( static_cast<int>( num_copies ) ) );
-        m_skipCopies->addStyleClass( "UserLibSkipCopies" );
-        m_skipCopies->setInline( false );
-        m_skipCopies->setChecked( true );
-        m_skipCopies->changed().connect( [this](){
-          const bool skip = m_skipCopies && m_skipCopies->isChecked();
+        WCheckBox *skip_cb = group->addNew<WCheckBox>( WString::tr( spectra ? "ul-import-skip-spectra-copies"
+                                                                           : "ul-import-skip-copies" )
+                                                         .arg( static_cast<int>( num_copies ) ) );
+        skip_cb->addStyleClass( "UserLibSkipCopies" );
+        skip_cb->setInline( false );
+        skip_cb->setChecked( true );
+        m_skipCopies[type.id] = skip_cb;
+
+        const string type_id = type.id;
+        skip_cb->changed().connect( [this, type_id](){
+          const map<string,WCheckBox *>::const_iterator skip_pos = m_skipCopies.find( type_id );
+          const bool skip = (skip_pos != end(m_skipCopies)) && skip_pos->second->isChecked();
           for( const pair<const string,WCheckBox *> &path_cb : m_dbImport )
           {
             const map<string,DbItemInfo>::const_iterator pos = m_dbItems.find( path_cb.first );
-            if( path_cb.second && (pos != end(m_dbItems)) && pos->second.alreadyHave )
+            if( path_cb.second && (pos != end(m_dbItems)) && (pos->second.typeId == type_id) && pos->second.alreadyHave )
               path_cb.second->setChecked( !skip );
           }
           updateInstallButton();
         } );
-        add_text( group, WString::tr( "ul-import-copy-note" ), "UserLibItemNotes" );
+        add_text( group, WString::tr( spectra ? "ul-import-spectrum-copy-note" : "ul-import-copy-note" ), "UserLibItemNotes" );
       }//if( num_copies )
     }//if( type.databaseImport )
 
@@ -585,44 +642,37 @@ void UserLibraryImportDialog::render()
       WContainerWidget *row = group->addNew<WContainerWidget>();
       row->addStyleClass( "UserLibItem" );
 
-      // A saved app state: added to the database if its box is checked (unchecked if already there).
+      // A saved app state, or a spectrum file that is not part of one: added to the database if its box is
+      //  checked (unchecked if already there).
       const map<string,DbItemInfo>::const_iterator db_pos = m_dbItems.find( item.relPath );
       if( type.databaseImport && (db_pos != end(m_dbItems)) )
       {
         const DbItemInfo &info = db_pos->second;
         WContainerWidget *line = row->addNew<WContainerWidget>();
         line->addStyleClass( "UserLibItemLine" );
-        WCheckBox *cb = line->addNew<WCheckBox>( WString::fromUTF8( info.name ) );
+        // (A spectrum file's name can be any bytes: checked, so ones that are not UTF-8 show as '?'.)
+        WCheckBox *cb = line->addNew<WCheckBox>( WString::fromUTF8( info.name, true ) );
         cb->addStyleClass( "UserLibItemName" );
         cb->setChecked( !info.alreadyHave );
         m_dbImport[item.relPath] = cb;
-        cb->changed().connect( [this](){
-          // "Skip the states you already have" stays checked only while none of them is.
-          if( m_skipCopies )
-          {
-            bool any_copy_checked = false;
-            for( const pair<const string,WCheckBox *> &path_cb : m_dbImport )
-            {
-              const map<string,DbItemInfo>::const_iterator pos = m_dbItems.find( path_cb.first );
-              any_copy_checked |= (path_cb.second && (pos != end(m_dbItems)) && pos->second.alreadyHave
-                                   && path_cb.second->isChecked());
-            }
-            m_skipCopies->setChecked( !any_copy_checked );
-          }
+        const string type_id = type.id;
+        cb->changed().connect( [this, type_id](){
+          syncSkipCopies( type_id );
           updateInstallButton();
         } );
 
         if( info.alreadyHave )
         {
-          WText *badge = line->addNew<WText>( WString::tr( copy_badge_key( info.changes, info.localSavedLater ) ), TextFormat::Plain );
+          WText *badge = line->addNew<WText>( WString::tr( copy_badge_key( info.changes, info.localSavedLater, spectra ) ),
+                                              TextFormat::Plain );
           badge->addStyleClass( "UserLibBadge" );
           if( info.changes != 1 /*Same*/ )
             badge->addStyleClass( "Warn" );
         }
 
-        WString meta = WString::tr( "ul-import-db-meta" )
-                         .arg( WString::fromUTF8( info.savedTime ) )
-                         .arg( static_cast<int>( info.numTags ) );
+        WString meta = spectra ? WString::tr( "ul-import-spectrum-meta" ).arg( WString::fromUTF8( info.savedTime ) )
+                               : WString::tr( "ul-import-db-meta" ).arg( WString::fromUTF8( info.savedTime ) )
+                                                                   .arg( static_cast<int>( info.numTags ) );
 #if( USE_DB_TO_STORE_SPECTRA )
         meta.arg( WString::fromUTF8( UserStatePackage::bytesText( info.numBytes ) ) );
 #else
@@ -639,7 +689,7 @@ void UserLibraryImportDialog::render()
         {
           WString yours = (info.localName == info.name)
                             ? WString::tr( "ul-import-copy-yours" ).arg( WString::fromUTF8( info.localSaved ) )
-                            : WString::tr( "ul-import-copy-yours-named" ).arg( WString::fromUTF8( info.localName ) )
+                            : WString::tr( "ul-import-copy-yours-named" ).arg( WString::fromUTF8( info.localName, true ) )
                                                                        .arg( WString::fromUTF8( info.localSaved ) );
           if( info.tagsOnlyIncoming )
             yours = WString( "{1} {2}" ).arg( yours )
@@ -767,11 +817,35 @@ void UserLibraryImportDialog::render()
   add_text( sha, WString::fromUTF8( insp.archiveSha256 ), "UserLibPath UserLibMono" );
 
   if( onlyDatabaseItems() )
-    setWindowTitle( WString::tr( "ul-import-title-states" ) );
+  {
+    bool any_states = false, any_spectra = false;
+    for( const UserLibraryPackage::IncomingItem &item : insp.items )
+      (is_spectrum_type( item.typeId ) ? any_spectra : any_states) = true;
+    setWindowTitle( WString::tr( !any_spectra ? "ul-import-title-states"
+                                              : (any_states ? "ul-import-title-db" : "ul-import-title-spectra") ) );
+  }
   m_install->setText( WString::tr( onlyDatabaseItems() ? "ul-import-btn" : "ul-install" ) );
   m_install->show();
   updateInstallButton();
 }//render()
+
+
+void UserLibraryImportDialog::syncSkipCopies( const std::string &typeId )
+{
+  const map<string,WCheckBox *>::const_iterator skip_pos = m_skipCopies.find( typeId );
+  if( skip_pos == end(m_skipCopies) )
+    return;
+
+  // It stays checked only while none of the type's items the user already has is checked.
+  bool any_copy_checked = false;
+  for( const pair<const string,WCheckBox *> &path_cb : m_dbImport )
+  {
+    const map<string,DbItemInfo>::const_iterator pos = m_dbItems.find( path_cb.first );
+    any_copy_checked |= (path_cb.second && (pos != end(m_dbItems)) && (pos->second.typeId == typeId)
+                         && pos->second.alreadyHave && path_cb.second->isChecked());
+  }
+  skip_pos->second->setChecked( !any_copy_checked );
+}//syncSkipCopies(...)
 
 
 void UserLibraryImportDialog::setAllConflicts( const bool useIncoming )
@@ -821,13 +895,14 @@ void UserLibraryImportDialog::startInstall()
   for( const pair<const pair<string,string>,WRadioButton *> &r : m_useIncoming )
     decisions[r.first] = r.second->isChecked();
 
-  // The saved states to add to the database (the folders they were unpacked to).
-  vector<string> state_folders;
+  // The saved states, and spectrum files that are not part of one, to add to the database (the folders they
+  //  were unpacked to).
+  vector<string> state_folders, spectrum_folders;
   for( const UserLibraryPackage::IncomingItem &item : m_inspection->items )
   {
     const map<string,WCheckBox *>::const_iterator cb = m_dbImport.find( item.relPath );
     if( (cb != end(m_dbImport)) && cb->second->isChecked() )
-      state_folders.push_back( item.found.path );
+      (is_spectrum_type( item.typeId ) ? spectrum_folders : state_folders).push_back( item.found.path );
   }
 
   // Only plain values cross to the worker thread; the database is used through a session of its own.
@@ -836,7 +911,7 @@ void UserLibraryImportDialog::startInstall()
   string session_id;
 #if( USE_DB_TO_STORE_SPECTRA )
   InterSpec * const viewer = InterSpec::instance();
-  if( !state_folders.empty() )
+  if( !state_folders.empty() || !spectrum_folders.empty() )
   {
     try
     {
@@ -850,7 +925,7 @@ void UserLibraryImportDialog::startInstall()
       showError( WString::tr( "ul-import-install-error" ).arg( WString::fromUTF8( e.what() ) ) );
       return;
     }
-  }//if( !state_folders.empty() )
+  }//if( !state_folders.empty() || !spectrum_folders.empty() )
 #endif
 
   m_installing = true;
@@ -862,14 +937,14 @@ void UserLibraryImportDialog::startInstall()
   struct Result
   {
     string error;
-    size_t numStates = 0;
+    size_t numStates = 0, numSpectra = 0;
     bool installedFiles = false;
   };
   const shared_ptr<Result> result = make_shared<Result>();
 
   const shared_ptr<UserLibraryPackage::Inspection> inspection = m_inspection;
   const WidgetUtils::WidgetHandle self( this );
-  AppUtils::run_on_ioservice( [inspection, decisions, result, state_folders, sql, user_id, session_id](){
+  AppUtils::run_on_ioservice( [inspection, decisions, result, state_folders, spectrum_folders, sql, user_id, session_id](){
       try
       {
 #if( USE_DB_TO_STORE_SPECTRA )
@@ -885,6 +960,10 @@ void UserLibraryImportDialog::startInstall()
           // One state at a time: read, then added in its own transaction (all are removed again if one fails).
           result->numStates = UserStatePackage::importStateFolders( state_folders, *sql, user_id, session_id, source ).size();
         }
+
+        // Likewise for the spectrum files that are not part of a state.
+        if( !spectrum_folders.empty() )
+          result->numSpectra = UserStatePackage::importSpectrumFolders( spectrum_folders, *sql, user_id ).size();
 #endif
 
         // Database items are done with (added, or left out); the rest installs as usual.
@@ -905,7 +984,8 @@ void UserLibraryImportDialog::startInstall()
     [self, result, inspection](){
       UserLibraryImportDialog * const dlg = self.resolve_as<UserLibraryImportDialog>();
       if( dlg )
-        dlg->installDone( result->error, inspection->manifest.name, result->numStates, result->installedFiles );
+        dlg->installDone( result->error, inspection->manifest.name, result->numStates, result->numSpectra,
+                          result->installedFiles );
       InterSpec * const viewer = InterSpec::instance();
       if( viewer )
         viewer->userLibraryChanged().emit();
@@ -916,16 +996,24 @@ void UserLibraryImportDialog::startInstall()
 
 
 void UserLibraryImportDialog::installDone( const std::string &error, const std::string &packageName,
-                                           const size_t numStatesAdded, const bool installedFiles )
+                                           const size_t numStatesAdded, const size_t numSpectraAdded,
+                                           const bool installedFiles )
 {
   m_installing = false;
   m_cancel->enable();
 
+  // What was added to the database: saved app states, and spectrum files that are not part of one.
+  vector<WString> added;
+  if( numStatesAdded )
+    added.push_back( WString::tr( "ul-import-db-added" ).arg( static_cast<int>( numStatesAdded ) ) );
+  if( numSpectraAdded )
+    added.push_back( WString::tr( "ul-import-spectra-added" ).arg( static_cast<int>( numSpectraAdded ) ) );
+
   if( !error.empty() )
   {
     WString msg = WString::tr( "ul-import-install-error" ).arg( WString::fromUTF8( error ) );
-    if( numStatesAdded )
-      msg = WString::tr( "ul-import-db-added" ).arg( static_cast<int>( numStatesAdded ) ) + " " + msg;
+    for( size_t i = added.size(); i > 0; --i )
+      msg = added[i - 1] + " " + msg;
     showError( msg );
     return;
   }
@@ -936,10 +1024,11 @@ void UserLibraryImportDialog::installDone( const std::string &error, const std::
 
   m_body->clear();
 
-  // Saved app states added to the database, and where to find them.
-  if( numStatesAdded )
+  // What was added to the database, and where to find it.
+  if( !added.empty() )
   {
-    add_text( m_body, WString::tr( "ul-import-db-added" ).arg( static_cast<int>( numStatesAdded ) ), "UserLibOk" );
+    for( const WString &txt : added )
+      add_text( m_body, txt, "UserLibOk" );
 #if( USE_DB_TO_STORE_SPECTRA )
     WContainerWidget *links = m_body->addNew<WContainerWidget>();
     links->addStyleClass( "UserLibShowMe" );
@@ -950,7 +1039,7 @@ void UserLibraryImportDialog::installDone( const std::string &error, const std::
       UserLibraryWindow::showWhereUsed( UserStatePackage::TypeId );
     } );
 #endif
-  }//if( numStatesAdded )
+  }//if( !added.empty() )
 
   if( !installedFiles )
     return;

@@ -424,6 +424,14 @@ public:
   const static int sm_maxUuidLength = 40;
   const static int sm_maxSessionIdLength = 32;
 
+  /** The `sessionID` given to a spectrum file imported from a package as one that is not part of a saved
+   state (see UserStatePackage), instead of an app sessions id (which never has a '-').  Such a row holds
+   work brought in from elsewhere, so it is only written when it is the row the user opened: it is never
+   picked as a files stand-alone entry to write to, when work on a saved states copy of that file is saved
+   (see SpectraFileHeader::writableDbEntry).
+   */
+  static const char * const sm_importedSessionId;
+
 public:
   UserFileInDb();
   

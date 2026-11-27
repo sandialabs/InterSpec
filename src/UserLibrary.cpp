@@ -962,6 +962,62 @@ namespace
     }
     return answer;
   }//app_state_validate(...)
+
+
+  // -----------------------------------------------------------------------------------------------
+  //  Spectrum files that are not part of a saved state: each a folder with a "spectrum.xml" (see
+  //  UserStatePackage), added to the database when imported.
+  // -----------------------------------------------------------------------------------------------
+
+  vector<UserLibrary::FoundItem> app_spectrum_items( const string &root )
+  {
+    vector<UserLibrary::FoundItem> answer;
+    if( !SpecUtils::is_directory( root ) )
+      return answer;
+
+    vector<string> dirs = SpecUtils::ls_directories_in_directory( root );
+    std::sort( begin(dirs), end(dirs) );
+    for( const string &d : dirs )
+    {
+      if( is_dot_name( d ) || !SpecUtils::is_file( SpecUtils::append_path( d, UserStatePackage::SpectrumFileName ) ) )
+        continue;
+      UserLibrary::FoundItem item;
+      item.path = d;
+      item.isFolder = true;
+      answer.push_back( item );
+    }
+    return answer;
+  }//app_spectrum_items(...)
+
+
+  /** The spectrum's file name; the folder's name if it can not be read. */
+  string app_spectrum_name( const UserLibrary::FoundItem &item )
+  {
+    const string name = UserStatePackage::spectrumName( SpecUtils::append_path( item.path, UserStatePackage::SpectrumFileName ) );
+    return name.empty() ? SpecUtils::filename( item.path ) : name;
+  }//app_spectrum_name(...)
+
+
+  UserLibrary::Validation app_spectrum_validate( const UserLibrary::FoundItem &item )
+  {
+    UserLibrary::Validation answer;
+    try
+    {
+      UserStatePackage::readSpectrumFolder( item.path, true );
+      answer.status = UserLibrary::Status::Ok;
+    }catch( XmlUtils::FormatTooNew &e )
+    {
+      answer.status = UserLibrary::Status::NeedsNewer;
+      answer.message = e.what();
+    }catch( std::exception &e )
+    {
+      answer.status = UserLibrary::Status::Unreadable;
+      answer.message = e.what();
+    }
+
+    answer.names.push_back( app_spectrum_name( item ) );
+    return answer;
+  }//app_spectrum_validate(...)
 #endif //USE_DB_TO_STORE_SPECTRA
 
 
@@ -1522,6 +1578,18 @@ const std::vector<AssetType> &assetTypes()
         const string name = UserStatePackage::stateName( SpecUtils::append_path( item.path, UserStatePackage::StateFileName ) );
         return vector<string>{ name.empty() ? SpecUtils::filename( item.path ) : name };
       };
+      answer.push_back( t );
+    }
+
+    {
+      AssetType t;
+      t.id = UserStatePackage::SpectrumTypeId;
+      t.titleKey = "ul-type-app-spectrum";
+      t.folder = UserStatePackage::SpectrumPackageFolder;
+      t.databaseImport = true;
+      t.findItems = &app_spectrum_items;
+      t.validate = &app_spectrum_validate;
+      t.names = []( const FoundItem &item ){ return vector<string>{ app_spectrum_name( item ) }; };
       answer.push_back( t );
     }
 #endif

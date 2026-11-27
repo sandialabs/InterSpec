@@ -640,6 +640,9 @@ void UserFileInDbData::setFileData( const std::string &path,
 }//void setFileData( const std::string &path )
 
 
+const char * const UserFileInDb::sm_importedSessionId = "imported-from-package";
+
+
 UserFileInDb::UserFileInDb()
   : userHasModified( false ),
     numSamples( 0 ),

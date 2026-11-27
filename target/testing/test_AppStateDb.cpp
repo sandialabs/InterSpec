@@ -519,6 +519,22 @@ public:
     return m_interspec->measurment( SpecUtils::SpectrumType::Foreground );
   }
 
+  /** Displays a new file as the foreground, adds `numPeaks` peaks to it, and has it saved to the database
+   the way a spectrum the user works on - without storing a state - is; returns the id of its row.
+   */
+  long long int showAndSaveUnstored( const string &filename, const int numPeaks )
+  {
+    const shared_ptr<SpecMeas> meas = show( filename, {1} );
+    for( int i = 0; i < numPeaks; ++i )
+      addPeak( 554.3 + 100.0*i );
+
+    const shared_ptr<SpectraFileHeader> header = m_manager->model()->fileHeader( meas );
+    BOOST_REQUIRE( header );
+    header->saveToDatabase( meas );
+    BOOST_REQUIRE( header->dbEntry() );
+    return header->dbEntry().id();
+  }//showAndSaveUnstored(...)
+
   /** Adds a peak to the foreground (which marks it as modified). */
   void addPeak( const double energy )
   {
@@ -2705,6 +2721,602 @@ BOOST_FIXTURE_TEST_CASE( StatePackageThroughUserLibrary, StateFixture )
   UserLibrary::notifyChanged();
   std::filesystem::remove_all( user_dir );
 }//StatePackageThroughUserLibrary
+
+
+// Spectrum files that are not part of a state ("Spectra opened, but not explicitly stored"), exported and
+//  imported again, are the same in every field "spectrum.xml" carries (and byte-for-byte the same spectra),
+//  and are again not part of a state.
+BOOST_FIXTURE_TEST_CASE( UnstoredSpectraExportImportRoundTrip, StateFixture )
+{
+  // XML-special and non-ASCII characters in the name.
+  const string name_one = "loose <one> & \xC3\xA9.n42", name_two = "loose_two.n42";
+  const long long int first = showAndSaveUnstored( name_one, 1 );
+  const long long int second = showAndSaveUnstored( name_two, 2 );
+  BOOST_REQUIRE( first != second );
+
+  const DbSnapshot before = snapshot();
+  check_invariants( before );
+  BOOST_REQUIRE( before.files.count( first ) && before.files.count( second ) );
+  BOOST_REQUIRE( !before.files.at( first ).partOfState && !before.files.at( second ).partOfState );
+
+  const long long user_id = m_interspec->user().id();
+  DataBaseUtils::DbSession dbsession;
+
+  std::ostringstream zip;
+  BOOST_REQUIRE_NO_THROW( UserStatePackage::writePackage( dbsession, user_id, {}, { first, second }, zip ) );
+
+  const string dir = unzip_to_temp( zip.str(), "unstored" );
+  const UserLibrary::Manifest manifest
+                  = UserLibrary::Manifest::fromJson( read_text_file( SpecUtils::append_path( dir, UserLibrary::ManifestFileName ) ) );
+  BOOST_REQUIRE_EQUAL( manifest.items.size(), 2 );
+  BOOST_CHECK_EQUAL( manifest.name, "Spectra (2)" );
+
+  vector<string> folders;
+  for( const UserLibrary::ManifestItem &item : manifest.items )
+  {
+    BOOST_CHECK_EQUAL( item.type, UserStatePackage::SpectrumTypeId );
+    BOOST_CHECK( SpecUtils::starts_with( item.path, (string( UserStatePackage::SpectrumPackageFolder ) + "/").c_str() ) );
+
+    UserLibrary::FoundItem found;
+    found.path = SpecUtils::append_path( dir, item.path );
+    found.isFolder = true;
+    BOOST_CHECK_EQUAL( UserLibrary::sha256OfItem( found ), item.sha256 );
+    folders.push_back( found.path );
+  }
+
+  UserStatePackage::SpectrumFile file_one, file_two;
+  BOOST_REQUIRE_NO_THROW( file_one = UserStatePackage::readSpectrumFolder( folders[0], true ) );
+  BOOST_REQUIRE_NO_THROW( file_two = UserStatePackage::readSpectrumFolder( folders[1], true ) );
+  BOOST_CHECK_EQUAL( file_one.info.filename, name_one );
+  BOOST_CHECK_EQUAL( file_one.info.uuid, name_one + "-uuid" );
+  BOOST_CHECK_EQUAL( file_two.info.filename, name_two );
+  BOOST_REQUIRE( file_one.data && file_two.data );
+  BOOST_CHECK_EQUAL( UserStatePackage::spectrumName( SpecUtils::append_path( folders[0], UserStatePackage::SpectrumFileName ) ),
+                     name_one );
+
+  // The XML form round-trips
+  BOOST_CHECK_EQUAL( UserStatePackage::toSpectrumXml( UserStatePackage::fromSpectrumXml( UserStatePackage::toSpectrumXml( file_one ) ) ),
+                     UserStatePackage::toSpectrumXml( file_one ) );
+
+  const UserStatePackage::StateFiles original_one = UserStatePackage::spectrumFiles( dbsession, user_id, first );
+  const UserStatePackage::StateFiles original_two = UserStatePackage::spectrumFiles( dbsession, user_id, second );
+  BOOST_CHECK_EQUAL( original_one.name, name_one );
+
+  vector<long long> imported;
+  BOOST_REQUIRE_NO_THROW( imported = UserStatePackage::importSpectrumFolders( folders, dbsession, user_id ) );
+  BOOST_REQUIRE_EQUAL( imported.size(), 2 );
+  BOOST_CHECK( (imported[0] != first) && (imported[1] != second) && (imported[0] != imported[1]) );
+
+  // New rows, again not part of any state; no state was added.
+  const DbSnapshot after = snapshot();
+  check_invariants( after );
+  BOOST_CHECK_EQUAL( after.files.size(), before.files.size() + 2 );
+  BOOST_CHECK_EQUAL( after.states.size(), before.states.size() );
+  for( size_t i = 0; i < imported.size(); ++i )
+  {
+    BOOST_REQUIRE( after.files.count( imported[i] ) );
+    const FileRow &row = after.files.at( imported[i] );
+    BOOST_CHECK( !row.partOfState && !row.hasSnapshotParent && (row.otherOf < 0) );
+    BOOST_CHECK_EQUAL( row.uuid, after.files.at( i ? second : first ).uuid );
+    BOOST_CHECK_EQUAL( row.filename, i ? name_two : name_one );
+  }
+  BOOST_CHECK_EQUAL( after.numStandaloneFilesWithUuid( name_one + "-uuid" ), 2 );
+
+  // The originals are untouched, and every exported field (including when it was last saved), and the
+  //  spectrum, of each copy is the same.
+  check_same_package_files( original_one, UserStatePackage::spectrumFiles( dbsession, user_id, first ) );
+  check_same_package_files( original_one, UserStatePackage::spectrumFiles( dbsession, user_id, imported[0] ) );
+  check_same_package_files( original_two, UserStatePackage::spectrumFiles( dbsession, user_id, imported[1] ) );
+
+  // The copy has the work done on the original.
+  {
+    DataBaseUtils::DbTransaction transaction( dbsession );
+    const Wt::Dbo::ptr<UserFileInDb> row = dbsession.session()->find<UserFileInDb>()
+                                             .where( "id = ?" ).bind( imported[1] ).resultValue();
+    BOOST_REQUIRE( row && !row->filedata.empty() );
+    const shared_ptr<SpecMeas> meas = row->filedata.front()->decodeSpectrum();
+    transaction.commit();
+    BOOST_REQUIRE( meas );
+    BOOST_REQUIRE( meas->peaks( {1} ) );
+    BOOST_CHECK_EQUAL( meas->peaks( {1} )->size(), 2 );
+  }
+
+  // Exported with the originals: spectra of the same name each get a folder of their own, and a copy is
+  //  the same item as its original.
+  {
+    std::ostringstream zip2;
+    BOOST_REQUIRE_NO_THROW( UserStatePackage::writePackage( dbsession, user_id, {},
+                                                            { first, second, imported[0], imported[1] }, zip2 ) );
+    const string dir2 = unzip_to_temp( zip2.str(), "unstored2" );
+    const UserLibrary::Manifest manifest2
+                  = UserLibrary::Manifest::fromJson( read_text_file( SpecUtils::append_path( dir2, UserLibrary::ManifestFileName ) ) );
+    BOOST_REQUIRE_EQUAL( manifest2.items.size(), 4 );
+    set<string> paths;
+    for( const UserLibrary::ManifestItem &item : manifest2.items )
+    {
+      paths.insert( UserLibrary::collisionKey( item.path ) );
+      BOOST_CHECK_NO_THROW( UserStatePackage::readSpectrumFolder( SpecUtils::append_path( dir2, item.path ), true ) );
+    }
+    BOOST_CHECK_EQUAL( paths.size(), 4 );
+    BOOST_CHECK_EQUAL( manifest2.items[0].sha256, manifest.items[0].sha256 );
+    BOOST_CHECK_EQUAL( manifest2.items[2].sha256, manifest.items[0].sha256 );
+    BOOST_CHECK_EQUAL( manifest2.items[3].sha256, manifest.items[1].sha256 );
+    std::filesystem::remove_all( dir2 );
+  }
+
+  // If one can not be added, none is.
+  BOOST_CHECK_THROW( UserStatePackage::importSpectrumFolders(
+                       { folders[0], SpecUtils::append_path( dir, string( UserStatePackage::SpectrumPackageFolder ) + "/missing" ) },
+                       dbsession, user_id ),
+                     std::exception );
+  BOOST_CHECK_EQUAL( snapshot().files.size(), after.files.size() );
+
+  // One spectrum: the package, and its file, are named after it.
+  {
+    std::ostringstream zip3;
+    BOOST_REQUIRE_NO_THROW( UserStatePackage::writePackage( dbsession, user_id, {}, { second }, zip3 ) );
+    const string dir3 = unzip_to_temp( zip3.str(), "unstored3" );
+    const UserLibrary::Manifest manifest3
+                  = UserLibrary::Manifest::fromJson( read_text_file( SpecUtils::append_path( dir3, UserLibrary::ManifestFileName ) ) );
+    BOOST_CHECK_EQUAL( manifest3.name, name_two );
+    std::filesystem::remove_all( dir3 );
+  }
+
+  BOOST_CHECK_EQUAL( UserStatePackage::packageFileName( {}, { "Ba133.n42" } ), "Ba133.spectrum.ispkg" );
+  const string several = UserStatePackage::packageFileName( {}, { "Ba133.n42", "Co60.spe" } );
+  BOOST_CHECK_MESSAGE( SpecUtils::starts_with( several, "user_spectra_" ) && SpecUtils::iends_with( several, "_InterSpec.ispkg" ), several );
+  const string mixed = UserStatePackage::packageFileName( { "A state" }, { "Ba133.n42" } );
+  BOOST_CHECK_MESSAGE( SpecUtils::starts_with( mixed, "user_states_" ) && SpecUtils::iends_with( mixed, "_InterSpec.ispkg" ), mixed );
+
+  std::filesystem::remove_all( dir );
+}//UnstoredSpectraExportImportRoundTrip
+
+
+// A spectrum file from a package is recognised as one the user already has - a spectrum, not part of a
+//  state, made from the same file - and whether theirs was saved at the same time.
+BOOST_FIXTURE_TEST_CASE( UnstoredSpectrumComparesWithYourCopy, StateFixture )
+{
+  const long long int mine = showAndSaveUnstored( "mine.n42", 1 );
+
+  const long long user_id = m_interspec->user().id();
+  DataBaseUtils::DbSession dbsession;
+
+  std::ostringstream zip;
+  UserStatePackage::writePackage( dbsession, user_id, {}, { mine }, zip );
+  const string dir = unzip_to_temp( zip.str(), "unstored_copies" );
+  const UserLibrary::Manifest manifest
+                  = UserLibrary::Manifest::fromJson( read_text_file( SpecUtils::append_path( dir, UserLibrary::ManifestFileName ) ) );
+  BOOST_REQUIRE_EQUAL( manifest.items.size(), 1 );
+  const string folder = SpecUtils::append_path( dir, manifest.items[0].path );
+  const UserStatePackage::SpectrumFile incoming = UserStatePackage::readSpectrumFolder( folder, false );
+
+  const auto local_copy = [&]( const UserStatePackage::SpectrumFile &file ) -> UserStatePackage::LocalCopy {
+    DataBaseUtils::DbTransaction transaction( dbsession );
+    const UserStatePackage::LocalCopy copy = UserStatePackage::findLocalSpectrumCopy( file, *dbsession.session(), user_id );
+    transaction.commit();
+    return copy;
+  };
+
+  typedef UserStatePackage::LocalCopy::Changes Changes;
+
+  // Just exported: the same.
+  UserStatePackage::LocalCopy copy = local_copy( incoming );
+  BOOST_CHECK( copy.changes == Changes::Same );
+  BOOST_CHECK_EQUAL( copy.localId, mine );
+  BOOST_CHECK_EQUAL( copy.localName, "mine.n42" );
+  BOOST_CHECK( !copy.localSavedLater );
+
+  // The user works on theirs some more: it was saved later.
+  std::this_thread::sleep_for( std::chrono::milliseconds( 20 ) );
+  addPeak( 776.5 );
+  const shared_ptr<SpectraFileHeader> header = m_manager->model()->fileHeader( foreground() );
+  BOOST_REQUIRE( header );
+  header->saveToDatabase( foreground() );
+  BOOST_REQUIRE( header->dbEntry() );
+  BOOST_CHECK_EQUAL( header->dbEntry().id(), mine );
+
+  copy = local_copy( incoming );
+  BOOST_CHECK( copy.changes == Changes::Unknown );
+  BOOST_CHECK( copy.localSavedLater );
+  BOOST_CHECK_EQUAL( copy.localId, mine );
+
+  // Imported anyway, it is another entry, and that exact copy is then the one found.
+  const vector<long long> imported = UserStatePackage::importSpectrumFolders( { folder }, dbsession, user_id );
+  BOOST_REQUIRE_EQUAL( imported.size(), 1 );
+  copy = local_copy( incoming );
+  BOOST_CHECK( copy.changes == Changes::Same );
+  BOOST_CHECK_EQUAL( copy.localId, imported[0] );
+
+  // A spectrum made from another file is not a copy; nor is one with no UUID.
+  UserStatePackage::SpectrumFile other = incoming;
+  other.info.uuid = "some-other-uuid";
+  BOOST_CHECK( local_copy( other ).changes == Changes::NoCopy );
+  other.info.uuid.clear();
+  BOOST_CHECK( local_copy( other ).changes == Changes::NoCopy );
+
+  // A saved state's file is not either: a state made from the same file is found through the state.
+  show( "in_state.n42", {1} );
+  addPeak( 554.3 );
+  storeAs( "State of another file" );
+  BOOST_REQUIRE_EQUAL( snapshot().numStandaloneFilesWithUuid( "in_state.n42-uuid" ), 0 );
+  other.info.uuid = "in_state.n42-uuid";
+  BOOST_CHECK( local_copy( other ).changes == Changes::NoCopy );
+
+  std::filesystem::remove_all( dir );
+}//UnstoredSpectrumComparesWithYourCopy
+
+
+// Saving work on a saved state's copy of a spectrum file writes to that file's own spectrum that is not part of
+//  a state (so working from a state does not keep adding rows) - but never to one imported from a package, which
+//  holds work from elsewhere the user has not chosen to carry on from.
+BOOST_FIXTURE_TEST_CASE( ImportedUnstoredSpectrumIsNotOverwritten, StateFixture )
+{
+  // Someone's work on a spectrum file (two peaks), as a package ...
+  const long long int theirs = showAndSaveUnstored( "shared.n42", 2 );
+
+  const long long user_id = m_interspec->user().id();
+  DataBaseUtils::DbSession dbsession;
+
+  std::ostringstream zip;
+  UserStatePackage::writePackage( dbsession, user_id, {}, { theirs }, zip );
+  const string dir = unzip_to_temp( zip.str(), "not_overwritten" );
+  const UserLibrary::Manifest manifest
+                  = UserLibrary::Manifest::fromJson( read_text_file( SpecUtils::append_path( dir, UserLibrary::ManifestFileName ) ) );
+  BOOST_REQUIRE_EQUAL( manifest.items.size(), 1 );
+  const string folder = SpecUtils::append_path( dir, manifest.items[0].path );
+
+  // ... and the user's own saved state of the same file (the same UUID), which they have no spectrum of that is
+  //  not part of a state.
+  const string uuid = "in_state.n42-uuid";
+  show( "in_state.n42", {1} );
+  addPeak( 554.3 );
+  const long long int state = storeAs( "Mine" );
+  BOOST_REQUIRE_EQUAL( snapshot().numStandaloneFilesWithUuid( uuid ), 0 );
+
+  const string xml_path = SpecUtils::append_path( folder, UserStatePackage::SpectrumFileName );
+  string xml = read_text_file( xml_path );
+  SpecUtils::ireplace_all( xml, "<UUID>shared.n42-uuid</UUID>", ("<UUID>" + uuid + "</UUID>").c_str() );
+  BOOST_REQUIRE( xml.find( uuid ) != string::npos );
+  write_text_file( xml_path, xml );
+
+  const vector<long long> imported = UserStatePackage::importSpectrumFolders( { folder }, dbsession, user_id );
+  BOOST_REQUIRE_EQUAL( imported.size(), 1 );
+
+  const auto session_id_of = []( const long long id ) -> string {
+    DataBaseUtils::DbSession probe;
+    DataBaseUtils::DbTransaction transaction( probe );
+    const Wt::Dbo::ptr<UserFileInDb> row = probe.session()->find<UserFileInDb>().where( "id = ?" ).bind( id ).resultValue();
+    const string answer = row ? row->sessionID : string( "(no such row)" );
+    transaction.commit();
+    return answer;
+  };
+  BOOST_CHECK_EQUAL( session_id_of( imported[0] ), UserFileInDb::sm_importedSessionId );
+
+  const DbSnapshot before = snapshot();
+  BOOST_REQUIRE( before.files.count( imported[0] ) );
+  BOOST_REQUIRE_EQUAL( before.numStandaloneFilesWithUuid( uuid ), 1 );  //the imported one
+  const vector<unsigned char> imported_data = before.files.at( imported[0] ).data;
+  const int state_row = before.states.at( state ).fg;
+
+  // The user works from their state, and that work is saved: to a new row, not into the imported one.
+  load( state );
+  const shared_ptr<SpecMeas> fg = foreground();
+  const shared_ptr<SpectraFileHeader> header = m_manager->model()->fileHeader( fg );
+  BOOST_REQUIRE( header && header->dbEntry() );
+  BOOST_CHECK_EQUAL( header->dbEntry().id(), state_row );
+
+  addPeak( 776.5 );
+  header->saveToDatabase( fg );
+
+  DbSnapshot after = snapshot();
+  BOOST_REQUIRE( after.files.count( imported[0] ) );
+  BOOST_CHECK( after.files.at( imported[0] ).data == imported_data );
+  BOOST_REQUIRE( header->dbEntry() );
+  const long long int own = header->dbEntry().id();
+  BOOST_CHECK( own != imported[0] );
+  BOOST_CHECK( own != state_row );  //(never the state's row either)
+  BOOST_CHECK_EQUAL( after.numStandaloneFilesWithUuid( uuid ), 2 );
+  BOOST_CHECK( session_id_of( own ) != UserFileInDb::sm_importedSessionId );
+
+  // Working from the state again reuses the user's own row (rows do not pile up), and still not the imported one.
+  load( state );
+  const shared_ptr<SpecMeas> again = foreground();
+  const shared_ptr<SpectraFileHeader> again_header = m_manager->model()->fileHeader( again );
+  BOOST_REQUIRE( again_header );
+  addPeak( 911.2 );
+  again_header->saveToDatabase( again );
+
+  after = snapshot();
+  BOOST_CHECK_EQUAL( after.numStandaloneFilesWithUuid( uuid ), 2 );
+  BOOST_REQUIRE( again_header->dbEntry() );
+  BOOST_CHECK_EQUAL( again_header->dbEntry().id(), own );
+  BOOST_CHECK( after.files.at( imported[0] ).data == imported_data );
+
+  check_invariants( after );
+  std::filesystem::remove_all( dir );
+}//ImportedUnstoredSpectrumIsNotOverwritten
+
+
+// A spectrum file's name can be any bytes, and a "spectrum.xml" from elsewhere can lack, or overdo, its fields:
+//  such a spectrum still exports on its own (its name is then the package's, in the JSON manifest and as the
+//  file name), and what is read from a package is something that can be listed.
+BOOST_FIXTURE_TEST_CASE( UnstoredSpectrumAwkwardNamesAndFields, StateFixture )
+{
+  // Not valid UTF-8, with a DEL; and the name of a folder the importer keeps private.
+  const string odd_name = "InterSpecUserData\x7f\xff.n42", private_name = "Packages";
+  const long long int odd = showAndSaveUnstored( odd_name, 1 );
+  const long long int priv = showAndSaveUnstored( private_name, 1 );
+
+  const long long user_id = m_interspec->user().id();
+  DataBaseUtils::DbSession dbsession;
+
+  // Throws if `text` is not valid UTF-8 (as writing it to JSON does).
+  const auto check_utf8 = []( const string &text ){
+    BOOST_CHECK_NO_THROW( nlohmann::json( text ).dump() );
+  };
+
+  for( const long long int id : { odd, priv } )
+  {
+    const string &name = (id == odd) ? odd_name : private_name;
+
+    std::ostringstream zip;
+    BOOST_REQUIRE_NO_THROW( UserStatePackage::writePackage( dbsession, user_id, {}, { id }, zip ) );
+    const string dir = unzip_to_temp( zip.str(), "awkward" );
+
+    UserLibrary::Manifest manifest;
+    BOOST_REQUIRE_NO_THROW( manifest = UserLibrary::Manifest::fromJson(
+                                         read_text_file( SpecUtils::append_path( dir, UserLibrary::ManifestFileName ) ) ) );
+    BOOST_REQUIRE_EQUAL( manifest.items.size(), 1 );
+    BOOST_CHECK( !manifest.name.empty() );
+
+    // Its folder is one the importer takes, and its own name comes back exactly.
+    const string xml_path = manifest.items[0].path + "/" + UserStatePackage::SpectrumFileName;
+    BOOST_CHECK_NO_THROW( UserLibraryPackage::checkEntryName( xml_path, UserLibraryPackage::Limits() ) );
+    BOOST_CHECK( !UserLibrary::isSecretPath( xml_path ) );
+
+    const string folder = SpecUtils::append_path( dir, manifest.items[0].path );
+    UserStatePackage::SpectrumFile file;
+    BOOST_REQUIRE_NO_THROW( file = UserStatePackage::readSpectrumFolder( folder, true ) );
+    BOOST_CHECK( file.info.filename == name );
+    check_utf8( UserStatePackage::spectrumName( SpecUtils::append_path( dir, xml_path ) ) );  //as shown when importing
+    check_utf8( UserStatePackage::packageFileName( {}, { name } ) );
+
+    vector<long long> imported;
+    BOOST_REQUIRE_NO_THROW( imported = UserStatePackage::importSpectrumFolders( { folder }, dbsession, user_id ) );
+    BOOST_REQUIRE_EQUAL( imported.size(), 1 );
+    BOOST_CHECK( snapshot().files.at( imported[0] ).filename == name );
+
+    std::filesystem::remove_all( dir );
+  }//for( loop over the awkwardly named spectra )
+
+  // A "spectrum.xml" InterSpec did not write: no file name, over-long text, and far too large.
+  {
+    std::ostringstream zip;
+    BOOST_REQUIRE_NO_THROW( UserStatePackage::writePackage( dbsession, user_id, {}, { priv }, zip ) );
+    const string dir = unzip_to_temp( zip.str(), "awkward_fields" );
+    const UserLibrary::Manifest manifest
+                  = UserLibrary::Manifest::fromJson( read_text_file( SpecUtils::append_path( dir, UserLibrary::ManifestFileName ) ) );
+    BOOST_REQUIRE_EQUAL( manifest.items.size(), 1 );
+    const string folder = SpecUtils::append_path( dir, manifest.items[0].path );
+    const string xml_path = SpecUtils::append_path( folder, UserStatePackage::SpectrumFileName );
+    const string xml = read_text_file( xml_path );
+
+    const string name_open = "<Filename>", name_close = "</Filename>", no_description = "<Description/>";
+    const size_t start = xml.find( name_open ), stop = xml.find( name_close );
+    BOOST_REQUIRE( (start != string::npos) && (stop != string::npos) && (stop > start) );
+    BOOST_REQUIRE( xml.find( no_description ) != string::npos );
+
+    // Without a name, it is listed by its file's.
+    string no_name = xml;
+    no_name.erase( start, stop + name_close.size() - start );
+    write_text_file( xml_path, no_name );
+    UserStatePackage::SpectrumFile file;
+    BOOST_REQUIRE_NO_THROW( file = UserStatePackage::readSpectrumFolder( folder, false ) );
+    BOOST_CHECK( !file.info.filename.empty() );
+    BOOST_CHECK_EQUAL( file.info.filename, SpecUtils::filename( file.path ) );
+
+    // Text shown wherever the file is listed is bounded.
+    string long_text = xml;
+    long_text.replace( start + name_open.size(), stop - (start + name_open.size()), string( 100000, 'x' ) );
+    SpecUtils::ireplace_all( long_text, no_description.c_str(), ("<Description>" + string( 100000, 'y' ) + "</Description>").c_str() );
+    write_text_file( xml_path, long_text );
+    BOOST_REQUIRE_NO_THROW( file = UserStatePackage::readSpectrumFolder( folder, false ) );
+    BOOST_CHECK_EQUAL( file.info.filename.size(), 255 );
+    BOOST_CHECK_EQUAL( file.info.description.size(), 4096 );
+
+    // And a file this large is not one spectrum's fields.
+    write_text_file( xml_path, xml + "<!--" + string( 2*1024*1024, ' ' ) + "-->" );
+    BOOST_CHECK_THROW( UserStatePackage::readSpectrumFolder( folder, false ), std::exception );
+
+    write_text_file( xml_path, xml );
+    BOOST_CHECK_NO_THROW( UserStatePackage::readSpectrumFolder( folder, true ) );
+    std::filesystem::remove_all( dir );
+  }
+}//UnstoredSpectrumAwkwardNamesAndFields
+
+
+// A package with a saved state and a spectrum file that is not part of one goes through the package importer:
+//  both are items for the database, and bad spectrum folders are refused.
+BOOST_FIXTURE_TEST_CASE( StatesAndUnstoredSpectraThroughUserLibrary, StateFixture )
+{
+  string previous_user_dir;
+  try
+  {
+    previous_user_dir = InterSpec::writableDataDirectory();
+  }catch( std::exception & )
+  {
+  }
+
+  const string user_dir = SpecUtils::append_path( SpecUtils::temp_dir(), "SpecPkgUser_" + UserLibrary::newUuid().substr( 0, 8 ) );
+  std::filesystem::create_directories( user_dir );
+  InterSpec::setWritableDataDirectory( user_dir );
+  UserLibrary::notifyChanged();
+  BOOST_REQUIRE( UserLibrary::available() );
+
+  const long long int loose = showAndSaveUnstored( "loose.n42", 1 );
+  show( "in_state.n42", {1, 2} );
+  addPeak( 554.3 );
+  const long long int state = storeAs( "A state" );
+
+  const long long user_id = m_interspec->user().id();
+  DataBaseUtils::DbSession dbsession;
+
+  // 1) As exported from the "Previous..." window, with both checked.
+  {
+    const string pkg = SpecUtils::append_path( user_dir, "mixed.ispkg" );
+    {
+      std::ofstream out( pkg.c_str(), ios::out | ios::binary | ios::trunc );
+      UserStatePackage::writePackage( dbsession, user_id, { state }, { loose }, out );
+    }
+    BOOST_CHECK( UserLibraryPackage::looksLikePackage( SpecUtils::filename( pkg ), pkg ) );
+
+    const shared_ptr<UserLibraryPackage::Inspection> insp = UserLibraryPackage::inspect( pkg, SpecUtils::filename( pkg ) );
+    BOOST_REQUIRE( insp );
+    BOOST_REQUIRE_MESSAGE( insp->error.empty(), insp->error );
+    BOOST_CHECK_EQUAL( insp->manifest.name, "Saved states (1), and spectra (1)" );
+    BOOST_REQUIRE_EQUAL( insp->items.size(), 2 );
+    BOOST_CHECK( insp->skipped.empty() );
+
+    string state_folder, spectrum_folder;
+    for( const UserLibraryPackage::IncomingItem &item : insp->items )
+    {
+      BOOST_CHECK( item.validation.status == UserLibrary::Status::Ok );
+      BOOST_CHECK( !item.hashMismatch );
+      BOOST_CHECK( item.state == UserLibraryPackage::ItemState::New );
+      BOOST_CHECK( item.conflicts.empty() );
+      if( item.typeId == UserStatePackage::SpectrumTypeId )
+      {
+        spectrum_folder = item.found.path;
+        BOOST_REQUIRE_EQUAL( item.validation.names.size(), 1 );
+        BOOST_CHECK_EQUAL( item.validation.names[0], "loose.n42" );
+      }else
+      {
+        BOOST_CHECK_EQUAL( item.typeId, UserStatePackage::TypeId );
+        state_folder = item.found.path;
+      }
+    }//for( loop over items )
+    BOOST_REQUIRE( !state_folder.empty() && !spectrum_folder.empty() );
+
+    const DbSnapshot before = snapshot();
+    BOOST_CHECK_EQUAL( UserStatePackage::importStateFolders( { state_folder }, dbsession, user_id, "test-session" ).size(), 1 );
+    const vector<long long> spectra = UserStatePackage::importSpectrumFolders( { spectrum_folder }, dbsession, user_id );
+    BOOST_REQUIRE_EQUAL( spectra.size(), 1 );
+
+    const DbSnapshot after = snapshot();
+    check_invariants( after );
+    BOOST_CHECK_EQUAL( after.topLevelUserStates().size(), before.topLevelUserStates().size() + 1 );
+    BOOST_REQUIRE( after.files.count( spectra[0] ) );
+    BOOST_CHECK( !after.files.at( spectra[0] ).partOfState );
+    BOOST_CHECK_EQUAL( after.numStandaloneFilesWithUuid( "loose.n42-uuid" ), 2 );
+
+    // Neither is installed as files.
+    BOOST_CHECK( !UserLibraryPackage::removeDatabaseItems( *insp ) );
+    BOOST_CHECK( !SpecUtils::is_directory( state_folder ) && !SpecUtils::is_directory( spectrum_folder ) );
+    UserLibraryPackage::discard( *insp );
+    BOOST_CHECK( UserLibrary::installedPackages().empty() );
+    BOOST_CHECK( UserLibrary::items( UserStatePackage::SpectrumTypeId, true ).empty() );
+  }
+
+  // 2) A state's spectrum file is exported with its state, never on its own; nor is another user's, or nothing.
+  {
+    const int state_file = snapshot().states.at( state ).fg;
+    BOOST_REQUIRE( state_file >= 0 );
+    BOOST_CHECK_THROW( UserStatePackage::spectrumFiles( dbsession, user_id, state_file ), std::exception );
+    BOOST_CHECK_THROW( UserStatePackage::spectrumFiles( dbsession, user_id + 1000, loose ), std::exception );
+    BOOST_CHECK_THROW( UserStatePackage::spectrumFiles( dbsession, user_id, -1 ), std::exception );
+
+    std::ostringstream out;
+    BOOST_CHECK_THROW( UserStatePackage::writePackage( dbsession, user_id, {}, { loose, state_file }, out ), std::exception );
+    BOOST_CHECK_THROW( UserStatePackage::writePackage( dbsession, user_id, {}, {}, out ), std::exception );
+    BOOST_CHECK( out.str().empty() );
+
+    // What the "Previous..." window lists (not part of a state, and no snapshot parent) is what can be
+    //  exported - even a row a state points to some other way, so no row it lets be checked stops an export.
+    //  (Checked through a session that has not already read the row.)
+    {
+      DataBaseUtils::DbTransaction transaction( dbsession );
+      dbsession.session()->execute( "UPDATE UserFileInDb SET OtherFileOfState_id = ? WHERE id = ?" )
+        .bind( state ).bind( loose );
+      transaction.commit();
+    }
+    {
+      DataBaseUtils::DbSession fresh;
+      BOOST_CHECK_NO_THROW( UserStatePackage::spectrumFiles( fresh, user_id, loose ) );
+    }
+    {
+      DataBaseUtils::DbTransaction transaction( dbsession );
+      dbsession.session()->execute( "UPDATE UserFileInDb SET OtherFileOfState_id = NULL WHERE id = ?" ).bind( loose );
+      transaction.commit();
+    }
+  }
+
+  // 3) Bad spectrum folders: written by a newer InterSpec, a path out of the folder, two spectra, a missing one.
+  {
+    const UserStatePackage::StateFiles files = UserStatePackage::spectrumFiles( dbsession, user_id, loose );
+    string spectrum_xml;
+    for( const auto &f : files.files )
+    {
+      if( f.first == UserStatePackage::SpectrumFileName )
+        spectrum_xml = *f.second;
+    }
+    BOOST_REQUIRE( !spectrum_xml.empty() );
+
+    const auto make_package = [&]( const string &tag, const string &xml, const bool with_spectrum ) -> string {
+      const string pkg = SpecUtils::append_path( user_dir, tag + ".ispkg" );
+      std::ofstream out( pkg.c_str(), ios::out | ios::binary | ios::trunc );
+      ZipArchive::ZipWriter zip( out );
+      zip.add_file( UserLibrary::ManifestFileName,
+                    R"({"format_version":1,"id":")" + tag + R"(","name":")" + tag + R"(","version":"1"})" );
+      for( const auto &f : files.files )
+      {
+        const string path = string( UserStatePackage::SpectrumPackageFolder ) + "/s/" + f.first;
+        if( f.first == UserStatePackage::SpectrumFileName )
+          zip.add_file( path, xml );
+        else if( with_spectrum )
+          zip.add_file( path, *f.second );
+      }
+      zip.finish();
+      return pkg;
+    };
+
+    const auto status_of = [&]( const string &pkg ) -> UserLibrary::Status {
+      const shared_ptr<UserLibraryPackage::Inspection> insp = UserLibraryPackage::inspect( pkg, SpecUtils::filename( pkg ) );
+      BOOST_REQUIRE( insp && insp->error.empty() );
+      BOOST_REQUIRE_EQUAL( insp->items.size(), 1 );
+      BOOST_CHECK_EQUAL( insp->items[0].typeId, UserStatePackage::SpectrumTypeId );
+      const UserLibrary::Status status = insp->items[0].validation.status;
+      UserLibraryPackage::discard( *insp );
+      return status;
+    };
+
+    BOOST_CHECK( status_of( make_package( "good", spectrum_xml, true ) ) == UserLibrary::Status::Ok );
+
+    string newer = spectrum_xml;
+    SpecUtils::ireplace_all( newer, "InterSpecStoredSpectrum version=\"1\"", "InterSpecStoredSpectrum version=\"99\"" );
+    BOOST_REQUIRE( newer != spectrum_xml );
+    BOOST_CHECK( status_of( make_package( "newer", newer, true ) ) == UserLibrary::Status::NeedsNewer );
+
+    string escape = spectrum_xml;
+    const size_t pos = escape.find( "path=\"" );
+    BOOST_REQUIRE( pos != string::npos );
+    escape.replace( pos, 6, "path=\"../" );
+    BOOST_CHECK( status_of( make_package( "escape", escape, true ) ) == UserLibrary::Status::Unreadable );
+
+    string two = spectrum_xml;
+    const size_t file_start = two.find( "<SpectrumFile" ), file_end = two.find( "</SpectrumFile>" );
+    BOOST_REQUIRE( (file_start != string::npos) && (file_end != string::npos) && (file_end > file_start) );
+    two.insert( file_start, two.substr( file_start, file_end + 15 - file_start ) );
+    BOOST_CHECK( status_of( make_package( "two", two, true ) ) == UserLibrary::Status::Unreadable );
+
+    BOOST_CHECK( status_of( make_package( "missing", spectrum_xml, false ) ) == UserLibrary::Status::Unreadable );
+  }
+
+  m_interspec->resetCurrentAppStateDbId();
+  if( !previous_user_dir.empty() && SpecUtils::is_directory( previous_user_dir ) )  //(an earlier test's, removed, if not)
+    InterSpec::setWritableDataDirectory( previous_user_dir );
+  UserLibrary::notifyChanged();
+  std::filesystem::remove_all( user_dir );
+}//StatesAndUnstoredSpectraThroughUserLibrary
 
 
 // Names the importer would refuse ("Packages" and the like are private folders to it; DEL, invalid UTF-8) are

@@ -58,6 +58,16 @@ imports it, to tell.  Importing a state you already have adds it as another save
 Imported states are not installed as a package, so they do not appear on the <em>Installed</em> or <em>By type</em> tabs;
 manage them in <em>File</em> &rarr; <em>Previous…</em>.
 </p>
+<p>
+The spectra listed there under <em>Spectra opened, but not explicitly stored</em> - spectrum files <b>InterSpec</b> kept, with
+the peaks and other work you did on them, without you storing a state - can be exported the same way: check <em>Select</em>,
+check the spectra (alone, or along with states), and use <em>Export</em> (<code>&lt;file name&gt;.spectrum.ispkg</code> for one
+spectrum, <code>user_spectra_&lt;date&gt;_InterSpec.ispkg</code> for several, <code>user_states_&lt;date&gt;_InterSpec.ispkg</code>
+when there are states too).  A spectrum that is open in <b>InterSpec</b> at the moment can not be checked.  Importing the
+file adds the checked spectra back under <em>Spectra opened, but not explicitly stored</em>, so opening the same spectrum file
+on that computer offers to pick up the work.  A spectrum you already have (made from the same file) is marked, and not checked;
+importing it anyway adds it as another entry.
+</p>
 
 <h2>Which item is used</h2>
 <p>
@@ -103,6 +113,7 @@ A package is a zip file laid out like the user data folder, so you can also make
   <tr><td><code>color_themes/</code></td><td>Color themes (<code>.json</code>, as the <em>Color Themes</em> window exports them)</td></tr>
   <tr><td><code>reference_spectra/</code></td><td>Reference spectra; each folder in it is one set</td></tr>
   <tr><td><code>app_states/</code></td><td>Saved app states: one folder per state, with a <code>state.xml</code>, its spectra (<code>spectra/*.n42</code>; displayed, and other open files), and its tags (<code>tags/</code>); added to <b>InterSpec</b>'s database when imported, not installed as files</td></tr>
+  <tr><td><code>app_spectra/</code></td><td>Spectra opened, but not explicitly stored: one folder per spectrum file, with a <code>spectrum.xml</code> and the spectrum (<code>.n42</code>, with its peaks and other work); added to <b>InterSpec</b>'s database when imported, not installed as files</td></tr>
   <tr><td><code>llm_knowledge/</code></td><td>AI assistant knowledge: one folder per skill, with a <code>SKILL.md</code> (and optional <code>references/</code>)</td></tr>
   <tr><td><code>llm_agents/</code></td><td>AI assistant agent definitions (<code>.xml</code>, in the format of <code>llm_agent_MainAgent.xml</code>); read when <b>InterSpec</b> starts</td></tr>
 </table>
