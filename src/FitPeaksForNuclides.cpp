@@ -9377,6 +9377,7 @@ std::vector<PeakDef> compute_observable_peaks(
         //  refit like any other (see fit_peaks_for_nuclide_relactauto, before translate_peaks_to_orig_cal).
         Wt::WFlags<PeakFitLM::PeakFitLMOptions> refine_amount = observable_refit_freedom( roi_peaks, det_type, config );
         refine_amount |= PeakFitLM::PeakFitLMOptions::NoSparseDataLikelihood;
+        refine_amount |= PeakFitLM::PeakFitLMOptions::AllowNegativeAmplitudes;  // as this refit was tuned with
 
         // Use fit_peaks_in_spectrum_LM rather than refitPeaksThatShareROI_LM: when a peak becomes
         // INSIGNIFICANT in the (honest) refit it is reported in `lost_peaks` and DROPPED here.

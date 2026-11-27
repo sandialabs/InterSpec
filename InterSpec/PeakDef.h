@@ -962,16 +962,25 @@ public:
   static bool skew_parameter_fit_by_default( const SkewType skew_type, const CoefficientType coefficient,
                                              const std::vector<std::shared_ptr<const PeakDef>> &peaks );
 
-  /** Moves a fit's skew starting values off a point the fit could never leave.
-
-   For the GADRAS types, when both tail amplitudes (SkewPar0/1) are zero the shape is an exact
-   Gaussian, and the derivative w.r.t. every skew coefficient is zero there; so in that case each
-   amplitude being fit is set to its #skew_parameter_range starting value.  No-op for other types.
+  /** Moves a fit's skew starting values off a point the fit could never leave: where the shape is an
+   exact Gaussian, and its derivative with respect to the coefficient(s) that would give it a tail is
+   zero.  Those coefficients, if being fit, are set to their #skew_parameter_range starting value:
+   - the GADRAS types' two tail amplitudes (SkewPar0/1), when both are zero;
+   - DoubleBortel's second tail (`tau2 - tau1` and `eta`), when both are zero;
+   - VoigtPlusBortel's Lorentzian width, when zero, only if built with the true Voigt
+     (`USE_PSEUDO_VOIGT_DISTRIBUTION` 0).
+   No-op otherwise: e.g., Bortel's tau, and the pseudo-Voigt's Lorentzian width, are zero on their
+   lower bound, but the shape's derivative with respect to them is not zero there, so a fit can
+   leave it - and a value a fit ended on is kept.  (A new `PeakDef` has all its skew coefficients
+   zero.)
 
    `values` and `is_fit` are indexed from SkewPar0, and are `num_skew_parameters(skew_type)` long.
    */
   static void avoid_stationary_skew_start( const SkewType skew_type, std::vector<double> &values,
                                            const std::vector<bool> &is_fit );
+
+  /** As above, for `peak`'s own skew coefficients (of its #skewType, those it fits). */
+  static void avoid_stationary_skew_start( PeakDef &peak );
 
 public:
   PeakDef();

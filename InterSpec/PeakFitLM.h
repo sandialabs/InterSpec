@@ -195,11 +195,29 @@ enum PeakFitLMOptions
    */
   ForcePoissonLikelihood = 0x400,
 
+  /** By default, in a ROI where the mean or width of a peak is being fit, no peak may have a negative
+   amplitude: there, a negative amplitude is the peak shape being used to fit a dip, or to cancel
+   against the continuum or a neighbouring peak - measured on GADRAS-simulated spectra (2026-11), the
+   constraint leaves a quarter fewer wildly wrong areas.  The amplitudes are then the constrained
+   least-squares fit: some may be held at zero (usually those the data would make negative), with
+   the rest of the ROI fit without them.  (With every peak's shape fixed,
+   the amplitudes are plain linear estimates, and may be negative - which is what keeps the area of a
+   peak consistent with zero unbiased, e.g. for a detection limit.  Except, as before this option: a
+   chi2 fit whose continuum has a coefficient held fixed fits the amplitudes by L-M, never negative.)
+
+   This option lets amplitudes be negative where the shapes are fit too, for fits whose acceptance
+   tests were tuned with that: the peak search's background-peak recovery (without it, ~9% more peaks
+   are recovered, 29% of them unexplained) and fit-peaks-for-nuclides' observable refit.  Every other
+   fit gets the constraint - the peak search (including the peaks it gives the isotopics tool to start
+   from, which can move that tool's answer on a few hard spectra), refits, and the isotopics GUI's.
+   */
+  AllowNegativeAmplitudes = 0x100,
+
 };//enum PeakFitLMOptions
 
 
-/** Diagnostics of the Poisson-likelihood fits on the calling thread since the last
- `take_fit_objective_diagnostics()`; for evaluation tools.
+/** Diagnostics of the fits on the calling thread since the last `take_fit_objective_diagnostics()`
+ (the Poisson-likelihood fits, and the solver's work for every fit); for evaluation tools.
  */
 struct FitObjectiveDiagnostics
 {
@@ -215,6 +233,37 @@ struct FitObjectiveDiagnostics
   /** The number of ROIs refit by Poisson maximum likelihood because their data were sparse (not
    counted with `ForcePoissonLikelihood`). */
   size_t sparse_rois = 0;
+
+  /** The work the non-linear solver did.  A "solve" is one `ceres::Solve(...)` call - the chi2 fit,
+   each retry of it, and each IRLS pass, are all one each. */
+  size_t num_solves = 0;
+
+  /** Trust-region steps taken, and rejected, over all the solves. */
+  size_t num_successful_steps = 0;
+  size_t num_unsuccessful_steps = 0;
+
+  /** The cost-only, and cost-plus-Jacobian, evaluations the solver asked for; and the steps of its
+   (bounds) line search, which are among them. */
+  size_t num_residual_evals = 0;
+  size_t num_jacobian_evals = 0;
+  size_t num_line_search_steps = 0;
+
+  /** The model evaluations made with `double`, and with `ceres::Jet`, by anything: the solver, the
+   IRLS merit, the covariance and the uncertainty propagation.  A Jacobian takes one Jet evaluation
+   for every eight free parameters. */
+  size_t num_double_evals = 0;
+  size_t num_jet_evals = 0;
+
+  /** Solves that hit the iteration limit and were run again, and those that then fell back to
+   numerical differentiation. */
+  size_t num_iteration_limit_retries = 0;
+  size_t num_numeric_diff_fallbacks = 0;
+
+  /** Fit parameters that ended on one of their bounds, over all the fits. */
+  size_t num_pars_on_bound = 0;
+
+  /** Seconds the solver reported spending, over all the solves. */
+  double solver_seconds = 0.0;
 };//struct FitObjectiveDiagnostics
 
 /** Returns, then resets, the calling thread's `FitObjectiveDiagnostics`. */

@@ -1502,10 +1502,17 @@ BOOST_AUTO_TEST_CASE( mass_fraction_constraint_narrow_high_window )
   BOOST_REQUIRE_NO_THROW( sol = RelActCalcAuto::solve( options, tc.foreground, tc.background, tc.det, {},
                                     PeakFitUtils::coarse_det_type( tc.foreground, nullptr ), nullptr ) );
 
-  BOOST_CHECK_MESSAGE( sol.m_status == RelActCalcAuto::RelActAutoSolution::Status::Success,
+  string warnings;
+  for( const string &w : sol.m_warnings )
+    warnings += "\n  " + w;
+  // A usable solve is all this test needs: it is about the window.  (The solve can end with a
+  //  near-degenerate direction, and so be `UsableWithWarnings`, depending on which weak peaks the
+  //  automated search seeds it with.)
+  const bool usable = RelActCalcAuto::RelActAutoSolution::is_usable_status( sol.m_status );
+  BOOST_CHECK_MESSAGE( usable,
                        "Narrow-high-window solve failed: status=" << static_cast<int>(sol.m_status)
-                       << ", error='" << sol.m_error_message << "'" );
-  if( sol.m_status != RelActCalcAuto::RelActAutoSolution::Status::Success )
+                       << ", error='" << sol.m_error_message << "', warnings:" << warnings );
+  if( !usable )
     return;
 
   const double f235 = sol.mass_enrichment_fraction( u235, 0 ).first;

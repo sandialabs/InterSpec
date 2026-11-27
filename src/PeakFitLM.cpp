@@ -244,6 +244,25 @@ FitObjectiveDiagnostics take_fit_objective_diagnostics()
 }
 
 
+/** Adds the work of one `ceres::Solve(...)` to the calling thread's diagnostics. */
+static void record_solve_diagnostics( const ceres::Solver::Summary &summary )
+{
+  const auto count = []( const int value ) -> size_t {
+    return (value > 0) ? static_cast<size_t>(value) : size_t(0);
+  };
+
+  FitObjectiveDiagnostics &diag = tl_fit_objective_diagnostics;
+  diag.num_solves += 1;
+  diag.num_successful_steps += count( summary.num_successful_steps );
+  diag.num_unsuccessful_steps += count( summary.num_unsuccessful_steps );
+  diag.num_residual_evals += count( summary.num_residual_evaluations );
+  diag.num_jacobian_evals += count( summary.num_jacobian_evaluations );
+  diag.num_line_search_steps += count( summary.num_line_search_steps );
+  if( summary.total_time_in_seconds > 0.0 )
+    diag.solver_seconds += summary.total_time_in_seconds;
+}//record_solve_diagnostics(...)
+
+
 /** The options to actually fit with: when the data has a negative channel (e.g., a
  background-subtracted spectrum), where Poisson statistics do not apply, the likelihood is turned off.
  Idempotent.  Throws if both `ForcePoissonLikelihood` and `NoSparseDataLikelihood` are given.
@@ -456,6 +475,9 @@ struct RoiInfo
 
   /** The continuum spectrum of an `External` continuum ROI; null for other continuum types. */
   std::shared_ptr<const SpecUtils::Measurement> external_continuum;
+
+  /** Whether the mean or width of any of the ROI's peaks is being fit. */
+  bool fits_peak_shape = false;
 };//struct RoiInfo
 
 
@@ -758,7 +780,10 @@ struct PeakFitDiffCostFunction
       // Count how many peaks have Sigma being fit
       roi.num_fit_sigmas = 0;
       for( const auto &p : roi.peaks )
+      {
         roi.num_fit_sigmas += p->fitFor( PeakDef::Sigma ) ? 1 : 0;
+        roi.fits_peak_shape |= (p->fitFor( PeakDef::Sigma ) || p->fitFor( PeakDef::Mean ));
+      }
 
       roi.data_area = 0.0;
       if( data && (roi.upper_channel >= roi.lower_channel) )
@@ -920,9 +945,11 @@ struct PeakFitDiffCostFunction
     }//for( const RoiInfo &roi : m_rois )
 
     // Check all ROIs have positive DOF
+    m_roi_dofs.resize( m_rois.size() );
     for( size_t i = 0; i < m_rois.size(); ++i )
     {
-      if( dof_for_roi( i ) <= 0.0 )
+      m_roi_dofs[i] = dof_for_roi( i );
+      if( m_roi_dofs[i] <= 0.0 )
         throw runtime_error( "PeakFitDiffCostFunction: not enough data channels to fit parameters in ROI"
                      + ((m_num_spectra > 1) ? (" (spectrum " + std::to_string(m_rois[i].spectrum_index) + ")") : string()) );
     }
@@ -1263,15 +1290,27 @@ struct PeakFitDiffCostFunction
   }//apply_skew_to_peaks(...)
 
 
+  /** The peaks, and residuals, for the given fit parameters.
+
+   @param residuals_only The peaks returned will not be used (i.e., only `residuals` is wanted), so
+          what the starting peaks pass on to them - the user's options, sources, and so on - is
+          skipped.
+   */
   template<typename PeakType,typename T>
   vector<PeakType> parametersToPeaks( const T * const params, const T * const uncertainties, T *residuals,
                                       const double * const covariance = nullptr,
                                       const size_t num_total_pars = 0,
-                                      std::vector<std::vector<double>> * const roi_models = nullptr ) const
+                                      std::vector<std::vector<double>> * const roi_models = nullptr,
+                                      const bool residuals_only = false ) const
   {
     // Each ROI writes only its own entry, so the ROIs may be processed concurrently.
     if( roi_models )
       roi_models->assign( m_rois.size(), std::vector<double>() );
+
+    if constexpr ( std::is_same_v<T, double> )
+      tl_fit_objective_diagnostics.num_double_evals += 1;
+    else
+      tl_fit_objective_diagnostics.num_jet_evals += 1;
 
     std::unique_ptr<vector<T>> local_residuals;
     if( !residuals )
@@ -1321,6 +1360,7 @@ struct PeakFitDiffCostFunction
       const T * const roi_params = params + param_offset;
 
       vector<PeakType> peaks, fixed_amp_peaks;
+      peaks.reserve( num_roi_peaks );
 
       // Compute min/max means across this ROI for sigma interpolation
       T min_mean = T( std::numeric_limits<double>::infinity() );
@@ -1526,6 +1566,8 @@ struct PeakFitDiffCostFunction
       assert( !irls_roi || (m_irls_variances[roi_idx].size() == nchannel) );
       const double * const irls_variances = irls_roi ? m_irls_variances[roi_idx].data() : nullptr;
 
+      const bool nonneg_amps = m_nonneg_amplitudes && roi.fits_peak_shape;
+
       if( roi.offset_type == PeakContinuum::OffsetType::External )
       {
         const shared_ptr<const SpecUtils::Measurement> &external_continuum = roi.external_continuum;
@@ -1551,7 +1593,8 @@ struct PeakFitDiffCostFunction
                                       irls_variances, external_counts.data(), nchannel,
                                       roi.offset_type, nullptr, T(roi.ref_energy),
                                       means, sigmas, fixed_amp_peaks, m_skew_type, skew_pars.data(),
-                                      amplitudes, cont_coeffs, amp_uncerts, cont_uncerts, &peak_counts[0] );
+                                      amplitudes, cont_coeffs, amp_uncerts, cont_uncerts, &peak_counts[0],
+                                      nonneg_amps );
 
           assert( peaks.size() == amplitudes.size() );
           for( size_t pi = 0; pi < peaks.size(); ++pi )
@@ -1588,7 +1631,7 @@ struct PeakFitDiffCostFunction
                                              roi.offset_type, nullptr, T(roi.ref_energy),
                                              means, sigmas, fixed_amp_peaks, m_skew_type, skew_pars.data(),
                                              amplitudes, cont_coeffs, amp_uncerts, cont_uncerts,
-                                             &peak_counts[0] );
+                                             &peak_counts[0], nullptr, nonneg_amps );
           }
 
           assert( peaks.size() == amplitudes.size() );
@@ -1649,6 +1692,8 @@ struct PeakFitDiffCostFunction
       {
         // LLS continuum: fit continuum coefficients simultaneously with amplitudes
         vector<T> means, sigmas;
+        means.reserve( peaks.size() );
+        sigmas.reserve( peaks.size() );
         for( const auto &p : peaks )
         {
           means.push_back( p.mean() );
@@ -1669,7 +1714,7 @@ struct PeakFitDiffCostFunction
                                         roi.offset_type, step_coeffs.empty() ? nullptr : step_coeffs.data(),
                                         T(roi.ref_energy), means, sigmas, fixed_amp_peaks, m_skew_type,
                                         skew_pars.data(), amplitudes, cont_coeffs, amp_uncerts, cont_uncerts,
-                                        &peak_counts[0] );
+                                        &peak_counts[0], nonneg_amps );
         }else
         {
           PeakFit::fit_amp_and_offset_imp( energies, channel_counts, nullptr, nchannel,
@@ -1678,7 +1723,7 @@ struct PeakFitDiffCostFunction
                                            T(roi.ref_energy),
                                            means, sigmas, fixed_amp_peaks, m_skew_type, skew_pars.data(),
                                            amplitudes, cont_coeffs, amp_uncerts, cont_uncerts,
-                                           &peak_counts[0] );
+                                           &peak_counts[0], nullptr, nonneg_amps );
         }
         assert( peaks.size() == amplitudes.size() );
         for( size_t pi = 0; pi < peaks.size(); ++pi )
@@ -1732,23 +1777,24 @@ struct PeakFitDiffCostFunction
 
       // `chi2` is always the modified-Neyman chi2, which is what gets stamped as Chi2DOF, however
       //  the ROI is fit; see the notes on the fit statistic in `PeakFitLMOptions`.
-      T chi2( 0.0 );
+      //  (Summed as plain numbers: nothing is differentiated with respect to it.)
+      double chi2 = 0.0;
       for( size_t ch = 0; ch < nchannel; ++ch )
       {
         const double ndata = channel_counts[ch];
         if( ndata >= PEAK_FIT_MIN_CHANNEL_UNCERT )
-          roi_residuals[ch] = (T(ndata) - peak_counts[ch]) / T(sqrt(ndata));
+          roi_residuals[ch] = (ndata - peak_counts[ch]) * (1.0 / sqrt(ndata));
         else
           roi_residuals[ch] = peak_counts[ch]; // ad-hoc, follows PeakFitChi2Fcn
-        chi2 += roi_residuals[ch] * roi_residuals[ch];
+        chi2 += PeakFit::scalar_value( roi_residuals[ch] ) * PeakFit::scalar_value( roi_residuals[ch] );
 
         if( irls_variances )
         {
-          roi_residuals[ch] = (T(ndata) - peak_counts[ch]) / T(sqrt(irls_variances[ch]));
+          roi_residuals[ch] = (ndata - peak_counts[ch]) * (1.0 / sqrt(irls_variances[ch]));
         }else if( m_objective == FitObjective::PoissonAllInCeres )
         {
           if( !m_fisher_variances.empty() )
-            roi_residuals[ch] = (T(ndata) - peak_counts[ch]) / T(sqrt(m_fisher_variances[roi_idx][ch]));
+            roi_residuals[ch] = (ndata - peak_counts[ch]) * (1.0 / sqrt(m_fisher_variances[roi_idx][ch]));
           else
             roi_residuals[ch] = PeakFitLMObjective::poisson_deviance_residual( std::max( ndata, 0.0 ),
                                                                 peak_counts[ch], deviance_floor );
@@ -1768,8 +1814,9 @@ struct PeakFitDiffCostFunction
         }
       }//if( roi_models )
 
-      const double dof_val = dof_for_roi( roi_idx );
-      const T chi2_dof = (dof_val > 0.0) ? (chi2 / T(dof_val)) : T(0.0);
+      const double dof_val = m_roi_dofs[roi_idx];
+      assert( dof_val == dof_for_roi( roi_idx ) );
+      const T chi2_dof( (dof_val > 0.0) ? (chi2 / dof_val) : 0.0 );
       for( PeakType &p : peaks )
         p.set_coefficient( chi2_dof, PeakDef::Chi2DOF );
 
@@ -1900,6 +1947,9 @@ struct PeakFitDiffCostFunction
         }//for( size_t pi = 0; pi < peaks.size(); ++pi )
       }//if( PunishForPeakBeingStatInsig )
 #endif //( ENABLE_PUNISH_STAT_INSIG_PEAKS )
+
+      if( residuals_only )
+        return peaks;
 
       // --- Inherit user-selected options from matching starting peaks ---
       assert( roi.peaks.size() == peaks.size() );
@@ -2382,12 +2432,14 @@ struct PeakFitDiffCostFunction
     {
       T const * const pars = parameters[0];
       const T * const uncertainties = nullptr;
+      const bool residuals_only = true;
       if constexpr ( std::is_same_v<T, double> )
       {
-        parametersToPeaks<PeakDef,double>( pars, uncertainties, residuals );
+        parametersToPeaks<PeakDef,double>( pars, uncertainties, residuals, nullptr, 0, nullptr, residuals_only );
       }else
       {
-        parametersToPeaks<PeakDefImpWithCont<T>,T>( pars, uncertainties, residuals );
+        parametersToPeaks<PeakDefImpWithCont<T>,T>( pars, uncertainties, residuals, nullptr, 0, nullptr,
+                                                    residuals_only );
       }
     }catch( std::exception &e )
     {
@@ -2903,11 +2955,13 @@ struct PeakFitDiffCostFunction
                                  + roi.peaks.size() + fit_amp_num;
         const double amp_scale = roi_amp_par_scale( roi, i );
 
-        // The all-in-Ceres objective lets a peak's area go negative, as the LLS does for every other
-        //  objective, so a peak consistent with zero is not clipped (which biases it up); the
-        //  deviance residuals stay finite where the model dips below zero.  Otherwise a peak area
-        //  cannot be negative.  The bound's magnitude just keeps a runaway in check.
-        const bool allow_negative = (m_objective == FitObjective::PoissonAllInCeres);
+        // The all-in-Ceres objective lets a peak's area go negative where the LLS would for every
+        //  other objective (see `m_nonneg_amplitudes`), so a peak consistent with zero is not clipped
+        //  (which biases it up); the deviance residuals stay finite where the model dips below zero.
+        //  Otherwise a peak area cannot be negative.  The bound's magnitude just keeps a runaway in
+        //  check.
+        const bool allow_negative = (m_objective == FitObjective::PoissonAllInCeres)
+                                    && !(m_nonneg_amplitudes && roi.fits_peak_shape);
         pars[amp_index] = roi.peaks[i]->amplitude() / amp_scale;
         if( !std::isfinite(pars[amp_index]) || (!allow_negative && (pars[amp_index] < 0.0)) )
           pars[amp_index] = 0.0;
@@ -3245,6 +3299,11 @@ public:
    */
   std::vector<std::vector<double>> m_fisher_variances;
 
+  /** No peak may have a negative amplitude, in a ROI where the mean or width of a peak is being fit
+   (`RoiInfo::fits_peak_shape`); see `PeakFitLMOptions::AllowNegativeAmplitudes`.
+   */
+  const bool m_nonneg_amplitudes = !m_options.test( PeakFitLM::PeakFitLMOptions::AllowNegativeAmplitudes );
+
   /** When `skew_parameter_count()` long, the starting values of the shared skew block, in place of
    those taken from the input peaks (clamped to the bounds) - so a joint fit can be restarted from a
    previous solution's skew relation, both anchors included.
@@ -3252,6 +3311,9 @@ public:
   std::vector<double> m_skew_block_start;
 
   const std::vector<RoiInfo> m_rois;
+
+  /** `dof_for_roi(...)` of each ROI (it does not change, and is asked for at every evaluation). */
+  std::vector<double> m_roi_dofs;
   const size_t m_total_num_peaks;
   const bool m_fit_skew_energy_dependence;
   const double m_skew_anchor_lower_energy;
@@ -3676,23 +3738,6 @@ void fit_peaks_LM( vector<shared_ptr<const PeakDef>> &results,
     //  so we dont affect the input peaks.
     local_unique_copy_continuum( near_peaks );
 
-    //Need to make sure near_peaks and fixedpeaks are all gaussian (if not
-    //  seperate them out, and add them in later).  If fitpeaks is non-gaussian
-    //  ignore it or throw an exception.
-
-    double lowx( 0.0 ), highx( 0.0 );
-
-    {
-      const shared_ptr<const PeakDef> &lowgaus = near_peaks.front();
-      const shared_ptr<const PeakDef> &highgaus = near_peaks.back();
-
-      double dummy = 0.0;
-      const bool isHPGe_for_roi = (det_type == PeakFitUtils::CoarseResolutionType::High);
-      findROIEnergyLimits( lowx, dummy, *lowgaus, data, isHPGe_for_roi );
-      findROIEnergyLimits( dummy, highx, *highgaus, data, isHPGe_for_roi );
-    }
-
-
     bool by_likelihood = false;  //whether the ROI was fit by Poisson likelihood; its significance test then uses deviances
     results = fit_peaks_in_roi_imp( near_peaks, data, det_type, fit_options, nullptr, by_likelihood );
 
@@ -4096,11 +4141,13 @@ std::vector<std::shared_ptr<const PeakDef>> refitPeaksThatShareROI_LM(
         const double stat_threshold  = 0.0;
         const double hypothesis_threshold = 0.0;
 
-        // The caller's choice of fit statistic and uncertainties holds for this refit too.
+        // The caller's choice of fit statistic, and of allowing negative amplitudes, holds for this
+        //  refit too.
         Wt::WFlags<PeakFitLM::PeakFitLMOptions> refit_options
                                         = PeakFitLM::PeakFitLMOptions::MediumRefinementOnly;
         for( const PeakFitLMOptions opt : { PeakFitLMOptions::NoSparseDataLikelihood,
-                                            PeakFitLMOptions::ForcePoissonLikelihood } )
+                                            PeakFitLMOptions::ForcePoissonLikelihood,
+                                            PeakFitLMOptions::AllowNegativeAmplitudes } )
         {
           if( fit_options.test( opt ) )
             refit_options |= opt;
@@ -4114,12 +4161,8 @@ std::vector<std::shared_ptr<const PeakDef>> refitPeaksThatShareROI_LM(
         {
           const double refit_stat = roi_fit_statistic( refit_peaks, data, lower_channel,
                                                        upper_channel, by_likelihood ) / nbin;
-          cout << "refitPeaksThatShareROI_LM: refit_stat=" << refit_stat << ", pre_stat=" << pre_stat << ", post_stat=" << post_stat << endl;
           if( refit_stat <= (pre_stat + tolerance) )
-          {
-            //cout << "Using re-fit peaks!" << endl;
             answer = refit_peaks;
-          }
         }//if( output_peak.size() == inpeaks.size() )
       }
 
@@ -4181,6 +4224,128 @@ static bool irls_pass_converged( const vector<PeakDef> &prev, const vector<PeakD
 
   return true;
 }//irls_pass_converged(...)
+
+
+/** The Ceres cost function for a `PeakFitDiffCostFunction`: its residuals, and their Jacobian by
+ automatic differentiation - as `ceres::DynamicAutoDiffCostFunction` would give - except that only
+ the parameters being fit are differentiated (a Jacobian takes a model evaluation for every eight of
+ them), and that it remembers the last point it computed a Jacobian at.
+
+ With bounds, Ceres runs a line search along every step, which evaluates the cost and gradient where
+ the step ends; when it takes the step, Ceres then asks for the cost there, and for the Jacobian
+ there, again.  Answering those from memory leaves one model evaluation per step, of the three, with
+ the same values to round-off (a remembered cost comes from the `ceres::Jet` evaluation).
+
+ Ceres handles bounds by projecting each step back into them, so a fit with a parameter pressed
+ against a bound often stops short of the minimum on it.  Holding such a parameter for the step (as
+ an active-set method would) was tried (2026-11), from the start and as a polish of the finished fit:
+ it halves the time, or lowers chi2 by more than one in ~5% of GADRAS-simulated fits - but those fits
+ then end further from the true areas, means and widths (they are mostly peaks the shape does not
+ describe, e.g., tailed CZT peaks, where stopping short keeps them near their start), so it is not
+ done.
+ */
+class PeakFitCostFunction : public ceres::CostFunction
+{
+public:
+  PeakFitCostFunction( const PeakFitDiffCostFunction &functor,
+                       const PeakFitDiffCostFunction::ProblemSetup &setup )
+  : m_functor( functor )
+  {
+    const size_t num_pars = setup.m_parameters.size();
+    set_num_residuals( static_cast<int>( functor.number_residuals() ) );
+    mutable_parameter_block_sizes()->push_back( static_cast<int>( num_pars ) );
+
+    const vector<int> &constants = setup.m_constant_parameters;
+    for( size_t i = 0; i < num_pars; ++i )
+    {
+      if( std::find( begin(constants), end(constants), static_cast<int>(i) ) == end(constants) )
+        m_free_pars.push_back( i );
+    }
+  }//PeakFitCostFunction constructor
+
+
+  /** Must be called when anything the model is computed from, other than the parameters, changes -
+   e.g., the functor's channel variances between IRLS passes.
+   */
+  void forget_last_point()
+  {
+    m_last_pars.clear();
+  }
+
+
+  bool Evaluate( double const * const * parameters, double *residuals, double **jacobians ) const override
+  {
+    const size_t num_pars = static_cast<size_t>( parameter_block_sizes()[0] );
+    const size_t num_resid = static_cast<size_t>( num_residuals() );
+    const double * const pars = parameters[0];
+    const bool want_jacobian = (jacobians && jacobians[0]);
+
+    if( (m_last_pars.size() == num_pars) && std::equal( begin(m_last_pars), end(m_last_pars), pars ) )
+    {
+      std::copy( begin(m_last_residuals), end(m_last_residuals), residuals );
+      if( want_jacobian )
+        std::copy( begin(m_last_jacobian), end(m_last_jacobian), jacobians[0] );
+      return true;
+    }
+
+    if( !want_jacobian )
+      return m_functor( parameters, residuals );
+
+    using Jet8 = ceres::Jet<double,8>;
+    const size_t num_free = m_free_pars.size();
+    double * const jacobian = jacobians[0];   //row-major, num_resid x num_pars
+
+    std::fill( jacobian, jacobian + num_resid*num_pars, 0.0 );
+
+    vector<Jet8> &jet_pars = m_jet_pars, &jet_residuals = m_jet_residuals;
+    jet_pars.resize( num_pars );
+    jet_residuals.resize( num_resid );
+    const Jet8 * const jet_pars_ptr = jet_pars.data();
+
+    // Differentiate with respect to up to eight of the free parameters at a time
+    for( size_t first = 0; (first < num_free) || (first == 0); first += 8 )
+    {
+      const size_t last = (std::min)( first + 8, num_free );
+
+      for( size_t i = 0; i < num_pars; ++i )
+        jet_pars[i] = Jet8( pars[i] );
+      for( size_t j = first; j < last; ++j )
+        jet_pars[m_free_pars[j]].v[j - first] = 1.0;
+
+      if( !m_functor( &jet_pars_ptr, jet_residuals.data() ) )
+        return false;
+
+      for( size_t row = 0; row < num_resid; ++row )
+      {
+        for( size_t j = first; j < last; ++j )
+          jacobian[row*num_pars + m_free_pars[j]] = jet_residuals[row].v[j - first];
+      }
+    }//for( the free parameters, eight at a time )
+
+    for( size_t row = 0; row < num_resid; ++row )
+      residuals[row] = jet_residuals[row].a;
+
+    m_last_pars.assign( pars, pars + num_pars );
+    m_last_residuals.assign( residuals, residuals + num_resid );
+    m_last_jacobian.assign( jacobian, jacobian + num_resid*num_pars );
+
+    return true;
+  }//Evaluate(...)
+
+private:
+  const PeakFitDiffCostFunction &m_functor;
+
+  /** Indexes of the parameters not held constant. */
+  vector<size_t> m_free_pars;
+
+  /** The last point a Jacobian was computed at (empty if none, or forgotten), and the residuals and
+   Jacobian there.  Ceres evaluates this from one thread (`Solver::Options::num_threads` is 1).
+   */
+  mutable vector<double> m_last_pars, m_last_residuals, m_last_jacobian;
+
+  /** Working memory of `Evaluate(...)`, kept between calls. */
+  mutable vector<ceres::Jet<double,8>> m_jet_pars, m_jet_residuals;
+};//class PeakFitCostFunction
 
 
 /** Internal helper: runs Ceres Levenberg-Marquardt solve on a PeakFitDiffCostFunction.
@@ -4284,11 +4449,8 @@ static CeresFitResult run_ceres_fit( PeakFitDiffCostFunction &cost_functor, cons
     return result;
   }//if( no free parameters )
 
-  auto cost_function = new ceres::DynamicAutoDiffCostFunction<PeakFitDiffCostFunction,8>(
-    &cost_functor, ceres::Ownership::DO_NOT_TAKE_OWNERSHIP );
-
-  cost_function->AddParameterBlock( static_cast<int>(num_fit_pars) );
-  cost_function->SetNumResiduals( static_cast<int>(cost_functor.number_residuals()) );
+  // Owned by `problem`; null once the numerical-differentiation fallback has replaced that.
+  PeakFitCostFunction *cost_function = new PeakFitCostFunction( cost_functor, prob_setup );
 
   vector<double> parameters = prob_setup.m_parameters;
   double * const pars = parameters.data();
@@ -4330,6 +4492,14 @@ static CeresFitResult run_ceres_fit( PeakFitDiffCostFunction &cost_functor, cons
   options.trust_region_strategy_type = ceres::LEVENBERG_MARQUARDT; //ceres::DOGLEG
   options.use_nonmonotonic_steps = true;
   options.max_consecutive_nonmonotonic_steps = 10;
+
+  // Since every parameter has bounds, Ceres runs a (projected, Armijo) line search along every
+  //  trust-region step; with its default cubic interpolation, used here, that evaluates the cost and
+  //  gradient - a whole Jacobian - at each point it tries.  `PeakFitCostFunction` makes that free for
+  //  the usual case of the full step being taken, by remembering it.  The search is worth keeping: it
+  //  shortens a step the trust region would otherwise reject, which in the curved valleys the skew
+  //  parameters make (e.g., ExpGaussExp, where fits without it took five times the steps) saves many
+  //  steps.  (Quadratic interpolation, which needs only costs, took more steps than it saved.)
 
   // Initial trust region was very coursely optimized using a fit over ~4k HPGe spectra, using the median peak area
   //  error from truth value (whose value was 1.65*sqrt(area)); but also the average error was also about optimal
@@ -4377,7 +4547,9 @@ static CeresFitResult run_ceres_fit( PeakFitDiffCostFunction &cost_functor, cons
    */
   options.function_tolerance = 1e-7;
   options.parameter_tolerance = 1e-11; //Default value is 1e-8.  Using 1e-11, so its usually the function tolerance that terminates things.
-  options.num_threads = 1; //Probably wont have much/any effect
+  // Must stay 1 (as must `ceres::Covariance::Options::num_threads`, left at its default of 1):
+  //  `PeakFitCostFunction` remembers the last point it computed a Jacobian at, unsynchronized.
+  options.num_threads = 1;
 
   // Default value of `max_num_consecutive_invalid_steps` is 5, however, if we are re-fitting a peak who already has
   //  near perfect values, occasionally the fit fails with the devault values - I guess the trust-region is just so
@@ -4405,8 +4577,13 @@ static CeresFitResult run_ceres_fit( PeakFitDiffCostFunction &cost_functor, cons
   const auto solve = [&]() -> bool {
     options.max_num_iterations = max_num_iterations;
 
+    // (the functor's channel variances may have been changed since the last solve)
+    if( cost_function )
+      cost_function->forget_last_point();
+
     ceres::Solver::Summary summary;
     ceres::Solve( options, problem.get(), &summary );
+    record_solve_diagnostics( summary );
 
 #if( PRINT_VERBOSE_PEAK_FIT_LM_INFO )
     std::cout << summary.FullReport() << "\n";
@@ -4437,6 +4614,8 @@ static CeresFitResult run_ceres_fit( PeakFitDiffCostFunction &cost_functor, cons
         cost_functor.m_ncalls = 0;
         summary = ceres::Solver::Summary();
         ceres::Solve( options, problem.get(), &summary );
+        record_solve_diagnostics( summary );
+        tl_fit_objective_diagnostics.num_iteration_limit_retries += 1;
 
         if( was_cancelled() )
           return false;
@@ -4492,6 +4671,8 @@ static CeresFitResult run_ceres_fit( PeakFitDiffCostFunction &cost_functor, cons
         cost_functor.m_ncalls = 0;
         summary = ceres::Solver::Summary();
         ceres::Solve( options, numerical_problem.get(), &summary );
+        record_solve_diagnostics( summary );
+        tl_fit_objective_diagnostics.num_numeric_diff_fallbacks += 1;
 
         if( was_cancelled() )
           return false;
@@ -4504,6 +4685,7 @@ static CeresFitResult run_ceres_fit( PeakFitDiffCostFunction &cost_functor, cons
             cout << "run_ceres_fit: Solved using numerical differentiation." << endl;
 #endif
             problem = std::move( numerical_problem );
+            cost_function = nullptr;
             break;
 
           case ceres::NO_CONVERGENCE:
@@ -4653,6 +4835,22 @@ static CeresFitResult run_ceres_fit( PeakFitDiffCostFunction &cost_functor, cons
   }//try / catch( IRLS refit )
 
 
+  {// For evaluation tools: the free parameters that ended on one of their bounds
+    size_t num_on_bound = 0;
+    for( size_t i = 0; i < num_fit_pars; ++i )
+    {
+      const vector<int> &constants = prob_setup.m_constant_parameters;
+      if( std::find( begin(constants), end(constants), static_cast<int>(i) ) != end(constants) )
+        continue;
+
+      const auto on_bound = [&parameters, i]( const std::optional<double> &bound ) -> bool {
+        return bound.has_value() && (fabs(parameters[i] - *bound) <= 1.0E-9*std::max( 1.0, fabs(*bound) ));
+      };
+      num_on_bound += (on_bound( prob_setup.m_lower_bounds[i] ) || on_bound( prob_setup.m_upper_bounds[i] )) ? 1 : 0;
+    }
+    tl_fit_objective_diagnostics.num_pars_on_bound += num_on_bound;
+  }
+
   // Compute covariance
   cost_functor.m_ncalls = 0;
 
@@ -4680,10 +4878,19 @@ static CeresFitResult run_ceres_fit( PeakFitDiffCostFunction &cost_functor, cons
   if( fisher_covariance )
     cost_functor.set_fisher_variances( cost_functor.roi_models( pars ) );
 
+  // (the channel variances may have changed since the last solve - IRLS, or Fisher - so the point
+  //  remembered from it is not used)
+  if( cost_function )
+    cost_function->forget_last_point();
+
   const bool covariance_ok = covariance.Compute( covariance_blocks, problem.get() );
 
   if( fisher_covariance )
     cost_functor.set_fisher_variances( {} );
+
+  // (the Fisher variances are gone again)
+  if( cost_function )
+    cost_function->forget_last_point();
 
   if( !covariance_ok )
   {

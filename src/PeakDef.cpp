@@ -222,7 +222,8 @@ size_t findROILimitHighRes( const PeakDef &peak, const std::shared_ptr<const Mea
   
   // The plan is to iterate over the V&V test files and adjust these next quantities to most closely
   //  match the human selected ROI widths.
-  //  Also, need to investigate highres_shrink_roi(...) to work better, for example the Cs137 peak of a shielded specturm
+  //  Also, need to investigate narrowing the ROI of a high resolution peak after it is fit, for example the Cs137
+  //  peak of a shielded spectrum
   const double min_width_mult = 0.75;
   const float nominal_fwhm_mult = 2.0f;
   const float steep_fwhm_mult = 3.5f;
@@ -1985,22 +1986,81 @@ bool PeakDef::skew_parameter_fit_by_default( const SkewType skew_type, const Coe
 void PeakDef::avoid_stationary_skew_start( const SkewType skew_type, std::vector<double> &values,
                                            const std::vector<bool> &is_fit )
 {
-  if( (skew_type != SkewType::GadrasGeneric) && (skew_type != SkewType::GadrasCZT) )
-    return;
-
-  assert( (values.size() == 6) && (is_fit.size() == 6) );
-  // Only both amplitudes being zero is stationary; a negative amplitude still adds to the tail
-  //  fraction, so is not.
-  if( (values.size() < 2) || (is_fit.size() < 2) || (values[0] != 0.0) || (values[1] != 0.0) )
-    return;
-
-  for( size_t i = 0; i < 2; ++i )
-  {
+  // Moves coefficient `index`, if it is being fit, to its starting value
+  const auto restart = [&]( const size_t index ){
     double lower, upper, starting, step;
-    if( is_fit[i] && skew_parameter_range( skew_type, CoefficientType( SkewPar0 + i ), lower, upper, starting, step ) )
-      values[i] = starting;
-  }
+    if( (index < values.size()) && (index < is_fit.size()) && is_fit[index]
+        && skew_parameter_range( skew_type, CoefficientType( SkewPar0 + index ), lower, upper, starting, step ) )
+    {
+      values[index] = starting;
+    }
+  };//restart
+
+  switch( skew_type )
+  {
+    case SkewType::GadrasGeneric:
+    case SkewType::GadrasCZT:
+      assert( (values.size() == 6) && (is_fit.size() == 6) );
+      // Only both amplitudes being zero is stationary; a negative amplitude still adds to the tail
+      //  fraction, so is not.
+      if( (values.size() >= 2) && (values[0] == 0.0) && (values[1] == 0.0) )
+      {
+        restart( 0 );
+        restart( 1 );
+      }
+      break;
+
+    case SkewType::DoubleBortel:
+      // tau1, tau2 - tau1, eta: with both tails the same, and none of the area in the second, neither
+      //  of the last two changes the shape
+      if( (values.size() >= 3) && (values[1] == 0.0) && (values[2] == 0.0) )
+      {
+        restart( 1 );
+        restart( 2 );
+      }
+      break;
+
+    case SkewType::VoigtPlusBortel:
+#if( !USE_PSEUDO_VOIGT_DISTRIBUTION )
+      // The true-Voigt shape is computed as an exact Gaussian, derivative and all, at a Lorentzian
+      //  width this small (`voigt_exp_tail.hpp`); the default pseudo-Voigt is not stationary there
+      if( !values.empty() && (values[0] == 0.0) )
+        restart( 0 );
+#endif
+      break;
+
+    // (tau == 0 is not stationary: see the header)
+    case SkewType::Bortel:
+    case SkewType::NoSkew:
+    case SkewType::GaussExp:
+    case SkewType::CrystalBall:
+    case SkewType::ExpGaussExp:
+    case SkewType::DoubleSidedCrystalBall:
+    case SkewType::GaussPlusBortel:
+    case SkewType::NumSkewType:
+      break;
+  }//switch( skew_type )
 }//void avoid_stationary_skew_start(...)
+
+
+void PeakDef::avoid_stationary_skew_start( PeakDef &peak )
+{
+  const SkewType skew_type = peak.skewType();
+  const size_t num_pars = num_skew_parameters( skew_type );
+  vector<double> values( num_pars, 0.0 );
+  vector<bool> is_fit( num_pars, false );
+  for( size_t i = 0; i < num_pars; ++i )
+  {
+    const CoefficientType coef = CoefficientType( SkewPar0 + i );
+    values[i] = peak.coefficient( coef );
+    is_fit[i] = peak.fitFor( coef );
+  }
+
+  avoid_stationary_skew_start( skew_type, values, is_fit );
+
+  for( size_t i = 0; i < num_pars; ++i )
+    peak.set_coefficient( values[i], CoefficientType( SkewPar0 + i ) );
+}//void avoid_stationary_skew_start( PeakDef &peak )
 
 
 double PeakDef::extract_energy_from_peak_source_string( std::string &str )
@@ -5196,7 +5256,8 @@ double PeakDef::lowerX() const
       double lowx = mean - 8.0*sigma;
       while( lowx < (mean - 4.0*sigma) )
       {
-        const double cumulative = PeakDists::bortel_indefinite_integral(lowx, mean, sigma, skew);
+        // (the indefinite integral goes from -0.5 to 0.5)
+        const double cumulative = PeakDists::bortel_indefinite_integral(lowx, mean, sigma, skew) + 0.5;
         if( cumulative > 0.025 )
           return lowx;
         lowx += 0.1*sigma;
@@ -5300,7 +5361,7 @@ double PeakDef::lowerX() const
       catch( std::exception & )
       {
         // Fallback if coverage_limits fails
-        return mean - (8.0*sigma + R*tau*sigma*10.0);
+        return mean - (8.0*sigma + 10.0*R*tau);
       }
     }//case VoigtPlusBortel:
 
@@ -5316,7 +5377,7 @@ double PeakDef::lowerX() const
       }
       catch( std::exception & )
       {
-        return mean - (8.0*sigma + R*tau*sigma*10.0);
+        return mean - (8.0*sigma + 10.0*R*tau);
       }
     }//case GaussPlusBortel:
 
@@ -5334,7 +5395,7 @@ double PeakDef::lowerX() const
       catch( std::exception & )
       {
         const double tau2 = tau1 + tau2_delta;
-        return mean - (8.0*sigma + std::max(tau1, tau2)*sigma*10.0);
+        return mean - (8.0*sigma + 10.0*std::max(tau1, tau2));
       }
     }//case DoubleBortel:
 
@@ -5453,7 +5514,8 @@ double PeakDef::upperX() const
       {
         const auto limits = PeakDists::voigt_exp_coverage_limits( mean, sigma, gamma_lor,
                                                                   R, tau, 0.05 );
-        return limits.second;
+        // (a long tail can put the upper 2.5% point below the mean: keep the core in, as for Bortel)
+        return std::max( limits.second, mean + 4.0*sigma );
       }
       catch( std::exception & )
       {
@@ -5470,7 +5532,8 @@ double PeakDef::upperX() const
       try
       {
         const auto limits = PeakDists::gauss_plus_bortel_coverage_limits( mean, sigma, R, tau, 0.05 );
-        return limits.second;
+        // (a long tail can put the upper 2.5% point below the mean: keep the core in, as for Bortel)
+        return std::max( limits.second, mean + 4.0*sigma );
       }
       catch( std::exception & )
       {
@@ -5487,7 +5550,8 @@ double PeakDef::upperX() const
       try
       {
         const auto limits = PeakDists::double_bortel_coverage_limits( mean, sigma, tau1, tau2_delta, eta, 0.05 );
-        return limits.second;
+        // (a long tail can put the upper 2.5% point below the mean: keep the core in, as for Bortel)
+        return std::max( limits.second, mean + 4.0*sigma );
       }
       catch( std::exception & )
       {

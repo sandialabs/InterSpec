@@ -53,6 +53,7 @@
 #include "InterSpec/PeakFitLM.h"
 #include "InterSpec/PeakDists.h"
 #include "InterSpec/PeakFitUtils.h"
+#include "InterSpec/PeakFitDetPrefs.h"
 #include "InterSpec/DecayDataBaseServer.h"
 
 using namespace std;
@@ -1165,3 +1166,123 @@ BOOST_AUTO_TEST_CASE( test_skew_relation_value_at )
   BOOST_CHECK( !sr.value_at( 2, 100.0 ).has_value() );
   BOOST_CHECK( !sr.value_at( 6, 100.0 ).has_value() );
 }//test_skew_relation_value_at
+
+
+// A peak that has just been made (e.g., from a click on the spectrum) has no skew values yet: its
+//  skew coefficients are all zero, and marked to be fit.  For the Bortel family that is exactly a pure
+//  Gaussian.  A fit has to be able to find the tail from there: for Double Bortel the starting values
+//  are moved off of zero (where neither second-tail parameter changes the shape), and for Bortel the
+//  derivative with respect to tau is not zero at tau = 0.
+BOOST_AUTO_TEST_CASE( test_new_peak_fits_skew )
+{
+  set_data_dir();
+
+  const double true_tau = 1.2;  //keV
+  const vector<double> means{ 661.66 };
+  const shared_ptr<SpecUtils::Measurement> data = make_bortel_spectrum( means, 3000.0f, true_tau, 0.0 );
+
+  // Every one of these can describe a Bortel-tailed peak.
+  for( const PeakDef::SkewType skew_type : { PeakDef::SkewType::Bortel, PeakDef::SkewType::GaussPlusBortel,
+                                              PeakDef::SkewType::DoubleBortel, PeakDef::SkewType::VoigtPlusBortel } )
+  {
+    BOOST_TEST_CONTEXT( "Skew type " << PeakDef::to_string( skew_type ) )
+    {
+      auto peak = make_shared<PeakDef>( *bortel_start_peaks( means ).front() );
+      peak->setSkewType( skew_type );  // coefficients left as a new peak has them: zero, and fit for
+      for( size_t i = 0; i < PeakDef::num_skew_parameters( skew_type ); ++i )
+      {
+        const PeakDef::CoefficientType ct = PeakDef::CoefficientType( PeakDef::SkewPar0 + i );
+        BOOST_REQUIRE_EQUAL( peak->coefficient( ct ), 0.0 );
+        BOOST_REQUIRE( peak->fitFor( ct ) );
+      }
+
+      vector<shared_ptr<const PeakDef>> fit;
+      BOOST_REQUIRE_NO_THROW( fit = PeakFitLM::fit_peaks_in_roi_LM( { peak }, data,
+                                               PeakFitUtils::CoarseResolutionType::High, {} ) );
+      BOOST_REQUIRE_EQUAL( fit.size(), 1 );
+
+      // The spectrum has no noise, so a fit that finds the tail has a chi2 of about zero; a Gaussian
+      //  fit to this peak has a chi2/dof in the hundreds.
+      BOOST_CHECK_MESSAGE( fit[0]->chi2dof() < 1.0, "chi2/dof = " << fit[0]->chi2dof()
+                           << ", so the tail was not fit (area " << fit[0]->amplitude() << ")" );
+      BOOST_CHECK_CLOSE( fit[0]->amplitude(), 5.0E4, 1.0 );
+
+      if( skew_type == PeakDef::SkewType::Bortel )
+        BOOST_CHECK_CLOSE( fit[0]->coefficient( PeakDef::SkewPar0 ), true_tau, 2.0 );
+    }
+  }//for( loop over skew types )
+
+
+  // And as a click on the spectrum gets fit, with the preferences asking for a Bortel skew
+  {
+    auto prefs = make_shared<PeakFitDetPrefs>();
+    prefs->m_det_type = PeakFitUtils::CoarseResolutionType::High;
+    prefs->m_peak_skew_type = PeakDef::SkewType::Bortel;
+
+    const double sigma = (1.0 + 0.0012*means[0]) / 2.35482;
+    vector<shared_ptr<const PeakDef>> fit;
+    PeakFitLM::fit_peak_for_user_click_LM( fit, data, {}, means[0] + 0.1*sigma, 1.05*sigma, 4.0E4,
+                                           static_cast<float>( means[0] - 15.0*sigma ),
+                                           static_cast<float>( means[0] + 15.0*sigma ), prefs, nullptr );
+    BOOST_REQUIRE_EQUAL( fit.size(), 1 );
+    BOOST_CHECK( fit[0]->skewType() == PeakDef::SkewType::Bortel );
+    BOOST_CHECK_CLOSE( fit[0]->coefficient( PeakDef::SkewPar0 ), true_tau, 2.0 );
+    BOOST_CHECK_CLOSE( fit[0]->amplitude(), 5.0E4, 1.0 );
+  }
+}//test_new_peak_fits_skew
+
+
+// No peak amplitude may be negative in a ROI where a peak's mean or width is fit, unless
+//  `AllowNegativeAmplitudes` is given; with every shape fixed, amplitudes are plain linear estimates
+//  and may be.  A noise-free spectrum with a dip where a second peak is placed shows all three.
+BOOST_AUTO_TEST_CASE( test_nonneg_amplitude_gating )
+{
+  set_data_dir();
+
+  const size_t num_channels = 400;
+  auto cal = make_shared<SpecUtils::EnergyCalibration>();
+  cal->set_polynomial( num_channels, {500.0f, 0.25f}, {} );
+  const shared_ptr<const vector<float>> energies = cal->channel_energies();
+
+  const double sigma = 0.8, dip_mean = 548.0, dip_area = -500.0;
+  vector<double> counts( num_channels, 200.0 );
+  PeakDef( 540.0, sigma, 2.0E4 ).gauss_integral( energies->data(), counts.data(), num_channels );
+  PeakDef( dip_mean, sigma, dip_area ).gauss_integral( energies->data(), counts.data(), num_channels );
+  BOOST_REQUIRE( *std::min_element( begin(counts), end(counts) ) > 100.0 );
+
+  auto data = make_shared<SpecUtils::Measurement>();
+  data->set_gamma_counts( make_shared<vector<float>>( begin(counts), end(counts) ), 600.0f, 600.0f );
+  data->set_energy_calibration( cal );
+
+  // Returns the amplitude fit for the peak at the dip
+  const auto dip_amplitude = [&]( const bool fit_shapes, const Wt::WFlags<PeakFitLM::PeakFitLMOptions> options ) -> double {
+    auto cont = make_shared<PeakContinuum>();
+    cont->setType( PeakContinuum::OffsetType::Linear );
+    cont->setRange( 530.0, 556.0 );
+
+    vector<shared_ptr<const PeakDef>> input;
+    for( const pair<double,double> &mean_amp : { pair<double,double>( 540.0, 1.9E4 ), pair<double,double>( dip_mean, 100.0 ) } )
+    {
+      auto peak = make_shared<PeakDef>( mean_amp.first, sigma, mean_amp.second );
+      peak->setContinuum( cont );
+      peak->setFitFor( PeakDef::Mean, fit_shapes );
+      peak->setFitFor( PeakDef::Sigma, fit_shapes );
+      input.push_back( peak );
+    }
+
+    const vector<shared_ptr<const PeakDef>> fit
+      = PeakFitLM::fit_peaks_in_roi_LM( input, data, PeakFitUtils::CoarseResolutionType::High, options );
+    BOOST_REQUIRE_EQUAL( fit.size(), 2 );
+    const shared_ptr<const PeakDef> &at_dip = (fabs( fit[0]->mean() - dip_mean ) < fabs( fit[1]->mean() - dip_mean ))
+                                              ? fit[0] : fit[1];
+    return at_dip->amplitude();
+  };//dip_amplitude
+
+  Wt::WFlags<PeakFitLM::PeakFitLMOptions> allow_negative;
+  allow_negative |= PeakFitLM::PeakFitLMOptions::AllowNegativeAmplitudes;
+
+  BOOST_CHECK_EQUAL( dip_amplitude( true, {} ), 0.0 );
+  BOOST_CHECK_CLOSE( dip_amplitude( true, allow_negative ), dip_area, 2.0 );
+  BOOST_CHECK_CLOSE( dip_amplitude( false, {} ), dip_area, 0.1 );
+  BOOST_CHECK_CLOSE( dip_amplitude( false, allow_negative ), dip_area, 0.1 );
+}//test_nonneg_amplitude_gating

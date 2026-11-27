@@ -2418,29 +2418,14 @@ SkewFit fitSharedSkew( const std::vector<SkewFitSpectrum> &spectra,
     if( !first_spectrum || all_fit_peaks.empty() || (first_spectrum->num_gamma_channels() < 2) )
       throw std::runtime_error( "There are no peaks to fit the peak shape to." );
 
-    // A fit could never leave a start with both GADRAS tail amplitudes at zero
-    if( num_params > 0 )
+    // A fit could never leave both GADRAS tail amplitudes at zero.  (Only GADRAS: these fits refine,
+    //  staying near their start, so another type's stationary start - Double Bortel's single tail - is
+    //  better kept than replaced by one they could not get back from.)
+    if( (skewType == PeakDef::SkewType::GadrasGeneric) || (skewType == PeakDef::SkewType::GadrasCZT) )
     {
-      std::vector<double> start_values( num_params, 0.0 );
-      std::vector<bool> is_fit( num_params, false );
-      for( size_t p = 0; p < num_params; ++p )
-      {
-        const PeakDef::CoefficientType coef = PeakDef::CoefficientType( PeakDef::SkewPar0 + p );
-        start_values[p] = all_fit_peaks.front()->coefficient( coef );
-        is_fit[p] = all_fit_peaks.front()->fitFor( coef );
-      }
-
-      const std::vector<double> orig_values = start_values;
-      PeakDef::avoid_stationary_skew_start( skewType, start_values, is_fit );
-      if( start_values != orig_values )
-      {
-        for( const std::shared_ptr<PeakDef> &peak : all_fit_peaks )
-        {
-          for( size_t p = 0; p < num_params; ++p )
-            peak->set_coefficient( start_values[p], PeakDef::CoefficientType( PeakDef::SkewPar0 + p ) );
-        }
-      }//if( moved off the stationary point )
-    }//if( num_params > 0 )
+      for( const std::shared_ptr<PeakDef> &peak : all_fit_peaks )
+        PeakDef::avoid_stationary_skew_start( *peak );
+    }
 
     // Without a known detector type the fit classifies it from the peaks
     std::optional<PeakFitUtils::CoarseResolutionType> res_type;

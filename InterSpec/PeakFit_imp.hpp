@@ -8,6 +8,7 @@
 #include <cassert>
 #include <cstdint>
 #include <cstdlib>
+#include <algorithm>
 #include <exception>
 #include <type_traits>
 
@@ -53,6 +54,309 @@ T smooth_max_zero( const T &x, const double r )
 
 // Defined in PeakDists_imp.hpp; pulled in here so the (many) unqualified uses below still resolve.
 using PeakDists::unit_pdf_to_cdf;
+
+
+/** The value of a `double`, or of a `ceres::Jet<>` (i.e., without its derivatives). */
+template<typename ScalarType>
+double scalar_value( const ScalarType &v )
+{
+  if constexpr ( std::is_same_v<ScalarType,double> )
+    return v;
+  else
+    return v.a;
+}
+
+
+/** Solves the linear least-squares problem `min |A*c - y|` by SVD - the slowest, but most accurate, of
+ Eigen's methods (see the timing and accuracy comparison in #fit_amp_and_offset_core).
+
+ When `ScalarType` is a `ceres::Jet<>`, only the values are factored.  With `A0`, `y0` the value
+ parts, `c0 = A0^+ y0` and `r0 = y0 - A0*c0`, the solution's derivative along each derivative
+ direction is that of the pseudo-inverse (Golub & Pereyra, 1973):
+   dc = A0^+ (dy - dA c0)  +  (A0^T A0)^+ dA^T r0  +  (I - A0^+ A0) dA^T (A0^+)^T c0
+ (the last term is zero when `A` has full column rank).  This is the derivative
+ auto-differentiating through the solve gives, for an order of magnitude less work than a
+ Jet-valued SVD; and it is the exact derivative, where an iterative SVD stops on its values, in
+ whatever state that leaves its derivatives.
+
+ @param num_const_cols The number of leading columns of `A` that do not depend on what is being
+        differentiated with respect to (e.g., a continuum's polynomial terms), so whose derivatives
+        need not be looked at; only a saving of work.
+ */
+template<typename ScalarType>
+Eigen::VectorX<ScalarType> lls_solve( const Eigen::MatrixX<ScalarType> &A, const Eigen::VectorX<ScalarType> &y,
+                                      const Eigen::Index num_const_cols = 0 )
+{
+#if( EIGEN_VERSION_AT_LEAST( 3, 4, 1 ) )
+  using SvdType = Eigen::JacobiSVD<Eigen::MatrixXd,Eigen::ComputeThinU | Eigen::ComputeThinV>;
+  const auto factor = []( const Eigen::MatrixXd &m ) -> SvdType { return SvdType( m ); };
+#else
+  using SvdType = Eigen::BDCSVD<Eigen::MatrixXd>;
+  const auto factor = []( const Eigen::MatrixXd &m ) -> SvdType {
+    return SvdType( m, Eigen::ComputeThinU | Eigen::ComputeThinV );
+  };
+#endif
+
+  if constexpr ( std::is_same_v<ScalarType,double> )
+  {
+    return factor( A ).solve( y );
+  }else
+  {
+    // A row per derivative direction, so each Jet's derivatives are contiguous in memory
+    using DerivRows = Eigen::Matrix<double,ScalarType::DIMENSION,Eigen::Dynamic>;
+    using DerivType = Eigen::Matrix<double,ScalarType::DIMENSION,1>;
+    const Eigen::Index nrow = A.rows(), ncol = A.cols();
+    assert( (num_const_cols >= 0) && (num_const_cols <= ncol) );
+
+    Eigen::MatrixXd A0( nrow, ncol );
+    Eigen::VectorXd y0( nrow );
+    for( Eigen::Index col = 0; col < ncol; ++col )
+    {
+      for( Eigen::Index row = 0; row < nrow; ++row )
+        A0(row,col) = A(row,col).a;
+    }
+    for( Eigen::Index row = 0; row < nrow; ++row )
+      y0(row) = y(row).a;
+
+    const SvdType svd = factor( A0 );
+    const Eigen::VectorXd c0 = svd.solve( y0 );
+    const Eigen::VectorXd r0 = y0 - A0*c0;
+
+    // Over the numerical rank `solve(...)` used: A0^+ = V S^-1 U^T, and (A0^T A0)^+ = V S^-2 V^T
+    const Eigen::Index rank = svd.rank();
+    const bool full_rank = (rank == ncol);
+    const Eigen::Ref<const Eigen::MatrixXd> U = svd.matrixU().leftCols( rank );
+    const Eigen::Ref<const Eigen::MatrixXd> V = svd.matrixV().leftCols( rank );
+    const Eigen::ArrayXd inv_s = svd.singularValues().head( rank ).array().inverse();
+
+    // `rhs = dy - dA c0`, `g = dA^T r0` and, if rank deficient, `h = dA^T (A0^+)^T c0`; transposed.
+    DerivRows rhs_t( ScalarType::DIMENSION, nrow );
+    DerivRows g_t = DerivRows::Zero( ScalarType::DIMENSION, ncol );
+    DerivRows h_t;
+    Eigen::VectorXd pinv_t_c0;
+    if( !full_rank )
+    {
+      h_t = DerivRows::Zero( ScalarType::DIMENSION, ncol );
+      pinv_t_c0 = U * (inv_s * (V.transpose()*c0).array()).matrix();
+    }
+
+    for( Eigen::Index row = 0; row < nrow; ++row )
+      rhs_t.col(row) = y(row).v;
+
+    for( Eigen::Index col = num_const_cols; col < ncol; ++col )
+    {
+      for( Eigen::Index row = 0; row < nrow; ++row )
+      {
+        const DerivType &dA = A(row,col).v;
+        rhs_t.col(row) -= c0(col) * dA;
+        g_t.col(col) += r0(row) * dA;
+        if( !full_rank )
+          h_t.col(col) += pinv_t_c0(row) * dA;
+      }
+    }
+
+    // dc^T = rhs^T U S^-1 V^T  +  g^T V S^-2 V^T  +  h^T (I - V V^T)
+    DerivRows in_v = rhs_t * U;                                // (derivative directions) x rank
+    in_v.array().rowwise() *= inv_s.transpose();
+    in_v.noalias() += (g_t * V) * (inv_s*inv_s).matrix().asDiagonal();
+    DerivRows dc_t = in_v * V.transpose();
+    if( !full_rank )
+      dc_t += h_t - (h_t * V) * V.transpose();
+
+    Eigen::VectorX<ScalarType> coeffs( ncol );
+    for( Eigen::Index i = 0; i < ncol; ++i )
+    {
+      coeffs(i).a = c0(i);
+      coeffs(i).v = dc_t.col(i);
+    }
+
+    return coeffs;
+  }//if( double ) / else( a Jet )
+}//lls_solve(...)
+
+
+/** `lls_solve(A,y)`, but with the coefficients of the last `num_nonneg` columns not allowed to be
+ negative: Lawson & Hanson's active-set non-negative least squares (1974, ch. 23), with the other
+ columns always free.
+
+ A coefficient that would be negative is held at zero; the others are solved for, stepping back to
+ the boundary of the allowed region (and holding the coefficient that reaches it) whenever a solve
+ would leave it; and a held coefficient is freed again while the fit, with the others at their
+ solution, would give it a positive value.  This ends at the constrained minimum, for any `A` (to
+ the SVD's numerical rank, as `lls_solve(...)` does).  Most calls have no coefficient negative, and
+ cost one solve; otherwise the search starts with the negative ones held, which usually is the
+ answer, and costs a solve of the values per step of the search, and a second solve with
+ derivatives at the end.
+
+ For `A` of full column rank the solution is continuous in `A` and `y`, and the minimum reached is
+ continuously differentiable, but the solution is only piecewise differentiable: for a `ceres::Jet`,
+ the derivatives are those with the set of held columns kept as it is.
+
+ `num_const_cols` is as for `lls_solve(...)`; none of them may be among the last `num_nonneg`.
+ */
+template<typename ScalarType>
+Eigen::VectorX<ScalarType> lls_solve_nonneg( const Eigen::MatrixX<ScalarType> &A,
+                                             const Eigen::VectorX<ScalarType> &y,
+                                             const Eigen::Index num_nonneg,
+                                             const Eigen::Index num_const_cols = 0 )
+{
+  const Eigen::Index nrow = A.rows(), ncol = A.cols();
+  const Eigen::Index first_nonneg = ncol - num_nonneg;
+  assert( (num_nonneg >= 0) && (first_nonneg >= 0) );
+  assert( num_const_cols <= first_nonneg );  //so the held columns are never among them
+
+  const Eigen::VectorX<ScalarType> unconstrained = lls_solve( A, y, num_const_cols );
+
+  bool any_negative = false;
+  for( Eigen::Index col = first_nonneg; col < ncol; ++col )
+    any_negative |= (scalar_value( unconstrained(col) ) < 0.0);
+  if( !any_negative )
+    return unconstrained;
+
+  Eigen::MatrixXd A0( nrow, ncol );
+  Eigen::VectorXd y0( nrow );
+  for( Eigen::Index row = 0; row < nrow; ++row )
+  {
+    y0(row) = scalar_value( y(row) );
+    for( Eigen::Index col = 0; col < ncol; ++col )
+      A0(row,col) = scalar_value( A(row,col) );
+  }
+
+  std::vector<bool> is_free( static_cast<size_t>(ncol), true );
+
+  // The least-squares solution with the held columns at zero
+  const auto solve_free = [&]() -> Eigen::VectorXd {
+    const Eigen::Index num_free = static_cast<Eigen::Index>( std::count( begin(is_free), end(is_free), true ) );
+    Eigen::MatrixXd A_free( nrow, num_free );
+    for( Eigen::Index col = 0, free_col = 0; col < ncol; ++col )
+    {
+      if( is_free[col] )
+        A_free.col( free_col++ ) = A0.col( col );
+    }
+
+    const Eigen::VectorXd free_coeffs = (num_free > 0) ? lls_solve( A_free, y0 ) : Eigen::VectorXd();
+    Eigen::VectorXd answer = Eigen::VectorXd::Zero( ncol );
+    for( Eigen::Index col = 0, free_col = 0; col < ncol; ++col )
+    {
+      if( is_free[col] )
+        answer(col) = free_coeffs( free_col++ );
+    }
+    return answer;
+  };//solve_free
+
+  // The method needs a start where the free non-negative coefficients are all positive: holding the
+  //  ones that were negative usually gives one; otherwise start with all of them held.
+  for( Eigen::Index col = first_nonneg; col < ncol; ++col )
+    is_free[col] = (scalar_value( unconstrained(col) ) > 0.0);
+  Eigen::VectorXd x = solve_free();
+  for( Eigen::Index col = first_nonneg; col < ncol; ++col )
+  {
+    if( is_free[col] && (x(col) <= 0.0) )
+    {
+      std::fill( begin(is_free) + first_nonneg, end(is_free), false );
+      x = solve_free();
+      break;
+    }
+  }
+
+  // A held column that, on round-off, did not take a positive coefficient when freed; not tried again
+  //  until another column is freed.
+  std::vector<bool> rejected( static_cast<size_t>(ncol), false );
+
+  // (a set of free columns the search settles on is never repeated - each lowers the sum of squared
+  //  residuals - so it ends; the limit, never reached in 50,000 random trials, is against round-off,
+  //  and if it were reached the answer is still allowed, and the least-squares fit of its free set)
+  for( Eigen::Index pass = 0; pass < 3*ncol; ++pass )
+  {
+    // Free the held column the residuals most want back, if any does (meaningfully)
+    const Eigen::VectorXd resid = y0 - A0*x;
+    const Eigen::VectorXd gradient = A0.transpose() * resid;
+    Eigen::Index to_free = -1;
+    for( Eigen::Index col = first_nonneg; col < ncol; ++col )
+    {
+      if( is_free[col] || rejected[col] )
+        continue;
+      const double threshold = 1.0E-9 * A0.col(col).norm() * resid.norm();
+      if( (gradient(col) > threshold) && ((to_free < 0) || (gradient(col) > gradient(to_free))) )
+        to_free = col;
+    }
+
+    if( to_free < 0 )
+      break;
+
+    is_free[to_free] = true;
+
+    for( Eigen::Index step = 0; step <= ncol; ++step )
+    {
+      const Eigen::VectorXd s = solve_free();
+
+      if( (step == 0) && (s(to_free) <= 0.0) )
+      {
+        is_free[to_free] = false;
+        rejected[to_free] = true;
+        break;
+      }
+
+      // Step from `x` towards `s`, as far as all the free non-negative coefficients stay positive
+      double alpha = 1.0;
+      Eigen::Index to_hold = -1;
+      for( Eigen::Index col = first_nonneg; col < ncol; ++col )
+      {
+        if( is_free[col] && (s(col) <= 0.0) )
+        {
+          const double col_alpha = x(col) / (x(col) - s(col));
+          if( (to_hold < 0) || (col_alpha < alpha) )
+          {
+            alpha = col_alpha;
+            to_hold = col;
+          }
+        }
+      }//for( loop over the non-negative columns )
+
+      if( to_hold < 0 )
+      {
+        x = s;
+        std::fill( begin(rejected), end(rejected), false );
+        break;
+      }
+
+      x += alpha * (s - x);
+      for( Eigen::Index col = first_nonneg; col < ncol; ++col )
+      {
+        if( is_free[col] && ((col == to_hold) || (x(col) <= 0.0)) )
+        {
+          is_free[col] = false;
+          x(col) = 0.0;
+        }
+      }
+    }//for( steps back to the allowed region )
+  }//for( passes )
+
+  if constexpr ( std::is_same_v<ScalarType,double> )
+  {
+    return x;
+  }else
+  {
+    // The derivatives, with the held columns kept held
+    const Eigen::Index num_free = static_cast<Eigen::Index>( std::count( begin(is_free), end(is_free), true ) );
+    Eigen::MatrixX<ScalarType> A_free( nrow, num_free );
+    for( Eigen::Index col = 0, free_col = 0; col < ncol; ++col )
+    {
+      if( is_free[col] )
+        A_free.col( free_col++ ) = A.col( col );
+    }
+
+    Eigen::VectorX<ScalarType> free_coeffs;
+    if( num_free > 0 )
+      free_coeffs = lls_solve( A_free, y, num_const_cols );
+
+    Eigen::VectorX<ScalarType> coeffs( ncol );
+    for( Eigen::Index col = 0, free_col = 0; col < ncol; ++col )
+      coeffs(col) = is_free[col] ? free_coeffs( free_col++ ) : ScalarType( 0.0 );
+
+    return coeffs;
+  }//if( double ) / else
+}//lls_solve_nonneg(...)
 
 
 /** This function fits the polynomial continuum for a region with a number of fixed amplitude peaks.
@@ -566,6 +870,393 @@ void fit_continuum( const float * const x,
 }//void fit_continuum(...)
 
 
+/** The linear least-squares solve behind #fit_amp_and_offset_imp (which see for the arguments not
+ described here), and PeakFitLM's reweighted (IRLS) solve: fits the amplitudes of peaks of known
+ shape, and the polynomial continuum coefficients, to `data - fixed contributions`, weighting each
+ channel by `1/uncerts[i]`.
+
+ @param uncerts The uncertainty of each channel, `nbin` entries, all positive.
+ @param clip_target Clip `data - fixed contributions` at zero before fitting to it.  The chi2 fit does;
+        a Poisson-likelihood fit, which that would bias, does not.
+ @param nonneg_amplitudes Do not let a peak's amplitude be negative: the fit is the constrained
+        minimum (`lls_solve_nonneg`), where some peaks may be held at zero, and the others (and the
+        continuum) are fit without them.  The uncertainties returned are still those of the
+        unconstrained fit: for a held peak, how far from zero the data allow its amplitude to be;
+        and for the others, not narrowed by holding a neighbour at zero.
+ @param extra_fixed Optional (may be null) counts per channel that are part of the model as-is, e.g.,
+        an external continuum; `nbin` entries.
+
+ The uncertainties returned for a `ceres::Jet` `ScalarType` are zero, and the chi2 returned has no
+ derivatives: nothing reads them, and they cost as much as the solve.  And `ref_energy` is taken as a
+ constant, i.e., a `ceres::Jet` given for it must not carry derivatives (it is where the polynomial is
+ expanded about, not a fit parameter).
+ */
+template<typename PeakType, typename ScalarType>
+ScalarType fit_amp_and_offset_core( const float * const x,
+                          const float * const data,
+                          const double * const uncerts,
+                          const bool clip_target,
+                          const bool nonneg_amplitudes,
+                          const double * const extra_fixed,
+                          const size_t nbin,
+                          const PeakContinuum::OffsetType cont_type,
+                          const std::type_identity_t<ScalarType> * const step_coeffs,
+                          const ScalarType ref_energy,
+                          const std::vector<ScalarType> &means,
+                          const std::vector<ScalarType> &sigmas,
+                          const std::vector<PeakType> &fixedAmpPeaks,
+                          const PeakDef::SkewType skew_type,
+                          const ScalarType * const skew_parameters,
+                          std::vector<ScalarType> &amplitudes,
+                          std::vector<ScalarType> &continuum_coeffs,
+                          std::vector<ScalarType> &amplitudes_uncerts,
+                          std::vector<ScalarType> &continuum_coeffs_uncerts,
+                          ScalarType * const peak_counts,
+                          const std::vector<std::pair<PeakDef::SkewType,std::vector<ScalarType>>> * const per_peak_skews )
+{
+  using namespace std;
+
+  const Eigen::Index num_poly_terms = static_cast<Eigen::Index>( PeakContinuum::num_linear_fit_pars( cont_type ) );
+  const bool cdf_step = PeakContinuum::is_peak_cdf_step_continuum( cont_type );
+  // A step defined by the cumulative data through the ROI (FlatStep, LinearStep, BiLinearStep)
+  const bool data_step = PeakContinuum::is_step_continuum( cont_type ) && !cdf_step;
+  // Number of peak-CDF step coefficients; these are bilinear with the peak amplitudes, so they are
+  //  passed in as known values by the non-linear solver rather than being solved here.
+  const size_t num_step_terms = PeakContinuum::num_cdf_step_pars( cont_type );
+
+  if( sigmas.size() != means.size() )
+    throw runtime_error( "fit_amp_and_offset_imp: invalid input" );
+
+  if( per_peak_skews && (per_peak_skews->size() != means.size()) )
+    throw runtime_error( "fit_amp_and_offset_imp: per-peak skews do not match the peaks" );
+
+  assert( (skew_type == PeakDef::SkewType::NoSkew) || skew_parameters );
+  if( !skew_parameters && (skew_type != PeakDef::SkewType::NoSkew) )
+    throw std::logic_error( "fit_amp_and_offset_imp: skew pars not provided" );
+
+  // A null `step_coeffs` means all step coefficients are zero; several callers deliberately fit a
+  //  CDF step continuum's polynomial with no step (e.g. a null-hypothesis continuum).
+  const bool have_step_coeffs = (num_step_terms > 0) && step_coeffs;
+
+  const size_t npeaks = sigmas.size();
+  const size_t nfixedpeak = fixedAmpPeaks.size();
+  const Eigen::Index nrow = static_cast<Eigen::Index>( nbin );
+  const Eigen::Index nfit_terms = num_poly_terms + static_cast<Eigen::Index>( npeaks );
+
+  // The energy the polynomial is relative to is a constant of the ROI, not something being fit, so
+  //  the polynomial terms are computed as plain numbers, whatever `ScalarType` is.
+  const double ref_energy_val = scalar_value( ref_energy );
+#ifndef NDEBUG
+  if constexpr ( !std::is_same_v<ScalarType,double> )
+    assert( (ref_energy.v.array() == 0.0).all() );
+#endif
+
+  // The data-step continua step by the fraction of the ROI's data (above its lowest channel) below
+  //  each channel's centre.  This logic mirrors that of PeakContinuum::offset_integral(...): if you
+  //  change it in one place, change it in the other.
+  double roi_data_sum = 0.0;
+#if( PEAK_CONTINUUM_DATA_STEP_SUBTRACT )
+  double min_data_val = static_cast<double>( data[0] );
+  for( size_t row = 0; row < nbin; ++row )
+  {
+    roi_data_sum += (std::max)( static_cast<double>( data[row] ), 0.0 );
+    min_data_val = (std::min)( min_data_val, static_cast<double>( data[row] ) );
+  }
+  if( data_step )
+  {
+    min_data_val = (std::max)( min_data_val, 0.0 );
+    roi_data_sum -= min_data_val * static_cast<double>( nbin );
+  }else
+  {
+    min_data_val = 0.0;
+  }
+#else
+  const double min_data_val = 0.0;
+  for( size_t row = 0; row < nbin; ++row )
+    roi_data_sum += (std::max)( static_cast<double>(data[row]), 0.0 );
+#endif
+
+  // Step coefficient at a channel's centre: s0 + s1*E' + ... , E' relative to `ref_energy`.
+  //  Averaging the relative edges (rather than the absolute ones) matters: `x` is float and the
+  //  absolute energies are ~1e3, so summing there loses several digits of E'.
+  const auto step_coeff_for_channel = [&]( const size_t channel ) -> ScalarType {
+    if( !have_step_coeffs )
+      return ScalarType( 0.0 );
+
+    const double center_rel = 0.5 * ((static_cast<double>(x[channel]) - ref_energy_val)
+                                     + (static_cast<double>(x[channel+1]) - ref_energy_val));
+    ScalarType step_coeff = step_coeffs[0];
+    double energy_pow = center_rel;
+    for( size_t k = 1; k < num_step_terms; ++k )
+    {
+      step_coeff += step_coeffs[k] * energy_pow;
+      energy_pow *= center_rel;
+    }
+
+    return step_coeff;
+  };//step_coeff_for_channel
+
+  // The peak-CDF step a peak of unit area contributes to each channel, given the peak's counts in
+  //  each channel: `(SUM_k s_k*E'^k) * CDFbar(center) * dx`.  Cumulative-summing the unit-area
+  //  channel integrals gives the ROI-anchored CDF; it starts at the ROI's first channel edge and
+  //  saturates at its last, matching the evaluator's `clamp(CDF, F0, F1) - F0` - see
+  //  `PeakContinuum::cdf_step_anchor_energies(...)`.
+  vector<ScalarType> cdf_at_centers( cdf_step ? nbin : size_t(0) );
+  const auto unit_step_counts = [&]( const ScalarType * const unit_counts, ScalarType * const step_counts ){
+    unit_pdf_to_cdf( unit_counts, cdf_at_centers.data(), nbin );
+    for( size_t channel = 0; channel < nbin; ++channel )
+    {
+      const double dx = static_cast<double>( x[channel+1] ) - static_cast<double>( x[channel] );
+      step_counts[channel] = step_coeff_for_channel(channel) * cdf_at_centers[channel] * dx;
+    }
+  };//unit_step_counts
+
+  // The fixed-amplitude peaks' own counts, and - for the CDF step types - the step they contribute:
+  //  `PeakContinuum::offset_integral(...)` and `fit_continuum(...)` both sum over every peak in the
+  //  ROI, so leaving them out here would make the fitted continuum disagree with the drawn one on
+  //  any ROI holding a peak amplitude fixed.  Their amplitudes are known, so these are constants per
+  //  channel, rather than design-matrix columns.
+  vector<ScalarType> fixed_peak_contrib( nfixedpeak ? nbin : size_t(0), ScalarType(0.0) );
+  vector<ScalarType> fixed_step_contrib( (nfixedpeak && cdf_step) ? nbin : size_t(0), ScalarType(0.0) );
+
+  for( size_t peak_index = 0; peak_index < nfixedpeak; ++peak_index )
+    fixedAmpPeaks[peak_index].gauss_integral( x, fixed_peak_contrib.data(), nbin );
+
+  if( !fixed_step_contrib.empty() )
+  {
+    vector<ScalarType> unit_counts( nbin ), step_counts( nbin );
+
+    for( size_t peak_index = 0; peak_index < nfixedpeak; ++peak_index )
+    {
+      const PeakType &peak = fixedAmpPeaks[peak_index];
+      const PeakDef::SkewType skew = peak.skewType();
+
+      const ScalarType *fixed_skew_pars = nullptr;
+      if( skew != PeakDef::SkewType::NoSkew )
+      {
+        if constexpr ( std::is_same_v<PeakType, PeakDef> )
+          fixed_skew_pars = peak.coefficients() + PeakDef::CoefficientType::SkewPar0;
+        else
+          fixed_skew_pars = peak.skew_parameters();
+      }
+
+      std::fill( begin(unit_counts), end(unit_counts), ScalarType(0.0) );
+      PeakDists::photopeak_function_integral( peak.mean(), peak.sigma(), ScalarType(1.0),
+                                              skew, fixed_skew_pars, nbin, x, unit_counts.data() );
+      unit_step_counts( unit_counts.data(), step_counts.data() );
+
+      for( size_t channel = 0; channel < nbin; ++channel )
+        fixed_step_contrib[channel] += peak.amplitude() * step_counts[channel];
+    }//for( size_t peak_index = 0; peak_index < nfixedpeak; ++peak_index )
+  }//if( !fixed_step_contrib.empty() )
+
+
+  // The design matrix, `[polynomial terms..., peaks...]`, and the quantity being fit; each row
+  //  divided by its channel's uncertainty.
+  Eigen::MatrixX<ScalarType> A( nrow, nfit_terms );
+  Eigen::VectorX<ScalarType> y( nrow );
+
+  // The counts each polynomial term contributes to each channel, per unit of its coefficient
+  Eigen::MatrixXd poly_counts( nrow, num_poly_terms );
+
+  double step_cumulative_data = 0.0;
+
+  for( size_t row = 0; row < nbin; ++row )
+  {
+    const double x0 = x[row];
+    const double x1 = x[row+1];
+    const double x0_rel = x0 - ref_energy_val;
+    const double x1_rel = x1 - ref_energy_val;
+    const double uncert = uncerts[row];
+    assert( uncert > 0.0 );
+
+    ScalarType target = ScalarType( static_cast<double>( data[row] ) );
+    if( nfixedpeak )
+      target -= fixed_peak_contrib[row];
+    if( !fixed_step_contrib.empty() )
+      target -= fixed_step_contrib[row];
+    if( extra_fixed )
+      target -= extra_fixed[row];
+    if( clip_target && (target < 0.0) )
+      target = ScalarType( 0.0 );
+
+    y(static_cast<Eigen::Index>(row)) = target / uncert;
+
+    double frac_data = 0.0;
+    if( data_step )
+    {
+      step_cumulative_data += (data[row] - min_data_val);
+      frac_data = (roi_data_sum > 0.0)
+                  ? ((step_cumulative_data - 0.5*(data[row] - min_data_val)) / roi_data_sum) : 0.5;
+    }
+
+    // The integral over the channel of `E'^col` is `(x1_rel^(col+1) - x0_rel^(col+1))/(col+1)`; the
+    //  powers are kept as running products (`pow(...)` here was a large part of the whole solve).
+    double x0_pow = x0_rel, x1_pow = x1_rel;
+
+    for( Eigen::Index col = 0; col < num_poly_terms; ++col )
+    {
+      double contribution;
+
+      if( data_step && ((num_poly_terms == 2) || (num_poly_terms == 3)) && (col == (num_poly_terms - 1)) )
+      {
+        // FlatStep and LinearStep: their last term is the step
+        contribution = frac_data * (x1 - x0);
+      }else if( data_step && (num_poly_terms == 4) )
+      {
+        // BiLinearStep: a line below the step, and another above it
+        switch( col )
+        {
+          case 0: contribution = (1.0 - frac_data) * (x1_rel - x0_rel);                     break;
+          case 1: contribution = 0.5 * (1.0 - frac_data) * (x1_rel*x1_rel - x0_rel*x0_rel); break;
+          case 2: contribution = frac_data * (x1_rel - x0_rel);                             break;
+          case 3: contribution = 0.5 * frac_data * (x1_rel*x1_rel - x0_rel*x0_rel);         break;
+          default: assert( 0 ); contribution = 0.0;                                         break;
+        }//switch( col )
+      }else
+      {
+        contribution = (x1_pow - x0_pow) / static_cast<double>( col + 1 );
+      }
+
+      poly_counts(static_cast<Eigen::Index>(row),col) = contribution;
+      A(static_cast<Eigen::Index>(row),col) = ScalarType( contribution / uncert );
+
+      x0_pow *= x0_rel;
+      x1_pow *= x1_rel;
+    }//for( Eigen::Index col = 0; col < num_poly_terms; ++col )
+  }//for( size_t row = 0; row < nbin; ++row )
+
+  //  TODO: multithread if we have more than X peaks, etc.
+  //  (20250127: `SpecUtilsAsync::ThreadPool::join()` caused unreasonable delays on macOS when the pool
+  //   was created inside another pool's worker, so this was left single threaded - which was ~20 times
+  //   faster for an example problem.)
+  //
+  // The counts, per unit area, of each peak being fit, in each channel (a peak per column): the
+  //  peak itself, and - for the CDF step types - its step.  The step is bilinear with the amplitude,
+  //  so it rides inside the peak's design-matrix column, and the LLS solves both at once; it is kept
+  //  apart so the fitted continuum can be clamped at zero the same way
+  //  `PeakContinuum::offset_integral(...)` clamps it (the two must agree channel-by-channel).
+  Eigen::MatrixX<ScalarType> unit_peak_counts = Eigen::MatrixX<ScalarType>::Constant( nrow,
+                                                    static_cast<Eigen::Index>(npeaks), ScalarType(0.0) );
+  Eigen::MatrixX<ScalarType> unit_peak_steps;
+  if( cdf_step )
+    unit_peak_steps.resize( nrow, static_cast<Eigen::Index>(npeaks) );
+
+  for( size_t i = 0; i < npeaks; ++i )
+  {
+    const Eigen::Index peak_col = static_cast<Eigen::Index>( i );
+    ScalarType * const peak_areas = unit_peak_counts.col(peak_col).data();
+    const PeakDef::SkewType this_skew = per_peak_skews ? (*per_peak_skews)[i].first : skew_type;
+    const ScalarType *this_skew_pars = !per_peak_skews ? skew_parameters
+                           : ((*per_peak_skews)[i].second.empty() ? nullptr : (*per_peak_skews)[i].second.data());
+    assert( (this_skew == PeakDef::SkewType::NoSkew)
+            || (this_skew_pars && (!per_peak_skews
+                                   || ((*per_peak_skews)[i].second.size() == PeakDef::num_skew_parameters(this_skew)))) );
+    PeakDists::photopeak_function_integral( means[i], sigmas[i], ScalarType(1.0),
+                                             this_skew, this_skew_pars,
+                                             nbin, x, peak_areas );
+
+    if( cdf_step )
+    {
+      ScalarType * const peak_steps = unit_peak_steps.col(peak_col).data();
+      unit_step_counts( peak_areas, peak_steps );
+      for( size_t channel = 0; channel < nbin; ++channel )
+        A(static_cast<Eigen::Index>(channel),num_poly_terms + peak_col) = (peak_areas[channel] + peak_steps[channel]) / uncerts[channel];
+    }else
+    {
+      for( size_t channel = 0; channel < nbin; ++channel )
+        A(static_cast<Eigen::Index>(channel),num_poly_terms + peak_col) = peak_areas[channel] / uncerts[channel];
+    }
+  }//for( size_t i = 0; i < npeaks; ++i )
+
+
+  // The SVD does the best job of the methods Eigen offers.  A comparison over a large number of HPGe
+  //  spectra, searching for peaks and using `PeakFitLM::fit_peaks_LM(...)` to fit candidates, when
+  //  the solve was still done in `ceres::Jet` arithmetic (and was ~50% of the time to fit a peak):
+  // ----------------------------------------------------------------------------------------------------------------
+  //  Method                            CPU Time        Score (lower is better - derived from success rate of fitting truth-known peaks, not accounting for area accuracy)
+  //  BDCSVD                            40487 s         9.09444
+  //  ColPivHouseholderQR               27316 s         9.1103
+  //  PartialPivLU                      25234 s         9.10558
+  //  LLT                               24900 s         9.10558
+  //  CompleteOrthogonalDecomposition   27552 s         9.1103
+  //  Minuit2-based methods               975 s         11.3892
+  // -----------------------------------------------------------------------------------------------------------------
+  //  (the required function_tolerance was set to 1E-9 I think, or maybe 1E-11)
+  //  The coefficients are [c_0, c_1, ..., PeakAmp0, ....]
+  //  (and the polynomial terms' columns come first, which are the ones that have no derivatives)
+  const Eigen::VectorX<ScalarType> coeffs = nonneg_amplitudes
+                             ? lls_solve_nonneg( A, y, static_cast<Eigen::Index>(npeaks), num_poly_terms )
+                             : lls_solve( A, y, num_poly_terms );
+
+  check_jet_array_for_NaN( coeffs.data(), coeffs.size() );
+
+  assert( coeffs.size() == nfit_terms );
+
+  continuum_coeffs.assign( coeffs.data(), coeffs.data() + num_poly_terms );
+  amplitudes.assign( coeffs.data() + num_poly_terms, coeffs.data() + nfit_terms );
+
+  // The (statistical) uncertainties, from the diagonal of the covariance matrix of the fit
+  //  parameters.  A `ceres::Jet` gets zeros: it is evaluated for its residuals only.
+  continuum_coeffs_uncerts.assign( static_cast<size_t>(num_poly_terms), ScalarType(0.0) );
+  amplitudes_uncerts.assign( npeaks, ScalarType(0.0) );
+  if constexpr ( std::is_same_v<ScalarType,double> )
+  {
+    const Eigen::MatrixXd covariance_matrix = (A.transpose() * A).inverse();
+    const Eigen::VectorXd uncertainties = covariance_matrix.diagonal().array().sqrt();
+    std::copy( uncertainties.data(), uncertainties.data() + num_poly_terms, begin(continuum_coeffs_uncerts) );
+    std::copy( uncertainties.data() + num_poly_terms, uncertainties.data() + nfit_terms, begin(amplitudes_uncerts) );
+  }
+
+  double chi2 = 0.0;
+  for( size_t bin = 0; bin < nbin; ++bin )
+  {
+    const Eigen::Index row = static_cast<Eigen::Index>( bin );
+
+    // The continuum is the polynomial plus, for the CDF step types, the step term that rides
+    //  inside the peak columns.  Both belong to the continuum, so both must be inside the
+    //  non-negativity clamp - `PeakContinuum::offset_integral(...)` clamps `poly + step`, and the
+    //  model fitted here has to be the one InterSpec draws and integrates.
+    //  NOTE: smoothing this hard clamp was tried (2026-07) and REVERTED - see the note in
+    //  `fit_continuum(...)`.  Keep it hard; just apply it to the right quantity.
+    ScalarType continuum_bin( 0.0 );
+    for( Eigen::Index col = 0; col < num_poly_terms; ++col )
+      continuum_bin += coeffs(col) * poly_counts(row,col);
+
+    if( cdf_step )
+    {
+      for( size_t i = 0; i < npeaks; ++i )
+        continuum_bin += coeffs(num_poly_terms + static_cast<Eigen::Index>(i)) * unit_peak_steps(row,static_cast<Eigen::Index>(i));
+
+      if( !fixed_step_contrib.empty() )
+        continuum_bin += fixed_step_contrib[bin];
+    }
+
+    if( continuum_bin < 0.0 )
+      continuum_bin = ScalarType(0.0);
+
+    ScalarType y_pred = continuum_bin;
+
+    for( size_t i = 0; i < npeaks; ++i )
+      y_pred += coeffs(num_poly_terms + static_cast<Eigen::Index>(i)) * unit_peak_counts(row,static_cast<Eigen::Index>(i));
+
+    if( nfixedpeak )
+      y_pred += fixed_peak_contrib[bin];
+
+    if( extra_fixed )
+      y_pred += extra_fixed[bin];
+
+    if( peak_counts )
+      peak_counts[bin] += y_pred;
+
+    const double pull = (scalar_value(y_pred) - static_cast<double>(data[bin])) / uncerts[bin];
+    chi2 += pull*pull;
+  }//for( size_t bin = 0; bin < nbin; ++bin )
+
+  return ScalarType( chi2 );
+}//ScalarType fit_amp_and_offset_core(...)
+
+
 /** Fits the continuum and amplitude of peaks with specified means and sigmas, over the data range specified.
  Uses a matrix based linear regression fitter to perform the least linear squares
 
@@ -574,14 +1265,13 @@ void fit_continuum( const float * const x,
  @param variances Optional variances (uncertainties squared) of the data.  If specified - you must make sure each value is positive and non-zero.
         If not specified, will use the square root of the data value, or 1.0, whichever is larger.
  @param nbin The number of channels in the ROI.
- @param num_polynomial_terms The number of polynomial continuum terms to fit for.
-        0 is no continuum (untested), 1 is constant, 2 is linear sloped continuum, etc
  @param cont_type The continuum type; determines polynomial vs step vs CDF step behavior.
  @param step_coeffs For the CDF step types, the `PeakContinuum::num_cdf_step_pars(cont_type)` step
         coefficients, in the order they appear in the continuum's parameters (constant term first,
         then the energy slope for BiLinearStepCDF).  These are bilinear with the peak amplitudes, so
         they cannot be solved here and are taken as known inputs from the non-linear solver.
         May be null, which means "all step coefficients are zero"; ignored for non-CDF types.
+ @param ref_energy The energy the continuum polynomial is relative to.
  @param means The peak means, in keV
  @param sigmas The peak sigmas, in keV
  @param fixedAmpPeaks The fixed amplitude peaks in the ROI, that we are not fitting for
@@ -597,10 +1287,13 @@ void fit_continuum( const float * const x,
              zero thier values, if you want that)
  @param per_peak_skews Optional per-peak skew type and parameters (one entry per mean), overriding `skew_type` and
         `skew_parameters`; for ROIs whose peaks do not all share a shape (e.g., Voigt x-rays among Gaussian gammas).
+ @param nonneg_amplitudes Do not let a peak's amplitude be negative; see #fit_amp_and_offset_core.
 
  @returns The chi2 of the ROI
 
  Skew uncertainties are also not taken into account in determining amplitude or continuum uncertainties.
+
+ The data remaining after the fixed-amplitude peaks are subtracted is clipped at zero before it is fit.
 
  Throws exception upon ill-posed input.
  */
@@ -622,447 +1315,34 @@ ScalarType fit_amp_and_offset_imp( const float *x,
                           std::vector<ScalarType> &amplitudes_uncerts,
                           std::vector<ScalarType> &continuum_coeffs_uncerts,
                           ScalarType * const peak_counts,
-                          const std::vector<std::pair<PeakDef::SkewType,std::vector<ScalarType>>> *per_peak_skews = nullptr )
+                          const std::type_identity_t<std::vector<std::pair<PeakDef::SkewType,std::vector<ScalarType>>>> *per_peak_skews = nullptr,
+                          const bool nonneg_amplitudes = false )
 {
-  using namespace std;
-
-  const int num_polynomial_terms = static_cast<int>( PeakContinuum::num_linear_fit_pars( cont_type ) );
-  const bool step_continuum = PeakContinuum::is_step_continuum( cont_type );
-  const bool cdf_step = PeakContinuum::is_peak_cdf_step_continuum( cont_type );
-  // Number of peak-CDF step coefficients; these are bilinear with the peak amplitudes, so they are
-  //  passed in as known values by the non-linear solver rather than being solved here.
-  const size_t num_step_terms = PeakContinuum::num_cdf_step_pars( cont_type );
-
-  if( sigmas.size() != means.size() )
-    throw runtime_error( "fit_amp_and_offset_imp: invalid input" );
-
-  if( per_peak_skews && (per_peak_skews->size() != means.size()) )
-    throw runtime_error( "fit_amp_and_offset_imp: per-peak skews do not match the peaks" );
-
-  assert( (skew_type == PeakDef::SkewType::NoSkew) || skew_parameters );
-  if( !skew_parameters && (skew_type != PeakDef::SkewType::NoSkew) )
-    throw std::logic_error( "fit_amp_and_offset_imp: skew pars not provided" );
-
-  // A null `step_coeffs` means all step coefficients are zero; several callers deliberately fit a
-  //  CDF step continuum's polynomial with no step (e.g. a null-hypothesis continuum).
-  const bool have_step_coeffs = (num_step_terms > 0) && step_coeffs;
-
-  const size_t npeaks = sigmas.size();
-
-  const Eigen::Index num_poly_terms = static_cast<Eigen::Index>( num_polynomial_terms  );
-  const Eigen::Index nfit_terms = static_cast<int>( num_poly_terms + npeaks );
-
-  Eigen::MatrixX<ScalarType> A( static_cast<Eigen::Index>(nbin), nfit_terms );
-  Eigen::VectorX<ScalarType> y( static_cast<Eigen::Index>(nbin) );
-  Eigen::VectorX<ScalarType> uncerts( static_cast<Eigen::Index>(nbin) );
-
-
-  ScalarType roi_data_sum( 0.0 ), step_cumulative_data( 0.0 );
-
-  const double roi_lower = x[0];
-  const double roi_upper = x[nbin];
-
-#if( PEAK_CONTINUUM_DATA_STEP_SUBTRACT )
-  double min_data_val = static_cast<double>( data[0] );
+  // If we are background subtracting a spectrum, we can end up with bins with really
+  //  small values, like 0.0007, which, even one of would mess the whole fit up if
+  //  we take its uncertainty to be its square-root, so in this case we will, fairly arbitrarily
+  //  we want to use an uncert of 1.
+  //  However, there are also highly scaled spectra, whose all values are really small, so
+  //  in this case we want to do something more reasonable.
+  // TODO: evaluate these choices of thresholds and tradeoffs, more better
+  std::vector<double> uncerts( nbin );
   for( size_t row = 0; row < nbin; ++row )
   {
-    roi_data_sum += (std::max)( static_cast<double>( data[row] ), 0.0 );
-    min_data_val = (std::min)( min_data_val, static_cast<double>( data[row] ) );
-  }
-  if( step_continuum && !cdf_step )
-  {
-    min_data_val = (std::max)( min_data_val, 0.0 );
-    roi_data_sum -= ScalarType( min_data_val * static_cast<double>( nbin ) );
-  }else
-  {
-    min_data_val = 0.0;
-  }
-#else
-  const double min_data_val = 0.0;
-  for( size_t row = 0; row < nbin; ++row )
-    roi_data_sum += (std::max)( static_cast<double>(data[row]), 0.0 );
-#endif
-
-  const ScalarType avrg_data_val = roi_data_sum / static_cast<double>(nbin);
-
-  // TODO: implement multi-threaded computation
-  // 20250127: Using SpecUtilsAsync::ThreadPool, it looks like calling `pool.join()` is causing significant and unreasonable delays
-  //           on macOS (using GCD, at least).  This is likely a problem with
-  //           `SpecUtilsAsync::ThreadPool` - I would guess when creating ThreadPools inside of
-  //           other ThreadPools, but for the moment will just do this single threaded, which is
-  //           like 20 times faster for an example problem
-
-  // Step coefficient at a channel's centre: s0 + s1*E' + ... , E' relative to `ref_energy`.
-  //  Averaging the relative edges (rather than the absolute ones) matters: `x` is float and the
-  //  absolute energies are ~1e3, so summing there loses several digits of E'.
-  const auto step_coeff_for_channel = [&]( const size_t channel ) -> ScalarType {
-    if( !have_step_coeffs )
-      return ScalarType( 0.0 );
-
-    const ScalarType center_rel = ScalarType(0.5) * ((ScalarType(x[channel]) - ref_energy)
-                                                      + (ScalarType(x[channel+1]) - ref_energy));
-    ScalarType step_coeff = step_coeffs[0];
-    ScalarType energy_pow = center_rel;
-    for( size_t k = 1; k < num_step_terms; ++k )
-    {
-      step_coeff += step_coeffs[k] * energy_pow;
-      energy_pow *= center_rel;
-    }
-
-    return step_coeff;
-  };//step_coeff_for_channel
-
-  const size_t nfixedpeak = fixedAmpPeaks.size();
-  vector<ScalarType> fixed_peak_contrib( nfixedpeak ? nbin : size_t(0), ScalarType(0.0) );
-
-  // For the CDF step types the fixed-amplitude peaks contribute `amp_j * CDFbar_j` to the step just
-  //  as the peaks being fit do - `PeakContinuum::offset_integral(...)` and `fit_continuum(...)` both
-  //  sum over every peak in the ROI, so leaving them out here would make the fitted continuum
-  //  disagree with the drawn one on any ROI holding a peak amplitude fixed.  Their amplitudes are
-  //  known, so this is a constant per channel rather than a design-matrix column.
-  vector<ScalarType> fixed_step_contrib( (nfixedpeak && cdf_step) ? nbin : size_t(0), ScalarType(0.0) );
-
-  if( nfixedpeak )
-  {
-    ScalarType * const fixed_contrib = &(fixed_peak_contrib[0]);
-    for( size_t peak_index = 0; peak_index < fixedAmpPeaks.size(); ++peak_index )
-      fixedAmpPeaks[peak_index].gauss_integral( x, fixed_contrib, nbin );
-  }//if( nfixedpeak )
-
-  if( !fixed_step_contrib.empty() )
-  {
-    vector<ScalarType> pdf_per_channel( nbin ), cdf_per_channel( nbin );
-
-    for( size_t peak_index = 0; peak_index < nfixedpeak; ++peak_index )
-    {
-      const ScalarType &amp_val = fixedAmpPeaks[peak_index].amplitude();
-      const PeakDef::SkewType skew = fixedAmpPeaks[peak_index].skewType();
-
-      const ScalarType *fixed_skew_pars = nullptr;
-      if( skew != PeakDef::SkewType::NoSkew )
-      {
-        if constexpr ( std::is_same_v<PeakType, PeakDef> )
-          fixed_skew_pars = fixedAmpPeaks[peak_index].coefficients() + PeakDef::CoefficientType::SkewPar0;
-        else
-          fixed_skew_pars = fixedAmpPeaks[peak_index].skew_parameters();
-      }
-
-      std::fill( begin(pdf_per_channel), end(pdf_per_channel), ScalarType(0.0) );
-      PeakDists::photopeak_function_integral( fixedAmpPeaks[peak_index].mean(),
-                                              fixedAmpPeaks[peak_index].sigma(), ScalarType(1.0),
-                                              skew, fixed_skew_pars, nbin, x, pdf_per_channel.data() );
-      unit_pdf_to_cdf( pdf_per_channel.data(), cdf_per_channel.data(), nbin );
-
-      for( size_t channel = 0; channel < nbin; ++channel )
-      {
-        const ScalarType dx = ScalarType( x[channel+1] - x[channel] );
-        fixed_step_contrib[channel] += step_coeff_for_channel(channel)
-                                       * amp_val * cdf_per_channel[channel] * dx;
-      }
-    }//for( size_t peak_index = 0; peak_index < nfixedpeak; ++peak_index )
-  }//if( !fixed_step_contrib.empty() )
-
-  for( size_t row = 0; row < nbin; ++row )
-  {
-    ScalarType dataval = ScalarType( static_cast<double>(data[row]) );
-
-    const double x0 = x[row];
-    const double x1 = x[row+1];
-
-    const ScalarType x0_rel = x0 - ref_energy;
-    const ScalarType x1_rel = x1 - ref_energy;
-
-    //const double uncert = (dataval > 0.0 ? sqrt(dataval) : 1.0);
-    // If we are background subtracting a spectrum, we can end up with bins with really
-    //  small values, like 0.0007, which, even one of would mess the whole fit up if
-    //  we take its uncertainty to be its square-root, so in this case we will, fairly arbitrarily
-    //  we want to use an uncert of 1.
-    //  However, there are also highly scaled spectra, whose all values are really small, so
-    //  in this case we want to do something more reasonable.
-    // TODO: evaluate these choices of thresholds and tradeoffs, more better
-    ScalarType uncert = variances ? ScalarType( static_cast<double>(sqrt(variances[row])) )
-                                  : ((dataval > PEAK_FIT_MIN_CHANNEL_UNCERT) ? sqrt(dataval) : ScalarType(1.0));
     assert( !variances || (variances[row] > 0.0f) );
+    const double dataval = data[row];
+    uncerts[row] = variances ? static_cast<double>( std::sqrt( variances[row] ) )
+                             : ((dataval > PEAK_FIT_MIN_CHANNEL_UNCERT) ? std::sqrt( dataval ) : 1.0);
+  }
 
-    uncerts(row) = uncert;
+  const bool clip_target = true;
+  const double * const extra_fixed = nullptr;
 
-    if( step_continuum && !cdf_step )
-      step_cumulative_data += (dataval - ScalarType( min_data_val ));
-
-    if( nfixedpeak )
-    {
-      assert( fixed_peak_contrib.size() == nbin );
-      dataval -= fixed_peak_contrib[row];
-    }
-
-    if( !fixed_step_contrib.empty() )
-      dataval -= fixed_step_contrib[row];
-
-    y(row) = ((dataval > 0.0 ? dataval : ScalarType(0.0)) / uncert);
-
-    for( Eigen::Index col = 0; col < num_poly_terms; ++col )
-    {
-      const ScalarType exp = ScalarType(col + 1.0);
-
-      if( !cdf_step && step_continuum
-         && ((num_polynomial_terms == 2) || (num_polynomial_terms == 3))
-         && (col == (num_polynomial_terms - 1)) )
-      {
-        // This logic mirrors that of PeakContinuum::offset_integral(...), and code
-        // If you change it in one place - change it in here, below, and in offset_integral.
-        const ScalarType frac_data = (roi_data_sum > 0.0)
-            ? (step_cumulative_data - ScalarType( 0.5*(data[row] - min_data_val) )) / roi_data_sum
-            : ScalarType( 0.5 );
-        const ScalarType contribution = frac_data * (x1 - x0);
-
-        A(row,col) = ScalarType( contribution / uncert );
-      }else if( !cdf_step && step_continuum && (num_polynomial_terms == 4) )
-      {
-        const ScalarType frac_data = (roi_data_sum > 0.0)
-            ? (step_cumulative_data - ScalarType( 0.5*(data[row] - min_data_val) )) / roi_data_sum
-            : ScalarType( 0.5 );
-
-        ScalarType contrib( 0.0 );
-        switch( col )
-        {
-          case 0: contrib = (1.0 - frac_data) * (x1_rel - x0_rel);                     break;
-          case 1: contrib = 0.5 * (1.0 - frac_data) * (x1_rel*x1_rel - x0_rel*x0_rel); break;
-          case 2: contrib = frac_data * (x1_rel - x0_rel);                             break;
-          case 3: contrib = 0.5 * frac_data * (x1_rel*x1_rel - x0_rel*x0_rel);         break;
-          default: assert( 0 ); break;
-        }//switch( col )
-
-        A(row,col) = contrib / uncert;
-      }else
-      {
-        const ScalarType contribution = (1.0/exp) * (pow(x1_rel,exp) - pow(x0_rel,exp));
-
-        A(row,col) = contribution / uncert;
-      }
-    }//for( int order = 0; order < maxorder; ++order )
-  }//for( size_t row = 0; row < nbin; ++row )
-
-  //  TODO: multithread if we have more than X peaks, etc.
-  //
-  // For convienience, we'll keep peak unit-area counts around, but
-  //  we could just use `A`, i.e., `unit_peak_counts[i][bin] == A(bin,num_poly_terms + i)* uncerts(bin)`.
-  vector<vector<ScalarType>> unit_peak_counts( npeaks, vector<ScalarType>(nbin,ScalarType(0.0)) );
-
-  // For the CDF step types, peak i's basis function carries the step term
-  //  `(SUM_k s_k*E'^k) * CDFbar_i(center) * dx` in addition to its own area - the step is bilinear
-  //  with the amplitude, so it rides inside peak i's column and the LLS solves both at once.
-  //  We keep the step part separately so the fitted continuum can be clamped at zero the same way
-  //  `PeakContinuum::offset_integral(...)` clamps it (the two must agree channel-by-channel).
-  vector<vector<ScalarType>> peak_step_counts;
-  vector<ScalarType> cdf_at_centers( cdf_step ? nbin : size_t(0) );
-  if( cdf_step )
-    peak_step_counts.assign( npeaks, vector<ScalarType>(nbin,ScalarType(0.0)) );
-
-  for( size_t i = 0; i < npeaks; ++i )
-  {
-    ScalarType *peak_areas = &(unit_peak_counts[i][0]);
-    const PeakDef::SkewType this_skew = per_peak_skews ? (*per_peak_skews)[i].first : skew_type;
-    const ScalarType *this_skew_pars = !per_peak_skews ? skew_parameters
-                           : ((*per_peak_skews)[i].second.empty() ? nullptr : (*per_peak_skews)[i].second.data());
-    assert( (this_skew == PeakDef::SkewType::NoSkew)
-            || (this_skew_pars && (!per_peak_skews
-                                   || ((*per_peak_skews)[i].second.size() == PeakDef::num_skew_parameters(this_skew)))) );
-    PeakDists::photopeak_function_integral( means[i], sigmas[i], ScalarType(1.0),
-                                             this_skew, this_skew_pars,
-                                             nbin, x, peak_areas );
-
-    if( cdf_step )
-    {
-      // Cumulative-summing the unit-area channel integrals gives the ROI-anchored CDF; it starts
-      //  at the ROI's first channel edge and saturates at its last, matching the evaluator's
-      //  `clamp(CDF, F0, F1) - F0` - see `PeakContinuum::cdf_step_anchor_energies(...)`.
-      unit_pdf_to_cdf( peak_areas, cdf_at_centers.data(), nbin );
-
-      for( size_t channel = 0; channel < nbin; ++channel )
-      {
-        const ScalarType dx = ScalarType( x[channel+1] - x[channel] );
-
-        peak_step_counts[i][channel] = step_coeff_for_channel(channel) * cdf_at_centers[channel] * dx;
-        peak_areas[channel] += peak_step_counts[i][channel];
-        A(channel,num_poly_terms + i) = peak_areas[channel] / uncerts(channel);
-      }
-    }else
-    {
-      for( size_t channel = 0; channel < nbin; ++channel )
-        A(channel,num_poly_terms + i) = peak_areas[channel] / uncerts(channel);
-    }
-  }//for( size_t i = 0; i < npeaks; ++i )
-
-
-
-
-  try
-  {
-    // The SVD seem to takeup something like 50% of the time creating peaks for `PeakFitLM::fit_peaks_LM(...)`,
-    //  There are other faster methods below, but SVD does the best job.
-    //
-    //  Comparison over a large number of HPGe spectra searching for peaks, and using `PeakFitLM::fit_peaks_LM(...)`
-    //    to fit candidates:
-    // ----------------------------------------------------------------------------------------------------------------
-    //  Method                            CPU Time        Score (lower is better - derived from success rate of fitting truth-known peaks, not accounting for area accuracy)
-    //  BDCSVD                            40487 s         9.09444
-    //  ColPivHouseholderQR               27316 s         9.1103
-    //  PartialPivLU                      25234 s         9.10558
-    //  LLT                               24900 s         9.10558
-    //  CompleteOrthogonalDecomposition   27552 s         9.1103
-    //  Minuit2-based methods               975 s         11.3892
-    // -----------------------------------------------------------------------------------------------------------------
-    //  (the required function_tolerance was set to 1E-9 I think, or maybe 1E-11)
-    //
-#if( EIGEN_VERSION_AT_LEAST( 3, 4, 1 ) )
-    const Eigen::JacobiSVD<Eigen::MatrixX<ScalarType>,Eigen::ComputeThinU | Eigen::ComputeThinV> svd(A);
-#else
-    const Eigen::BDCSVD<Eigen::MatrixX<ScalarType>> svd(A, Eigen::ComputeThinU | Eigen::ComputeThinV );
-#endif
-    const Eigen::VectorX<ScalarType> coeffs = svd.solve(y); // coeffs will contain [c_0, c_1, ..., PeakAmp0, ....]
-    // Or:
-    //const Eigen::ColPivHouseholderQR<Eigen::MatrixX<ScalarType>> qr(A);
-    //const Eigen::VectorX<ScalarType> coeffs = qr.solve(y);
-    // Or:
-    //const Eigen::PartialPivLU<Eigen::MatrixX<ScalarType>> lu(A);
-    //const Eigen::VectorX<ScalarType> coeffs = lu.solve(y);
-    // Or (if A is positive definite):
-    //const Eigen::MatrixX<ScalarType> AtA = A.transpose() * A;
-    //const Eigen::VectorX<ScalarType> Atb = A.transpose() * y;
-    //const Eigen::LLT<Eigen::MatrixX<ScalarType>> llt(AtA);
-    //const Eigen::VectorX<ScalarType> coeffs = llt.solve(Atb);
-    // Or (useful when matrix is rank-defiecient):
-    //const Eigen::CompleteOrthogonalDecomposition<Eigen::MatrixX<ScalarType>> cod(A);
-    //const Eigen::VectorX<ScalarType> coeffs = cod.solve(y);
-
-    check_jet_array_for_NaN( coeffs.data(), coeffs.size() );
-
-    assert( coeffs.size() == (num_poly_terms + npeaks) );
-    assert( coeffs.rows() == (num_poly_terms + npeaks) );
-
-
-    // Compute the covariance matrix of the fit parameters
-    const Eigen::MatrixX<ScalarType> covariance_matrix = (A.transpose() * A).inverse();
-
-    // Extract the uncertainties (standard deviations) from the diagonal of the covariance matrix
-    const Eigen::VectorX<ScalarType> uncertainties = covariance_matrix.diagonal().array().sqrt();
-
-    continuum_coeffs.resize( num_poly_terms );
-    continuum_coeffs_uncerts.resize( num_poly_terms );
-    for( size_t coef = 0; coef < num_poly_terms; ++coef )
-    {
-      continuum_coeffs[coef] = coeffs(coef);
-      continuum_coeffs_uncerts[coef] = uncertainties[coef];
-    }//for( int coef = 0; coef < poly_terms; ++coef )
-
-    amplitudes.resize( npeaks );
-    amplitudes_uncerts.resize( npeaks );
-
-    for( size_t i = 0; i < npeaks; ++i )
-    {
-      const size_t coef = num_poly_terms + i;
-      amplitudes[i] = coeffs(coef);
-      amplitudes_uncerts[i] = uncertainties[coef];
-    }//for( size_t i = 0; i < npeaks; ++i )
-
-    ScalarType chi2( 0.0 );
-    for( size_t bin = 0; bin < nbin; ++bin )
-    {
-      // The continuum is the polynomial plus, for the CDF step types, the step term that rides
-      //  inside the peak columns.  Both belong to the continuum, so both must be inside the
-      //  non-negativity clamp - `PeakContinuum::offset_integral(...)` clamps `poly + step`, and the
-      //  model fitted here has to be the one InterSpec draws and integrates.
-      //  NOTE: smoothing this hard clamp was tried (2026-07) and REVERTED - see the note in
-      //  `fit_continuum(...)`.  Keep it hard; just apply it to the right quantity.
-      ScalarType continuum_bin( 0.0 );
-      for( size_t col = 0; col < num_poly_terms; ++col )
-        continuum_bin += coeffs(col) * A(bin,col) * uncerts(bin);
-
-      if( cdf_step )
-      {
-        for( size_t i = 0; i < npeaks; ++i )
-          continuum_bin += coeffs(num_poly_terms + i) * peak_step_counts[i][bin];
-
-        if( !fixed_step_contrib.empty() )
-          continuum_bin += fixed_step_contrib[bin];
-      }
-
-      if( continuum_bin < 0.0 )
-        continuum_bin = ScalarType(0.0);
-
-      ScalarType y_pred = continuum_bin;
-
-      for( size_t i = 0; i < npeaks; ++i )
-      {
-        const size_t col = num_poly_terms + i;
-
-        // Gaussian part only; the step part of this column is already in `continuum_bin`.
-        y_pred += coeffs(col) * (cdf_step ? (unit_peak_counts[i][bin] - peak_step_counts[i][bin])
-                                          : unit_peak_counts[i][bin]);
-
-        // We could get rid of keeping `unit_peak_counts[][]` around, as `A` has this same info.
-        // For CDF step types, values can be large (step_coeff * CDF * dx), so use relative tolerance.
-        assert( abs(unit_peak_counts[i][bin] - A(bin,num_poly_terms + i)* uncerts(bin))
-                < (std::max)( ScalarType(1.0E-4), ScalarType(1.0E-6) * abs(unit_peak_counts[i][bin]) ) );
-      }
-
-      if( nfixedpeak )
-      {
-        assert( fixed_peak_contrib.size() == nbin );
-        y_pred += fixed_peak_contrib[bin];
-      }
-
-      if( peak_counts )
-        peak_counts[bin] += y_pred;
-
-      chi2 += pow( (y_pred - static_cast<double>(data[bin])) / uncerts(bin), ScalarType(2.0) );
-    }//for( int bin = 0; bin < nbin; ++bin )
-
-    return chi2;
-  }catch( std::exception &e )
-  {
-
-    cerr << "RelActCalcAuto::fut_amp_and_offset_imp(...): caught: " << e.what() << endl;
-
-#ifndef NDEBUG
-    if constexpr ( std::is_same_v<ScalarType, double> )
-    {
-      cerr << "fit_amp_and_offset(...): caught: " << e.what() << endl;
-      cerr << "For means = {";
-      for( double m : means )
-        cerr << m << ", ";
-      cerr << "}, sigmas={";
-      for( double m : sigmas )
-        cerr << m << ", ";
-      cerr << "}" << endl;
-
-
-      printf( "\nA=\n" );
-
-      for( size_t row = 0; row < nbin; ++row )
-      {
-        for( size_t col = 0; col < nfit_terms; ++col )
-          printf( "%12.2f, ", A(row,col) );
-        printf( "\n" );
-      }
-      printf( "\n\n\n" );
-
-      cerr << "For means = {";
-      for( double m : means )
-        cerr << m << ", ";
-      cerr << "}, sigmas={";
-      for( double m : sigmas )
-        cerr << m << ", ";
-      cerr << "}" << endl;
-    }//if constexpr ( std::is_same_v<ScalarType, double> )
-#endif //#ifndef NDEBUG
-
-    throw runtime_error( "RelActCalcAuto::fit_continuum(...): trouble finding coeffs and amplitudes." );
-  }//try / catch
-
-  assert( 0 );
-  throw std::logic_error( "shouldnt get here" );
-}//double fit_amp_and_offset(...)
+  return fit_amp_and_offset_core( x, data, uncerts.data(), clip_target, nonneg_amplitudes, extra_fixed,
+                                  nbin, cont_type,
+                                  step_coeffs, ref_energy, means, sigmas, fixedAmpPeaks, skew_type,
+                                  skew_parameters, amplitudes, continuum_coeffs, amplitudes_uncerts,
+                                  continuum_coeffs_uncerts, peak_counts, per_peak_skews );
+}//ScalarType fit_amp_and_offset_imp(...)
 
 
 } //namespace PeakFit
