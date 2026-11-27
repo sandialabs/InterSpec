@@ -203,6 +203,20 @@ namespace CeeLoUtils
    */
   bool attachCurveTransferResponse( DetectorPeakResponse &drf );
 
+  /** The detector cascade summing evaluates `drf` as (its full-energy and total efficiencies, and
+   the photon directions, at the source position): `drf` itself, unless it states a
+   geometry (#DetectorPeakResponse::geometry - so not one Flat Disk switched off) but carries no
+   response; then a copy with the curve-transfer response #attachCurveTransferResponse gives it -
+   the response the Activity/Shielding fit models such a detector with - so every tool models the
+   detector the same way.
+
+   `drf` itself when it has a response, states no geometry, is fixed-geometry or invalid, or no
+   transfer can be made.  Cached on the DRF's hash (the last few), so repeated calls are cheap.
+   Thread-safe; never throws.
+   */
+  std::shared_ptr<const DetectorPeakResponse> geometryModeledDrf(
+                                        const std::shared_ptr<const DetectorPeakResponse> &drf );
+
   std::shared_ptr<ceelo::DetectorResponse> makeTransferResponse(
                       const ceelo::GeometryDescriptor &geom,
                       const TransferAnchor &anchor,

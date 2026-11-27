@@ -1340,11 +1340,26 @@ public:
                              const std::shared_ptr<const PositionedQuadrature> &quadrature ) const;
 
   /** Like #fepEfficiencyEval, but the probability of depositing *any* energy
-   (for cascade-summing corrections).  Legacy path uses #m_totalEfficiency
-   when present, else returns {0, 0, NeedsMc}.
+   (for cascade-summing corrections).
+
+   An attached #ceeloResponse that characterizes a total gives it.  One that does not (an FEP-only
+   characterization, e.g. an imported grid) gives its own full-energy efficiency at the query
+   position times #curveTotalToPeak, when the DRF has a total-efficiency curve and is not
+   fixed-geometry (whose curves are the answer) - so the total
+   follows the same near-field and off-axis geometry as the full-energy efficiency.  With no
+   response, the legacy flat disk: #m_totalEfficiency times the solid angle.  Otherwise
+   {0, 0, NeedsMc}.
    */
   EffEval totalEfficiencyEval( const float energy, const double theta,
                                const double phi, const double distance ) const;
+
+  /** The far-field total-to-peak ratio of this DRF's own curves: #totalIntrinsicEfficiency over
+   #farFieldIntrinsicEfficiency (both quoted on the same disk, so the ratio does not depend on
+   which), at least one.  What a response that characterizes no total of its own has its
+   full-energy efficiency scaled by (see #totalEfficiencyEval).  Zero without a total-efficiency
+   curve, or where either curve is not positive.
+   */
+  double curveTotalToPeak( const float energy ) const;
 
   /** Gives the fraction of gammas or x-rays from a point source that would strike the detector crystal.
    

@@ -26,6 +26,7 @@
 #include <map>
 #include <array>
 #include <cmath>
+#include <mutex>
 #include <cctype>
 #include <cstdio>
 #include <limits>
@@ -538,6 +539,57 @@ bool attachCurveTransferResponse( DetectorPeakResponse &drf )
     return false;
   }
 }//attachCurveTransferResponse(...)
+
+
+std::shared_ptr<const DetectorPeakResponse> geometryModeledDrf(
+                                        const std::shared_ptr<const DetectorPeakResponse> &drf )
+{
+  if( !drf || drf->ceeloResponse() || !drf->geometry() || !drf->isValid() || drf->isFixedGeometry() )
+    return drf;
+
+  // The hash covers the geometry and everything the transfer is anchored on.  A detector no transfer
+  //  can be made for is remembered too (as null), so it is not retried on every call.
+  typedef pair<uint64_t,shared_ptr<const DetectorPeakResponse>> Entry;
+  static std::mutex s_mutex;
+  static vector<Entry> s_cache;
+  const size_t max_cached = 8;
+
+  const uint64_t key = drf->hashValue();
+  {
+    std::lock_guard<std::mutex> lock( s_mutex );
+    for( const Entry &entry : s_cache )
+    {
+      if( entry.first == key )
+        return entry.second ? entry.second : drf;
+    }
+  }
+
+  shared_ptr<const DetectorPeakResponse> modeled;
+  try
+  {
+    const shared_ptr<DetectorPeakResponse> copy = make_shared<DetectorPeakResponse>( *drf );
+    if( attachCurveTransferResponse( *copy ) )
+      modeled = copy;
+  }catch( std::exception & )
+  {
+    modeled.reset();
+  }
+
+  // Another thread may have built this detector meanwhile: hand out its copy, so every caller
+  //  shares one response.
+  std::lock_guard<std::mutex> lock( s_mutex );
+  for( const Entry &entry : s_cache )
+  {
+    if( entry.first == key )
+      return entry.second ? entry.second : drf;
+  }
+
+  if( s_cache.size() >= max_cached )
+    s_cache.erase( begin(s_cache) );
+  s_cache.emplace_back( key, modeled );
+
+  return modeled ? modeled : drf;
+}//geometryModeledDrf(...)
 
 
 std::shared_ptr<ceelo::DetectorResponse> makeTransferResponse(

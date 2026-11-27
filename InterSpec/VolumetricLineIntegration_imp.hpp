@@ -537,7 +537,9 @@ inline void shell_path_toward_imp( const DistributedSrcCalcT<T> &calc, const T p
  2026-11-20, with the finite-solid-angle angular correlation) the Co-60 extended scenes went from
  0.8-4.0% off to 0.1-0.4% and the Ba-133 ones stayed within 0.75-1.8%, for ~1.5-2x the
  correction's cost; the flat-disk legs at the stated diameter and setback had only matched by
- cancelling the missing summing-out correlation.  A test hook: false restores the flat-disk legs. */
+ cancelling the missing summing-out correlation.  Also for a response with no total of its own
+ (its full-energy legs times the DRF curves' peak-to-total), since 2026-11-26.  A test hook: false
+ restores the flat-disk legs. */
 inline bool sm_cascade_response_legs_front = true;
 
 
@@ -874,13 +876,11 @@ std::vector<CascadeFieldT<T>> build_cascade_fields( const std::vector<Distribute
 
   // The partner legs take the response's own absolute efficiencies at each node, walked toward the
   //  crystal: beside or behind the detector the flat-disk, face-on legs are undefined, and in front
-  //  of it they are the better model (see sm_cascade_response_legs_front).  In front, a response
-  //  with no characterized total keeps the flat-disk legs, which fall back to the DRF's legacy
-  //  total curve; the response legs would have no total, and so no summing-out, at all.
+  //  of it they are the better model (see sm_cascade_response_legs_front).  A response with no
+  //  characterized total gives its full-energy legs times the DRF curves' peak-to-total, as
+  //  DetectorPeakResponse::totalEfficiencyEval does - not a zero total, which would drop summing-out.
   const bool response_legs = lead.m_effResponse && lead.m_cascade && lead.m_lineCache
-                             && (lead.m_lineCache->extended
-                                 || (sm_cascade_response_legs_front
-                                     && lead.m_effResponse->tot_eff.characterized()));
+                             && (lead.m_lineCache->extended || sm_cascade_response_legs_front);
   const auto &lc = lead.m_lineCache;   //(the cache type is completed further down this file)
   T crystal_a[3] = { T(0.0), T(0.0), T(0.0) };
   if( response_legs )
@@ -958,7 +958,17 @@ std::vector<CascadeFieldT<T>> build_cascade_fields( const std::vector<Distribute
         for( size_t j = 0; j < partners.size(); ++j )
         {
           lg.fep[j] = std::max( 0.0, resp.eps_fep_at( partners[j], pc, q ).value );
-          lg.tot[j] = have_tot ? std::max( 0.0, resp.eps_total_at( partners[j], pc, q ).value ) : 0.0;
+          if( have_tot )
+          {
+            lg.tot[j] = std::max( 0.0, resp.eps_total_at( partners[j], pc, q ).value );
+          }else
+          {
+            // The partner tables are the DRF's own curves, on one disk: their ratio is the
+            //  far-field peak-to-total (DetectorPeakResponse::curveTotalToPeak).
+            const double fep_int = lead.m_cascade->partner_fep_int[j];
+            const double tot_int = lead.m_cascade->partner_tot_int[j];
+            lg.tot[j] = ((fep_int > 0.0) && (tot_int > 0.0)) ? (lg.fep[j] * std::max( 1.0, tot_int/fep_int )) : 0.0;
+          }
         }
         ceelo::DirectionMomentAccumulator dir_acc;
         for( const ceelo::KernelRay &ray : q.rays )

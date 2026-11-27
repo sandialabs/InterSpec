@@ -68,6 +68,7 @@
 #include "InterSpec/PeakModel.h"
 #include "InterSpec/PopupDiv.h"
 #include "InterSpec/DrfSelect.h"
+#include "InterSpec/CeeLoUtils.h"
 #include "InterSpec/MaterialDB.h"
 #include "InterSpec/HelpSystem.h"
 #include "InterSpec/ColorSelect.h"
@@ -2527,7 +2528,10 @@ void ReferencePhotopeakDisplay::setCascadeSummingFcns( RefLineInput &input ) con
     dist = PhysicalUnits::stringToDistance( input.m_cascade_distance );
   }
 
-  const std::shared_ptr<const DetectorPeakResponse> cur = m_detectorDisplay->detector();
+  // A detector with a geometry but no response is evaluated through the transfer the other tools
+  //  model it with (CeeLoUtils::geometryModeledDrf), so these sums agree with the activity fit's.
+  const std::shared_ptr<const DetectorPeakResponse> cur
+                                    = CeeLoUtils::geometryModeledDrf( m_detectorDisplay->detector() );
   const std::shared_ptr<const DetectorPeakResponse> ex = example_summing_detector();
 
   const bool cur_has_fep = cur && cur->isValid()

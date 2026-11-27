@@ -1381,6 +1381,22 @@ float DetectorPeakResponse::totalIntrinsicEfficiency( const float energy ) const
 }//totalIntrinsicEfficiency(...)
 
 
+double DetectorPeakResponse::curveTotalToPeak( const float energy ) const
+{
+  if( !m_totalEfficiency || !isValid() )
+    return 0.0;
+
+  // A curve that gives no positive total here says nothing about the total - the same rule the
+  //  volumetric partner legs apply to their tables of these two curves (build_cascade_fields).
+  const double fep = farFieldIntrinsicEfficiency( energy );
+  const double total = totalIntrinsicEfficiency( energy );
+  if( !(fep > 0.0) || !(total > 0.0) || !std::isfinite(fep) || !std::isfinite(total) )
+    return 0.0;
+
+  return std::max( 1.0, total / fep );
+}//curveTotalToPeak(...)
+
+
 double DetectorPeakResponse::totalEfficiency( const float energy, const double dist ) const
 {
   // Mirrors #efficiency: dispatches to an attached response.  The predicate is widened from
@@ -1724,9 +1740,6 @@ DetectorPeakResponse::EffEval DetectorPeakResponse::totalEfficiencyEval( const f
 {
   EffEval answer;
 
-  // An FEP-only response has no total to give; fall through to the legacy curve
-  //  if one is attached, so a DRF that carries both is not made worse by the
-  //  response (`eps_total` would refuse with 0/NeedsMc).
   if( m_ceeloResponse && m_ceeloResponse->tot_eff.characterized() )
   {
     const Eigen::Vector3d pos = CeeLoUtils::sourcePositionFromFace( m_ceeloResponse->descriptor,
@@ -1745,6 +1758,22 @@ DetectorPeakResponse::EffEval DetectorPeakResponse::totalEfficiencyEval( const f
     answer.flag = EffFlag::NeedsMc;
     return answer;
   }
+
+  // An FEP-only response has no total to give (`eps_total` would refuse with 0/NeedsMc), but the
+  //  DRF's own curves do have a peak-to-total: put it on the response's full-energy efficiency at
+  //  this position, so the total is modeled with the same geometry as the full-energy efficiency -
+  //  the flat disk is wrong near the detector, and meaningless beside or behind it.  (A fixed
+  //  geometry's curves are the answer for its one setup, response or not.)
+  if( m_ceeloResponse && !isFixedGeometry() )
+  {
+    const double ratio = curveTotalToPeak( energy );
+    const EffEval fep = fepEfficiencyEval( energy, theta, phi, distance );
+    answer.value = ratio * fep.value;
+    answer.sigma = ratio * fep.sigma;
+    answer.sigmaModel = ratio * fep.sigmaModel;
+    answer.flag = (ratio > 0.0) ? fep.flag : EffFlag::NeedsMc;
+    return answer;
+  }//if( an FEP-only response )
 
   // Inlined rather than calling #totalEfficiency, which now delegates back here.
   answer.value = isFixedGeometry()

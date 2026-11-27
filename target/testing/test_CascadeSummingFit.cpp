@@ -115,6 +115,7 @@
 #include "InterSpec/CeeLoUtils.h"
 #include "InterSpec/CascadeSummingCalc.h"
 #include "InterSpec/PhysicalUnits.h"
+#include "InterSpec/DetectorEfficiency.h"
 #include "InterSpec/DecayDataBaseServer.h"
 #include "InterSpec/DetectorPeakResponse.h"
 #include "InterSpec/GammaInteractionCalc.h"
@@ -2380,6 +2381,239 @@ BOOST_AUTO_TEST_CASE( ExtendedCascadePointVsTinySphere )
     BOOST_CHECK_SMALL( point[i] - sphere[i], 0.005 );
   }
 }//BOOST_AUTO_TEST_CASE( ExtendedCascadePointVsTinySphere )
+
+
+namespace
+{
+/** `drf` with a total-efficiency curve from its response's own far-field total-to-peak; and, if `fep_only`, its
+ response's total taken away - an FEP-only characterization (like an imported grid) on a DRF that still states a
+ total, which is then all the total there is. */
+shared_ptr<DetectorPeakResponse> with_curve_total( const shared_ptr<const DetectorPeakResponse> &drf,
+                                                   const bool fep_only )
+{
+  BOOST_REQUIRE( drf && drf->ceeloResponse() && drf->ceeloResponse()->tot_eff.characterized() );
+
+  // The DRF's own full-energy curve times the response's far-field peak-to-total: a total curve on the same
+  //  disk as that curve, as a measured pair of curves is (a detector saved before its curves were put on the
+  //  response's active crystal face need not have its curve agree with the response's far-field efficiency).
+  const double far = CeeLoUtils::farFieldDistanceCm( drf->ceeloResponse()->descriptor ) * PhysicalUnits::cm;
+  vector<DetectorPeakResponse::EnergyEfficiencyPair> total_pairs;
+  for( int i = 0; i <= 40; ++i )
+  {
+    DetectorPeakResponse::EnergyEfficiencyPair pair;
+    pair.energy = static_cast<float>( 30.0*std::pow( 3000.0/30.0, i/40.0 ) );
+    const double fep = drf->fepEfficiencyEval( pair.energy, 0.0, 0.0, far ).value;
+    const double tot = drf->totalEfficiencyEval( pair.energy, 0.0, 0.0, far ).value;
+    BOOST_REQUIRE( (fep > 0.0) && (tot > 0.0) );
+    pair.efficiency = static_cast<float>( drf->farFieldIntrinsicEfficiency( pair.energy ) * tot / fep );
+    total_pairs.push_back( pair );
+  }
+  auto curve = make_shared<DetectorEfficiencyCurve>();
+  curve->setFromPairs( total_pairs, static_cast<float>(PhysicalUnits::keV) );
+
+  auto copy = make_shared<DetectorPeakResponse>( *drf );
+  if( fep_only )
+  {
+    const shared_ptr<ceelo::DetectorResponse> resp
+                    = ceelo::DetectorResponse::from_xml_string( drf->ceeloResponse()->to_xml_string() );
+    BOOST_REQUIRE( resp );
+    resp->tot_eff.tier = ceelo::TotEffTier::NotCharacterized;
+    copy->setCeeloResponse( resp );
+  }
+  copy->setTotalEfficiencyCurve( curve );
+  BOOST_REQUIRE( copy->isValid() && copy->hasAnyTotalEfficiencyInfo() );
+  return copy;
+}//with_curve_total(...)
+
+
+/** Co-60's two lines, as fit peaks. */
+std::deque<std::shared_ptr<const PeakDef>> co60_peaks()
+{
+  const SandiaDecay::Nuclide * const co60 = DecayDataBaseServer::database()->nuclide( "Co60" );
+  BOOST_REQUIRE( co60 );
+  std::deque<std::shared_ptr<const PeakDef>> peaks;
+  for( const double e : { 1173.228, 1332.492 } )
+  {
+    auto peak = make_shared<PeakDef>();
+    peak->setMean( e );
+    peak->setSigma( 1.0 );
+    peak->setPeakArea( 1.0E4 );
+    peak->setPeakAreaUncert( 100.0 );
+    const SandiaDecay::Transition *transition = nullptr;
+    int particle_index = -1;
+    BOOST_REQUIRE( find_gamma_transition( co60, e, transition, particle_index ) );
+    peak->setNuclearTransition( co60, transition, particle_index, PeakDef::SourceGammaType::NormalGamma );
+    peak->useForShieldingSourceFit( true );
+    peaks.push_back( peak );
+  }
+  return peaks;
+}//co60_peaks()
+
+
+/** A Co-60 point source (or, `tiny_sphere`, a 2 mm water sphere of it) at `distance` from the detector face
+ and `offset` off its axis, seen by `drf`. */
+GammaInteractionCalc::ShieldingSourceChi2Fcn::ShieldSourceInput co60_input(
+                                        const shared_ptr<const DetectorPeakResponse> &drf,
+                                        const double distance, const double offset,
+                                        const bool tiny_sphere, const bool cascade )
+{
+  const SandiaDecay::Nuclide * const co60 = DecayDataBaseServer::database()->nuclide( "Co60" );
+  const shared_ptr<const Material> water = material_or_fail( *MaterialDB::instance(), "water" );
+
+  ShieldingSourceFitCalc::SourceFitDef src;
+  src.nuclide = co60;
+  src.activity = 10.0*PhysicalUnits::microCi;
+  src.fitActivity = true;
+  src.age = 1.0*PhysicalUnits::year;
+  src.fitAge = false;
+  src.ageDefiningNuc = nullptr;
+  src.sourceType = tiny_sphere ? ShieldingSourceFitCalc::ModelSourceType::Trace
+                               : ShieldingSourceFitCalc::ModelSourceType::Point;
+
+  GammaInteractionCalc::ShieldingSourceChi2Fcn::ShieldSourceInput input;
+  input.config.distance = distance;
+  input.config.source_offsets[0] = offset;
+  input.config.geometry = GammaInteractionCalc::GeometryType::Spherical;
+  if( tiny_sphere )
+  {
+    ShieldingSourceFitCalc::ShieldingInfo sph;
+    sph.m_geometry = GammaInteractionCalc::GeometryType::Spherical;
+    sph.m_isGenericMaterial = false;
+    sph.m_forFitting = false;
+    sph.m_material = water;
+    sph.m_dimensions[0] = 0.2*PhysicalUnits::cm;
+    sph.m_fitDimensions[0] = sph.m_fitDimensions[1] = sph.m_fitDimensions[2] = false;
+    ShieldingSourceFitCalc::TraceSourceInfo trace;
+    trace.m_type = GammaInteractionCalc::TraceActivityType::TotalActivity;
+    trace.m_fitActivity = true;
+    trace.m_nuclide = co60;
+    trace.m_activity = src.activity;
+    trace.m_relaxationDistance = 0.0f;
+    sph.m_traceSources.push_back( trace );
+    input.config.shieldings = { sph };
+  }
+  input.config.sources = { src };
+  input.config.options.attenuate_for_air = false;
+  input.config.options.correct_for_cascade_summing = cascade;
+  auto foreground = make_shared<SpecUtils::Measurement>();
+  foreground->set_gamma_counts( make_shared<vector<float>>( 16, 1.0f ), 600.0f, 600.0f );
+  input.foreground = foreground;
+  input.foreground_peaks = co60_peaks();
+  input.detector = drf;
+  input.supplemental_options.compute = false;
+  return input;
+}//co60_input(...)
+
+
+/** The summing factor of each Co-60 peak: expected counts with the cascade correction over without. */
+vector<double> co60_summing_factors( const shared_ptr<const DetectorPeakResponse> &drf, const double distance,
+                                     const double offset, const bool tiny_sphere )
+{
+  using Fcn = GammaInteractionCalc::ShieldingSourceChi2Fcn;
+  vector<double> counts[2];
+  for( const bool cascade : { false, true } )
+  {
+    pair<shared_ptr<Fcn>, ShieldingSourceFitCalc::FitParameters> fcn
+                                   = Fcn::create( co60_input( drf, distance, offset, tiny_sphere, cascade ) );
+    Fcn::NucMixtureCache cache;
+    counts[cascade ? 1 : 0] = fcn.first->expected_peak_counts_imp<double>( fcn.second.values(), cache );
+  }
+  BOOST_REQUIRE_EQUAL( counts[0].size(), counts[1].size() );
+  vector<double> factors;
+  for( size_t i = 0; i < counts[0].size(); ++i )
+    factors.push_back( counts[1][i] / counts[0][i] );
+  return factors;
+}//co60_summing_factors(...)
+}//namespace
+
+
+/** A response that characterizes no total of its own, on a DRF with a total-efficiency curve (an imported grid
+ given a total curve, say): the total is the response's full-energy efficiency times the curves' peak-to-total,
+ for point and volumetric sources, beside the detector - where the response's total fan and partner legs had
+ been zero, and summing-out with them - and in front of it.  The curve is sampled from the full response's own
+ far-field total, so the summing should come out close to what that response gives. */
+BOOST_AUTO_TEST_CASE( FepOnlyResponseKeepsSummingOut )
+{
+  set_data_dir();
+  const double cm = PhysicalUnits::cm;
+  const shared_ptr<DetectorPeakResponse> full = fit_drf();
+  const shared_ptr<DetectorPeakResponse> fep_only = with_curve_total( full, true );
+
+  struct Place { const char *name; double distance, offset; };
+  for( const Place &place : { Place{ "beside", -3.0*cm, 6.0*cm }, Place{ "in front", 2.0*cm, 0.0 } } )
+  {
+    for( const bool tiny_sphere : { false, true } )
+    {
+      const vector<double> want = co60_summing_factors( full, place.distance, place.offset, tiny_sphere );
+      const vector<double> got = co60_summing_factors( fep_only, place.distance, place.offset, tiny_sphere );
+      BOOST_REQUIRE_EQUAL( want.size(), got.size() );
+      for( size_t i = 0; i < want.size(); ++i )
+      {
+        BOOST_TEST_MESSAGE( "  Co-60 " << place.name << ", " << (tiny_sphere ? "2 mm sphere" : "point")
+                            << ", peak " << i << ": summing factor with the response's own total " << want[i]
+                            << ", with the FEP-only response and the curve's peak-to-total " << got[i] );
+        BOOST_CHECK( (want[i] > 0.5) && (want[i] < 0.99) );
+        // The summing-out is kept (a zero total keeps none) to within how the peak-to-total close to the
+        //  detector differs from the far-field one the curve holds (~4% of the loss, at 2 cm in front) -
+        //  tight enough that a total on the wrong disk (10-20%) would show.
+        BOOST_CHECK_MESSAGE( fabs( got[i] - want[i] ) < 0.10*(1.0 - want[i]),
+                             place.name << (tiny_sphere ? " sphere" : " point") << " peak " << i << ": "
+                             << got[i] << " vs " << want[i] );
+      }
+    }//for( point, sphere )
+  }//for( places )
+}//BOOST_AUTO_TEST_CASE( FepOnlyResponseKeepsSummingOut )
+
+
+/** A DRF that states its geometry but has no response is modeled by the fit through the same curve transfer
+ every other tool models it with (CeeLoUtils::geometryModeledDrf); with the geometry switched off (Flat Disk) it
+ is a flat disk.  A consistency check between the fit and the other tools, not a regression test: the fit built
+ an equivalent transfer of its own before it shared this one (the other tools' use of it is tested in
+ test_RelActCalcCascade's geometry_without_response_is_modeled). */
+BOOST_AUTO_TEST_CASE( GeometryWithoutResponseUsesTheSharedTransfer )
+{
+  set_data_dir();
+  using Fcn = GammaInteractionCalc::ShieldingSourceChi2Fcn;
+  using VolEff = ShieldingSourceFitCalc::VolumetricEffMethod;
+  const double cm = PhysicalUnits::cm;
+
+  const shared_ptr<DetectorPeakResponse> detached = with_curve_total( fit_drf(), false );
+  detached->setCeeloResponse( nullptr );   //keeps the geometry the response was traced for
+  BOOST_REQUIRE( detached->geometry() && !detached->ceeloResponse() );
+  BOOST_REQUIRE( GammaInteractionCalc::CascadeSummingCalc::drfHasNeededInfo( detached ) );
+
+  const shared_ptr<const DetectorPeakResponse> modeled = CeeLoUtils::geometryModeledDrf( detached );
+  BOOST_REQUIRE( modeled && modeled->ceeloResponse() && modeled->ceeloResponse()->tot_eff.characterized() );
+
+  const pair<shared_ptr<Fcn>, ShieldingSourceFitCalc::FitParameters> fcn
+                                      = Fcn::create( co60_input( detached, 5.0*cm, 0.0, false, true ) );
+  BOOST_CHECK( fcn.first->resolvedVolumetricEffMethod() == VolEff::EffTran );
+  for( const double energy : { 661.7, 1332.492 } )
+  {
+    const double fit_eff = fcn.first->pointSourceFepEff( energy ).value;
+    const double tool_eff = modeled->fepEfficiencyEval( static_cast<float>(energy), 0.0, 0.0, 5.0*cm ).value;
+    BOOST_CHECK_CLOSE( fit_eff, tool_eff, 1.0E-4 );   //the fit's own ray fan, and a float energy for the DRF
+  }
+
+  // The summing is what the detector with that transfer attached gives.
+  const vector<double> from_detached = co60_summing_factors( detached, 2.0*cm, 0.0, false );
+  const vector<double> from_modeled = co60_summing_factors( modeled, 2.0*cm, 0.0, false );
+  BOOST_REQUIRE_EQUAL( from_detached.size(), from_modeled.size() );
+  for( size_t i = 0; i < from_detached.size(); ++i )
+  {
+    BOOST_TEST_MESSAGE( "  Co-60 at 2 cm, peak " << i << ": summing factor " << from_detached[i] );
+    BOOST_CHECK( from_detached[i] < 0.99 );
+    BOOST_CHECK_CLOSE( from_detached[i], from_modeled[i], 1.0E-6 );
+  }
+
+  // Flat Disk.
+  const shared_ptr<DetectorPeakResponse> flat = make_shared<DetectorPeakResponse>( *detached );
+  flat->setGeometryDisabled( true );
+  BOOST_CHECK( CeeLoUtils::geometryModeledDrf( flat ) == flat );
+  const pair<shared_ptr<Fcn>, ShieldingSourceFitCalc::FitParameters> flat_fcn
+                                      = Fcn::create( co60_input( flat, 5.0*cm, 0.0, false, true ) );
+  BOOST_CHECK( flat_fcn.first->resolvedVolumetricEffMethod() == VolEff::FlatDisk );
+}//BOOST_AUTO_TEST_CASE( GeometryWithoutResponseUsesTheSharedTransfer )
 
 
 /** A nuclide's x-ray peaks are cascade-summing corrected like its gamma peaks.  Ba-133's Cs K x-rays

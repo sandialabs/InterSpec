@@ -383,8 +383,9 @@ namespace RelActCalcCascade
     /** The front solid angle of a source whose near surface is `distance` from the detector's face: the
      fraction that, times the detector's far-field intrinsic efficiencies, is its absolute efficiency there.
 
-     For a geometry-aware response this is read off the response's own (near-field) total efficiency, at a
-     reference energy; otherwise it is the solid angle of the detector's disk.  A source face that is a disk of
+     For a geometry-aware response this is read off the response's own (near-field) total efficiency - or
+     full-energy efficiency, if it has no total of its own - at a reference energy; otherwise it is the solid
+     angle of the detector's disk.  A source face that is a disk of
      `source_radius` (zero: a point on the detector's axis) sees less of the detector toward its edge; what a
      summing correction then needs is not the mean solid angle `<g>` over the face but `<g^2>/<g>` - a
      coincident partner comes from where the detected photon did - and that is what this returns.
@@ -442,10 +443,15 @@ namespace RelActCalcCascade
 
     std::shared_ptr<const DetectorPeakResponse> m_drf;
 
-    /** For a geometry-aware response: the energy its near-field total efficiency is read at, and its far-field
-     intrinsic total efficiency there (zero if distances are not taken from the response).
+    /** For a geometry-aware response: the energy its near-field efficiency is read at to give a front solid
+     angle, and its far-field intrinsic efficiency there (zero if distances are not taken from the response).
+     The total efficiency when the detector has a total of its own (#m_ref_from_total: TotalEffSource::
+     DetectorResponse - the response's, or the DRF's total-efficiency curve on the response's full-energy
+     efficiency), else the full-energy one: a total from a reference total-to-peak ratio has no near-field
+     behaviour of its own.
      */
-    double m_ref_energy = 0.0, m_ref_total_intrinsic = 0.0;
+    double m_ref_energy = 0.0, m_ref_intrinsic = 0.0;
+    bool m_ref_from_total = false;
 
     /** For a geometry-aware response: how its near-field efficiency, at each of #energies, departs from
      "front solid angle times far-field intrinsic efficiency".  Low-energy photons stop near the crystal's

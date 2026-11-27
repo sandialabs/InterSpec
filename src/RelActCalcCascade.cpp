@@ -43,6 +43,7 @@
 #include "cascade/CascadeSummingProgram.h"
 
 #include "InterSpec/InterSpec.h"
+#include "InterSpec/CeeLoUtils.h"
 #include "InterSpec/MaterialDB.h"
 #include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/CascadeSummingCalc.h"
@@ -613,21 +614,26 @@ struct SummingModel::MaterialMuCache
 SummingModel::SummingModel( const std::vector<SourceInput> &sources,
                             const std::shared_ptr<const DetectorPeakResponse> &drf,
                             const bool shield_scatter )
-  : m_drf( drf ),
+  : m_drf( CeeLoUtils::geometryModeledDrf( drf ) ),
     m_material_mu( make_shared<MaterialMuCache>() )
 {
   // The detector's face geometry and validity (throws if unusable), before any real work.
-  m_detector = detector_efficiencies( drf, {} );
+  m_detector = detector_efficiencies( m_drf, {} );
 
-  // A geometry-aware response knows its own near-field efficiency; take distances from it.
-  if( drf->ceeloResponse() )
+  // A geometry-aware response knows its own near-field efficiency; take distances from it - from the total
+  //  when the detector has one of its own (the response's, or its total curve on the response's full-energy
+  //  efficiency - see DetectorPeakResponse::totalEfficiencyEval), else from the full-energy efficiency (the
+  //  total is then a reference total-to-peak ratio on that, with no near-field behaviour of its own).
+  if( m_drf->ceeloResponse() )
   {
-    const double ref_energy = std::max( ns_solid_angle_ref_energy, drf->lowerEnergy() );
-    const DetectorEfficiencies ref = detector_efficiencies( drf, { ref_energy } );
-    if( (ref.total_source == TotalEffSource::DetectorResponse) && (ref.total[0] > 0.0) )
+    const double ref_energy = std::max( ns_solid_angle_ref_energy, m_drf->lowerEnergy() );
+    const DetectorEfficiencies ref = detector_efficiencies( m_drf, { ref_energy } );
+    m_ref_from_total = (ref.total_source == TotalEffSource::DetectorResponse);
+    const double ref_intrinsic = m_ref_from_total ? ref.total[0] : ref.fep[0];
+    if( ref_intrinsic > 0.0 )
     {
       m_ref_energy = ref_energy;
-      m_ref_total_intrinsic = ref.total[0];
+      m_ref_intrinsic = ref_intrinsic;
     }
   }//if( geometry-aware response )
 
@@ -701,7 +707,7 @@ SummingModel::SummingModel( const std::vector<SourceInput> &sources,
         pair_energies.push_back( pair.energy_b );
       }
       sort_unique( pair_energies );
-      const DetectorEfficiencies pair_effs = detector_efficiencies( drf, pair_energies );
+      const DetectorEfficiencies pair_effs = detector_efficiencies( m_drf, pair_energies );
 
       vector<PendingPair> candidates;
       for( const ceelo::CoincidenceSumPair &pair : found )
@@ -870,7 +876,7 @@ SummingModel::SummingModel( const std::vector<SourceInput> &sources,
   {
     const ceelo::SummingOutProgram &program = *m_sources[src].program;
     const vector<double> &prog_energies = program.energies();
-    const DetectorEfficiencies effs = detector_efficiencies( drf, prog_energies );
+    const DetectorEfficiencies effs = detector_efficiencies( m_drf, prog_energies );
     const vector<vector<double>> coefs = program.first_order_coefficients();
 
     energy_matters[src].assign( prog_energies.size(), 0 );
@@ -901,7 +907,7 @@ SummingModel::SummingModel( const std::vector<SourceInput> &sources,
 
   sort_unique( all_energies );
   m_energies = all_energies;
-  m_detector = detector_efficiencies( drf, m_energies );
+  m_detector = detector_efficiencies( m_drf, m_energies );
   build_near_field_tables();
   if( shield_scatter )
     build_scatter_table();
@@ -1054,11 +1060,15 @@ std::shared_ptr<const SummingModel::NearFieldGrid> SummingModel::near_field_grid
           const DetectorPeakResponse::EffEval eval = m_drf->fepEfficiencyEval( energy, 0.0, 0.0, distance, quadrature );
           fep_ratio = eval.value / (solid_angle * detector.fep[i]);
         }
-        // A total that is not the response's own has no near-field behaviour of the response's to follow.
+        // A total that is not the response's own is a reference total-to-peak ratio on the response's
+        //  full-energy efficiency, so it follows that efficiency's near-field behaviour.
         if( (detector.total[i] > 0.0) && (detector.total_source == TotalEffSource::DetectorResponse) )
         {
           const DetectorPeakResponse::EffEval eval = m_drf->totalEfficiencyEval( energy, 0.0, 0.0, distance );
           tot_ratio = eval.value / (solid_angle * detector.total[i]);
+        }else
+        {
+          tot_ratio = fep_ratio;
         }
       }catch( std::exception & )
       {
@@ -1086,7 +1096,7 @@ void SummingModel::build_near_field_tables()
   m_near_tot_ratio.clear();
   m_near_tot_slope.clear();
 
-  if( !(m_ref_total_intrinsic > 0.0) || m_energies.empty() )
+  if( !(m_ref_intrinsic > 0.0) || m_energies.empty() )
     return;   //not a geometry-aware response, or nothing to evaluate
 
   const shared_ptr<const NearFieldGrid> response = near_field_grid();
@@ -1207,14 +1217,16 @@ bool SummingModel::models_shield_scatter() const
 double SummingModel::axis_solid_angle( const double distance ) const
 {
   const double dist = std::max( 0.0, distance );
-  if( m_ref_total_intrinsic > 0.0 )
+  if( m_ref_intrinsic > 0.0 )
   {
     try
     {
-      const DetectorPeakResponse::EffEval eval
-                    = m_drf->totalEfficiencyEval( static_cast<float>(m_ref_energy), 0.0, 0.0, dist );
+      const float energy = static_cast<float>( m_ref_energy );
+      const DetectorPeakResponse::EffEval eval = m_ref_from_total
+                                                   ? m_drf->totalEfficiencyEval( energy, 0.0, 0.0, dist )
+                                                   : m_drf->fepEfficiencyEval( energy, 0.0, 0.0, dist );
       if( std::isfinite( eval.value ) && (eval.value > 0.0) )
-        return std::min( 1.0, eval.value / m_ref_total_intrinsic );
+        return std::min( 1.0, eval.value / m_ref_intrinsic );
     }catch( std::exception & )
     {
       // Fall through to the flat disk.

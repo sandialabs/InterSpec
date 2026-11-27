@@ -1543,11 +1543,12 @@ T DistributedSrcCalcT<T>::cascade_correction_factor( const T &det_factor,
   //  Making these legs genuinely consistent with the per-ray primary means replacing
   //  `det_factor * partner_fep_int[j]` with the response's ABSOLUTE efficiency at the partner
   //  energy - not scaling it.  That is what `legs` carries: the line path builds it per field node
-  //  on one shared aperture (build_cascade_fields) wherever a response with a characterized total
-  //  is resolved, in front of the detector as well as beside or behind it (since 2026-11-20; see
-  //  sm_cascade_response_legs_front for the truth-scene numbers).  The flat-disk legs below remain
-  //  for the flat-disk model, a response without a total, and the element path (the line path's
-  //  validation reference), where they are at least self-consistent.
+  //  on one shared aperture (build_cascade_fields) wherever a response is resolved, in front of the
+  //  detector as well as beside or behind it (since 2026-11-20; see sm_cascade_response_legs_front
+  //  for the truth-scene numbers) - a response without a total of its own giving its full-energy
+  //  legs times the DRF curves' peak-to-total.  The flat-disk legs below remain for the flat-disk
+  //  model and the element path (the line path's validation reference), where they are at least
+  //  self-consistent.
   //
   //  That geometry is the DRF's STATED diameter and setback, even on a response-modeled fit whose
   //  response puts the crystal elsewhere - deliberately.  Moving the legs onto the response's own
@@ -6135,8 +6136,14 @@ ShieldingSourceChi2Fcn::PointSrcAttenContext<T>
     ctx.fan_fep_abs = [this, params, widths]( const double energy ) -> T {
       return pointFanEfficiencies<T>( params, std::vector<double>{ energy }, widths, false ).front();
     };
-    ctx.fan_tot_abs = [this, params, widths]( const double energy ) -> T {
-      return pointFanEfficiencies<T>( params, std::vector<double>{ energy }, widths, true ).front();
+    // A response with no total of its own: its full-energy fan times the DRF curves' peak-to-total
+    //  (see pointSourceTotEff) - the total fan would be zero, and summing-out with it.
+    const bool have_total = m_volEffResponse && m_volEffResponse->tot_eff.characterized();
+    ctx.fan_tot_abs = [this, params, widths, have_total]( const double energy ) -> T {
+      if( have_total )
+        return pointFanEfficiencies<T>( params, std::vector<double>{ energy }, widths, true ).front();
+      return pointFanEfficiencies<T>( params, std::vector<double>{ energy }, widths, false ).front()
+             * m_detector->curveTotalToPeak( static_cast<float>(energy) );
     };
   }
 

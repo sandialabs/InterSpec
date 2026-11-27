@@ -288,8 +288,11 @@ public:
   static int ageCacheBucket( const double age );
 
   /** Cheap pre-fit estimate of the maximum possible summing magnitude
-   |1 - C|, for GUI gating: fractionalSolidAngle x max total intrinsic
-   efficiency (sampled 150-1500 keV).  For fixed-geometry DRFs, just the max
+   |1 - C|, for GUI gating: the largest on-axis absolute total efficiency at
+   `distance` (DetectorPeakResponse::totalEfficiencyEval, so response-aware;
+   sampled 150-1500 keV), with a stated geometry that has no response modeled
+   through its curve transfer (CeeLoUtils::geometryModeledDrf), as the fit's
+   default (Auto) efficiency model does.  For fixed-geometry DRFs, just the max
    total efficiency.  Returns 0 if the DRF lacks total-efficiency info.
    */
   static double estimateMaxSummingMagnitude( const std::shared_ptr<const DetectorPeakResponse> &drf,
