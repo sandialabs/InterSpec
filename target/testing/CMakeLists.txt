@@ -717,6 +717,24 @@ add_test( NAME TAppStateDb
   WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
 )
 
+# The schema-16 database upgrade (merging the old per-device "_phone"/"_tablet" users, the provenance
+#  column), run against the schema-15 databases in test_data/db_upgrade.
+add_executable( test_DbUserMerge test_DbUserMerge.cpp )
+target_link_libraries( test_DbUserMerge PRIVATE InterSpecLib ${Wt_TEST_LIBRARY} )
+add_test( NAME TDbUserMerge
+  COMMAND $<TARGET_FILE:test_DbUserMerge> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
+
+# The same tests' app sessions, on an upgraded copy of each fixture database - one process per fixture, as
+#  the app's database can only be set once per process.
+foreach( fixture v11_single_user v11_split_users v12_single_user v12_split_users v15_single_user v15_split_users )
+  add_test( NAME TDbUpgradeApp_${fixture}
+    COMMAND $<TARGET_FILE:test_DbUserMerge> ${BOOST_TEST_CL_ARGS} --run_test=AppSessionsOnFixture -- ${DATA_DIR_ARGS} --fixture=${fixture}.sqlite
+    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+  )
+endforeach()
+
 # The deconvolution coverage study is a report, not a gate: it is opt-in, it is held to a
 #  wall-clock budget rather than a fixed trial count, and `DeconCoverageGate` inside
 #  test_DetectionLimit is what actually guards against regressions on every build.

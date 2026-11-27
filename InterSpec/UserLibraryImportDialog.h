@@ -69,8 +69,15 @@ protected:
   /** Called on the session thread when #UserLibraryPackage::inspect finishes. */
   void inspectionDone( std::shared_ptr<UserLibraryPackage::Inspection> inspection );
 
-  /** Called on the session thread when the install finishes; empty `error` on success. */
-  void installDone( const std::string &error, const std::string &packageName );
+  /** Called on the session thread when the install finishes; empty `error` on success.
+   `numStatesAdded` saved app states were added to the database; `installedFiles` is whether the rest of
+   the package was installed (false when it held only database items).
+   */
+  void installDone( const std::string &error, const std::string &packageName,
+                    const size_t numStatesAdded, const bool installedFiles );
+
+  /** Whether every item is of a database-import type (e.g. a package of saved app states). */
+  bool onlyDatabaseItems() const;
 
   void render();
   void setAllConflicts( const bool useIncoming );
@@ -92,6 +99,31 @@ protected:
   std::map<std::pair<std::string,std::string>,Wt::WRadioButton *> m_useIncoming;
   std::map<std::pair<std::string,std::string>,Wt::WRadioButton *> m_keepExisting;
   std::vector<Wt::WCheckBox *> m_sensitiveConfirms;
+
+  /** An item of a database-import type (a saved app state), as shown: read in #inspectionDone. */
+  struct DbItemInfo
+  {
+    std::string name, description;
+    std::string savedTime;      ///< local time, for display
+    size_t numTags = 0;
+    size_t numBytes = 0;
+    bool alreadyHave = false;   ///< the user already has a copy of this state
+
+    /** How it compares with the user's copy (a UserStatePackage::LocalCopy::Changes), if `alreadyHave`. */
+    int changes = 0;
+    std::string localName, localSaved;          ///< the user's copy: its name, and when saved (local time)
+    bool localSavedLater = false;
+    size_t tagsOnlyIncoming = 0, tagsOnlyLocal = 0;
+  };//struct DbItemInfo
+
+  /** By IncomingItem::relPath. */
+  std::map<std::string,DbItemInfo> m_dbItems;
+
+  /** The "add this" checkbox of each database-import item, by IncomingItem::relPath. */
+  std::map<std::string,Wt::WCheckBox *> m_dbImport;
+
+  /** "Skip the states you already have"; null if there are none. */
+  Wt::WCheckBox *m_skipCopies = nullptr;
 };//class UserLibraryImportDialog
 
 #endif //UserLibraryImportDialog_h

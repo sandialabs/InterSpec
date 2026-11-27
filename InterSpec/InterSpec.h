@@ -25,6 +25,7 @@
 
 #include "InterSpec_config.h"
 
+#include <map>
 #include <set>
 #include <deque>
 #include <tuple>
@@ -499,15 +500,25 @@ public:
    the spectra have been successfully serialized.
    
    The spectrum files are written to database entries owned by `entry`: if `entry` is a top-level
-   user-saved state (i.e., "Store"), its existing file entries are updated in place, and any of its
-   `kUserStateAutoSavedWork` states are removed; otherwise (tags, auto-saved work, end-of-session states)
-   new file entries are created.  Entries belonging to other states are never written to.
-   
+   user-saved state (i.e., "Store"), its existing file entries are updated in place (matched to the
+   files by UUID, or else by role), and any of its `kUserStateAutoSavedWork` states are removed;
+   otherwise (tags, auto-saved work, end-of-session states) new file entries are created.  Entries
+   belonging to other states are never written to.
+
+   @param otherFiles Open, but not displayed, files to also save with the state (see
+          `UserState::otherFiles`); displayed files, and duplicates, are skipped.  Files not currently in
+          memory are read back in.
+   @param skipUnstorableOtherFiles If true, an other file that is too large for the database (or can not
+          be read back in) is left out of the state; if false, the save fails.
+   @returns The other files that were saved with the state.
+
    Must not be called while a database transaction is active.
    May throw exception; if so, all database changes this call made are discarded (a new `entry` is not
    added).  std::runtime_error exceptions will contain messages that are reasonably okay to send to users.
    */
-  void saveStateToDb( Wt::Dbo::ptr<UserState> entry );
+  std::vector<std::shared_ptr<SpecMeas>> saveStateToDb( Wt::Dbo::ptr<UserState> entry,
+                         const std::vector<std::shared_ptr<SpectraFileHeader>> &otherFiles,
+                         const bool skipUnstorableOtherFiles );
   
   /** Sets the applications state to that in 'entry'.
    
@@ -526,8 +537,11 @@ public:
   void stateSave();
   /** Called from the "Store As..." menu item - creates a dialog to store current state under new name/desc. */
   void stateSaveAs();
-  /** Called from the "Store As..." dialog to save things to DB. */
-  void stateSaveAsFinish( Wt::WLineEdit *name, Wt::WTextArea *desc, AuxWindow *window );
+  /** Called from the "Store As..." dialog to save things to DB.
+   @param otherFiles The open, but not displayed, files the user chose to also save with the state.
+   */
+  void stateSaveAsFinish( Wt::WLineEdit *name, Wt::WTextArea *desc, AuxWindow *window,
+                          const std::vector<std::shared_ptr<SpectraFileHeader>> &otherFiles );
   /** Called from the "Tag..." menu item, to create a tag of the current state. */
   void stateSaveTag();
   /** Called from the "Tag..." dialog to actually create the tag in the DB. */
@@ -554,10 +568,37 @@ public:
   
   /** Called by #InterSpec::stateSaveTagFinish and #InterSpec::stateSaveAsFinish, to actually create
    the db user state, and then call `saveStateToDb(...)` and update menu items.
+
+   @param otherFiles For a new top-level state (i.e., `parent` is null; "Store As..."), the open, but not
+          displayed, files to also save with it.  Ignored for a tag, which always gets the other open files
+          of its parent state (see #stateMemberFiles).
    */
   void finishStoreStateInDb( const Wt::WString &name,
                             const Wt::WString &description,
-                            Wt::Dbo::ptr<UserState> parent );
+                            Wt::Dbo::ptr<UserState> parent,
+                            const std::vector<std::shared_ptr<SpectraFileHeader>> &otherFiles = {} );
+
+  /** The files in the file manager that are not currently displayed (as foreground, background, or
+   secondary), in the order they are listed.
+   */
+  std::vector<std::shared_ptr<SpectraFileHeader>> nonDisplayedFiles();
+
+  /** The not-displayed files that belong to the saved state with database id `stateId` (i.e., hold its id,
+   see `SpecMeas::dbStateId()`); these are the other files saving that state will save with it.
+   Returns an empty vector if `stateId` is less than zero.
+   */
+  std::vector<std::shared_ptr<SpectraFileHeader>> stateMemberFiles( const long long int stateId );
+
+  /** Clears the saved state with database id `stateId` from all open files that belong to it (so none of them
+   will connect to it anymore), and updates the menu items.  Does nothing to the database.
+   */
+  void disconnectFilesFromState( const long long int stateId );
+
+  /** To be called when the user removes a file from the file manager: if the file belongs to a saved state,
+   the next "Store" of that state drops the file from it.  (Without this, a file of the state that is not
+   open is kept as it was last stored - e.g., if it failed to load.)
+   */
+  void stateFileRemoved( const std::shared_ptr<SpectraFileHeader> &header );
   
 #if( INCLUDE_ANALYSIS_TEST_SUITE )
   void startStateTester();
@@ -1317,15 +1358,13 @@ public:
                                      const bool dataDisplayChanged );
 protected:
 
-  //doFinishupSetSpectrumWork(...): intended to do things like calculate the
-  //  continuum in the background, or guess and load the detector, from a
-  //  background thread (in the WServer thread pool).  The reason this function
-  //  is necessary is so that after doing these standard operations, the
-  //  modified and modifiedSinceDecode statuses can be reset since we shouldnt
-  //  consider these standard things modifications.
-  //  Note that the WApplication::UpdateLock is not taken while the workers are
-  //  doing their thing, so you should explicitly do this if necassarry, or call
-  //  this function from within the main loop.
+  //doFinishupSetSpectrumWork(...): runs the workers (e.g., guessing the detector response, or
+  //  checking for parse warnings) on a thread pool, from a background thread (in the WServer
+  //  thread pool), and waits for them to finish.
+  //  The workers must not modify `meas` themselves: the WApplication::UpdateLock is not held while
+  //  they run, so any change to `meas` must be posted to the session (WServer::post), and if it is
+  //  not a user modification, that posted function should keep the modified/modifiedSinceDecode
+  //  flags as they were (see loadDetectorResponseFunction).
   static void doFinishupSetSpectrumWork( std::shared_ptr<SpecMeas> meas,
                             std::vector<std::function<void(void)> > workers );
   
@@ -1706,7 +1745,8 @@ public:
    */
   long long int currentAppStateDbId();
   
-  /** Disasociates apps current state from any state saved to the database.
+  /** Disasociates apps current state from any state saved to the database (clearing the connected states id
+   from all the open files that belong to it, see #disconnectFilesFromState).
    Doesnt remove state from database, or change the spectrum or any thing, just
    disables the tagging or saving over current state in the database.
    */
@@ -1731,6 +1771,15 @@ protected:
    user-saved state of this user; otherwise returns a null pointer.
    */
   Wt::Dbo::ptr<UserState> connectedUserState();
+
+  /** After storing the top-level state `stateId` ("Store" or "Store As..."), marks its files as belonging
+   to it: the displayed files, and `savedOtherFiles`.  Any other open file that belonged to
+   `previousStateId`, or to a state one of the newly-saved files belonged to, is cleared from it, so it
+   cant later re-connect to that state and (on "Store") shrink it to just the files still holding its id.
+   */
+  void setStateMembership( const long long int stateId,
+                           const std::vector<std::shared_ptr<SpecMeas>> &savedOtherFiles,
+                           const long long int previousStateId );
   
   /** Returns the most recent `UserState::kUserStateAutoSavedWork` child of the state with id `stateId`,
    or a null pointer if there isnt one.
@@ -1889,6 +1938,12 @@ protected:
   PopupDivMenuItem *m_saveState;
   PopupDivMenuItem *m_saveStateAs;
   PopupDivMenuItem *m_createTag;
+
+  /** For each saved state (by database id), the UUIDs of its files the user removed from the file manager
+   this session (see #stateFileRemoved).  Storing the state drops these files from it; files of the state
+   that are not open for any other reason (e.g., one that failed to load) keep their stored copy.
+   */
+  std::map<long long int,std::set<std::string>> m_removedStateFileUuids;
 #endif
   
   PopupDivMenu *m_languagesSubMenu;

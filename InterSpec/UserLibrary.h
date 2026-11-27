@@ -135,6 +135,12 @@ namespace UserLibrary
     bool sensitive = false;              ///< needs explicit confirmation to install, and shows its text
     bool caseInsensitiveNames = false;   ///< names come from file names
 
+    /** Items are added to InterSpec's database when their package is imported (saved app states), and are
+     never kept in a package's folder - so there are no installed items of the type to list or conflict
+     with.
+     */
+    bool databaseImport = false;
+
     /** Optional: two names are the same when this gives the same key - e.g. materials, which the
      material database matches ignoring case, spaces, '-' and '_'.  Overrides #caseInsensitiveNames.
      */
@@ -463,6 +469,11 @@ namespace UserLibrary
    */
   std::string sha256OfItem( const FoundItem &item );
 
+  /** The SHA-256 #sha256OfItem gives a folder holding these files: (path relative to the folder,
+   SHA-256 of the file's contents) pairs, in any order.
+   */
+  std::string sha256OfFileHashes( std::vector<std::pair<std::string,std::string>> relPathAndSha256 );
+
   /** Compares dotted versions ("1.10" > "1.9"); -1, 0, or 1.  Falls back to string comparison
    (setting `*numeric` false) when either is not dotted numbers.
    */
@@ -470,6 +481,9 @@ namespace UserLibrary
 
   /** The version of this InterSpec, e.g. "1.0.14". */
   std::string interSpecVersion();
+
+  /** What a manifest's `created_with` records, e.g. "InterSpec 1.0.14 (desktop app)". */
+  std::string createdWith();
 
   std::string nowIsoUtc();
   std::string newUuid();

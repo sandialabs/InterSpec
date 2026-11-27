@@ -207,6 +207,19 @@ public:
 
   std::shared_ptr<SpecMeas> measurementIfInMemory() const;
 
+  /** The database id of the saved state this file belongs to (see `SpecMeas::dbStateId()`), or -1; works
+   whether or not the file is currently in memory.
+   */
+  long long int dbStateId() const;
+
+  /** Sets the saved state this file belongs to (see `SpecMeas::setDbStateId(...)`), whether or not the file
+   is currently in memory; a value less than zero disconnects it.
+
+   If you hold the files `SpecMeas`, prefer setting the id on it directly, as a `SpecMeas` being destructed
+   (on another thread) as this is called, may write its old value back.
+   */
+  void setDbStateId( const long long int stateId );
+
 #if( USE_DB_TO_STORE_SPECTRA )
   //Experimental DB section
   //A lot more work hase to be done to this code, including:
@@ -393,6 +406,12 @@ public:
    it can be set and cleared in `saveToFileSystem(...)` / `saveToFileSystemImmediately(...)` and `parseFile()`.
    */
   mutable long long int m_userStateDbId;
+
+  /** Set when #setDbStateId set `m_userStateDbId` while the file was not in memory - possibly as its last
+   `SpecMeas` was being destructed (on another thread), so `saveToFileSystemImmediately(...)` must then not
+   overwrite it with that `SpecMeas`'s (old) value.  Only accessed under a lock on `m_mutex`.
+   */
+  mutable bool m_userStateDbIdSetDirectly;
   
   mutable Wt::Signals::connection m_aboutToBeDeletedConnection;
 };//class SpectraFileHeader

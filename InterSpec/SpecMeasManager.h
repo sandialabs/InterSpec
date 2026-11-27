@@ -77,6 +77,7 @@ class PopupDivMenu;
 class SpectraHeader;
 class InterSpec;
 class SimpleDialog;
+class DbFileBrowser;
 class BatchGuiDialog;
 class SpecMeasManager;
 class DrfImportWidget;
@@ -435,7 +436,13 @@ public:
   void saveToDatabase( std::shared_ptr<const SpecMeas> meas ) const;
 
   
+  /** Shows the "Previously Stored States" window; an already open one is replaced, so the window
+   lists what is in the database now (e.g. states imported since it was opened).
+   */
   void browsePrevSpectraAndStatesDb();
+
+  /** Closes the "Previously Stored States" window, if it is open.  Idempotent. */
+  void closePrevSpectraAndStatesDb();
 #endif
   
   //Some resources to enable drag-n-drop of spectrum files to various widgets.
@@ -809,6 +816,11 @@ protected:
   
   /** Dialog shown when user loads a file that has been previously either explicitly saved state, or automatically saved. */
   Wt::Core::observing_ptr<AuxWindow> m_previousStatesDialog;
+
+#if( USE_DB_TO_STORE_SPECTRA )
+  /** The "Previously Stored States" window (File > Previous...); at most one is open. */
+  Wt::Core::observing_ptr<DbFileBrowser> m_dbFileBrowser;
+#endif
   
   /** Dialog created when a file is uploading, from `handleDataRecievedStatus()`, letting the user know that something is going on.
    On the client-side there is an upload status that is shown, but for large files the upload status in JS can be significantly off from what

@@ -3369,7 +3369,11 @@ void DrfSelect::startScan()
   m_scanLocations = make_shared<const vector<DrfLibrary::Location>>( request.locations );
   m_locationStatuses.reset();
   updateLocationsPage();
-  request.sql = m_sql;
+  // The scan (and the suggestions) run on a worker thread, so get a database session of their own: Dbo
+  //  sessions (and their pointers) are not thread safe.
+  const shared_ptr<DataBaseUtils::DbSession> worker_sql
+                     = m_sql ? make_shared<DataBaseUtils::DbSession>( *m_sql ) : nullptr;
+  request.sql = worker_sql;
   request.dbUserId = m_interspec->user() ? m_interspec->user().id() : -1;
   request.cancel = m_scanCancel;
 
@@ -3387,7 +3391,7 @@ void DrfSelect::startScan()
   }
   info.inUse = m_inUse ? make_shared<const DetectorPeakResponse>( *m_inUse ) : nullptr;
   info.gadrasPaths = gadrasDrfSearchPaths( m_interspec );
-  info.sql = m_sql;
+  info.sql = worker_sql;
   info.userId = request.dbUserId;
 
   const WidgetUtils::WidgetHandle self( this );
@@ -3579,7 +3583,9 @@ void DrfSelect::selectEntry( const std::string &entryId )
         //  session thread, keeping only the result for the detector still picked.
         const uint64_t generation = m_loadGeneration;
         const DrfLibrary::Entry entry_copy = *entry;
-        const shared_ptr<DataBaseUtils::DbSession> sql = m_sql;
+        // A database session of the worker's own: Dbo sessions (and their pointers) are not thread safe.
+        const shared_ptr<DataBaseUtils::DbSession> sql
+                                   = m_sql ? make_shared<DataBaseUtils::DbSession>( *m_sql ) : nullptr;
         const WidgetUtils::WidgetHandle self( this );
         struct Loaded
         {

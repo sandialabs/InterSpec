@@ -178,6 +178,13 @@ namespace UserLibraryPackage
   /** Removes the staging folder of an inspection that will not be installed. */
   void discard( Inspection &inspection );
 
+  /** Takes the items of database-import types (UserLibrary::AssetType::databaseImport, e.g. saved app
+   states) out of an inspection - deleting their files from the staging folder, and them from its
+   manifest - once they have been added to the database, so the rest of the package installs as usual.
+   Returns whether any other items remain to install.
+   */
+  bool removeDatabaseItems( Inspection &inspection );
+
   /** Deletes an installed package's folder, and its record and the choices that named it. */
   void uninstall( const std::string &packageId );
 
@@ -209,6 +216,12 @@ namespace UserLibraryPackage
      */
     std::shared_ptr<const std::string> generatedData;
     std::string generatedName;
+
+    /** For an item with no file that is a folder of files (e.g. a saved app state, from InterSpec's
+     database): each file's path in the folder, and its content - written into the package under
+     "<type folder>/<generatedName>/".  Empty otherwise.
+     */
+    std::vector<std::pair<std::string,std::shared_ptr<const std::string>>> generatedFiles;
 
     /** How the created-package record refers to where the item came from; empty to use
      #sourceKey of `item`.  (E.g. "database:<hash>" or "location:<path>".)
