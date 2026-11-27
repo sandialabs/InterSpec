@@ -83,6 +83,7 @@
   <message id="x-ray">röntgensugár</message>
   <message id="Live Time">Élő idő</message>
   <message id="Real Time">Valós idő</message>
+  <message id="Speed">Sebesség</message>
   <message id="Geometry">Geometria</message>
   <message id="Load">Betöltés</message>
   <message id="Mass">Tömeg</message>

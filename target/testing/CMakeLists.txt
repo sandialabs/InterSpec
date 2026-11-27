@@ -144,6 +144,14 @@ add_test( NAME TDoseCalc
 )
 
 
+add_executable( test_GpsSpeed test_GpsSpeed.cpp )
+target_link_libraries( test_GpsSpeed PRIVATE InterSpecLib )
+add_test( NAME TGpsSpeed
+  COMMAND $<TARGET_FILE:test_GpsSpeed> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
+
+
 add_executable( test_SpectrumChartPeaks test_SpectrumChartPeaks.cpp )
 target_link_libraries( test_SpectrumChartPeaks PRIVATE InterSpecLib )
 add_test( NAME TSpectrumChartPeaks

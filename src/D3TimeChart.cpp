@@ -23,8 +23,10 @@
 
 #include "InterSpec_config.h"
 
+#include <map>
 #include <array>
 #include <tuple>
+#include <cstdio>
 #include <limits>
 #include <memory>
 #include <vector>
@@ -51,6 +53,7 @@
 #include "SpecUtils/SpecFile.h"
 #include "SpecUtils/StringAlgo.h"
 
+#include "InterSpec/GpsSpeed.h"
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/HelpSystem.h"
 #include "InterSpec/InterSpecApp.h"
@@ -1126,6 +1129,7 @@ void D3TimeChart::defineJavaScript()
   options += ", chartLineWidth: 1.0";  //ToDo: Let this be specified in C++
   options += ", dontRebin: " + jsbool(m_dontRebin);
   options += ", gammaLogY: " + jsbool(m_gammaLogY);
+  options += ", speedTxt: " + WString::tr("Speed").jsStringLiteral();
   options += "}";
   
   setJavaScriptMember( "chart", "new D3TimeChart(" + m_chart->jsRef() + "," + options + ");");
@@ -1284,6 +1288,11 @@ void D3TimeChart::setDataToClient()
      //  In the future may add timestamp as third element of array.
      gpsCoordinates: [[37.675821,-121.709863],[37.675821,-121.709863],null,[37.675821,-121.709863],
                       [37.675821,-121.709863],...],
+   
+     // Speed, in m/s, of each timeslice; either as recorded in the file, or estimated from the GPS
+     //  track (see GpsSpeed.h).  This array will be missing if no sample has a speed, and an entry
+     //  will be null for samples without one.
+     speeds: [10.21,10.34,null,9.87,...],
    
      // The gamma counts to plot.  Usually we will only plot one line, but if it makes sense to
      //  plan ahead now, being able to plot multiple gamma lines would be useful (either stacked, or
@@ -1680,13 +1689,42 @@ void D3TimeChart::setDataToClient()
       
       const auto &coords = gpsCoordinates[i];
       if( IsNan(std::get<0>(coords)) )
+      {
         js << "null";
-      else
-        js << "[" << std::get<0>(coords) << "," << std::get<1>(coords) << "]";
+      }else
+      {
+        // WStringStream prints doubles with only 6 significant figures (~100 m of longitude)
+        char buffer[64];
+        snprintf( buffer, sizeof(buffer), "[%.7f,%.7f]", std::get<0>(coords), std::get<1>(coords) );
+        js << buffer;
+      }
     }//for( size_t i = 0; i < gpsCoordinates.size(); ++i )
     
     js << "]";
   }//if( haveAnyGps )
+  
+  // GPS belongs to the instrument, so speeds use every detector, not just the displayed ones.
+  const map<int,float> sample_speeds = GpsSpeed::sample_speeds( *m_spec );
+  if( !sample_speeds.empty() && !sampleNumbers.empty() )
+  {
+    js << ",\n\t\"speeds\": ";
+    for( size_t i = 0; i < sampleNumbers.size(); ++i )
+    {
+      js << jssep[i ? 1 : 0];
+      
+      const map<int,float>::const_iterator speed_iter = sample_speeds.find( sampleNumbers[i] );
+      if( speed_iter == end(sample_speeds) )
+      {
+        js << "null";
+      }else
+      {
+        char buffer[32];
+        snprintf( buffer, sizeof(buffer), "%.2f", static_cast<double>(speed_iter->second) );
+        js << buffer;
+      }
+    }//for( size_t i = 0; i < sampleNumbers.size(); ++i )
+    js << "]";
+  }//if( !sample_speeds.empty() && !sampleNumbers.empty() )
   
 
    //Now need to add `gammaNormCounts` to JSON and then modify JS so it doesnt divide by LT (if it even does), and insteda if gammaNormCounts exitst, it , and also so that it gets the y - axis title, and mouse - overs right.

@@ -83,6 +83,7 @@
   <message id="x-ray">sinar-x</message>
   <message id="Live Time">Waktu Hidup</message>
   <message id="Real Time">Waktu Nyata</message>
+  <message id="Speed">Kecepatan</message>
   <message id="Geometry">Geometri</message>
   <message id="Load">Muat</message>
   <message id="Mass">Massa</message>

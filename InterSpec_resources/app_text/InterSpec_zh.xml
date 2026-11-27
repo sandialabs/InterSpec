@@ -83,6 +83,7 @@
   <message id="x-ray">X射线</message>
   <message id="Live Time">活时间</message>
   <message id="Real Time">实时间</message>
+  <message id="Speed">速度</message>
   <message id="Geometry">几何</message>
   <message id="Load">加载</message>
   <message id="Mass">质量</message>

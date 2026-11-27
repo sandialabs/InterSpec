@@ -86,6 +86,7 @@
   <message id="x-ray">x-ray</message>
   <message id="Live Time">Live Time</message>
   <message id="Real Time">Real Time</message>
+  <message id="Speed">Speed</message>
   <message id="Geometry">Geometry</message>
   <message id="Load">Load</message>
   <message id="Mass">Mass</message>

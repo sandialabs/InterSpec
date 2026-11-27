@@ -83,6 +83,7 @@
   <message id="x-ray">рентген</message>
   <message id="Live Time">Живое время</message>
   <message id="Real Time">Реальное время</message>
+  <message id="Speed">Скорость</message>
   <message id="Geometry">Геометрия</message>
   <message id="Load">Загрузить</message>
   <message id="Mass">Масса</message>

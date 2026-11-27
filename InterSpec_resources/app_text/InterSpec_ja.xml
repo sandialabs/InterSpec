@@ -83,6 +83,7 @@
   <message id="x-ray">x線</message>
   <message id="Live Time">実測時間</message>
   <message id="Real Time">計時時間</message>
+  <message id="Speed">速度</message>
   <message id="Geometry">ジオメトリ</message>
   <message id="Load">読込</message>
   <message id="Mass">質量</message>

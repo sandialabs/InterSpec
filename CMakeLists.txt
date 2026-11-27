@@ -542,6 +542,7 @@ set(sources
     external_libs/SpecUtils/d3_resources/SpectrumChartD3.js
     external_libs/SpecUtils/d3_resources/SpectrumChartD3.css
     src/D3TimeChart.cpp
+    src/GpsSpeed.cpp
     src/ZipArchive.cpp
     src/MultimediaDisplay.cpp
     src/MoreNuclideInfo.cpp
@@ -715,6 +716,7 @@ set(headers
     InterSpec/ShowRiidInstrumentsAna.h
     InterSpec/D3SpectrumDisplayDiv.h
     InterSpec/D3TimeChart.h
+    InterSpec/GpsSpeed.h
     InterSpec/ZipArchive.h
     InterSpec/MultimediaDisplay.h
     InterSpec/MoreNuclideInfo.h

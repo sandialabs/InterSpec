@@ -83,6 +83,7 @@
   <message id="x-ray">rayo X</message>
   <message id="Live Time">Tiempo vivo</message>
   <message id="Real Time">Tiempo real</message>
+  <message id="Speed">Velocidad</message>
   <message id="Geometry">Geometría</message>
   <message id="Load">Cargar</message>
   <message id="Mass">Masa</message>

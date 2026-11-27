@@ -23,6 +23,8 @@
 
 #include "InterSpec_config.h"
 
+#include <map>
+#include <cmath>
 #include <string>
 #include <iostream>
 #include <algorithm>
@@ -48,6 +50,7 @@
 #include "SpecUtils/StringAlgo.h"
 
 #include "InterSpec/PeakDef.h"
+#include "InterSpec/GpsSpeed.h"
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/AuxWindow.h"
 #include "InterSpec/InterSpec.h"
@@ -474,6 +477,7 @@ void LeafletRadMap::defineJavaScript()
     ", loadTxtShort: '" + WString::tr("lrm-load-meas-as-short").toUTF8() + "'"
     ", realTimeTxt: '" + WString::tr("Real Time").toUTF8() + "'"
     ", liveTimeTxt: '" + WString::tr("Live Time").toUTF8() + "'"
+    ", speedTxt: " + WString::tr("Speed").jsStringLiteral() +
     ", copyGoogleMapsTxt: '" + WString::tr("lrm-copy-google-maps").toUTF8() + "'"
     ", copyBingMapsTxt: '" + WString::tr("lrm-copy-bing-maps").toUTF8() + "'"
     ", copyUrlSuccessTxt: '" + WString::tr("lrm-copy-url-success").toUTF8() + "'"
@@ -576,6 +580,9 @@ std::string LeafletRadMap::createGeoLocationJson( const std::shared_ptr<const Sp
         effective_upper_energy = gamma_max;
     }
   }
+  
+  // Speed (m/s) for samples where the file records it, or it can be estimated from the GPS track
+  const map<int,float> sample_speeds = GpsSpeed::sample_speeds( *meas );
   
   // Create sample sets to iterate over based on filter type
   std::set<std::set<int>> sample_sets_to_iterate;
@@ -884,6 +891,26 @@ std::string LeafletRadMap::createGeoLocationJson( const std::shared_ptr<const Sp
     gps.push_back(latitude);
     gps.push_back(longitude);
     sample_json["gps"] = gps;
+    
+    // Real-time weighted mean speed of the samples in this set that have one, as the time chart does
+    double speed_sum = 0.0, speed_weight = 0.0;
+    for( const int sample : sample_set )
+    {
+      const map<int,float>::const_iterator speed_iter = sample_speeds.find( sample );
+      if( speed_iter == end(sample_speeds) )
+        continue;
+      
+      float sample_real_time = 0.0f;
+      for( const shared_ptr<const SpecUtils::Measurement> &m : meas->sample_measurements(sample) )
+        sample_real_time = std::max( sample_real_time, m ? m->real_time() : 0.0f );
+      
+      const double weight = (sample_real_time > 0.0f) ? static_cast<double>(sample_real_time) : 1.0;
+      speed_sum += weight * speed_iter->second;
+      speed_weight += weight;
+    }//for( const int sample : sample_set )
+    
+    if( speed_weight > 0.0 )
+      sample_json["spd"] = std::round( 100.0 * speed_sum / speed_weight ) / 100.0;
     
     // For single sample, use the sample number directly
     // For multiple samples, use the first sample number as representative and add samples array
