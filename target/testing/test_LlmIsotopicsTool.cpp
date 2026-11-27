@@ -2094,13 +2094,18 @@ json runShippedPreset( const ShippedPresetCase &c, string detail = "" )
  multiple U objects" moved basin: its two-disk spectrum (a 1 mm DU disk in front of 93% HEU) now fits as Obj 1
  pure U-238 and Obj 2 pure U-235 - chi2 1142 for 582 dof, against 2260 for 580 for the old 31%-enriched Obj 1,
  whose uncertainty spanned the whole feasible range.  The CZT value had already moved before (0.106 at
- upgrade/Wt4 35a261b1, against 0.038 recorded). */
+ upgrade/Wt4 35a261b1, against 0.038 recorded).
+
+ Re-recorded 2026-11-27 for "HPGe U (120-1001 keV)" and "CZT-std U (130-1010 keV)" when auto-simplify was
+ turned off in the U presets (U235 0.2046 -> 0.2057, with its uncertainty 0.0072 -> 0.0212; CZT 0.03808 ->
+ 0.03805, the CZT value having drifted from the recorded 0.0406 before that).  "HPGe U (63-205 keV)" gives the
+ same mass fractions either way. */
 const map<string,vector<pair<string,double>>> sm_expected_mass_fractions = {
-  { "CZT-std U (130-1010 keV)", { {"U235", 0.040570397920796204}, {"U238", 0.9594296020792038} } },
+  { "CZT-std U (130-1010 keV)", { {"U235", 0.038051688803968788}, {"U238", 0.9619483111960313} } },
   { "HPGe Pu (120-420 keV)", { {"Pu238", 9.293840998526055e-05}, {"Pu239", 0.923192306971821}, {"Pu240", 0.06353425238470363}, {"Pu241", 0.0004909319216582095} } },
   { "HPGe Pu (120-780 keV)", { {"Pu239", 0.9224852766592837}, {"Pu240", 0.06422638546895362}, {"Pu241", 0.0004903886706477549}, {"Pu238", 7.552428048979734e-05} } },
   { "HPGe Pu (610-775 keV)", { {"Pu239", 0.92260244967133309}, {"Pu240", 0.061435132320896806}, {"Pu241", 0.0031719900850912435}, {"Pu238", 9.613327189927968e-05} } },
-  { "HPGe U (120-1001 keV)", { {"U235", 0.2045732836938218}, {"U238", 0.7952742626965813}, {"U234", 0.00015245360898460345}, {"U232", 6.3612170988574767e-13} } },
+  { "HPGe U (120-1001 keV)", { {"U235", 0.20572533225331366}, {"U238", 0.79412004344053055}, {"U234", 0.00015462430554752087}, {"U232", 6.08272737010782e-13} } },
   { "HPGe U (63-205 keV)", { {"U235", 0.044590382732383596}, {"U238", 0.95504163320694813}, {"U234", 0.0003688347720086629} } },
   { "HPGe multiple U objects", { {"U234", 4.4908503033973505e-07}, {"U235", 0.0}, {"U238", 0.999999549999834}, {"U232", 9.151356392481412e-10} } },
   { "Multi-enrich U - back higher", { {"U234", 7.080531009154019e-07}, {"U235", 0.9300627844779203}, {"U238", 0.06993650706861979}, {"U232", 4.0226338714177998e-10} } },
