@@ -2418,9 +2418,9 @@ SkewFit fitSharedSkew( const std::vector<SkewFitSpectrum> &spectra,
     if( !first_spectrum || all_fit_peaks.empty() || (first_spectrum->num_gamma_channels() < 2) )
       throw std::runtime_error( "There are no peaks to fit the peak shape to." );
 
-    // A fit could never leave both GADRAS tail amplitudes at zero.  (Only GADRAS: these fits refine,
-    //  staying near their start, so another type's stationary start - Double Bortel's single tail - is
-    //  better kept than replaced by one they could not get back from.)
+    // A fit could never leave both GADRAS tail amplitudes at zero.  (Only GADRAS, as when these fits kept
+    //  the skew near its start.  The shared skew now has its whole range, but whether another type's
+    //  stationary start - Double Bortel's single tail - should also be moved has not been measured.)
     if( (skewType == PeakDef::SkewType::GadrasGeneric) || (skewType == PeakDef::SkewType::GadrasCZT) )
     {
       for( const std::shared_ptr<PeakDef> &peak : all_fit_peaks )
@@ -2449,10 +2449,11 @@ SkewFit fitSharedSkew( const std::vector<SkewFitSpectrum> &spectra,
         answer.energyRangesDiffer = true;
     }//for( loop over spectra )
 
-    // The fit is a refinement: it lets each skew value move only part of its range from where it
-    //  starts (so the positions and areas of the peaks stay near what they were fit to be).  It is
-    //  made again from where it got to, until the values no longer move - as "Fit" is clicked again
-    //  in Make Detector Response's skew tool.
+    // The fit is a refinement of the peaks: their positions, widths and areas may move only a little
+    //  from what they were fit to be (the shared skew may go anywhere in its range, except
+    //  the GADRAS powers and tail extents, which move part of it each round).  It is made again
+    //  from where it got to, until the skew values no longer move - so the peaks can follow a skew
+    //  that changed their shape a lot.
     //
     //  (With no skew there is nothing to fit: the peaks are just refit as plain Gaussians, below.)
     const size_t max_rounds = num_params ? 8 : 0;

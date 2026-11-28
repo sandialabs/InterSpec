@@ -79,7 +79,9 @@ void fit_amp_and_offset_weighted( const float *x,
                                   std::vector<ScalarType> &amplitudes_uncerts,
                                   std::vector<ScalarType> &continuum_coeffs_uncerts,
                                   ScalarType * const peak_counts,
-                                  const bool nonneg_amplitudes = false )
+                                  const bool nonneg_amplitudes = false,
+                                  const std::type_identity_t<std::vector<std::pair<PeakDef::SkewType,std::vector<ScalarType>>>>
+                                                                                  *per_peak_skews = nullptr )
 {
   std::vector<double> uncerts( nbin );
   for( size_t bin = 0; bin < nbin; ++bin )
@@ -89,7 +91,6 @@ void fit_amp_and_offset_weighted( const float *x,
   }
 
   const bool clip_target = false;
-  const std::vector<std::pair<PeakDef::SkewType,std::vector<ScalarType>>> * const per_peak_skews = nullptr;
 
   PeakFit::fit_amp_and_offset_core( x, data, uncerts.data(), clip_target, nonneg_amplitudes, extra_fixed,
                                     nbin, cont_type,

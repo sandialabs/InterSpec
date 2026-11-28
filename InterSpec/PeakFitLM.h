@@ -53,8 +53,11 @@ namespace PeakFitUtils
 
 #define PRINT_VERBOSE_PEAK_FIT_LM_INFO 0
 
-/** When set to 1, and there are more than 2 ROIs, each ROI will be evaluated on a separate
- thread (using std::async) inside parametersToPeaks, for the T==double instantiation only.
+/** When set to 1, a fit of more than 2 ROIs together (e.g., `fit_peaks_in_spectra_LM(...)`) evaluates
+ its ROIs concurrently, on a thread pool the fit creates (sized to the physical cores): each time Ceres
+ evaluates the fit (residuals, or residuals and Jacobian), and when the peaks are made from the fit
+ parameters.  Each ROI writes only its own results, and the sums over them stay on one thread, so the
+ results do not depend on the thread count, or on this setting.
  Set to 0 to force single-threaded evaluation, e.g. for benchmarking or debugging.
  */
 #define PEAK_FIT_LM_PARALLEL_ROIS 1
@@ -115,14 +118,18 @@ enum PeakFitLMOptions
   // TODO: add option to just have FWHM vary with sqrt(energy)
 
   /** Restricts mean, amplitude, continuum, and skew parameters to change only moderately from
-   starting values.  Mean moves within 0.5 sigma.
+   starting values.  Mean moves within 0.5 sigma.  (Not the skew a joint fit of several ROIs shares,
+   `fit_peaks_in_spectra_LM(...)`: that gets its full range, except
+   for the values not fit by default - the GADRAS powers and tail extents.)
 
    This is somewhat the analigous option to `PeakFitChi2Fcn::kRefitPeakParameters`.
    */
   MediumAmplitudeRefinementOnly = 0x08,
 
   /** Restricts mean, amplitude, continuum, and skew parameters to change only slightly.
-   Mean moves within 0.15 sigma.
+   Mean moves within 0.15 sigma.  (Not the skew a joint fit of several ROIs shares,
+   `fit_peaks_in_spectra_LM(...)`: that gets its full range, except
+   for the values not fit by default - the GADRAS powers and tail extents.)
    */
   SmallAmplitudeRefinementOnly  = 0x10,
 
