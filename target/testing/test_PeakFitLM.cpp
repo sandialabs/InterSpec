@@ -1144,6 +1144,57 @@ BOOST_AUTO_TEST_CASE( test_fit_spectra_energy_dependence_across_spectra )
 }//test_fit_spectra_energy_dependence_across_spectra
 
 
+// A joint fit whose energy-dependent skew is exactly degenerate: one peak, given in two spectra with ROIs
+//  of the same center, so its skew anchors are determined only in the one combination that gives the
+//  skew there (the ROIs span over 100 keV, so the dependence is fit).  The fit still succeeds with
+//  finite uncertainties, and the two copies of the peak agree.  (This is the covariance's null-space
+//  case; developer-check builds also compare that covariance to Ceres' dense SVD.)
+BOOST_AUTO_TEST_CASE( test_fit_spectra_degenerate_skew_anchors )
+{
+  const double mean = 661.66, sigma = (1.0 + 0.0012*mean) / 2.35482;
+  const double skew_at_0 = 0.3, skew_slope = 0.0006;
+  const shared_ptr<SpecUtils::Measurement> data = make_bortel_spectrum( { mean }, 3000.0f, skew_at_0, skew_slope );
+
+  vector<PeakFitLM::SpectrumPeaks> spectra;
+  for( const double half_width : { 60.0, 20.0 } )
+  {
+    auto cont = make_shared<PeakContinuum>();
+    cont->setType( PeakContinuum::OffsetType::Linear );
+    cont->setRange( mean - half_width, mean + half_width );
+    auto peak = make_shared<PeakDef>( mean + 0.1*sigma, 1.05*sigma, 4.0E4 );
+    peak->setContinuum( cont );
+    spectra.push_back( { data, { peak } } );
+  }
+
+  const PeakFitLM::MultiSpectrumFitResults result = PeakFitLM::fit_peaks_in_spectra_LM( spectra, 0.0, 0.0,
+                                   PeakFitUtils::CoarseResolutionType::High, PeakDef::SkewType::Bortel );
+  BOOST_REQUIRE_MESSAGE( result.status == PeakFitLM::FitPeaksResults::FitPeaksResultsStatus::Success, result.error_message );
+  BOOST_REQUIRE( result.skew_relation.has_value() );
+  BOOST_REQUIRE( result.skew_relation->energy_dependent_skew_pars[0].has_value() );
+  BOOST_REQUIRE_EQUAL( result.spectra.size(), 2 );
+
+  const optional<double> skew = result.skew_relation->value_at( 0, mean );
+  BOOST_REQUIRE( skew.has_value() );
+  BOOST_CHECK_CLOSE( *skew, skew_at_0 + skew_slope*mean, 3.0 );
+
+  for( const PeakFitLM::FitPeaksResults &spec_result : result.spectra )
+  {
+    BOOST_REQUIRE_EQUAL( spec_result.fit_peaks.size(), 1 );
+    const shared_ptr<const PeakDef> &p = spec_result.fit_peaks[0];
+    BOOST_CHECK_SMALL( p->mean() - mean, 0.05 );
+    BOOST_CHECK_CLOSE( p->peakArea(), 5.0E4, 1.0 );
+    BOOST_CHECK_CLOSE( p->coefficient( PeakDef::SkewPar0 ), *skew, 1.0E-6 );
+
+    // The skew at the peak is determined, though its anchors are not
+    const double skew_uncert = p->uncertainty( PeakDef::SkewPar0 );
+    BOOST_CHECK( std::isfinite( skew_uncert ) && (skew_uncert > 0.0) && (skew_uncert < 0.1*(*skew)) );
+    BOOST_CHECK( std::isfinite( p->amplitudeUncert() ) && (p->amplitudeUncert() > 0.0)
+                 && (p->amplitudeUncert() < 0.05*p->amplitude()) );
+    BOOST_CHECK( std::isfinite( p->meanUncert() ) && (p->meanUncert() > 0.0) && (p->meanUncert() < sigma) );
+  }//for( loop over spectra )
+}//test_fit_spectra_degenerate_skew_anchors
+
+
 BOOST_AUTO_TEST_CASE( test_skew_relation_value_at )
 {
   PeakFitLM::FitPeaksResults::SkewRelation sr;

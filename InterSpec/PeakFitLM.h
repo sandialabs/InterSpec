@@ -53,8 +53,11 @@ namespace PeakFitUtils
 
 #define PRINT_VERBOSE_PEAK_FIT_LM_INFO 0
 
-/** When set to 1, and there are more than 2 ROIs, each ROI will be evaluated on a separate
- thread (using std::async) inside parametersToPeaks, for the T==double instantiation only.
+/** When set to 1, a fit of more than 2 ROIs together (e.g., `fit_peaks_in_spectra_LM(...)`) evaluates
+ its ROIs concurrently, on a thread pool the fit creates (sized to the physical cores): each time Ceres
+ evaluates the fit (residuals, or residuals and Jacobian), and when the peaks are made from the fit
+ parameters.  Each ROI writes only its own results, and the sums over them stay on one thread, so the
+ results do not depend on the thread count, or on this setting.
  Set to 0 to force single-threaded evaluation, e.g. for benchmarking or debugging.
  */
 #define PEAK_FIT_LM_PARALLEL_ROIS 1

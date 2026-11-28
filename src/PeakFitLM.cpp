@@ -653,6 +653,11 @@ double cdf_step_scale_for_roi( const RoiInfo &roi,
       least-squares (i.e. a polynomial coefficient is pinned) - normally the amplitudes are
       recovered by the LLS and cost no Ceres parameters at all.  See roi_amp_parameter_count().
       Anything that indexes past the mean block must add it; see roi_skew_ptr / skew_base_idx.
+
+ This whole-vector layout is what the solve's results (parameters, uncertainties, covariance) are in.
+ One ROI is given to Ceres as one parameter block of it; several ROIs as a block of the shared skew's
+ free values and one of each ROI's (see `JointFitBlocks`), each ROI's residuals depending only on its
+ own block and the skew's.  `roi_to_peaks(...)` evaluates one ROI.
 */
 struct PeakFitDiffCostFunction
 {
@@ -1341,722 +1346,6 @@ struct PeakFitDiffCostFunction
       }
     }
 
-    // Lambda that processes one ROI and returns its peaks; writes residuals into roi_residuals.
-    // All inputs are read-only except roi_residuals (which is per-ROI private storage).
-    // params[] is read-only (shared skew block + ROI params), safe to read from multiple threads.
-    const auto process_one_roi = [&]( const size_t roi_idx,
-                                      const size_t param_offset,
-                                      T * const roi_residuals ) -> vector<PeakType>
-    {
-      const RoiInfo &roi = m_rois[roi_idx];
-      const size_t num_roi_peaks = roi.peaks.size();
-      const size_t num_sigmas_fit = roi_sigma_parameter_count( roi );
-      const size_t num_fit_cont = roi_cont_parameter_count( roi );
-      const size_t num_amps_fit = roi_amp_parameter_count( roi );
-      const size_t nchannel = roi.upper_channel - roi.lower_channel + 1;
-      const double range = roi.upper_energy - roi.lower_energy;
-
-      // Pointer into the parameter array for this ROI
-      const T * const roi_params = params + param_offset;
-
-      vector<PeakType> peaks, fixed_amp_peaks;
-      peaks.reserve( num_roi_peaks );
-
-      // Compute min/max means across this ROI for sigma interpolation
-      T min_mean = T( std::numeric_limits<double>::infinity() );
-      T max_mean = T( -std::numeric_limits<double>::infinity() );
-      for( size_t i = 0; i < num_roi_peaks; ++i )
-      {
-        const size_t mean_par_index = num_fit_cont + num_sigmas_fit + i;
-        const T frac = roi_params[mean_par_index] - T(0.5);
-        const T mean = T(roi.lower_energy) + frac * T(range);
-        min_mean = min( min_mean, mean );
-        max_mean = max( max_mean, mean );
-      }
-
-      size_t fit_sigma_num = 0, fit_amp_num = 0;
-      for( size_t i = 0; i < num_roi_peaks; ++i )
-      {
-        const std::shared_ptr<const PeakDef> &src_peak = roi.peaks[i];
-        const size_t mean_par_index = num_fit_cont + num_sigmas_fit + i;
-        assert( mean_par_index < roi_parameter_count( roi ) );
-
-        const bool fit_amp = src_peak->fitFor( PeakDef::GaussAmplitude );
-
-        const T frac = roi_params[mean_par_index] - T(0.5);
-        const T mean = T(roi.lower_energy) + frac * T(range);
-
-        // With the LLS in play the amplitude is a placeholder it will solve for; without it, the
-        //  amplitude is a Ceres parameter of its own (scaled so the variable is O(1)).
-        T amp = T(1.0), amp_uncert = T(0.0);
-        if( !fit_amp )
-        {
-          amp = T( src_peak->amplitude() );
-        }else if( num_amps_fit )
-        {
-          const size_t amp_index = num_fit_cont + num_sigmas_fit + num_roi_peaks + fit_amp_num;
-          assert( amp_index < roi_parameter_count( roi ) );
-
-          const double amp_scale = roi_amp_par_scale( roi, i );
-          amp = roi_params[amp_index] * T(amp_scale);
-          if( uncertainties )
-            amp_uncert = uncertainties[param_offset + amp_index] * T(amp_scale);
-        }
-
-        T sigma, sigma_uncert;
-
-        if( !src_peak->fitFor( PeakDef::Sigma ) || (num_sigmas_fit == 0) )
-        {
-          sigma = T( src_peak->sigma() );
-          sigma_uncert = T( src_peak->sigmaUncert() );
-        }
-        else if( m_options.test( PeakFitLM::PeakFitLMOptions::AllPeakFwhmIndependent ) )
-        {
-          assert( fit_sigma_num < roi.num_fit_sigmas );
-          const size_t sigma_index = num_fit_cont + fit_sigma_num;
-          assert( sigma_index < roi_parameter_count( roi ) );
-
-          sigma = roi_params[sigma_index] * T(roi.max_initial_sigma);
-          sigma_uncert = uncertainties
-                         ? (uncertainties[param_offset + sigma_index] * T(roi.max_initial_sigma))
-                         : T(0.0);
-
-          if( isnan(sigma) || isinf(sigma) )
-            throw runtime_error( "Inf or NaN sigma (AllPeakFwhmIndependent)" );
-        }
-        else
-        {
-          // First sigma param = absolute sigma for lowest-energy peak;
-          // second sigma param (if present) = relative multiplier for highest-energy peak.
-          const size_t sigma_index = num_fit_cont;
-          sigma = roi_params[sigma_index] * T(roi.max_initial_sigma);
-          sigma_uncert = uncertainties
-                         ? (uncertainties[param_offset + sigma_index] * T(roi.max_initial_sigma))
-                         : T(0.0);
-
-          if( (i > 0) && (num_sigmas_fit > 1) )
-          {
-            T frac_dist;
-            const T mean_dists = max_mean - min_mean;
-            if( mean_dists > T(1.0E-6) )
-              frac_dist = (mean - min_mean) / mean_dists;
-            else
-              frac_dist = T(0.5);
-
-            const T first_sigma = sigma;
-            const T last_sigma  = sigma * roi_params[sigma_index + 1];
-            sigma = first_sigma + frac_dist * (last_sigma - first_sigma);
-
-            if( uncertainties )
-            {
-              // sigma = M*p0*(1 + f*(p1 - 1)), with M = max_initial_sigma, p0 the width parameter, p1 the
-              //  high-end multiplier and f this peak's fraction of the way across the peaks; propagate
-              //  the (p0, p1) covariance (f is taken as known).
-              const T d_p0 = T(roi.max_initial_sigma) * (T(1.0) + frac_dist*(roi_params[sigma_index + 1] - T(1.0)));
-              const T d_p1 = T(roi.max_initial_sigma) * roi_params[sigma_index] * frac_dist;
-              const size_t g0 = param_offset + sigma_index, g1 = g0 + 1;
-              T variance = d_p0*d_p0*uncertainties[g0]*uncertainties[g0] + d_p1*d_p1*uncertainties[g1]*uncertainties[g1];
-              if( covariance && (g1 < num_total_pars) )
-                variance += T(2.0) * d_p0 * d_p1 * T(covariance[g0*num_total_pars + g1]);
-              sigma_uncert = (variance > T(0.0)) ? sqrt( variance ) : T(0.0);
-            }
-          }//if( (i > 0) && (num_sigmas_fit > 1) )
-
-          if( isnan(sigma) || isinf(sigma) )
-            throw runtime_error( "Inf or NaN sigma (shared sigma)" );
-        }//sigma selection
-
-        // Protect against sigma smaller than one channel width (only when fitting sigma)
-        if( (sigma < 0.2) && src_peak->fitFor( PeakDef::Sigma ) && (num_sigmas_fit != 0) )
-        {
-          const float left_val  = roi.data->gamma_channel_lower( roi.lower_channel );
-          const float upper_val = roi.data->gamma_channel_upper( roi.upper_channel );
-          const double avrg_chnl_width = (upper_val - left_val) / static_cast<double>( nchannel );
-          const double min_reasonable = (0.42*0.99) * avrg_chnl_width;
-
-          double sigma_d;
-          if constexpr ( std::is_same_v<T, double> )
-            sigma_d = sigma;
-          else
-            sigma_d = sigma.a;
-
-          if( (sigma_d <= min_reasonable) || (sigma_d < 0.00025) )
-            throw runtime_error( "peak sigma (" + std::to_string(sigma_d)
-                                 + ") smaller than reasonable ("
-                                 + std::to_string( min_reasonable ) + ")" );
-        }
-
-        if( src_peak->fitFor( PeakDef::Sigma ) )
-          fit_sigma_num += 1;
-        if( fit_amp )
-          fit_amp_num += 1;
-
-        PeakType peak;
-        peak.setMean( mean );
-        peak.setSigma( sigma );
-        peak.setAmplitude( amp );
-        // Skew applied later via apply_skew_to_peaks
-        peak.setSkewType( m_skew_type );
-
-        if( uncertainties )
-        {
-          // The parameter is the mean's fraction of the way through the ROI; back to keV.
-          T mean_uncert = uncertainties[param_offset + mean_par_index] * T(range);
-          if( !src_peak->fitFor( PeakDef::Mean ) )
-            mean_uncert = T( src_peak->meanUncert() );
-          if( mean_uncert > 0.0 )
-            peak.setMeanUncert( mean_uncert );
-          if( sigma_uncert > 0.0 )
-            peak.setSigmaUncert( sigma_uncert );
-        }
-
-        if( fit_amp )
-        {
-          if( num_amps_fit && (amp_uncert > 0.0) )
-            peak.setAmplitudeUncert( amp_uncert );
-          peaks.push_back( peak );
-        }
-        else
-        {
-          peak.setAmplitudeUncert( T( src_peak->amplitudeUncert() ) );
-          fixed_amp_peaks.push_back( peak );
-        }
-      }//for( size_t i = 0; i < num_roi_peaks; ++i )
-
-      assert( fit_sigma_num == roi.num_fit_sigmas );
-      std::sort( begin(peaks), end(peaks), &PeakType::lessThanByMean );
-
-      // In IndependentSkewValues mode the skew params are at the tail of this ROI's own block;
-      // otherwise they live at params[0..num_skew-1] (the shared / energy-dependent block).
-      const T *roi_skew_ptr;
-      if( m_options.test( PeakFitLM::PeakFitLMOptions::IndependentSkewValues ) )
-        roi_skew_ptr = roi_params + num_fit_cont + num_sigmas_fit + num_roi_peaks + num_amps_fit;
-      else
-        roi_skew_ptr = params;
-
-      // The skew must be on the peaks before any model is computed from them: the non-LLS branch
-      //  below, and the fixed-amplitude peaks in the LLS, evaluate `gauss_integral(...)` directly
-      //  (without it a skewed peak is evaluated with unset skew parameters - NaN).  Applied again,
-      //  with uncertainties, once the peaks are complete.
-      const double skew_frac = roi_skew_frac( roi );
-      apply_skew_to_peaks<PeakType, T>( peaks, roi_skew_ptr, skew_frac );
-      apply_skew_to_peaks<PeakType, T>( fixed_amp_peaks, roi_skew_ptr, skew_frac );
-
-      // --- Compute predicted channel counts for this ROI ---
-      const shared_ptr<const vector<float>> &energies_ptr = roi.data->channel_energies();
-      const vector<float> &counts_vec = *roi.data->gamma_counts();
-      const float * const energies       = energies_ptr->data() + roi.lower_channel;
-      const float * const channel_counts = counts_vec.data()    + roi.lower_channel;
-
-      assert( !peaks.empty() || !fixed_amp_peaks.empty() );
-      auto continuum = create_continuum( (!peaks.empty())
-                                         ? peaks.front().getContinuum()
-                                         : fixed_amp_peaks.front().getContinuum() );
-      continuum->setRange( T(roi.lower_energy), T(roi.upper_energy) );
-      continuum->setType( roi.offset_type );
-
-      vector<T> peak_counts( nchannel, T(0.0) );
-
-      // The skew parameter vector to pass to fit_amp_and_offset_imp - the same values the peaks got.
-      const vector<T> skew_pars = skew_values( roi_skew_ptr, skew_frac );
-
-      // For a ROI being refit by IRLS, each channel's variance (see `m_irls_variances`); null for the
-      //  chi2 fit, including the first pass of the IRLS fit.
-      const bool irls_roi = (roi_idx < m_irls_variances.size()) && !m_irls_variances[roi_idx].empty();
-      assert( !irls_roi || (m_irls_variances[roi_idx].size() == nchannel) );
-      const double * const irls_variances = irls_roi ? m_irls_variances[roi_idx].data() : nullptr;
-
-      const bool nonneg_amps = m_nonneg_amplitudes && roi.fits_peak_shape;
-
-      if( roi.offset_type == PeakContinuum::OffsetType::External )
-      {
-        const shared_ptr<const SpecUtils::Measurement> &external_continuum = roi.external_continuum;
-        assert( external_continuum );
-        continuum->setExternalContinuum( external_continuum );
-
-        if( !peaks.empty() && irls_variances )
-        {
-          // The external continuum is a fixed part of the model; nothing is subtracted or clipped.
-          vector<double> external_counts( nchannel );
-          for( size_t i = 0; i < nchannel; ++i )
-            external_counts[i] = external_continuum->gamma_integral( energies[i], energies[i+1] );
-
-          vector<T> means, sigmas;
-          for( const auto &p : peaks )
-          {
-            means.push_back( p.mean() );
-            sigmas.push_back( p.sigma() );
-          }
-
-          vector<T> amplitudes, cont_coeffs, amp_uncerts, cont_uncerts;
-          PeakFitLMObjective::fit_amp_and_offset_weighted<PeakType,T>( energies, channel_counts,
-                                      irls_variances, external_counts.data(), nchannel,
-                                      roi.offset_type, nullptr, T(roi.ref_energy),
-                                      means, sigmas, fixed_amp_peaks, m_skew_type, skew_pars.data(),
-                                      amplitudes, cont_coeffs, amp_uncerts, cont_uncerts, &peak_counts[0],
-                                      nonneg_amps );
-
-          assert( peaks.size() == amplitudes.size() );
-          for( size_t pi = 0; pi < peaks.size(); ++pi )
-          {
-            peaks[pi].setAmplitude( amplitudes[pi] );
-            peaks[pi].setAmplitudeUncert( amp_uncerts[pi] );
-          }
-        }
-        else if( !peaks.empty() )
-        {
-          // Subtract external continuum from data for amplitude fitting
-          vector<float> data_copy( channel_counts, channel_counts + nchannel );
-          vector<float> data_variances( channel_counts, channel_counts + nchannel );
-          for( size_t i = 0; i < nchannel; ++i )
-          {
-            data_copy[i] -= external_continuum->gamma_integral( energies[i], energies[i+1] );
-            data_copy[i] = std::max( 0.0f, data_copy[i] );
-            if( data_variances[i] < PEAK_FIT_MIN_CHANNEL_UNCERT )
-              data_variances[i] = PEAK_FIT_MIN_CHANNEL_UNCERT;
-          }
-
-          vector<T> means, sigmas;
-          for( const auto &p : peaks )
-          {
-            means.push_back( p.mean() );
-            sigmas.push_back( p.sigma() );
-          }
-
-          vector<T> amplitudes, cont_coeffs, amp_uncerts, cont_uncerts;
-          {
-            // An External continuum has no CDF step coefficients, so there is nothing to pass.
-            assert( !PeakContinuum::num_cdf_step_pars( roi.offset_type ) );
-            PeakFit::fit_amp_and_offset_imp( energies, &data_copy[0], &data_variances[0], nchannel,
-                                             roi.offset_type, nullptr, T(roi.ref_energy),
-                                             means, sigmas, fixed_amp_peaks, m_skew_type, skew_pars.data(),
-                                             amplitudes, cont_coeffs, amp_uncerts, cont_uncerts,
-                                             &peak_counts[0], nullptr, nonneg_amps );
-          }
-
-          assert( peaks.size() == amplitudes.size() );
-          for( size_t pi = 0; pi < peaks.size(); ++pi )
-          {
-            peaks[pi].setAmplitude( amplitudes[pi] );
-            if( !amp_uncerts.empty() )
-              peaks[pi].setAmplitudeUncert( amp_uncerts[pi] );
-          }
-        }
-        else
-        {
-          for( PeakType &fp : fixed_amp_peaks )
-            fp.gauss_integral( energies, &peak_counts[0], nchannel );
-        }
-
-        if( peaks.empty() || !irls_variances )  //else the model already includes it
-        {
-          for( size_t i = 0; i < nchannel; ++i )
-            peak_counts[i] += T( external_continuum->gamma_integral( energies[i], energies[i+1] ) );
-        }
-      }
-      else if( !roi.use_lls_for_cont )
-      {
-        // Non-LLS continuum: continuum parameters are in roi_params[0..num_fit_cont-1].  Their
-        //  uncertainties are only passed on for the all-in-Ceres objective, leaving the default
-        //  fit's behaviour unchanged.
-        //  (A NoOffset continuum - on this branch only for that objective - has no parameters.)
-        const bool set_cont_uncerts = uncertainties && (m_objective == FitObjective::PoissonAllInCeres);
-        if( num_fit_cont )
-          continuum->setParameters( T(roi.ref_energy), roi_params,
-                                    set_cont_uncerts ? (uncertainties + param_offset) : nullptr );
-
-        for( PeakType &p : peaks )
-          p.gauss_integral( energies, &peak_counts[0], nchannel );
-        for( PeakType &fp : fixed_amp_peaks )
-          fp.gauss_integral( energies, &peak_counts[0], nchannel );
-
-        if( PeakContinuum::is_peak_cdf_step_continuum( roi.offset_type ) )
-        {
-          // A CDF step continuum's step term is defined by the ROI's peaks, so it needs the
-          //  peak-aware integrator; the peaks-less one throws for these types.
-          vector<const PeakType *> all_peaks;
-          all_peaks.reserve( peaks.size() + fixed_amp_peaks.size() );
-          for( const PeakType &p : peaks )
-            all_peaks.push_back( &p );
-          for( const PeakType &fp : fixed_amp_peaks )
-            all_peaks.push_back( &fp );
-
-          PeakDists::offset_integral( *continuum, energies, &peak_counts[0], nchannel, roi.data,
-                                      all_peaks.data(), all_peaks.size() );
-        }else
-        {
-          PeakDists::offset_integral( *continuum, energies, &peak_counts[0], nchannel, roi.data );
-        }
-      }
-      else
-      {
-        // LLS continuum: fit continuum coefficients simultaneously with amplitudes
-        vector<T> means, sigmas;
-        means.reserve( peaks.size() );
-        sigmas.reserve( peaks.size() );
-        for( const auto &p : peaks )
-        {
-          means.push_back( p.mean() );
-          sigmas.push_back( p.sigma() );
-        }
-
-        // Ceres holds the step coefficients in dimensionless form; convert each back to its own
-        //  physical units (keV^-1 for the constant term, keV^-2 for the energy slope).
-        vector<T> step_coeffs( num_fit_cont );
-        for( size_t k = 0; k < num_fit_cont; ++k )
-          step_coeffs[k] = roi_params[k] * T(cdf_step_par_scale( roi, k ));
-
-        vector<T> amplitudes, cont_coeffs, amp_uncerts, cont_uncerts;
-        if( irls_variances )
-        {
-          PeakFitLMObjective::fit_amp_and_offset_weighted<PeakType,T>( energies, channel_counts,
-                                        irls_variances, nullptr, nchannel,
-                                        roi.offset_type, step_coeffs.empty() ? nullptr : step_coeffs.data(),
-                                        T(roi.ref_energy), means, sigmas, fixed_amp_peaks, m_skew_type,
-                                        skew_pars.data(), amplitudes, cont_coeffs, amp_uncerts, cont_uncerts,
-                                        &peak_counts[0], nonneg_amps );
-        }else
-        {
-          PeakFit::fit_amp_and_offset_imp( energies, channel_counts, nullptr, nchannel,
-                                           roi.offset_type,
-                                           step_coeffs.empty() ? nullptr : step_coeffs.data(),
-                                           T(roi.ref_energy),
-                                           means, sigmas, fixed_amp_peaks, m_skew_type, skew_pars.data(),
-                                           amplitudes, cont_coeffs, amp_uncerts, cont_uncerts,
-                                           &peak_counts[0], nullptr, nonneg_amps );
-        }
-        assert( peaks.size() == amplitudes.size() );
-        for( size_t pi = 0; pi < peaks.size(); ++pi )
-        {
-          peaks[pi].setAmplitude( amplitudes[pi] );
-          if( !amp_uncerts.empty() )
-            peaks[pi].setAmplitudeUncert( amp_uncerts[pi] );
-        }
-
-        if( (roi.offset_type != PeakContinuum::OffsetType::NoOffset)
-            && (roi.offset_type != PeakContinuum::OffsetType::External) )
-        {
-          // fit_amp_and_offset_imp returns only the polynomial coefficients, but the continuum
-          //  expects the step coefficients appended.  The rescale is linear, so the uncertainties
-          //  scale by exactly the same factor.
-          for( size_t k = 0; k < num_fit_cont; ++k )
-          {
-            cont_coeffs.push_back( step_coeffs[k] );
-            cont_uncerts.push_back( uncertainties
-                        ? (T(uncertainties[param_offset + k]) * T(cdf_step_par_scale( roi, k )))
-                        : T(0.0) );
-          }
-
-          continuum->setParameters( T(roi.ref_energy), cont_coeffs.data(), cont_uncerts.data() );
-        }
-      }//continuum handling
-
-      // Merge fixed-amp peaks back into peaks
-      if( !fixed_amp_peaks.empty() )
-      {
-        for( PeakType &fp : fixed_amp_peaks )
-          peaks.push_back( fp );
-        std::sort( begin(peaks), end(peaks), &PeakType::lessThanByMean );
-      }
-
-      // Set continuum and apply skew parameters to all peaks in this ROI.
-      // In IndependentSkewValues mode, pass the per-ROI skew pointer; otherwise pass params
-      // (which points to the shared/energy-dependent skew block at the start of the global array).
-      for( PeakType &p : peaks )
-        p.setContinuum( continuum );
-
-      // Pass uncertainties at the same offset as the skew params, so uncertainties are set too.
-      const T *roi_skew_uncert_ptr = uncertainties ? (uncertainties + (roi_skew_ptr - params)) : nullptr;
-      const size_t skew_params_offset = static_cast<size_t>( roi_skew_ptr - params );
-      apply_skew_to_peaks<PeakType, T>( peaks, roi_skew_ptr, skew_frac, roi_skew_uncert_ptr,
-                                        covariance, num_total_pars, skew_params_offset );
-
-      // --- Compute residuals for this ROI ---
-      const double deviance_floor = sm_deviance_min_expected_frac
-                                   * std::max( 1.0, roi.data_area / static_cast<double>(nchannel) );
-
-      // `chi2` is always the modified-Neyman chi2, which is what gets stamped as Chi2DOF, however
-      //  the ROI is fit; see the notes on the fit statistic in `PeakFitLMOptions`.
-      //  (Summed as plain numbers: nothing is differentiated with respect to it.)
-      double chi2 = 0.0;
-      for( size_t ch = 0; ch < nchannel; ++ch )
-      {
-        const double ndata = channel_counts[ch];
-        if( ndata >= PEAK_FIT_MIN_CHANNEL_UNCERT )
-          roi_residuals[ch] = (ndata - peak_counts[ch]) * (1.0 / sqrt(ndata));
-        else
-          roi_residuals[ch] = peak_counts[ch]; // ad-hoc, follows PeakFitChi2Fcn
-        chi2 += PeakFit::scalar_value( roi_residuals[ch] ) * PeakFit::scalar_value( roi_residuals[ch] );
-
-        if( irls_variances )
-        {
-          roi_residuals[ch] = (ndata - peak_counts[ch]) * (1.0 / sqrt(irls_variances[ch]));
-        }else if( m_objective == FitObjective::PoissonAllInCeres )
-        {
-          if( !m_fisher_variances.empty() )
-            roi_residuals[ch] = (ndata - peak_counts[ch]) * (1.0 / sqrt(m_fisher_variances[roi_idx][ch]));
-          else
-            roi_residuals[ch] = PeakFitLMObjective::poisson_deviance_residual( std::max( ndata, 0.0 ),
-                                                                peak_counts[ch], deviance_floor );
-        }
-      }
-
-      if( roi_models )
-      {
-        vector<double> &model = (*roi_models)[roi_idx];
-        model.resize( nchannel );
-        for( size_t ch = 0; ch < nchannel; ++ch )
-        {
-          if constexpr ( std::is_same_v<T, double> )
-            model[ch] = peak_counts[ch];
-          else
-            model[ch] = peak_counts[ch].a;
-        }
-      }//if( roi_models )
-
-      const double dof_val = m_roi_dofs[roi_idx];
-      assert( dof_val == dof_for_roi( roi_idx ) );
-      const T chi2_dof( (dof_val > 0.0) ? (chi2 / dof_val) : 0.0 );
-      for( PeakType &p : peaks )
-        p.set_coefficient( chi2_dof, PeakDef::Chi2DOF );
-
-      // --- Punishment residuals (within this ROI only) ---
-      // Punishment residuals immediately follow the channel residuals for this ROI.
-      // Indexing: roi_residuals[nchannel + i - 1] for peaks[i] vs peaks[i-1].
-      const double punishment_factor = 0.25 * static_cast<double>(nchannel) / static_cast<double>(num_roi_peaks);
-
-      for( size_t i = 1; i < peaks.size(); ++i )
-      {
-        T avg_sigma;
-        if constexpr ( !std::is_same_v<T, double> )
-        {
-          avg_sigma = T(0.5) * (peaks[i-1].sigma() + peaks[i].sigma());
-        }
-        else
-        {
-          const double s0 = peaks[i-1].gausPeak() ? peaks[i-1].sigma() : 0.25*peaks[i-1].roiWidth();
-          const double s1 = peaks[i].gausPeak()   ? peaks[i].sigma()   : 0.25*peaks[i].roiWidth();
-          avg_sigma = 0.5 * (s0 + s1);
-        }
-
-        if( !m_options.test( PeakFitLM::PeakFitLMOptions::DoNotPunishForBeingToClose ) )
-        {
-          const T dist = abs( peaks[i-1].mean() - peaks[i].mean() );
-          T reldist = dist / avg_sigma;
-          if( (reldist < 0.01) || isinf(reldist) || isnan(reldist) )
-          {
-            if constexpr ( !std::is_same_v<T, double> )
-            {
-              // Floor the *value* so the 1/reldist barrier in peaks_too_close_punishment stays
-              //  finite, but keep the true derivative of reldist = |mean_i - mean_{i-1}|/sigma the
-              //  division above already produced, so the fit still feels a gradient pushing the
-              //  peaks apart.  If sigma->0 made reldist non-finite there is no usable derivative,
-              //  so pin to a constant.
-              if( isinf(reldist) || isnan(reldist) )
-                reldist = T(0.01);
-              else
-                reldist.a = 0.01;
-            }
-            else
-            {
-              reldist = 0.01;
-            }
-          }
-
-          const size_t punish_idx = nchannel + i - 1;
-          assert( punish_idx < roi_residual_count( roi ) );
-          // Punish peaks for being too close together; continuous + compact-support so Ceres' L-M
-          //  trust region stays well-behaved (see `peaks_too_close_punishment`).
-          roi_residuals[punish_idx] = peaks_too_close_punishment( reldist, punishment_factor );
-        }//if( punish for peaks too close )
-      }//for( size_t i = 1; i < peaks.size(); ++i )
-
-#if( ENABLE_PUNISH_STAT_INSIG_PEAKS )
-      // Punish statistically-insignificant peaks.  Lifted OUT of the proximity loop above so it runs
-      //  exactly once per ROI -- it has its own peak loop; nested in the proximity loop it
-      //  accumulated (npeaks-1)x via += and never ran for single-peak ROIs.  Off by default: the
-      //  punishment magnitudes are heuristic and untested -- only the residual-slot layout is correct.
-      if( m_options.test( PeakFitLM::PeakFitLMOptions::PunishForPeakBeingStatInsig ) )
-      {
-        // Use last slot of punishment residuals for the insignificance penalty
-        const size_t last_punish_idx = nchannel + peaks.size() - 1;
-        assert( last_punish_idx < roi_residual_count( roi ) );
-        roi_residuals[last_punish_idx] = T(0.0);  // initialized once; summed below
-
-        for( size_t pi = 0; pi < peaks.size(); ++pi )
-        {
-          const PeakType &pk = peaks[pi];
-
-          if( m_options.test( PeakFitLM::PeakFitLMOptions::DoNotPunishForBeingToClose ) )
-          {
-            const size_t idx = nchannel + pi;
-            assert( idx < roi_residual_count( roi ) );
-            roi_residuals[idx] = T(0.0);
-          }
-
-          double pk_mean, pk_sigma, pk_amp;
-          if constexpr ( std::is_same_v<T, double> )
-          {
-            pk_mean  = pk.mean();
-            pk_sigma = pk.sigma();
-            pk_amp   = pk.amplitude();
-          }
-          else
-          {
-            pk_mean  = pk.mean().a;
-            pk_sigma = pk.sigma().a;
-            pk_amp   = pk.amplitude().a;
-          }
-
-          const float lower_energy = static_cast<float>( pk_mean - 1.75*pk_sigma );
-          const float upper_energy = static_cast<float>( pk_mean + 1.75*pk_sigma );
-          const size_t lower_ch = std::max( roi.lower_channel, roi.data->find_gamma_channel(lower_energy) );
-          const size_t upper_ch = std::min( roi.upper_channel, roi.data->find_gamma_channel(upper_energy) );
-
-          double dataarea = 0.0;
-          for( size_t bin = lower_ch; (bin < counts_vec.size()) && (bin <= upper_ch); ++bin )
-            dataarea += counts_vec[bin];
-
-          const double punishment_chi2 = 2.0 * static_cast<double>( 1 + upper_ch - lower_ch );
-          const size_t this_punish_idx = nchannel + pi;
-
-          if( pk_amp < std::max( 2.0*sqrt(dataarea), 1.0 ) )
-          {
-            if( pk_amp <= 1.0 )
-            {
-              if constexpr ( std::is_same_v<T, double> )
-              {
-                roi_residuals[this_punish_idx] += 100.0 * punishment_chi2;
-              }
-              else
-              {
-                T punish( 1.0 );
-                // Normalize the Jet derivative by the amplitude value; floor the denominator so it
-                //  stays finite when amp.a is ~0 (or <0) in this branch.
-                const double amp_den = std::max( pk.amplitude().a, 1.0E-6 );
-                punish.v = pk.amplitude().v / amp_den;
-                punish *= 100.0 * punishment_chi2;
-                roi_residuals[this_punish_idx] += punish;
-              }
-            }
-            else
-            {
-              roi_residuals[this_punish_idx] += (T(-1.0) + 2.0*sqrt(dataarea)/pk.amplitude()) * T(punishment_chi2);
-            }
-          }//if( amp < 2*sqrt(dataarea) )
-        }//for( size_t pi = 0; pi < peaks.size(); ++pi )
-      }//if( PunishForPeakBeingStatInsig )
-#endif //( ENABLE_PUNISH_STAT_INSIG_PEAKS )
-
-      if( residuals_only )
-        return peaks;
-
-      // --- Inherit user-selected options from matching starting peaks ---
-      assert( roi.peaks.size() == peaks.size() );
-      map<size_t,size_t> old_to_new;
-
-      // Fixed-mean peaks keep their original index
-      for( size_t idx = 0; idx < roi.peaks.size(); ++idx )
-      {
-        if( !roi.peaks[idx]->fitFor( PeakDef::Mean ) )
-          old_to_new[idx] = idx;
-      }
-
-      for( size_t new_idx = 0; new_idx < peaks.size(); ++new_idx )
-      {
-        bool already = false;
-        for( const auto &kv : old_to_new )
-          already = (already || (kv.second == new_idx));
-        if( already )
-          continue;
-
-        int closest = -1;
-        const T new_mean = peaks[new_idx].mean();
-        for( size_t orig_idx = 0; orig_idx < roi.peaks.size(); ++orig_idx )
-        {
-          if( old_to_new.count( orig_idx ) )
-            continue;
-          if( closest < 0 )
-          {
-            closest = static_cast<int>( orig_idx );
-          }
-          else
-          {
-            const double prev_m = roi.peaks[static_cast<size_t>(closest)]->mean();
-            const double orig_m = roi.peaks[orig_idx]->mean();
-            double nm;
-            if constexpr ( std::is_same_v<T, double> )
-              nm = new_mean;
-            else
-              nm = new_mean.a;
-            if( std::abs(nm - orig_m) < std::abs(nm - prev_m) )
-              closest = static_cast<int>( orig_idx );
-          }
-        }
-        assert( closest >= 0 );
-        old_to_new[static_cast<size_t>(closest)] = new_idx;
-      }
-
-      assert( old_to_new.size() == peaks.size() );
-      for( const auto &mapping : old_to_new )
-      {
-        assert( mapping.first < peaks.size() );
-        assert( mapping.second < peaks.size() );
-        peaks[mapping.second].inheritUserSelectedOptions( *roi.peaks[mapping.first], true );
-      }
-
-      // VoigtPlusBortel special case: when global skew is Bortel or GaussPlusBortel
-      // but an individual starting peak had VoigtPlusBortel type, remap the skew coefficients.
-      // gamma_lor (SkewPar0) and R (SkewPar1, for Bortel global) are taken directly from the
-      // stored original peak values (not fitted separately), since they are not in the global
-      // parameter set.
-      if( (m_skew_type == PeakDef::SkewType::Bortel)
-          || (m_skew_type == PeakDef::SkewType::GaussPlusBortel) )
-      {
-        for( const auto &mapping : old_to_new )
-        {
-          const std::shared_ptr<const PeakDef> &orig = roi.peaks[mapping.first];
-          PeakType &fitted = peaks[mapping.second];
-
-          if( orig->skewType() != PeakDef::SkewType::VoigtPlusBortel )
-            continue;
-
-          if( m_skew_type == PeakDef::SkewType::Bortel )
-          {
-            // Bortel: SkewPar0=tau
-            // VoigtPlusBortel: SkewPar0=gamma_lor, SkewPar1=R, SkewPar2=tau
-            // roi_skew_ptr[0] is always tau for Bortel, whether shared or per-ROI.
-            const T tau = roi_skew_ptr[0];
-            fitted.setSkewType( PeakDef::SkewType::VoigtPlusBortel );
-            fitted.set_coefficient( T(orig->coefficient(PeakDef::SkewPar0)), PeakDef::SkewPar0 ); // gamma_lor from orig
-            fitted.set_coefficient( T(orig->coefficient(PeakDef::SkewPar1)), PeakDef::SkewPar1 ); // R from orig
-            fitted.set_coefficient( tau, PeakDef::SkewPar2 );  // tau from skew block
-            if( roi_skew_uncert_ptr )
-              fitted.set_uncertainty( roi_skew_uncert_ptr[0], PeakDef::SkewPar2 );
-          }
-          else // GaussPlusBortel
-          {
-            // GaussPlusBortel: SkewPar0=R, SkewPar1=tau
-            // VoigtPlusBortel: SkewPar0=gamma_lor, SkewPar1=R, SkewPar2=tau
-            // roi_skew_ptr[0]/[1] are R and tau, whether shared or per-ROI.
-            const T R_global   = roi_skew_ptr[0]; // GaussPlusBortel SkewPar0=R
-            const T tau_global = roi_skew_ptr[1]; // GaussPlusBortel SkewPar1=tau
-            fitted.setSkewType( PeakDef::SkewType::VoigtPlusBortel );
-            fitted.set_coefficient( T(orig->coefficient(PeakDef::SkewPar0)), PeakDef::SkewPar0 ); // gamma_lor from orig
-            fitted.set_coefficient( R_global,   PeakDef::SkewPar1 );
-            fitted.set_coefficient( tau_global, PeakDef::SkewPar2 );
-            if( roi_skew_uncert_ptr )
-            {
-              fitted.set_uncertainty( roi_skew_uncert_ptr[0], PeakDef::SkewPar1 );
-              fitted.set_uncertainty( roi_skew_uncert_ptr[1], PeakDef::SkewPar2 );
-            }
-          }
-        }//for( const auto &mapping : old_to_new )
-      }//if( global skew is Bortel or GaussPlusBortel )
-
-      return peaks;
-    };//process_one_roi lambda
-
     // Collect all peaks from all ROIs into the final result
     vector<PeakType> all_peaks;
     all_peaks.reserve( m_total_num_peaks );
@@ -2091,7 +1380,10 @@ struct PeakFitDiffCostFunction
             try
             {
               promises[i].set_value(
-                process_one_roi( i, roi_param_offsets[i], roi_residual_bufs[i].data() ) );
+                roi_to_peaks<PeakType,T>( i, params, params + roi_param_offsets[i], roi_param_offsets[i],
+                                          uncertainties, covariance, num_total_pars,
+                                          roi_residual_bufs[i].data(),
+                                          roi_models ? &((*roi_models)[i]) : nullptr, residuals_only ) );
             }
             catch( ... )
             {
@@ -2121,7 +1413,10 @@ struct PeakFitDiffCostFunction
       for( size_t roi_idx = 0; roi_idx < nrois; ++roi_idx )
       {
         T * const roi_res = residuals + roi_residual_offsets[roi_idx];
-        vector<PeakType> roi_peaks = process_one_roi( roi_idx, roi_param_offsets[roi_idx], roi_res );
+        vector<PeakType> roi_peaks = roi_to_peaks<PeakType,T>( roi_idx, params, params + roi_param_offsets[roi_idx],
+                                              roi_param_offsets[roi_idx], uncertainties, covariance, num_total_pars,
+                                              roi_res, roi_models ? &((*roi_models)[roi_idx]) : nullptr,
+                                              residuals_only );
         for( PeakType &p : roi_peaks )
           all_peaks.push_back( std::move(p) );
       }
@@ -2145,6 +1440,745 @@ struct PeakFitDiffCostFunction
 
     return all_peaks;
   }//parametersToPeaks(...)
+
+
+  /** One ROI's peaks, and its residuals, for the given fit parameters - the work of
+   `parametersToPeaks(...)` for a single ROI, so a ROI can be evaluated on its own.
+
+   @param roi_idx The ROI, in `m_rois`.
+   @param shared_skew The shared skew block (`skew_parameter_count()` values); not used with
+          `IndependentSkewValues`, where the skew is in the ROI's own block.
+   @param roi_params The ROI's own block (`roi_parameter_count(roi)` values).
+   @param param_offset Where the ROI's block starts in the whole parameter vector, which `uncertainties`
+          and `covariance` (when given) are laid out as.
+   @param roi_residuals The ROI's `roi_residual_count(roi)` residuals; written to.
+   @param roi_model If non-null, set to the model counts of the ROI's channels.
+   @param residuals_only See `parametersToPeaks(...)`.
+
+   Reads nothing but its arguments and constant members (and `m_irls_variances` /
+   `m_fisher_variances`, which only change between solves), so ROIs may be evaluated concurrently.
+   */
+  template<typename PeakType,typename T>
+  vector<PeakType> roi_to_peaks( const size_t roi_idx,
+                                 const T * const shared_skew,
+                                 const T * const roi_params,
+                                 const size_t param_offset,
+                                 const T * const uncertainties,
+                                 const double * const covariance,
+                                 const size_t num_total_pars,
+                                 T * const roi_residuals,
+                                 std::vector<double> * const roi_model,
+                                 const bool residuals_only ) const
+  {
+    const RoiInfo &roi = m_rois[roi_idx];
+    const size_t num_roi_peaks = roi.peaks.size();
+    const size_t num_sigmas_fit = roi_sigma_parameter_count( roi );
+    const size_t num_fit_cont = roi_cont_parameter_count( roi );
+    const size_t num_amps_fit = roi_amp_parameter_count( roi );
+    const size_t nchannel = roi.upper_channel - roi.lower_channel + 1;
+    const double range = roi.upper_energy - roi.lower_energy;
+
+    vector<PeakType> peaks, fixed_amp_peaks;
+    peaks.reserve( num_roi_peaks );
+
+    // Compute min/max means across this ROI for sigma interpolation
+    T min_mean = T( std::numeric_limits<double>::infinity() );
+    T max_mean = T( -std::numeric_limits<double>::infinity() );
+    for( size_t i = 0; i < num_roi_peaks; ++i )
+    {
+      const size_t mean_par_index = num_fit_cont + num_sigmas_fit + i;
+      const T frac = roi_params[mean_par_index] - T(0.5);
+      const T mean = T(roi.lower_energy) + frac * T(range);
+      min_mean = min( min_mean, mean );
+      max_mean = max( max_mean, mean );
+    }
+
+    size_t fit_sigma_num = 0, fit_amp_num = 0;
+    for( size_t i = 0; i < num_roi_peaks; ++i )
+    {
+      const std::shared_ptr<const PeakDef> &src_peak = roi.peaks[i];
+      const size_t mean_par_index = num_fit_cont + num_sigmas_fit + i;
+      assert( mean_par_index < roi_parameter_count( roi ) );
+
+      const bool fit_amp = src_peak->fitFor( PeakDef::GaussAmplitude );
+
+      const T frac = roi_params[mean_par_index] - T(0.5);
+      const T mean = T(roi.lower_energy) + frac * T(range);
+
+      // With the LLS in play the amplitude is a placeholder it will solve for; without it, the
+      //  amplitude is a Ceres parameter of its own (scaled so the variable is O(1)).
+      T amp = T(1.0), amp_uncert = T(0.0);
+      if( !fit_amp )
+      {
+        amp = T( src_peak->amplitude() );
+      }else if( num_amps_fit )
+      {
+        const size_t amp_index = num_fit_cont + num_sigmas_fit + num_roi_peaks + fit_amp_num;
+        assert( amp_index < roi_parameter_count( roi ) );
+
+        const double amp_scale = roi_amp_par_scale( roi, i );
+        amp = roi_params[amp_index] * T(amp_scale);
+        if( uncertainties )
+          amp_uncert = uncertainties[param_offset + amp_index] * T(amp_scale);
+      }
+
+      T sigma, sigma_uncert;
+
+      if( !src_peak->fitFor( PeakDef::Sigma ) || (num_sigmas_fit == 0) )
+      {
+        sigma = T( src_peak->sigma() );
+        sigma_uncert = T( src_peak->sigmaUncert() );
+      }
+      else if( m_options.test( PeakFitLM::PeakFitLMOptions::AllPeakFwhmIndependent ) )
+      {
+        assert( fit_sigma_num < roi.num_fit_sigmas );
+        const size_t sigma_index = num_fit_cont + fit_sigma_num;
+        assert( sigma_index < roi_parameter_count( roi ) );
+
+        sigma = roi_params[sigma_index] * T(roi.max_initial_sigma);
+        sigma_uncert = uncertainties
+                       ? (uncertainties[param_offset + sigma_index] * T(roi.max_initial_sigma))
+                       : T(0.0);
+
+        if( isnan(sigma) || isinf(sigma) )
+          throw runtime_error( "Inf or NaN sigma (AllPeakFwhmIndependent)" );
+      }
+      else
+      {
+        // First sigma param = absolute sigma for lowest-energy peak;
+        // second sigma param (if present) = relative multiplier for highest-energy peak.
+        const size_t sigma_index = num_fit_cont;
+        sigma = roi_params[sigma_index] * T(roi.max_initial_sigma);
+        sigma_uncert = uncertainties
+                       ? (uncertainties[param_offset + sigma_index] * T(roi.max_initial_sigma))
+                       : T(0.0);
+
+        if( (i > 0) && (num_sigmas_fit > 1) )
+        {
+          T frac_dist;
+          const T mean_dists = max_mean - min_mean;
+          if( mean_dists > T(1.0E-6) )
+            frac_dist = (mean - min_mean) / mean_dists;
+          else
+            frac_dist = T(0.5);
+
+          const T first_sigma = sigma;
+          const T last_sigma  = sigma * roi_params[sigma_index + 1];
+          sigma = first_sigma + frac_dist * (last_sigma - first_sigma);
+
+          if( uncertainties )
+          {
+            // sigma = M*p0*(1 + f*(p1 - 1)), with M = max_initial_sigma, p0 the width parameter, p1 the
+            //  high-end multiplier and f this peak's fraction of the way across the peaks; propagate
+            //  the (p0, p1) covariance (f is taken as known).
+            const T d_p0 = T(roi.max_initial_sigma) * (T(1.0) + frac_dist*(roi_params[sigma_index + 1] - T(1.0)));
+            const T d_p1 = T(roi.max_initial_sigma) * roi_params[sigma_index] * frac_dist;
+            const size_t g0 = param_offset + sigma_index, g1 = g0 + 1;
+            T variance = d_p0*d_p0*uncertainties[g0]*uncertainties[g0] + d_p1*d_p1*uncertainties[g1]*uncertainties[g1];
+            if( covariance && (g1 < num_total_pars) )
+              variance += T(2.0) * d_p0 * d_p1 * T(covariance[g0*num_total_pars + g1]);
+            sigma_uncert = (variance > T(0.0)) ? sqrt( variance ) : T(0.0);
+          }
+        }//if( (i > 0) && (num_sigmas_fit > 1) )
+
+        if( isnan(sigma) || isinf(sigma) )
+          throw runtime_error( "Inf or NaN sigma (shared sigma)" );
+      }//sigma selection
+
+      // Protect against sigma smaller than one channel width (only when fitting sigma)
+      if( (sigma < 0.2) && src_peak->fitFor( PeakDef::Sigma ) && (num_sigmas_fit != 0) )
+      {
+        const float left_val  = roi.data->gamma_channel_lower( roi.lower_channel );
+        const float upper_val = roi.data->gamma_channel_upper( roi.upper_channel );
+        const double avrg_chnl_width = (upper_val - left_val) / static_cast<double>( nchannel );
+        const double min_reasonable = (0.42*0.99) * avrg_chnl_width;
+
+        double sigma_d;
+        if constexpr ( std::is_same_v<T, double> )
+          sigma_d = sigma;
+        else
+          sigma_d = sigma.a;
+
+        if( (sigma_d <= min_reasonable) || (sigma_d < 0.00025) )
+          throw runtime_error( "peak sigma (" + std::to_string(sigma_d)
+                               + ") smaller than reasonable ("
+                               + std::to_string( min_reasonable ) + ")" );
+      }
+
+      if( src_peak->fitFor( PeakDef::Sigma ) )
+        fit_sigma_num += 1;
+      if( fit_amp )
+        fit_amp_num += 1;
+
+      PeakType peak;
+      peak.setMean( mean );
+      peak.setSigma( sigma );
+      peak.setAmplitude( amp );
+      // Skew applied later via apply_skew_to_peaks
+      peak.setSkewType( m_skew_type );
+
+      if( uncertainties )
+      {
+        // The parameter is the mean's fraction of the way through the ROI; back to keV.
+        T mean_uncert = uncertainties[param_offset + mean_par_index] * T(range);
+        if( !src_peak->fitFor( PeakDef::Mean ) )
+          mean_uncert = T( src_peak->meanUncert() );
+        if( mean_uncert > 0.0 )
+          peak.setMeanUncert( mean_uncert );
+        if( sigma_uncert > 0.0 )
+          peak.setSigmaUncert( sigma_uncert );
+      }
+
+      if( fit_amp )
+      {
+        if( num_amps_fit && (amp_uncert > 0.0) )
+          peak.setAmplitudeUncert( amp_uncert );
+        peaks.push_back( peak );
+      }
+      else
+      {
+        peak.setAmplitudeUncert( T( src_peak->amplitudeUncert() ) );
+        fixed_amp_peaks.push_back( peak );
+      }
+    }//for( size_t i = 0; i < num_roi_peaks; ++i )
+
+    assert( fit_sigma_num == roi.num_fit_sigmas );
+    std::sort( begin(peaks), end(peaks), &PeakType::lessThanByMean );
+
+    // In IndependentSkewValues mode the skew params are at the tail of this ROI's own block;
+    // otherwise they are the shared (or energy-dependent) block, which starts the whole parameter
+    // vector.  `skew_params_offset` is where they are in the whole vector.
+    const T *roi_skew_ptr;
+    size_t skew_params_offset = 0;
+    if( m_options.test( PeakFitLM::PeakFitLMOptions::IndependentSkewValues ) )
+    {
+      const size_t local_offset = num_fit_cont + num_sigmas_fit + num_roi_peaks + num_amps_fit;
+      roi_skew_ptr = roi_params + local_offset;
+      skew_params_offset = param_offset + local_offset;
+    }else
+    {
+      roi_skew_ptr = shared_skew;
+    }
+
+    // The skew must be on the peaks before any model is computed from them: the non-LLS branch
+    //  below, and the fixed-amplitude peaks in the LLS, evaluate `gauss_integral(...)` directly
+    //  (without it a skewed peak is evaluated with unset skew parameters - NaN).  Applied again,
+    //  with uncertainties, once the peaks are complete.
+    const double skew_frac = roi_skew_frac( roi );
+    apply_skew_to_peaks<PeakType, T>( peaks, roi_skew_ptr, skew_frac );
+    apply_skew_to_peaks<PeakType, T>( fixed_amp_peaks, roi_skew_ptr, skew_frac );
+
+    // --- Compute predicted channel counts for this ROI ---
+    const shared_ptr<const vector<float>> &energies_ptr = roi.data->channel_energies();
+    const vector<float> &counts_vec = *roi.data->gamma_counts();
+    const float * const energies       = energies_ptr->data() + roi.lower_channel;
+    const float * const channel_counts = counts_vec.data()    + roi.lower_channel;
+
+    assert( !peaks.empty() || !fixed_amp_peaks.empty() );
+    auto continuum = create_continuum( (!peaks.empty())
+                                       ? peaks.front().getContinuum()
+                                       : fixed_amp_peaks.front().getContinuum() );
+    continuum->setRange( T(roi.lower_energy), T(roi.upper_energy) );
+    continuum->setType( roi.offset_type );
+
+    vector<T> peak_counts( nchannel, T(0.0) );
+
+    // The skew parameter vector to pass to fit_amp_and_offset_imp - the same values the peaks got.
+    const vector<T> skew_pars = skew_values( roi_skew_ptr, skew_frac );
+
+    // For a ROI being refit by IRLS, each channel's variance (see `m_irls_variances`); null for the
+    //  chi2 fit, including the first pass of the IRLS fit.
+    const bool irls_roi = (roi_idx < m_irls_variances.size()) && !m_irls_variances[roi_idx].empty();
+    assert( !irls_roi || (m_irls_variances[roi_idx].size() == nchannel) );
+    const double * const irls_variances = irls_roi ? m_irls_variances[roi_idx].data() : nullptr;
+
+    const bool nonneg_amps = m_nonneg_amplitudes && roi.fits_peak_shape;
+
+    if( roi.offset_type == PeakContinuum::OffsetType::External )
+    {
+      const shared_ptr<const SpecUtils::Measurement> &external_continuum = roi.external_continuum;
+      assert( external_continuum );
+      continuum->setExternalContinuum( external_continuum );
+
+      if( !peaks.empty() && irls_variances )
+      {
+        // The external continuum is a fixed part of the model; nothing is subtracted or clipped.
+        vector<double> external_counts( nchannel );
+        for( size_t i = 0; i < nchannel; ++i )
+          external_counts[i] = external_continuum->gamma_integral( energies[i], energies[i+1] );
+
+        vector<T> means, sigmas;
+        for( const auto &p : peaks )
+        {
+          means.push_back( p.mean() );
+          sigmas.push_back( p.sigma() );
+        }
+
+        vector<T> amplitudes, cont_coeffs, amp_uncerts, cont_uncerts;
+        PeakFitLMObjective::fit_amp_and_offset_weighted<PeakType,T>( energies, channel_counts,
+                                    irls_variances, external_counts.data(), nchannel,
+                                    roi.offset_type, nullptr, T(roi.ref_energy),
+                                    means, sigmas, fixed_amp_peaks, m_skew_type, skew_pars.data(),
+                                    amplitudes, cont_coeffs, amp_uncerts, cont_uncerts, &peak_counts[0],
+                                    nonneg_amps );
+
+        assert( peaks.size() == amplitudes.size() );
+        for( size_t pi = 0; pi < peaks.size(); ++pi )
+        {
+          peaks[pi].setAmplitude( amplitudes[pi] );
+          peaks[pi].setAmplitudeUncert( amp_uncerts[pi] );
+        }
+      }
+      else if( !peaks.empty() )
+      {
+        // Subtract external continuum from data for amplitude fitting
+        vector<float> data_copy( channel_counts, channel_counts + nchannel );
+        vector<float> data_variances( channel_counts, channel_counts + nchannel );
+        for( size_t i = 0; i < nchannel; ++i )
+        {
+          data_copy[i] -= external_continuum->gamma_integral( energies[i], energies[i+1] );
+          data_copy[i] = std::max( 0.0f, data_copy[i] );
+          if( data_variances[i] < PEAK_FIT_MIN_CHANNEL_UNCERT )
+            data_variances[i] = PEAK_FIT_MIN_CHANNEL_UNCERT;
+        }
+
+        vector<T> means, sigmas;
+        for( const auto &p : peaks )
+        {
+          means.push_back( p.mean() );
+          sigmas.push_back( p.sigma() );
+        }
+
+        vector<T> amplitudes, cont_coeffs, amp_uncerts, cont_uncerts;
+        {
+          // An External continuum has no CDF step coefficients, so there is nothing to pass.
+          assert( !PeakContinuum::num_cdf_step_pars( roi.offset_type ) );
+          PeakFit::fit_amp_and_offset_imp( energies, &data_copy[0], &data_variances[0], nchannel,
+                                           roi.offset_type, nullptr, T(roi.ref_energy),
+                                           means, sigmas, fixed_amp_peaks, m_skew_type, skew_pars.data(),
+                                           amplitudes, cont_coeffs, amp_uncerts, cont_uncerts,
+                                           &peak_counts[0], nullptr, nonneg_amps );
+        }
+
+        assert( peaks.size() == amplitudes.size() );
+        for( size_t pi = 0; pi < peaks.size(); ++pi )
+        {
+          peaks[pi].setAmplitude( amplitudes[pi] );
+          if( !amp_uncerts.empty() )
+            peaks[pi].setAmplitudeUncert( amp_uncerts[pi] );
+        }
+      }
+      else
+      {
+        for( PeakType &fp : fixed_amp_peaks )
+          fp.gauss_integral( energies, &peak_counts[0], nchannel );
+      }
+
+      if( peaks.empty() || !irls_variances )  //else the model already includes it
+      {
+        for( size_t i = 0; i < nchannel; ++i )
+          peak_counts[i] += T( external_continuum->gamma_integral( energies[i], energies[i+1] ) );
+      }
+    }
+    else if( !roi.use_lls_for_cont )
+    {
+      // Non-LLS continuum: continuum parameters are in roi_params[0..num_fit_cont-1].  Their
+      //  uncertainties are only passed on for the all-in-Ceres objective, leaving the default
+      //  fit's behaviour unchanged.
+      //  (A NoOffset continuum - on this branch only for that objective - has no parameters.)
+      const bool set_cont_uncerts = uncertainties && (m_objective == FitObjective::PoissonAllInCeres);
+      if( num_fit_cont )
+        continuum->setParameters( T(roi.ref_energy), roi_params,
+                                  set_cont_uncerts ? (uncertainties + param_offset) : nullptr );
+
+      for( PeakType &p : peaks )
+        p.gauss_integral( energies, &peak_counts[0], nchannel );
+      for( PeakType &fp : fixed_amp_peaks )
+        fp.gauss_integral( energies, &peak_counts[0], nchannel );
+
+      if( PeakContinuum::is_peak_cdf_step_continuum( roi.offset_type ) )
+      {
+        // A CDF step continuum's step term is defined by the ROI's peaks, so it needs the
+        //  peak-aware integrator; the peaks-less one throws for these types.
+        vector<const PeakType *> all_peaks;
+        all_peaks.reserve( peaks.size() + fixed_amp_peaks.size() );
+        for( const PeakType &p : peaks )
+          all_peaks.push_back( &p );
+        for( const PeakType &fp : fixed_amp_peaks )
+          all_peaks.push_back( &fp );
+
+        PeakDists::offset_integral( *continuum, energies, &peak_counts[0], nchannel, roi.data,
+                                    all_peaks.data(), all_peaks.size() );
+      }else
+      {
+        PeakDists::offset_integral( *continuum, energies, &peak_counts[0], nchannel, roi.data );
+      }
+    }
+    else
+    {
+      // LLS continuum: fit continuum coefficients simultaneously with amplitudes
+      vector<T> means, sigmas;
+      means.reserve( peaks.size() );
+      sigmas.reserve( peaks.size() );
+      for( const auto &p : peaks )
+      {
+        means.push_back( p.mean() );
+        sigmas.push_back( p.sigma() );
+      }
+
+      // Ceres holds the step coefficients in dimensionless form; convert each back to its own
+      //  physical units (keV^-1 for the constant term, keV^-2 for the energy slope).
+      vector<T> step_coeffs( num_fit_cont );
+      for( size_t k = 0; k < num_fit_cont; ++k )
+        step_coeffs[k] = roi_params[k] * T(cdf_step_par_scale( roi, k ));
+
+      vector<T> amplitudes, cont_coeffs, amp_uncerts, cont_uncerts;
+      if( irls_variances )
+      {
+        PeakFitLMObjective::fit_amp_and_offset_weighted<PeakType,T>( energies, channel_counts,
+                                      irls_variances, nullptr, nchannel,
+                                      roi.offset_type, step_coeffs.empty() ? nullptr : step_coeffs.data(),
+                                      T(roi.ref_energy), means, sigmas, fixed_amp_peaks, m_skew_type,
+                                      skew_pars.data(), amplitudes, cont_coeffs, amp_uncerts, cont_uncerts,
+                                      &peak_counts[0], nonneg_amps );
+      }else
+      {
+        PeakFit::fit_amp_and_offset_imp( energies, channel_counts, nullptr, nchannel,
+                                         roi.offset_type,
+                                         step_coeffs.empty() ? nullptr : step_coeffs.data(),
+                                         T(roi.ref_energy),
+                                         means, sigmas, fixed_amp_peaks, m_skew_type, skew_pars.data(),
+                                         amplitudes, cont_coeffs, amp_uncerts, cont_uncerts,
+                                         &peak_counts[0], nullptr, nonneg_amps );
+      }
+      assert( peaks.size() == amplitudes.size() );
+      for( size_t pi = 0; pi < peaks.size(); ++pi )
+      {
+        peaks[pi].setAmplitude( amplitudes[pi] );
+        if( !amp_uncerts.empty() )
+          peaks[pi].setAmplitudeUncert( amp_uncerts[pi] );
+      }
+
+      if( (roi.offset_type != PeakContinuum::OffsetType::NoOffset)
+          && (roi.offset_type != PeakContinuum::OffsetType::External) )
+      {
+        // fit_amp_and_offset_imp returns only the polynomial coefficients, but the continuum
+        //  expects the step coefficients appended.  The rescale is linear, so the uncertainties
+        //  scale by exactly the same factor.
+        for( size_t k = 0; k < num_fit_cont; ++k )
+        {
+          cont_coeffs.push_back( step_coeffs[k] );
+          cont_uncerts.push_back( uncertainties
+                      ? (T(uncertainties[param_offset + k]) * T(cdf_step_par_scale( roi, k )))
+                      : T(0.0) );
+        }
+
+        continuum->setParameters( T(roi.ref_energy), cont_coeffs.data(), cont_uncerts.data() );
+      }
+    }//continuum handling
+
+    // Merge fixed-amp peaks back into peaks
+    if( !fixed_amp_peaks.empty() )
+    {
+      for( PeakType &fp : fixed_amp_peaks )
+        peaks.push_back( fp );
+      std::sort( begin(peaks), end(peaks), &PeakType::lessThanByMean );
+    }
+
+    // Set continuum and apply skew parameters to all peaks in this ROI.
+    for( PeakType &p : peaks )
+      p.setContinuum( continuum );
+
+    // Pass uncertainties at the same offset as the skew params, so uncertainties are set too.
+    const T *roi_skew_uncert_ptr = uncertainties ? (uncertainties + skew_params_offset) : nullptr;
+    apply_skew_to_peaks<PeakType, T>( peaks, roi_skew_ptr, skew_frac, roi_skew_uncert_ptr,
+                                      covariance, num_total_pars, skew_params_offset );
+
+    // --- Compute residuals for this ROI ---
+    const double deviance_floor = sm_deviance_min_expected_frac
+                                 * std::max( 1.0, roi.data_area / static_cast<double>(nchannel) );
+
+    // `chi2` is always the modified-Neyman chi2, which is what gets stamped as Chi2DOF, however
+    //  the ROI is fit; see the notes on the fit statistic in `PeakFitLMOptions`.
+    //  (Summed as plain numbers: nothing is differentiated with respect to it.)
+    double chi2 = 0.0;
+    for( size_t ch = 0; ch < nchannel; ++ch )
+    {
+      const double ndata = channel_counts[ch];
+      if( ndata >= PEAK_FIT_MIN_CHANNEL_UNCERT )
+        roi_residuals[ch] = (ndata - peak_counts[ch]) * (1.0 / sqrt(ndata));
+      else
+        roi_residuals[ch] = peak_counts[ch]; // ad-hoc, follows PeakFitChi2Fcn
+      chi2 += PeakFit::scalar_value( roi_residuals[ch] ) * PeakFit::scalar_value( roi_residuals[ch] );
+
+      if( irls_variances )
+      {
+        roi_residuals[ch] = (ndata - peak_counts[ch]) * (1.0 / sqrt(irls_variances[ch]));
+      }else if( m_objective == FitObjective::PoissonAllInCeres )
+      {
+        if( !m_fisher_variances.empty() )
+          roi_residuals[ch] = (ndata - peak_counts[ch]) * (1.0 / sqrt(m_fisher_variances[roi_idx][ch]));
+        else
+          roi_residuals[ch] = PeakFitLMObjective::poisson_deviance_residual( std::max( ndata, 0.0 ),
+                                                              peak_counts[ch], deviance_floor );
+      }
+    }
+
+    if( roi_model )
+    {
+      vector<double> &model = *roi_model;
+      model.resize( nchannel );
+      for( size_t ch = 0; ch < nchannel; ++ch )
+      {
+        if constexpr ( std::is_same_v<T, double> )
+          model[ch] = peak_counts[ch];
+        else
+          model[ch] = peak_counts[ch].a;
+      }
+    }//if( roi_model )
+
+    const double dof_val = m_roi_dofs[roi_idx];
+    assert( dof_val == dof_for_roi( roi_idx ) );
+    const T chi2_dof( (dof_val > 0.0) ? (chi2 / dof_val) : 0.0 );
+    for( PeakType &p : peaks )
+      p.set_coefficient( chi2_dof, PeakDef::Chi2DOF );
+
+    // --- Punishment residuals (within this ROI only) ---
+    // Punishment residuals immediately follow the channel residuals for this ROI.
+    // Indexing: roi_residuals[nchannel + i - 1] for peaks[i] vs peaks[i-1].
+    const double punishment_factor = 0.25 * static_cast<double>(nchannel) / static_cast<double>(num_roi_peaks);
+
+    for( size_t i = 1; i < peaks.size(); ++i )
+    {
+      T avg_sigma;
+      if constexpr ( !std::is_same_v<T, double> )
+      {
+        avg_sigma = T(0.5) * (peaks[i-1].sigma() + peaks[i].sigma());
+      }
+      else
+      {
+        const double s0 = peaks[i-1].gausPeak() ? peaks[i-1].sigma() : 0.25*peaks[i-1].roiWidth();
+        const double s1 = peaks[i].gausPeak()   ? peaks[i].sigma()   : 0.25*peaks[i].roiWidth();
+        avg_sigma = 0.5 * (s0 + s1);
+      }
+
+      if( !m_options.test( PeakFitLM::PeakFitLMOptions::DoNotPunishForBeingToClose ) )
+      {
+        const T dist = abs( peaks[i-1].mean() - peaks[i].mean() );
+        T reldist = dist / avg_sigma;
+        if( (reldist < 0.01) || isinf(reldist) || isnan(reldist) )
+        {
+          if constexpr ( !std::is_same_v<T, double> )
+          {
+            // Floor the *value* so the 1/reldist barrier in peaks_too_close_punishment stays
+            //  finite, but keep the true derivative of reldist = |mean_i - mean_{i-1}|/sigma the
+            //  division above already produced, so the fit still feels a gradient pushing the
+            //  peaks apart.  If sigma->0 made reldist non-finite there is no usable derivative,
+            //  so pin to a constant.
+            if( isinf(reldist) || isnan(reldist) )
+              reldist = T(0.01);
+            else
+              reldist.a = 0.01;
+          }
+          else
+          {
+            reldist = 0.01;
+          }
+        }
+
+        const size_t punish_idx = nchannel + i - 1;
+        assert( punish_idx < roi_residual_count( roi ) );
+        // Punish peaks for being too close together; continuous + compact-support so Ceres' L-M
+        //  trust region stays well-behaved (see `peaks_too_close_punishment`).
+        roi_residuals[punish_idx] = peaks_too_close_punishment( reldist, punishment_factor );
+      }//if( punish for peaks too close )
+    }//for( size_t i = 1; i < peaks.size(); ++i )
+
+#if( ENABLE_PUNISH_STAT_INSIG_PEAKS )
+    // Punish statistically-insignificant peaks.  Lifted OUT of the proximity loop above so it runs
+    //  exactly once per ROI -- it has its own peak loop; nested in the proximity loop it
+    //  accumulated (npeaks-1)x via += and never ran for single-peak ROIs.  Off by default: the
+    //  punishment magnitudes are heuristic and untested -- only the residual-slot layout is correct.
+    if( m_options.test( PeakFitLM::PeakFitLMOptions::PunishForPeakBeingStatInsig ) )
+    {
+      // Use last slot of punishment residuals for the insignificance penalty
+      const size_t last_punish_idx = nchannel + peaks.size() - 1;
+      assert( last_punish_idx < roi_residual_count( roi ) );
+      roi_residuals[last_punish_idx] = T(0.0);  // initialized once; summed below
+
+      for( size_t pi = 0; pi < peaks.size(); ++pi )
+      {
+        const PeakType &pk = peaks[pi];
+
+        if( m_options.test( PeakFitLM::PeakFitLMOptions::DoNotPunishForBeingToClose ) )
+        {
+          const size_t idx = nchannel + pi;
+          assert( idx < roi_residual_count( roi ) );
+          roi_residuals[idx] = T(0.0);
+        }
+
+        double pk_mean, pk_sigma, pk_amp;
+        if constexpr ( std::is_same_v<T, double> )
+        {
+          pk_mean  = pk.mean();
+          pk_sigma = pk.sigma();
+          pk_amp   = pk.amplitude();
+        }
+        else
+        {
+          pk_mean  = pk.mean().a;
+          pk_sigma = pk.sigma().a;
+          pk_amp   = pk.amplitude().a;
+        }
+
+        const float lower_energy = static_cast<float>( pk_mean - 1.75*pk_sigma );
+        const float upper_energy = static_cast<float>( pk_mean + 1.75*pk_sigma );
+        const size_t lower_ch = std::max( roi.lower_channel, roi.data->find_gamma_channel(lower_energy) );
+        const size_t upper_ch = std::min( roi.upper_channel, roi.data->find_gamma_channel(upper_energy) );
+
+        double dataarea = 0.0;
+        for( size_t bin = lower_ch; (bin < counts_vec.size()) && (bin <= upper_ch); ++bin )
+          dataarea += counts_vec[bin];
+
+        const double punishment_chi2 = 2.0 * static_cast<double>( 1 + upper_ch - lower_ch );
+        const size_t this_punish_idx = nchannel + pi;
+
+        if( pk_amp < std::max( 2.0*sqrt(dataarea), 1.0 ) )
+        {
+          if( pk_amp <= 1.0 )
+          {
+            if constexpr ( std::is_same_v<T, double> )
+            {
+              roi_residuals[this_punish_idx] += 100.0 * punishment_chi2;
+            }
+            else
+            {
+              T punish( 1.0 );
+              // Normalize the Jet derivative by the amplitude value; floor the denominator so it
+              //  stays finite when amp.a is ~0 (or <0) in this branch.
+              const double amp_den = std::max( pk.amplitude().a, 1.0E-6 );
+              punish.v = pk.amplitude().v / amp_den;
+              punish *= 100.0 * punishment_chi2;
+              roi_residuals[this_punish_idx] += punish;
+            }
+          }
+          else
+          {
+            roi_residuals[this_punish_idx] += (T(-1.0) + 2.0*sqrt(dataarea)/pk.amplitude()) * T(punishment_chi2);
+          }
+        }//if( amp < 2*sqrt(dataarea) )
+      }//for( size_t pi = 0; pi < peaks.size(); ++pi )
+    }//if( PunishForPeakBeingStatInsig )
+#endif //( ENABLE_PUNISH_STAT_INSIG_PEAKS )
+
+    if( residuals_only )
+      return peaks;
+
+    // --- Inherit user-selected options from matching starting peaks ---
+    assert( roi.peaks.size() == peaks.size() );
+    map<size_t,size_t> old_to_new;
+
+    // Fixed-mean peaks keep their original index
+    for( size_t idx = 0; idx < roi.peaks.size(); ++idx )
+    {
+      if( !roi.peaks[idx]->fitFor( PeakDef::Mean ) )
+        old_to_new[idx] = idx;
+    }
+
+    for( size_t new_idx = 0; new_idx < peaks.size(); ++new_idx )
+    {
+      bool already = false;
+      for( const auto &kv : old_to_new )
+        already = (already || (kv.second == new_idx));
+      if( already )
+        continue;
+
+      int closest = -1;
+      const T new_mean = peaks[new_idx].mean();
+      for( size_t orig_idx = 0; orig_idx < roi.peaks.size(); ++orig_idx )
+      {
+        if( old_to_new.count( orig_idx ) )
+          continue;
+        if( closest < 0 )
+        {
+          closest = static_cast<int>( orig_idx );
+        }
+        else
+        {
+          const double prev_m = roi.peaks[static_cast<size_t>(closest)]->mean();
+          const double orig_m = roi.peaks[orig_idx]->mean();
+          double nm;
+          if constexpr ( std::is_same_v<T, double> )
+            nm = new_mean;
+          else
+            nm = new_mean.a;
+          if( std::abs(nm - orig_m) < std::abs(nm - prev_m) )
+            closest = static_cast<int>( orig_idx );
+        }
+      }
+      assert( closest >= 0 );
+      old_to_new[static_cast<size_t>(closest)] = new_idx;
+    }
+
+    assert( old_to_new.size() == peaks.size() );
+    for( const auto &mapping : old_to_new )
+    {
+      assert( mapping.first < peaks.size() );
+      assert( mapping.second < peaks.size() );
+      peaks[mapping.second].inheritUserSelectedOptions( *roi.peaks[mapping.first], true );
+    }
+
+    // VoigtPlusBortel special case: when global skew is Bortel or GaussPlusBortel
+    // but an individual starting peak had VoigtPlusBortel type, remap the skew coefficients.
+    // gamma_lor (SkewPar0) and R (SkewPar1, for Bortel global) are taken directly from the
+    // stored original peak values (not fitted separately), since they are not in the global
+    // parameter set.
+    if( (m_skew_type == PeakDef::SkewType::Bortel)
+        || (m_skew_type == PeakDef::SkewType::GaussPlusBortel) )
+    {
+      for( const auto &mapping : old_to_new )
+      {
+        const std::shared_ptr<const PeakDef> &orig = roi.peaks[mapping.first];
+        PeakType &fitted = peaks[mapping.second];
+
+        if( orig->skewType() != PeakDef::SkewType::VoigtPlusBortel )
+          continue;
+
+        if( m_skew_type == PeakDef::SkewType::Bortel )
+        {
+          // Bortel: SkewPar0=tau
+          // VoigtPlusBortel: SkewPar0=gamma_lor, SkewPar1=R, SkewPar2=tau
+          // roi_skew_ptr[0] is always tau for Bortel, whether shared or per-ROI.
+          const T tau = roi_skew_ptr[0];
+          fitted.setSkewType( PeakDef::SkewType::VoigtPlusBortel );
+          fitted.set_coefficient( T(orig->coefficient(PeakDef::SkewPar0)), PeakDef::SkewPar0 ); // gamma_lor from orig
+          fitted.set_coefficient( T(orig->coefficient(PeakDef::SkewPar1)), PeakDef::SkewPar1 ); // R from orig
+          fitted.set_coefficient( tau, PeakDef::SkewPar2 );  // tau from skew block
+          if( roi_skew_uncert_ptr )
+            fitted.set_uncertainty( roi_skew_uncert_ptr[0], PeakDef::SkewPar2 );
+        }
+        else // GaussPlusBortel
+        {
+          // GaussPlusBortel: SkewPar0=R, SkewPar1=tau
+          // VoigtPlusBortel: SkewPar0=gamma_lor, SkewPar1=R, SkewPar2=tau
+          // roi_skew_ptr[0]/[1] are R and tau, whether shared or per-ROI.
+          const T R_global   = roi_skew_ptr[0]; // GaussPlusBortel SkewPar0=R
+          const T tau_global = roi_skew_ptr[1]; // GaussPlusBortel SkewPar1=tau
+          fitted.setSkewType( PeakDef::SkewType::VoigtPlusBortel );
+          fitted.set_coefficient( T(orig->coefficient(PeakDef::SkewPar0)), PeakDef::SkewPar0 ); // gamma_lor from orig
+          fitted.set_coefficient( R_global,   PeakDef::SkewPar1 );
+          fitted.set_coefficient( tau_global, PeakDef::SkewPar2 );
+          if( roi_skew_uncert_ptr )
+          {
+            fitted.set_uncertainty( roi_skew_uncert_ptr[0], PeakDef::SkewPar1 );
+            fitted.set_uncertainty( roi_skew_uncert_ptr[1], PeakDef::SkewPar2 );
+          }
+        }
+      }//for( const auto &mapping : old_to_new )
+    }//if( global skew is Bortel or GaussPlusBortel )
+
+    return peaks;
+  }//roi_to_peaks(...)
 
 
   /** The model counts (continuum + peaks) of every ROI's channels, at the given parameters. */
@@ -2275,9 +2309,12 @@ struct PeakFitDiffCostFunction
    `peaks` must be the `parametersToPeaks<PeakDef,double>(...)` output for `params`; amplitudes that
    are Ceres parameters (a ROI off the LLS path) already have marginal uncertainties and are left
    alone, as are the peak-CDF step coefficients.
+
+   Done a ROI at a time: what a ROI's linear solve gives depends only on the shared skew and the ROI's
+   own parameters, so only those rows and columns of the covariance enter.
    */
   void add_nonlinear_uncertainty_to_linear_pars( const double * const params,
-                                                 std::vector<double> row_major_covariance,
+                                                 const std::vector<double> &row_major_covariance,
                                                  const ProblemSetup &prob_setup,
                                                  std::vector<PeakDef> &peaks ) const
   {
@@ -2290,114 +2327,179 @@ struct PeakFitDiffCostFunction
     if( std::none_of( begin(m_rois), end(m_rois), []( const RoiInfo &r ){ return r.use_lls_for_cont; } ) )
       return;
 
-    std::vector<size_t> free_pars;
-    for( size_t k = 0; k < npar; ++k )
-    {
-      if( row_major_covariance[k*npar + k] > 0.0 )
-        free_pars.push_back( k );
-    }
-    if( free_pars.empty() || (peaks.size() != m_total_num_peaks) )
+    if( peaks.size() != m_total_num_peaks )
       return;
 
-    // Cap each standard deviation at the spread of a uniform distribution over the bounds.
-    for( const size_t k : free_pars )
-    {
-      if( (k >= prob_setup.m_lower_bounds.size()) || !prob_setup.m_lower_bounds[k].has_value()
-         || !prob_setup.m_upper_bounds[k].has_value() )
-        continue;
-      const double max_sd = (*prob_setup.m_upper_bounds[k] - *prob_setup.m_lower_bounds[k]) / std::sqrt( 12.0 );
-      const double sd = std::sqrt( row_major_covariance[k*npar + k] );
-      if( (max_sd > 0.0) && (sd > max_sd) )
-      {
-        const double factor = max_sd / sd;
-        for( size_t j = 0; j < npar; ++j )
-        {
-          row_major_covariance[k*npar + j] *= factor;
-          row_major_covariance[j*npar + k] *= factor;
-        }
-      }
-    }//for( const size_t k : free_pars )
-
-    const size_t nfree = free_pars.size();
+    const size_t skew_block_size = skew_parameter_count();
     const size_t max_cont = 5;  // PeakContinuumImp holds up to five parameters
-    std::vector<std::vector<double>> amp_grad( peaks.size(), std::vector<double>( nfree, 0.0 ) );
-    std::vector<std::vector<std::vector<double>>> cont_grad( peaks.size(),
-                     std::vector<std::vector<double>>( max_cont, std::vector<double>( nfree, 0.0 ) ) );
 
-    std::vector<Jet8> jet_params( npar );
-    std::vector<Jet8> jet_residuals( number_residuals() );
-    for( size_t first = 0; first < nfree; first += 8 )
+    // The updated uncertainties; applied to the peaks only once nothing can throw.
+    std::vector<std::optional<double>> new_amp_uncerts( peaks.size() );
+    std::vector<std::vector<std::optional<double>>> new_cont_uncerts( m_rois.size() );
+
+    std::vector<Jet8> jet_skew( skew_block_size ), jet_roi, jet_residuals;
+    size_t peak_index = 0, param_offset = skew_block_size;
+    for( size_t roi_index = 0; roi_index < m_rois.size(); ++roi_index )
     {
-      for( size_t k = 0; k < npar; ++k )
-        jet_params[k] = Jet8( params[k] );
-      for( size_t j = first; (j < nfree) && (j < first + 8); ++j )
-        jet_params[free_pars[j]].v[j - first] = 1.0;
+      const RoiInfo &roi = m_rois[roi_index];
+      const size_t roi_size = roi_parameter_count( roi );
+      const size_t first_peak = peak_index;
+      peak_index += roi.peaks.size();
+      const size_t roi_offset = param_offset;
+      param_offset += roi_size;
 
-      const std::vector<PeakDefImpWithCont<Jet8>> jet_peaks
-          = parametersToPeaks<PeakDefImpWithCont<Jet8>,Jet8>( jet_params.data(), nullptr, jet_residuals.data() );
-      if( jet_peaks.size() != peaks.size() )
-        return;
+      if( !roi.use_lls_for_cont )
+        continue;
 
-      for( size_t i = 0; i < jet_peaks.size(); ++i )
+      // The parameters this ROI depends on, that were fit: the shared skew block, then its own block.
+      std::vector<size_t> free_pars;
+      for( size_t k = 0; k < skew_block_size; ++k )
       {
-        const PeakDefImpWithCont<Jet8> &jp = jet_peaks[i];
-        for( size_t j = first; (j < nfree) && (j < first + 8); ++j )
-        {
-          amp_grad[i][j] = jp.amplitude().v[j - first];
-          if( jp.m_continuum )
-          {
-            for( size_t c = 0; c < max_cont; ++c )
-              cont_grad[i][c][j] = jp.m_continuum->parameters()[c].v[j - first];
-          }
-        }
-      }//for( peaks )
-    }//for( blocks of eight free parameters )
+        if( row_major_covariance[k*npar + k] > 0.0 )
+          free_pars.push_back( k );
+      }
+      for( size_t k = roi_offset; k < (roi_offset + roi_size); ++k )
+      {
+        if( row_major_covariance[k*npar + k] > 0.0 )
+          free_pars.push_back( k );
+      }
 
-    // g^T Cov(theta) g, over the free parameters.
-    const auto propagated_variance = [&]( const std::vector<double> &g ) -> double {
-      double var = 0.0;
+      const size_t nfree = free_pars.size();
+      if( !nfree )
+        continue;
+
+      std::vector<double> cov( nfree*nfree );
+      for( size_t a = 0; a < nfree; ++a )
+        for( size_t b = 0; b < nfree; ++b )
+          cov[a*nfree + b] = row_major_covariance[free_pars[a]*npar + free_pars[b]];
+
+      // Cap each standard deviation at the spread of a uniform distribution over the bounds.
       for( size_t a = 0; a < nfree; ++a )
       {
-        if( g[a] == 0.0 )
+        const size_t k = free_pars[a];
+        if( (k >= prob_setup.m_lower_bounds.size()) || !prob_setup.m_lower_bounds[k].has_value()
+           || !prob_setup.m_upper_bounds[k].has_value() )
           continue;
-        for( size_t b = 0; b < nfree; ++b )
-          var += g[a] * row_major_covariance[free_pars[a]*npar + free_pars[b]] * g[b];
-      }
-      return (var > 0.0) ? var : 0.0;
-    };
+        const double max_sd = (*prob_setup.m_upper_bounds[k] - *prob_setup.m_lower_bounds[k]) / std::sqrt( 12.0 );
+        const double sd = std::sqrt( cov[a*nfree + a] );
+        if( (max_sd > 0.0) && (sd > max_sd) )
+        {
+          const double factor = max_sd / sd;
+          for( size_t j = 0; j < nfree; ++j )
+          {
+            cov[a*nfree + j] *= factor;
+            cov[j*nfree + a] *= factor;
+          }
+        }
+      }//for( size_t a = 0; a < nfree; ++a )
 
-    size_t peak_index = 0;
-    for( const RoiInfo &roi : m_rois )
-    {
-      const bool amps_from_lls = (roi_amp_parameter_count( roi ) == 0);
-      const size_t num_lls_cont = roi.use_lls_for_cont ? PeakContinuum::num_linear_fit_pars( roi.offset_type ) : 0;
+      std::vector<std::vector<double>> amp_grad( roi.peaks.size(), std::vector<double>( nfree, 0.0 ) );
+      std::vector<std::vector<std::vector<double>>> cont_grad( roi.peaks.size(),
+                       std::vector<std::vector<double>>( max_cont, std::vector<double>( nfree, 0.0 ) ) );
 
-      for( size_t n = 0; n < roi.peaks.size(); ++n, ++peak_index )
+      jet_roi.resize( roi_size );
+      jet_residuals.resize( roi_residual_count( roi ) );
+      for( size_t first = 0; first < nfree; first += 8 )
       {
-        PeakDef &peak = peaks[peak_index];
+        for( size_t k = 0; k < skew_block_size; ++k )
+          jet_skew[k] = Jet8( params[k] );
+        for( size_t k = 0; k < roi_size; ++k )
+          jet_roi[k] = Jet8( params[roi_offset + k] );
+        for( size_t j = first; (j < nfree) && (j < first + 8); ++j )
+        {
+          if( free_pars[j] < skew_block_size )
+            jet_skew[free_pars[j]].v[j - first] = 1.0;
+          else
+            jet_roi[free_pars[j] - roi_offset].v[j - first] = 1.0;
+        }
+
+        std::fill( begin(jet_residuals), end(jet_residuals), Jet8(0.0) );
+        tl_fit_objective_diagnostics.num_jet_evals += 1;
+        const std::vector<PeakDefImpWithCont<Jet8>> jet_peaks
+            = roi_to_peaks<PeakDefImpWithCont<Jet8>,Jet8>( roi_index, jet_skew.data(), jet_roi.data(), roi_offset,
+                                       nullptr, nullptr, 0, jet_residuals.data(), nullptr, false );
+        if( jet_peaks.size() != roi.peaks.size() )
+          return;
+
+        for( size_t i = 0; i < jet_peaks.size(); ++i )
+        {
+          const PeakDefImpWithCont<Jet8> &jp = jet_peaks[i];
+          for( size_t j = first; (j < nfree) && (j < first + 8); ++j )
+          {
+            amp_grad[i][j] = jp.amplitude().v[j - first];
+            if( jp.m_continuum )
+            {
+              for( size_t c = 0; c < max_cont; ++c )
+                cont_grad[i][c][j] = jp.m_continuum->parameters()[c].v[j - first];
+            }
+          }
+        }//for( peaks )
+      }//for( blocks of eight free parameters )
+
+      // g^T Cov(theta) g, over the free parameters.
+      const auto propagated_variance = [&]( const std::vector<double> &g ) -> double {
+        double var = 0.0;
+        for( size_t a = 0; a < nfree; ++a )
+        {
+          if( g[a] == 0.0 )
+            continue;
+          for( size_t b = 0; b < nfree; ++b )
+            var += g[a] * cov[a*nfree + b] * g[b];
+        }
+        return (var > 0.0) ? var : 0.0;
+      };
+
+      const bool amps_from_lls = (roi_amp_parameter_count( roi ) == 0);
+      const size_t num_lls_cont = PeakContinuum::num_linear_fit_pars( roi.offset_type );
+
+      for( size_t n = 0; n < roi.peaks.size(); ++n )
+      {
+        const PeakDef &peak = peaks[first_peak + n];
         if( amps_from_lls )
         {
-          const double extra = propagated_variance( amp_grad[peak_index] );
+          const double extra = propagated_variance( amp_grad[n] );
           if( extra > 0.0 )
           {
             const double cond = std::max( peak.amplitudeUncert(), 0.0 );
-            peak.setAmplitudeUncert( std::sqrt( cond*cond + extra ) );
+            new_amp_uncerts[first_peak + n] = std::sqrt( cond*cond + extra );
           }
         }
 
         // The ROI's peaks share one continuum; update it once, from its first peak.
         if( (n == 0) && num_lls_cont )
         {
-          const std::shared_ptr<PeakContinuum> cont = peak.getContinuum();
-          const std::vector<double> uncerts = cont->uncertainties();
+          const std::vector<double> uncerts = peak.continuum()->uncertainties();
+          std::vector<std::optional<double>> &cont_uncerts = new_cont_uncerts[roi_index];
           for( size_t c = 0; (c < num_lls_cont) && (c < max_cont) && (c < uncerts.size()); ++c )
           {
-            const double extra = propagated_variance( cont_grad[peak_index][c] );
-            if( extra > 0.0 )
-              cont->setPolynomialUncert( c, std::sqrt( uncerts[c]*uncerts[c] + extra ) );
+            const double extra = propagated_variance( cont_grad[n][c] );
+            cont_uncerts.push_back( (extra > 0.0) ? std::optional<double>( std::sqrt( uncerts[c]*uncerts[c] + extra ) )
+                                                  : std::optional<double>() );
           }
         }
       }//for( peaks in this ROI )
+    }//for( ROIs )
+
+    peak_index = 0;
+    for( size_t roi_index = 0; roi_index < m_rois.size(); ++roi_index )
+    {
+      const size_t first_peak = peak_index;
+      peak_index += m_rois[roi_index].peaks.size();
+      for( size_t i = first_peak; i < peak_index; ++i )
+      {
+        if( new_amp_uncerts[i].has_value() )
+          peaks[i].setAmplitudeUncert( *new_amp_uncerts[i] );
+      }
+
+      const std::vector<std::optional<double>> &cont_uncerts = new_cont_uncerts[roi_index];
+      if( cont_uncerts.empty() || (first_peak == peak_index) )
+        continue;
+      const std::shared_ptr<PeakContinuum> cont = peaks[first_peak].getContinuum();
+      for( size_t c = 0; c < cont_uncerts.size(); ++c )
+      {
+        if( cont_uncerts[c].has_value() )
+          cont->setPolynomialUncert( c, *cont_uncerts[c] );
+      }
     }//for( ROIs )
   }//add_nonlinear_uncertainty_to_linear_pars(...)
 
@@ -4348,7 +4450,820 @@ private:
 };//class PeakFitCostFunction
 
 
+/** The Ceres side of a joint fit of several ROIs (`fit_peaks_in_spectra_LM(...)`): a parameter block
+ holding the free values of the shared skew (if any are fit), and one holding each ROI's free values -
+ so each ROI is a residual block that depends only on its own block and the skew, the Jacobian is
+ block sparse, and Ceres' Schur-complement solver takes a step in time linear in the number of ROIs
+ (the single parameter block of `PeakFitCostFunction` makes each Jacobian ceil(P/8) evaluations of
+ every ROI, and a dense QR of the whole problem).  Held parameters are in no block (no
+ `ceres::SubsetManifold`, whose Jacobian Ceres multiplies by naively).  The layout of the whole
+ parameter vector (`PeakFitDiffCostFunction::ProblemSetup`) is unchanged; these blocks are scattered
+ into it, and gathered from it.
+
+ As an evaluation callback, it evaluates every ROI before Ceres asks the residual blocks for their
+ values - on the functor's thread pool when it has one - and each ROI's `RoiBlockCostFunction` then
+ copies out its own; Ceres' sums stay on one thread, so a fit is repeatable.  It remembers the last
+ point evaluated, as `PeakFitCostFunction` does.
+ */
+class JointFitBlocks : public ceres::EvaluationCallback
+{
+public:
+  JointFitBlocks( const PeakFitDiffCostFunction &functor, const PeakFitDiffCostFunction::ProblemSetup &setup )
+    : m_functor( functor ),
+      m_held_values( setup.m_parameters ),
+      m_skew_size( functor.skew_parameter_count() )
+  {
+    const size_t npar = setup.m_parameters.size();
+    vector<bool> is_free( npar, true );
+    for( const int index : setup.m_constant_parameters )
+    {
+      if( (index >= 0) && (static_cast<size_t>(index) < npar) )
+        is_free[static_cast<size_t>(index)] = false;
+    }
+
+    for( size_t k = 0; k < m_skew_size; ++k )
+    {
+      if( is_free[k] )
+        m_skew_free.push_back( k );
+    }
+
+    const size_t nrois = functor.m_rois.size();
+    m_roi_offset.resize( nrois );
+    m_roi_size.resize( nrois );
+    m_roi_free.resize( nrois );
+    m_num_residuals.resize( nrois );
+    size_t offset = m_skew_size;
+    for( size_t r = 0; r < nrois; ++r )
+    {
+      m_roi_offset[r] = offset;
+      m_roi_size[r] = functor.roi_parameter_count( functor.m_rois[r] );
+      for( size_t k = offset; k < (offset + m_roi_size[r]); ++k )
+      {
+        if( is_free[k] )
+          m_roi_free[r].push_back( k );
+      }
+      offset += m_roi_size[r];
+      m_num_residuals[r] = functor.roi_residual_count( functor.m_rois[r] );
+    }//for( size_t r = 0; r < nrois; ++r )
+
+    if( offset != npar )
+      throw std::logic_error( "JointFitBlocks: parameter layout mismatch" );
+
+    m_skew_values.resize( m_skew_free.size() );
+    m_roi_values.resize( nrois );
+    for( size_t r = 0; r < nrois; ++r )
+      m_roi_values[r].resize( m_roi_free[r].size() );
+    set_values( setup.m_parameters );
+
+    m_ok.assign( nrois, 0 );
+    m_residuals.resize( nrois );
+    m_jac_skew.resize( nrois );
+    m_jac_roi.resize( nrois );
+    for( size_t r = 0; r < nrois; ++r )
+    {
+      m_residuals[r].resize( m_num_residuals[r] );
+      m_jac_skew[r].resize( m_num_residuals[r] * m_skew_free.size() );
+      m_jac_roi[r].resize( m_num_residuals[r] * m_roi_free[r].size() );
+    }
+  }//JointFitBlocks constructor
+
+
+  size_t num_rois() const { return m_roi_free.size(); }
+  size_t num_skew_free() const { return m_skew_free.size(); }
+  size_t num_roi_free( const size_t roi ) const { return m_roi_free[roi].size(); }
+  size_t num_residuals( const size_t roi ) const { return m_num_residuals[roi]; }
+
+  /** Whether a ROI's residuals depend on any parameter being fit; one that does not adds only a
+   constant to the cost, so is not part of the Ceres problem. */
+  bool roi_in_problem( const size_t roi ) const { return !m_skew_free.empty() || !m_roi_free[roi].empty(); }
+
+  /** Whole-vector indices of the free shared-skew parameters, and of a ROI's free parameters. */
+  const vector<size_t> &skew_free() const { return m_skew_free; }
+  const vector<size_t> &roi_free( const size_t roi ) const { return m_roi_free[roi]; }
+
+  /** The Ceres parameter blocks: null when there is nothing free in them. */
+  double *skew_block() { return m_skew_values.empty() ? nullptr : m_skew_values.data(); }
+  double *roi_block( const size_t roi ) { return m_roi_values[roi].empty() ? nullptr : m_roi_values[roi].data(); }
+
+  /** Sets the blocks from the whole parameter vector (only the free values are read). */
+  void set_values( const vector<double> &pars )
+  {
+    for( size_t k = 0; k < m_skew_free.size(); ++k )
+      m_skew_values[k] = pars[m_skew_free[k]];
+    for( size_t r = 0; r < m_roi_free.size(); ++r )
+      for( size_t k = 0; k < m_roi_free[r].size(); ++k )
+        m_roi_values[r][k] = pars[m_roi_free[r][k]];
+  }//set_values(...)
+
+  /** Writes the blocks' values into the whole parameter vector (only the free values are written). */
+  void get_values( vector<double> &pars ) const
+  {
+    for( size_t k = 0; k < m_skew_free.size(); ++k )
+      pars[m_skew_free[k]] = m_skew_values[k];
+    for( size_t r = 0; r < m_roi_free.size(); ++r )
+      for( size_t k = 0; k < m_roi_free[r].size(); ++k )
+        pars[m_roi_free[r][k]] = m_roi_values[r][k];
+  }//get_values(...)
+
+
+  /** Must be called when anything the model is computed from, other than the parameters, changes -
+   e.g., the functor's channel variances between IRLS passes. */
+  void forget_last_point()
+  {
+    m_have_point = false;
+  }
+
+
+  void PrepareForEvaluation( const bool evaluate_jacobians, const bool new_evaluation_point ) override
+  {
+    (void)new_evaluation_point;  //the values are compared instead
+    evaluate_all( evaluate_jacobians );
+  }
+
+
+  /** Evaluates every ROI in the problem at the blocks' current values (unless they were last evaluated
+   there, with Jacobians if wanted), on the functor's thread pool if it has one. */
+  void evaluate_all( const bool evaluate_jacobians )
+  {
+    if( m_have_point && (m_have_jacobians || !evaluate_jacobians)
+       && (m_eval_skew_values == m_skew_values) && (m_eval_roi_values == m_roi_values) )
+      return;
+
+    // The shared skew block, with its held values
+    vector<double> skew_block( begin(m_held_values), begin(m_held_values) + m_skew_size );
+    for( size_t k = 0; k < m_skew_free.size(); ++k )
+      skew_block[m_skew_free[k]] = m_skew_values[k];
+
+    // (never throws: Ceres cannot be told, and a pool thread must always get to set its promise)
+    const auto evaluate_one = [&, this]( const size_t r ) noexcept {
+      if( !roi_in_problem( r ) )
+        return;
+
+      try
+      {
+        vector<double> roi_block( begin(m_held_values) + m_roi_offset[r],
+                                  begin(m_held_values) + m_roi_offset[r] + m_roi_size[r] );
+        for( size_t k = 0; k < m_roi_free[r].size(); ++k )
+          roi_block[m_roi_free[r][k] - m_roi_offset[r]] = m_roi_values[r][k];
+
+        m_ok[r] = evaluate_roi( r, skew_block.data(), roi_block.data(), m_residuals[r].data(),
+                                evaluate_jacobians, m_jac_skew[r].data(), m_jac_roi[r].data() ) ? 1 : 0;
+      }catch( ... )
+      {
+        m_ok[r] = 0;
+      }
+    };//evaluate_one
+
+    const size_t nrois = num_rois();
+#if( PEAK_FIT_LM_PARALLEL_ROIS )
+    if( m_functor.m_thread_pool && (nrois > 2) )
+    {
+      // Each ROI writes only its own buffers; a promise per ROI is the safe way to wait on them all.
+      vector<std::promise<void>> promises( nrois );
+      for( size_t r = 0; r < nrois; ++r )
+      {
+        boost::asio::post( *m_functor.m_thread_pool, [&evaluate_one, &promises, r](){
+          evaluate_one( r );
+          promises[r].set_value();
+        } );
+      }
+
+      for( size_t r = 0; r < nrois; ++r )
+        promises[r].get_future().wait();
+    }else
+#endif
+    {
+      for( size_t r = 0; r < nrois; ++r )
+        evaluate_one( r );
+    }
+
+    m_have_point = true;
+    m_have_jacobians = evaluate_jacobians;
+    m_eval_skew_values = m_skew_values;
+    m_eval_roi_values = m_roi_values;
+
+    if( evaluate_jacobians )
+    {
+      size_t max_passes = 1;
+      for( size_t r = 0; r < nrois; ++r )
+        max_passes = (std::max)( max_passes, (m_skew_free.size() + m_roi_free[r].size() + 7) / 8 );
+      tl_fit_objective_diagnostics.num_jet_evals += max_passes;
+    }else
+    {
+      tl_fit_objective_diagnostics.num_double_evals += 1;
+    }
+  }//evaluate_all(...)
+
+
+  /** For `RoiBlockCostFunction`: copies out a ROI's residuals, and the Jacobians asked for, from the
+   last evaluation.  Returns false if the ROI could not be evaluated there. */
+  bool copy_evaluation( const size_t roi, double const * const * parameters, double *residuals,
+                        double **jacobians ) const
+  {
+    if( !m_have_point || !m_ok[roi] )
+      return false;
+
+#if( PERFORM_DEVELOPER_CHECKS )
+    {// Ceres evaluates at the values it handed this callback
+      size_t block = 0;
+      if( !m_skew_free.empty() )
+      {
+        for( size_t k = 0; k < m_skew_free.size(); ++k )
+          assert( parameters[block][k] == m_eval_skew_values[k] );
+        block += 1;
+      }
+      for( size_t k = 0; k < m_roi_free[roi].size(); ++k )
+        assert( parameters[block][k] == m_eval_roi_values[roi][k] );
+    }
+#else
+    (void)parameters;
+#endif
+
+    std::copy( begin(m_residuals[roi]), end(m_residuals[roi]), residuals );
+    if( !jacobians )
+      return true;
+
+    size_t block = 0;
+    if( !m_skew_free.empty() )
+    {
+      if( jacobians[block] )
+      {
+        if( !m_have_jacobians )
+          return false;
+        std::copy( begin(m_jac_skew[roi]), end(m_jac_skew[roi]), jacobians[block] );
+      }
+      block += 1;
+    }
+
+    if( !m_roi_free[roi].empty() && jacobians[block] )
+    {
+      if( !m_have_jacobians )
+        return false;
+      std::copy( begin(m_jac_roi[roi]), end(m_jac_roi[roi]), jacobians[block] );
+    }
+
+    return true;
+  }//copy_evaluation(...)
+
+
+  /** A ROI's residuals at the given parameter blocks (in the order its cost function has them:
+   the skew block if any skew is free, then the ROI's block if it has anything free) - for numerical
+   differentiation. */
+  bool evaluate_roi_at( const size_t roi, double const * const * parameters, double *residuals ) const
+  {
+    vector<double> skew_block( begin(m_held_values), begin(m_held_values) + m_skew_size );
+    vector<double> roi_block( begin(m_held_values) + m_roi_offset[roi],
+                              begin(m_held_values) + m_roi_offset[roi] + m_roi_size[roi] );
+    size_t block = 0;
+    if( !m_skew_free.empty() )
+    {
+      for( size_t k = 0; k < m_skew_free.size(); ++k )
+        skew_block[m_skew_free[k]] = parameters[block][k];
+      block += 1;
+    }
+    for( size_t k = 0; k < m_roi_free[roi].size(); ++k )
+      roi_block[m_roi_free[roi][k] - m_roi_offset[roi]] = parameters[block][k];
+
+    return evaluate_roi( roi, skew_block.data(), roi_block.data(), residuals, false, nullptr, nullptr );
+  }//evaluate_roi_at(...)
+
+
+  /** The Jacobian of a ROI's residuals with respect to the free skew parameters (row major,
+   `num_residuals(roi)` x `num_skew_free()`), and to its own (`num_residuals(roi)` x
+   `num_roi_free(roi)`), from the last evaluation with Jacobians. */
+  const vector<double> &skew_jacobian( const size_t roi ) const { return m_jac_skew[roi]; }
+  const vector<double> &roi_jacobian( const size_t roi ) const { return m_jac_roi[roi]; }
+  bool roi_ok( const size_t roi ) const { return m_have_point && m_ok[roi]; }
+  bool have_jacobians() const { return m_have_point && m_have_jacobians; }
+
+private:
+  /** Evaluates ROI `roi`: its residuals, and - with `jacobians` - their derivatives with respect to
+   the free skew parameters (`jac_skew`) and the ROI's own (`jac_roi`), by Jets, eight at a time.
+   Returns false on failure.  Safe to call for different ROIs at once. */
+  bool evaluate_roi( const size_t roi, const double * const skew_block, const double * const roi_block,
+                     double * const residuals, const bool jacobians,
+                     double * const jac_skew, double * const jac_roi ) const
+  {
+    const size_t nres = m_num_residuals[roi];
+    const size_t offset = m_roi_offset[roi];
+
+    try
+    {
+      if( !jacobians )
+      {
+        std::fill( residuals, residuals + nres, 0.0 );
+        m_functor.roi_to_peaks<PeakDef,double>( roi, skew_block, roi_block, offset, nullptr, nullptr, 0,
+                                                residuals, nullptr, true );
+        return true;
+      }
+
+      using Jet8 = ceres::Jet<double,8>;
+      const size_t nskew_free = m_skew_free.size();
+      const size_t nroi_free = m_roi_free[roi].size();
+      const size_t nfree = nskew_free + nroi_free;
+
+      vector<Jet8> jet_skew( m_skew_size ), jet_roi( m_roi_size[roi] ), jet_residuals( nres );
+      for( size_t first = 0; (first < nfree) || (first == 0); first += 8 )
+      {
+        const size_t last = (std::min)( first + 8, nfree );
+
+        for( size_t k = 0; k < m_skew_size; ++k )
+          jet_skew[k] = Jet8( skew_block[k] );
+        for( size_t k = 0; k < m_roi_size[roi]; ++k )
+          jet_roi[k] = Jet8( roi_block[k] );
+        for( size_t j = first; j < last; ++j )
+        {
+          if( j < nskew_free )
+            jet_skew[m_skew_free[j]].v[j - first] = 1.0;
+          else
+            jet_roi[m_roi_free[roi][j - nskew_free] - offset].v[j - first] = 1.0;
+        }
+
+        std::fill( begin(jet_residuals), end(jet_residuals), Jet8(0.0) );
+        m_functor.roi_to_peaks<PeakDefImpWithCont<Jet8>,Jet8>( roi, jet_skew.data(), jet_roi.data(), offset,
+                                                nullptr, nullptr, 0, jet_residuals.data(), nullptr, true );
+
+        for( size_t row = 0; row < nres; ++row )
+        {
+          for( size_t j = first; j < last; ++j )
+          {
+            if( j < nskew_free )
+              jac_skew[row*nskew_free + j] = jet_residuals[row].v[j - first];
+            else
+              jac_roi[row*nroi_free + (j - nskew_free)] = jet_residuals[row].v[j - first];
+          }
+        }
+      }//for( the free parameters, eight at a time )
+
+      for( size_t row = 0; row < nres; ++row )
+        residuals[row] = jet_residuals[row].a;
+
+      return true;
+    }catch( std::exception &e )
+    {
+#if( PRINT_VERBOSE_PEAK_FIT_LM_INFO )
+      cerr << "JointFitBlocks: ROI " << roi << " evaluation failed: '" << e.what() << "'" << endl;
+#endif
+    }catch( ... )
+    {
+    }
+
+    return false;
+  }//evaluate_roi(...)
+
+  const PeakFitDiffCostFunction &m_functor;
+
+  /** The whole parameter vector the fit started from: the held parameters' values. */
+  const vector<double> m_held_values;
+  const size_t m_skew_size;
+
+  vector<size_t> m_skew_free;
+  vector<size_t> m_roi_offset, m_roi_size, m_num_residuals;
+  vector<vector<size_t>> m_roi_free;
+
+  /** The Ceres parameter blocks' memory. */
+  vector<double> m_skew_values;
+  vector<vector<double>> m_roi_values;
+
+  /** The last evaluation: where, whether with Jacobians, and per ROI, whether it succeeded, its
+   residuals and its Jacobians. */
+  bool m_have_point = false, m_have_jacobians = false;
+  vector<double> m_eval_skew_values;
+  vector<vector<double>> m_eval_roi_values;
+  vector<char> m_ok;  //not vector<bool>: the ROIs are evaluated, so set, concurrently
+  vector<vector<double>> m_residuals, m_jac_skew, m_jac_roi;
+};//class JointFitBlocks
+
+
+/** A ROI's residual block in a joint fit: its values come from the `JointFitBlocks` evaluation. */
+class RoiBlockCostFunction : public ceres::CostFunction
+{
+public:
+  RoiBlockCostFunction( const JointFitBlocks &blocks, const size_t roi )
+    : m_blocks( blocks ), m_roi( roi )
+  {
+    set_num_residuals( static_cast<int>( blocks.num_residuals( roi ) ) );
+    if( blocks.num_skew_free() )
+      mutable_parameter_block_sizes()->push_back( static_cast<int>( blocks.num_skew_free() ) );
+    if( blocks.num_roi_free( roi ) )
+      mutable_parameter_block_sizes()->push_back( static_cast<int>( blocks.num_roi_free( roi ) ) );
+  }
+
+  bool Evaluate( double const * const * parameters, double *residuals, double **jacobians ) const override
+  {
+    return m_blocks.copy_evaluation( m_roi, parameters, residuals, jacobians );
+  }
+
+private:
+  const JointFitBlocks &m_blocks;
+  const size_t m_roi;
+};//class RoiBlockCostFunction
+
+
+/** A ROI's residuals in a joint fit, for `ceres::DynamicNumericDiffCostFunction` - the fallback when
+ the fit with analytic derivatives fails. */
+struct RoiResidualFunctor
+{
+  const JointFitBlocks *m_blocks;
+  size_t m_roi;
+
+  bool operator()( double const * const * parameters, double *residuals ) const
+  {
+    return m_blocks->evaluate_roi_at( m_roi, parameters, residuals );
+  }
+};//struct RoiResidualFunctor
+
+
+/** Builds the Ceres problem of a joint fit: a residual block per ROI (but those with nothing to fit),
+ over the `JointFitBlocks` parameter blocks, with the parameter bounds of `setup`.  With
+ `numerical_derivatives`, the residual blocks are differentiated numerically, and `blocks` is not the
+ problem's evaluation callback.  Returns the problem, and in `ordering` the elimination order for
+ Ceres' Schur-complement solver: the ROI blocks, then the skew block.
+ */
+static std::unique_ptr<ceres::Problem> make_joint_problem( JointFitBlocks &blocks,
+                                        const PeakFitDiffCostFunction::ProblemSetup &setup,
+                                        const bool numerical_derivatives,
+                                        std::shared_ptr<ceres::ParameterBlockOrdering> &ordering )
+{
+  ceres::Problem::Options problem_options;
+  if( !numerical_derivatives )
+    problem_options.evaluation_callback = &blocks;
+
+  std::unique_ptr<ceres::Problem> problem = make_unique<ceres::Problem>( problem_options );
+  ordering = std::make_shared<ceres::ParameterBlockOrdering>();
+
+  double * const skew_block = blocks.skew_block();
+  for( size_t r = 0; r < blocks.num_rois(); ++r )
+  {
+    if( !blocks.roi_in_problem( r ) )
+      continue;
+
+    vector<double *> par_blocks;
+    if( skew_block )
+      par_blocks.push_back( skew_block );
+    if( blocks.roi_block( r ) )
+      par_blocks.push_back( blocks.roi_block( r ) );
+
+    ceres::CostFunction *cost_function = nullptr;
+    if( numerical_derivatives )
+    {
+      auto numeric = new ceres::DynamicNumericDiffCostFunction<RoiResidualFunctor>(
+                                                       new RoiResidualFunctor{ &blocks, r } );
+      if( skew_block )
+        numeric->AddParameterBlock( static_cast<int>( blocks.num_skew_free() ) );
+      if( blocks.roi_block( r ) )
+        numeric->AddParameterBlock( static_cast<int>( blocks.num_roi_free( r ) ) );
+      numeric->SetNumResiduals( static_cast<int>( blocks.num_residuals( r ) ) );
+      cost_function = numeric;
+    }else
+    {
+      cost_function = new RoiBlockCostFunction( blocks, r );
+    }
+
+    problem->AddResidualBlock( cost_function, nullptr, par_blocks );  //takes ownership of `cost_function`
+
+    if( blocks.roi_block( r ) )
+      ordering->AddElementToGroup( blocks.roi_block( r ), 0 );
+  }//for( loop over ROIs )
+
+  if( skew_block )
+    ordering->AddElementToGroup( skew_block, 1 );
+
+  const auto set_bounds = [&setup, &problem]( double * const block, const vector<size_t> &indices ){
+    for( size_t k = 0; k < indices.size(); ++k )
+    {
+      const size_t index = indices[k];
+      if( setup.m_lower_bounds[index].has_value() )
+      {
+        assert( *setup.m_lower_bounds[index] <= block[k] );
+        problem->SetParameterLowerBound( block, static_cast<int>(k), *setup.m_lower_bounds[index] );
+      }
+      if( setup.m_upper_bounds[index].has_value() )
+      {
+        assert( *setup.m_upper_bounds[index] >= block[k] );
+        problem->SetParameterUpperBound( block, static_cast<int>(k), *setup.m_upper_bounds[index] );
+      }
+    }
+  };//set_bounds
+
+  if( skew_block )
+    set_bounds( skew_block, blocks.skew_free() );
+  for( size_t r = 0; r < blocks.num_rois(); ++r )
+  {
+    if( blocks.roi_block( r ) && blocks.roi_in_problem( r ) )
+      set_bounds( blocks.roi_block( r ), blocks.roi_free( r ) );
+  }
+
+  return problem;
+}//make_joint_problem(...)
+
+
+/** The covariance of a joint fit's parameters, from the block (arrow) structure of the Gauss-Newton
+ matrix H = J^T J, at the `JointFitBlocks`' current values: the Jacobian there is evaluated, and
+ `row_major_covariance` set to the whole parameter vector's covariance (zero for the held parameters),
+ as `ceres::Covariance` (`DENSE_SVD`) gives it for one parameter block - but in time linear in the
+ number of ROIs, not cubic in the number of parameters.
+
+ With A_i and B_i the derivatives of ROI i's residuals with respect to the skew and to its own
+ parameters, H's ROI blocks are D_i = B_i^T B_i, their coupling to the skew F_i = B_i^T A_i, and
+ the skew block H_ss = sum A_i^T A_i.  With W_i = D_i^-1 F_i and the Schur complement
+ S = H_ss - sum F_i^T W_i, the inverse G of H is
+   G_ss = S^-1,   G_si = -S^-1 W_i^T,   G_ij = delta_ij D_i^-1 + W_i S^-1 W_j^T.
+ Like the SVD's, the inverse is a pseudo-inverse where H is (nearly) singular: eigenvalues of D_i and
+ S below `min_reciprocal_condition_number` (1E-14, as given to Ceres) times H's largest are dropped,
+ and the result is projected off H's null space (the directions of S's dropped eigenvalues, which
+ run through every ROI; those of the D_i, local to a ROI, G already leaves out) - which, for exactly
+ singular blocks, is the Moore-Penrose inverse.  For nearly singular ones, the directions dropped
+ differ a little from the SVD's (it truncates J's singular values, not these blocks'), but either
+ way these are parameters the data does not determine.
+
+ Returns false if a ROI could not be evaluated.
+ */
+static bool joint_fit_covariance( JointFitBlocks &blocks, const size_t num_parameters,
+                                  vector<double> &row_major_covariance )
+{
+  using Eigen::MatrixXd;
+  using Eigen::VectorXd;
+  using RowMajorMap = Eigen::Map<const Eigen::Matrix<double,Eigen::Dynamic,Eigen::Dynamic,Eigen::RowMajor>>;
+
+  const double min_reciprocal_condition_number = 1.0E-14;
+
+  blocks.evaluate_all( true );
+  if( !blocks.have_jacobians() )
+    return false;
+
+  const size_t nrois = blocks.num_rois();
+  const Eigen::Index ns = static_cast<Eigen::Index>( blocks.num_skew_free() );
+
+  MatrixXd Hss = MatrixXd::Zero( ns, ns );
+  vector<MatrixXd> D( nrois ), F( nrois );
+  for( size_t r = 0; r < nrois; ++r )
+  {
+    if( !blocks.roi_in_problem( r ) )
+      continue;
+    if( !blocks.roi_ok( r ) )
+      return false;
+
+    const Eigen::Index m = static_cast<Eigen::Index>( blocks.num_residuals( r ) );
+    const Eigen::Index nr = static_cast<Eigen::Index>( blocks.num_roi_free( r ) );
+    const RowMajorMap A( blocks.skew_jacobian( r ).data(), m, ns );
+    const RowMajorMap B( blocks.roi_jacobian( r ).data(), m, nr );
+    if( ns )
+      Hss.noalias() += A.transpose() * A;
+    D[r] = B.transpose() * B;
+    F[r] = B.transpose() * A;
+  }//for( loop over ROIs )
+
+  // H's largest eigenvalue, by power iteration (a rough value is all the truncation needs).
+  double lambda_max = 0.0;
+  {
+    VectorXd vs = VectorXd::Ones( ns );
+    vector<VectorXd> vr( nrois );
+    for( size_t r = 0; r < nrois; ++r )
+      vr[r] = VectorXd::Ones( D[r].rows() );
+
+    for( size_t iteration = 0; iteration < 100; ++iteration )
+    {
+      VectorXd ws = Hss * vs;
+      vector<VectorXd> wr( nrois );
+      for( size_t r = 0; r < nrois; ++r )
+      {
+        if( !D[r].rows() )
+          continue;
+        wr[r] = D[r] * vr[r];
+        if( ns )
+        {
+          wr[r].noalias() += F[r] * vs;
+          ws.noalias() += F[r].transpose() * vr[r];
+        }
+      }
+      double norm2 = ws.squaredNorm();
+      for( size_t r = 0; r < nrois; ++r )
+        norm2 += wr[r].squaredNorm();
+
+      double vnorm2 = vs.squaredNorm();
+      for( size_t r = 0; r < nrois; ++r )
+        vnorm2 += vr[r].squaredNorm();
+
+      if( !(vnorm2 > 0.0) || !(norm2 > 0.0) || !std::isfinite( norm2 ) )
+        break;
+
+      const double estimate = std::sqrt( norm2 / vnorm2 );
+      const double scale = 1.0 / std::sqrt( norm2 );
+      vs = ws * scale;
+      for( size_t r = 0; r < nrois; ++r )
+        vr[r] = wr[r] * scale;
+
+      const bool converged = (fabs( estimate - lambda_max ) <= 1.0E-6*estimate);
+      lambda_max = estimate;
+      if( converged )
+        break;
+    }//for( power iterations )
+  }
+
+  if( !(lambda_max > 0.0) || !std::isfinite( lambda_max ) )
+    return false;
+
+  const double tolerance = min_reciprocal_condition_number * lambda_max;
+
+  // Pseudo-inverse of a symmetric positive semi-definite matrix, dropping eigenvalues below
+  //  `tolerance`; the eigenvectors dropped are added to `null_vectors`, if given.
+  const auto pseudo_inverse = [tolerance]( const MatrixXd &m, MatrixXd *null_vectors ) -> MatrixXd {
+    if( !m.rows() )
+      return MatrixXd( 0, 0 );
+    const Eigen::SelfAdjointEigenSolver<MatrixXd> eigen( 0.5*(m + m.transpose()) );
+    const VectorXd &values = eigen.eigenvalues();
+    const MatrixXd &vectors = eigen.eigenvectors();
+    VectorXd inverse = VectorXd::Zero( values.size() );
+    vector<Eigen::Index> dropped;
+    for( Eigen::Index i = 0; i < values.size(); ++i )
+    {
+      if( values(i) > tolerance )
+        inverse(i) = 1.0 / values(i);
+      else
+        dropped.push_back( i );
+    }
+    if( null_vectors && !dropped.empty() )
+    {
+      *null_vectors = MatrixXd( m.rows(), static_cast<Eigen::Index>( dropped.size() ) );
+      for( size_t i = 0; i < dropped.size(); ++i )
+        null_vectors->col( static_cast<Eigen::Index>(i) ) = vectors.col( dropped[i] );
+    }
+    return vectors * inverse.asDiagonal() * vectors.transpose();
+  };//pseudo_inverse
+
+  vector<MatrixXd> Dinv( nrois ), W( nrois );
+  MatrixXd S = Hss;
+  for( size_t r = 0; r < nrois; ++r )
+  {
+    if( !D[r].rows() )
+      continue;
+    Dinv[r] = pseudo_inverse( D[r], nullptr );
+    if( ns )
+    {
+      W[r] = Dinv[r] * F[r];
+      S.noalias() -= F[r].transpose() * W[r];
+    }
+  }//for( loop over ROIs )
+
+  MatrixXd skew_null;
+  const MatrixXd Sinv = pseudo_inverse( S, &skew_null );
+
+  // The free parameters, as rows of the covariance: the skew's, then each ROI's.
+  vector<size_t> free_index( blocks.skew_free() );
+  vector<Eigen::Index> roi_start( nrois, 0 );
+  for( size_t r = 0; r < nrois; ++r )
+  {
+    roi_start[r] = static_cast<Eigen::Index>( free_index.size() );
+    if( D[r].rows() )
+      free_index.insert( end(free_index), begin(blocks.roi_free( r )), end(blocks.roi_free( r )) );
+  }
+  const Eigen::Index nfree = static_cast<Eigen::Index>( free_index.size() );
+
+  MatrixXd G = MatrixXd::Zero( nfree, nfree );
+  if( ns )
+    G.topLeftCorner( ns, ns ) = Sinv;
+
+  vector<MatrixXd> WSinv( nrois );
+  for( size_t r = 0; r < nrois; ++r )
+  {
+    const Eigen::Index nr = D[r].rows();
+    if( !nr )
+      continue;
+    G.block( roi_start[r], roi_start[r], nr, nr ) = Dinv[r];
+    if( !ns )
+      continue;
+    WSinv[r] = W[r] * Sinv;
+    G.block( 0, roi_start[r], ns, nr ) = -WSinv[r].transpose();
+    G.block( roi_start[r], 0, nr, ns ) = -WSinv[r];
+  }//for( loop over ROIs )
+
+  if( ns )
+  {
+    for( size_t r = 0; r < nrois; ++r )
+    {
+      const Eigen::Index nr = D[r].rows();
+      if( !nr )
+        continue;
+      for( size_t q = 0; q < nrois; ++q )
+      {
+        const Eigen::Index nq = D[q].rows();
+        if( nq )
+          G.block( roi_start[r], roi_start[q], nr, nq ).noalias() += WSinv[r] * W[q].transpose();
+      }
+    }
+  }//if( ns )
+
+  // Project off the null directions S's dropped eigenvalues give H: (u, -W_1 u, ..., -W_N u).
+  if( skew_null.cols() )
+  {
+    MatrixXd Z = MatrixXd::Zero( nfree, skew_null.cols() );
+    Z.topRows( ns ) = skew_null;
+    for( size_t r = 0; r < nrois; ++r )
+    {
+      if( D[r].rows() )
+        Z.block( roi_start[r], 0, D[r].rows(), skew_null.cols() ) = -W[r] * skew_null;
+    }
+
+    const Eigen::HouseholderQR<MatrixXd> qr( Z );
+    const MatrixXd Q = qr.householderQ() * MatrixXd::Identity( nfree, Z.cols() );
+    const MatrixXd GQ = G * Q;
+    const MatrixXd QtGQ = Q.transpose() * GQ;
+    G = G - Q * GQ.transpose() - GQ * Q.transpose() + Q * QtGQ * Q.transpose();
+  }//if( S has a null space )
+
+  row_major_covariance.assign( num_parameters * num_parameters, 0.0 );
+  for( Eigen::Index a = 0; a < nfree; ++a )
+  {
+    for( Eigen::Index b = 0; b < nfree; ++b )
+    {
+      const double value = G( a, b );
+      if( !std::isfinite( value ) )
+        return false;
+      row_major_covariance[free_index[a]*num_parameters + free_index[b]] = value;
+    }
+  }
+
+  return true;
+}//joint_fit_covariance(...)
+
+
+#if( PERFORM_DEVELOPER_CHECKS )
+/** Developer check of `joint_fit_covariance(...)`: computes the covariance as `ceres::Covariance` does
+ for the problem as one parameter block (`DENSE_SVD`), and logs a developer error if a parameter's
+ standard deviation, or a correlation, differs.  Parameters with a variance below 1E-12 (they are all
+ O(1)) are undetermined either way - the SVD leaves round-off there, the block inverse zero - so are
+ not compared.
+ */
+static void check_joint_fit_covariance( const PeakFitDiffCostFunction &cost_functor,
+                                        const PeakFitDiffCostFunction::ProblemSetup &prob_setup,
+                                        const vector<double> &parameters,
+                                        const ceres::Covariance::Options &cov_options,
+                                        const vector<double> &block_covariance )
+{
+  const size_t npar = parameters.size();
+  if( block_covariance.size() != npar*npar )
+    return;
+
+  vector<double> pars = parameters;
+  ceres::Problem problem;
+  problem.AddResidualBlock( new PeakFitCostFunction( cost_functor, prob_setup ), nullptr, pars.data() );
+  if( !prob_setup.m_constant_parameters.empty() )
+    problem.SetManifold( pars.data(), new ceres::SubsetManifold( static_cast<int>(npar),
+                                                                 prob_setup.m_constant_parameters ) );
+
+  ceres::Covariance covariance( cov_options );
+  const vector<pair<const double*, const double*>> blocks{ { pars.data(), pars.data() } };
+  vector<double> svd_covariance( npar*npar, 0.0 );
+  if( !covariance.Compute( blocks, &problem )
+     || !covariance.GetCovarianceMatrix( vector<const double *>{ pars.data() }, svd_covariance.data() ) )
+  {
+    log_developer_error( __func__, "Ceres could not compute the covariance the block inverse did." );
+    return;
+  }
+
+  const double tolerance = 1.0E-5;
+  for( size_t i = 0; i < npar; ++i )
+  {
+    const double a = block_covariance[i*npar + i], b = svd_covariance[i*npar + i];
+    if( (a < 1.0E-12) && (b < 1.0E-12) )
+      continue;
+
+    const double sd_a = std::sqrt( std::max( a, 0.0 ) ), sd_b = std::sqrt( std::max( b, 0.0 ) );
+    if( fabs( sd_a - sd_b ) > tolerance*std::max( sd_a, sd_b ) )
+    {
+      const string msg = "parameter " + std::to_string(i) + " of " + std::to_string(npar) + ": sd "
+                         + std::to_string(sd_a) + " vs DENSE_SVD's " + std::to_string(sd_b);
+      log_developer_error( __func__, msg.c_str() );
+      return;
+    }
+
+    for( size_t j = 0; j < i; ++j )
+    {
+      const double aj = block_covariance[j*npar + j], bj = svd_covariance[j*npar + j];
+      if( (aj < 1.0E-12) || (bj < 1.0E-12) || (a < 1.0E-12) || (b < 1.0E-12) )
+        continue;
+      const double corr_a = block_covariance[i*npar + j] / std::sqrt( a*aj );
+      const double corr_b = svd_covariance[i*npar + j] / std::sqrt( b*bj );
+      if( fabs( corr_a - corr_b ) > tolerance )
+      {
+        const string msg = "correlation of parameters " + std::to_string(i) + " and " + std::to_string(j)
+                           + ": " + std::to_string(corr_a) + " vs DENSE_SVD's " + std::to_string(corr_b);
+        log_developer_error( __func__, msg.c_str() );
+        return;
+      }
+    }//for( size_t j = 0; j < i; ++j )
+  }//for( size_t i = 0; i < npar; ++i )
+}//check_joint_fit_covariance(...)
+#endif //PERFORM_DEVELOPER_CHECKS
+
+
 /** Internal helper: runs Ceres Levenberg-Marquardt solve on a PeakFitDiffCostFunction.
+
+ A single ROI is one residual block over the whole parameter vector, solved by dense QR, with its
+ covariance from Ceres (dense SVD).  Several ROIs are a residual block each (see `JointFitBlocks`),
+ solved by eliminating the ROI blocks (`DENSE_SCHUR`), with the covariance from the same structure
+ (`joint_fit_covariance(...)`) - each step, and the covariance, linear in the number of ROIs.
 
  For the chi2 objective, ROIs to be fit by Poisson likelihood (the sparse ones by default, every one
  with `ForcePoissonLikelihood`) are then refit by IRLS: the problem is re-solved, warm-started and
@@ -4449,45 +5364,66 @@ static CeresFitResult run_ceres_fit( PeakFitDiffCostFunction &cost_functor, cons
     return result;
   }//if( no free parameters )
 
-  // Owned by `problem`; null once the numerical-differentiation fallback has replaced that.
-  PeakFitCostFunction *cost_function = new PeakFitCostFunction( cost_functor, prob_setup );
-
   vector<double> parameters = prob_setup.m_parameters;
   double * const pars = parameters.data();
-
-  std::unique_ptr<ceres::Problem> problem = make_unique<ceres::Problem>();
 
   // A brief look at a dataset of ~4k HPGe spectra with known truth-value peaks areas shows
   //  that using a loss function doesnt seem improve outcomes, when measured by sucessful
   //  peak fits, and by comparison of fit to truth peak areas.
   ceres::LossFunction *lossfcn = nullptr;
-  problem->AddResidualBlock( cost_function, lossfcn, pars ); //Note: problem takes ownership of `cost_function`
 
-  if( !prob_setup.m_constant_parameters.empty() )
-  {
-    ceres::Manifold *subset_manifold = new ceres::SubsetManifold(
-      static_cast<int>(num_fit_pars), prob_setup.m_constant_parameters );
-    problem->SetManifold( pars, subset_manifold );
-  }
+  // One ROI is one residual block over the whole parameter vector (held parameters by a manifold),
+  //  solved by dense QR.  Several ROIs (a joint fit) are a residual block each, over the shared skew's
+  //  and their own free parameters (see `JointFitBlocks`), solved by eliminating the ROI blocks
+  //  (`DENSE_SCHUR`) - the same Levenberg-Marquardt step, in time linear in the number of ROIs.
+  const bool joint_blocks = (cost_functor.m_rois.size() > 1);
 
-  for( size_t i = 0; i < num_fit_pars; ++i )
+  // Owned by `problem`; null once the numerical-differentiation fallback has replaced that, and for a
+  //  joint fit.
+  PeakFitCostFunction *cost_function = nullptr;
+
+  // For a joint fit: the parameter blocks (`problem`'s evaluation callback), and the elimination order.
+  std::unique_ptr<JointFitBlocks> joint;
+  std::shared_ptr<ceres::ParameterBlockOrdering> joint_ordering;
+
+  std::unique_ptr<ceres::Problem> problem;
+  if( joint_blocks )
   {
-    if( prob_setup.m_lower_bounds[i].has_value() )
+    joint = make_unique<JointFitBlocks>( cost_functor, prob_setup );
+    problem = make_joint_problem( *joint, prob_setup, false, joint_ordering );
+  }else
+  {
+    cost_function = new PeakFitCostFunction( cost_functor, prob_setup );
+
+    problem = make_unique<ceres::Problem>();
+    problem->AddResidualBlock( cost_function, lossfcn, pars ); //Note: problem takes ownership of `cost_function`
+
+    if( !prob_setup.m_constant_parameters.empty() )
     {
-      assert( *prob_setup.m_lower_bounds[i] <= parameters[i] );
-      problem->SetParameterLowerBound( pars, static_cast<int>(i), *prob_setup.m_lower_bounds[i] );
+      ceres::Manifold *subset_manifold = new ceres::SubsetManifold(
+        static_cast<int>(num_fit_pars), prob_setup.m_constant_parameters );
+      problem->SetManifold( pars, subset_manifold );
     }
 
-    if( prob_setup.m_upper_bounds[i].has_value() )
+    for( size_t i = 0; i < num_fit_pars; ++i )
     {
-      assert( *prob_setup.m_upper_bounds[i] >= parameters[i] );
-      problem->SetParameterUpperBound( pars, static_cast<int>(i), *prob_setup.m_upper_bounds[i] );
-    }
-  }//for( size_t i = 0; i < num_fit_pars; ++i )
+      if( prob_setup.m_lower_bounds[i].has_value() )
+      {
+        assert( *prob_setup.m_lower_bounds[i] <= parameters[i] );
+        problem->SetParameterLowerBound( pars, static_cast<int>(i), *prob_setup.m_lower_bounds[i] );
+      }
+
+      if( prob_setup.m_upper_bounds[i].has_value() )
+      {
+        assert( *prob_setup.m_upper_bounds[i] >= parameters[i] );
+        problem->SetParameterUpperBound( pars, static_cast<int>(i), *prob_setup.m_upper_bounds[i] );
+      }
+    }//for( size_t i = 0; i < num_fit_pars; ++i )
+  }//if( joint_blocks ) / else
 
 
   ceres::Solver::Options options;
-  options.linear_solver_type = ceres::DENSE_QR;
+  options.linear_solver_type = joint_blocks ? ceres::DENSE_SCHUR : ceres::DENSE_QR;
   options.minimizer_type = ceres::TRUST_REGION; //ceres::LINE_SEARCH
   options.trust_region_strategy_type = ceres::LEVENBERG_MARQUARDT; //ceres::DOGLEG
   options.use_nonmonotonic_steps = true;
@@ -4548,7 +5484,9 @@ static CeresFitResult run_ceres_fit( PeakFitDiffCostFunction &cost_functor, cons
   options.function_tolerance = 1e-7;
   options.parameter_tolerance = 1e-11; //Default value is 1e-8.  Using 1e-11, so its usually the function tolerance that terminates things.
   // Must stay 1 (as must `ceres::Covariance::Options::num_threads`, left at its default of 1):
-  //  `PeakFitCostFunction` remembers the last point it computed a Jacobian at, unsynchronized.
+  //  `PeakFitCostFunction` remembers the last point it computed a Jacobian at, unsynchronized.  (A
+  //  joint fit's ROIs are evaluated concurrently by `JointFitBlocks`, which keeps Ceres' sums in one
+  //  thread, so the fit is repeatable.)
   options.num_threads = 1;
 
   // Default value of `max_num_consecutive_invalid_steps` is 5, however, if we are re-fitting a peak who already has
@@ -4571,6 +5509,23 @@ static CeresFitResult run_ceres_fit( PeakFitDiffCostFunction &cost_functor, cons
     return cancel_flag && cancel_flag->load( std::memory_order_relaxed );
   };
 
+  // One `ceres::Solve(...)`, from `parameters`, which it leaves at the solution.  (A joint fit's
+  //  parameter blocks are not `parameters` itself, so are copied in and out.)
+  const auto ceres_solve = [&]( ceres::Problem * const the_problem, ceres::Solver::Summary &summary ) {
+    if( joint )
+    {
+      joint->set_values( parameters );
+      // (Ceres may rewrite the elimination order it is given)
+      options.linear_solver_ordering = std::make_shared<ceres::ParameterBlockOrdering>( *joint_ordering );
+    }
+
+    ceres::Solve( options, the_problem, &summary );
+
+    if( joint )
+      joint->get_values( parameters );
+    record_solve_diagnostics( summary );
+  };//ceres_solve
+
   // Solves from the current `parameters`, retrying from where it stopped if it did not converge, and
   //  then with numerical differentiation if that failed too (which replaces `problem`).  Returns
   //  false if cancelled; throws if the solve fails.
@@ -4580,10 +5535,11 @@ static CeresFitResult run_ceres_fit( PeakFitDiffCostFunction &cost_functor, cons
     // (the functor's channel variances may have been changed since the last solve)
     if( cost_function )
       cost_function->forget_last_point();
+    if( joint )
+      joint->forget_last_point();
 
     ceres::Solver::Summary summary;
-    ceres::Solve( options, problem.get(), &summary );
-    record_solve_diagnostics( summary );
+    ceres_solve( problem.get(), summary );
 
 #if( PRINT_VERBOSE_PEAK_FIT_LM_INFO )
     std::cout << summary.FullReport() << "\n";
@@ -4613,8 +5569,7 @@ static CeresFitResult run_ceres_fit( PeakFitDiffCostFunction &cost_functor, cons
         options.max_num_iterations = 5000;
         cost_functor.m_ncalls = 0;
         summary = ceres::Solver::Summary();
-        ceres::Solve( options, problem.get(), &summary );
-        record_solve_diagnostics( summary );
+        ceres_solve( problem.get(), summary );
         tl_fit_objective_diagnostics.num_iteration_limit_retries += 1;
 
         if( was_cancelled() )
@@ -4645,33 +5600,42 @@ static CeresFitResult run_ceres_fit( PeakFitDiffCostFunction &cost_functor, cons
         //  necassary is with peak-refits, where all peak paramaeters are already about perfect, very rarely, it seems
         //  to throw off trust-region searching, or something - however, numerical differentiating seems to work for
         //  these (rare!) cases that this is observed.
-        auto numeric_cost_fnct = new ceres::DynamicNumericDiffCostFunction<PeakFitDiffCostFunction>(
-          &cost_functor, ceres::Ownership::DO_NOT_TAKE_OWNERSHIP );
-        numeric_cost_fnct->AddParameterBlock( static_cast<int>(num_fit_pars) );
-        numeric_cost_fnct->SetNumResiduals( static_cast<int>(cost_functor.number_residuals()) );
-
-        std::unique_ptr<ceres::Problem> numerical_problem = make_unique<ceres::Problem>();
-        numerical_problem->AddResidualBlock( numeric_cost_fnct, lossfcn, pars );
-
-        if( !prob_setup.m_constant_parameters.empty() )
+        std::unique_ptr<ceres::Problem> numerical_problem;
+        if( joint )
         {
-          ceres::Manifold *subset_manifold = new ceres::SubsetManifold(
-            static_cast<int>(num_fit_pars), prob_setup.m_constant_parameters );
-          numerical_problem->SetManifold( pars, subset_manifold );
-        }
-
-        for( size_t i = 0; i < num_fit_pars; ++i )
+          // The same blocks, so the same elimination order
+          std::shared_ptr<ceres::ParameterBlockOrdering> numerical_ordering;
+          joint->set_values( parameters );
+          numerical_problem = make_joint_problem( *joint, prob_setup, true, numerical_ordering );
+        }else
         {
-          if( prob_setup.m_lower_bounds[i].has_value() )
-            numerical_problem->SetParameterLowerBound( pars, static_cast<int>(i), *prob_setup.m_lower_bounds[i] );
-          if( prob_setup.m_upper_bounds[i].has_value() )
-            numerical_problem->SetParameterUpperBound( pars, static_cast<int>(i), *prob_setup.m_upper_bounds[i] );
-        }//for( size_t i = 0; i < num_fit_pars; ++i )
+          auto numeric_cost_fnct = new ceres::DynamicNumericDiffCostFunction<PeakFitDiffCostFunction>(
+            &cost_functor, ceres::Ownership::DO_NOT_TAKE_OWNERSHIP );
+          numeric_cost_fnct->AddParameterBlock( static_cast<int>(num_fit_pars) );
+          numeric_cost_fnct->SetNumResiduals( static_cast<int>(cost_functor.number_residuals()) );
+
+          numerical_problem = make_unique<ceres::Problem>();
+          numerical_problem->AddResidualBlock( numeric_cost_fnct, lossfcn, pars );
+
+          if( !prob_setup.m_constant_parameters.empty() )
+          {
+            ceres::Manifold *subset_manifold = new ceres::SubsetManifold(
+              static_cast<int>(num_fit_pars), prob_setup.m_constant_parameters );
+            numerical_problem->SetManifold( pars, subset_manifold );
+          }
+
+          for( size_t i = 0; i < num_fit_pars; ++i )
+          {
+            if( prob_setup.m_lower_bounds[i].has_value() )
+              numerical_problem->SetParameterLowerBound( pars, static_cast<int>(i), *prob_setup.m_lower_bounds[i] );
+            if( prob_setup.m_upper_bounds[i].has_value() )
+              numerical_problem->SetParameterUpperBound( pars, static_cast<int>(i), *prob_setup.m_upper_bounds[i] );
+          }//for( size_t i = 0; i < num_fit_pars; ++i )
+        }//if( joint ) / else
 
         cost_functor.m_ncalls = 0;
         summary = ceres::Solver::Summary();
-        ceres::Solve( options, numerical_problem.get(), &summary );
-        record_solve_diagnostics( summary );
+        ceres_solve( numerical_problem.get(), summary );
         tl_fit_objective_diagnostics.num_numeric_diff_fallbacks += 1;
 
         if( was_cancelled() )
@@ -4859,7 +5823,7 @@ static CeresFitResult run_ceres_fit( PeakFitDiffCostFunction &cost_functor, cons
 
   // Some terms we are fitting may not matter much, so when computing the inverse of J'J, we will opt
   //  to drop all terms where the eigen value of that term, divided by the maximum eigenvalue is
-  //  less than the condition number.
+  //  less than the condition number.  (`joint_fit_covariance(...)` does the same.)
   //  TODO: Currently leaving condition number at default 1e-14 - but what value is reasonable should be investigated
   cov_options.null_space_rank = -1;
   cov_options.min_reciprocal_condition_number = 1e-14;
@@ -4868,7 +5832,10 @@ static CeresFitResult run_ceres_fit( PeakFitDiffCostFunction &cost_functor, cons
   double *uncertainties_ptr = uncertainties.data();
   vector<double> row_major_covariance;
 
-  ceres::Covariance covariance( cov_options );
+  // For one ROI, Ceres' covariance of the one block; a joint fit's, from its block structure.
+  std::unique_ptr<ceres::Covariance> covariance;
+  if( !joint )
+    covariance = make_unique<ceres::Covariance>( cov_options );
   vector<pair<const double*, const double*>> covariance_blocks;
   covariance_blocks.push_back( make_pair( pars, pars ) );
 
@@ -4882,8 +5849,33 @@ static CeresFitResult run_ceres_fit( PeakFitDiffCostFunction &cost_functor, cons
   //  remembered from it is not used)
   if( cost_function )
     cost_function->forget_last_point();
+  if( joint )
+  {
+    joint->forget_last_point();
+    joint->set_values( parameters );
+  }
 
-  const bool covariance_ok = covariance.Compute( covariance_blocks, problem.get() );
+  bool covariance_ok = false;
+  if( joint )
+  {
+    try
+    {
+      covariance_ok = joint_fit_covariance( *joint, num_fit_pars, row_major_covariance );
+    }catch( std::exception & )
+    {
+      covariance_ok = false;
+    }
+
+#if( PERFORM_DEVELOPER_CHECKS )
+    // Against Ceres' covariance of the problem as one block (cubic in the number of parameters, so
+    //  only for smaller problems).
+    if( covariance_ok && ((num_fit_pars - prob_setup.m_constant_parameters.size()) <= 400) )
+      check_joint_fit_covariance( cost_functor, prob_setup, parameters, cov_options, row_major_covariance );
+#endif
+  }else
+  {
+    covariance_ok = covariance->Compute( covariance_blocks, problem.get() );
+  }
 
   if( fisher_covariance )
     cost_functor.set_fisher_variances( {} );
@@ -4891,6 +5883,8 @@ static CeresFitResult run_ceres_fit( PeakFitDiffCostFunction &cost_functor, cons
   // (the Fisher variances are gone again)
   if( cost_function )
     cost_function->forget_last_point();
+  if( joint )
+    joint->forget_last_point();
 
   if( !covariance_ok )
   {
@@ -4898,14 +5892,20 @@ static CeresFitResult run_ceres_fit( PeakFitDiffCostFunction &cost_functor, cons
     cerr << "run_ceres_fit: Failed to compute covariance!" << endl;
 #endif
     uncertainties_ptr = nullptr;
+    row_major_covariance.clear();
   }
   else
   {
-    row_major_covariance.resize( num_fit_pars * num_fit_pars );
-    const vector<const double *> const_par_blocks( 1, pars );
+    bool success = true;
+    if( !joint )
+    {
+      row_major_covariance.resize( num_fit_pars * num_fit_pars );
+      const vector<const double *> const_par_blocks( 1, pars );
 
-    const bool success = covariance.GetCovarianceMatrix( const_par_blocks, row_major_covariance.data() );
-    assert( success );
+      success = covariance->GetCovarianceMatrix( const_par_blocks, row_major_covariance.data() );
+      assert( success );
+    }
+
     if( success )
     {
       for( size_t i = 0; i < num_fit_pars; ++i )
