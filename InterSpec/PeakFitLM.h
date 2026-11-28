@@ -118,14 +118,18 @@ enum PeakFitLMOptions
   // TODO: add option to just have FWHM vary with sqrt(energy)
 
   /** Restricts mean, amplitude, continuum, and skew parameters to change only moderately from
-   starting values.  Mean moves within 0.5 sigma.
+   starting values.  Mean moves within 0.5 sigma.  (Not the skew a joint fit of several ROIs shares,
+   `fit_peaks_in_spectra_LM(...)`: that gets its full range, except
+   for the values not fit by default - the GADRAS powers and tail extents.)
 
    This is somewhat the analigous option to `PeakFitChi2Fcn::kRefitPeakParameters`.
    */
   MediumAmplitudeRefinementOnly = 0x08,
 
   /** Restricts mean, amplitude, continuum, and skew parameters to change only slightly.
-   Mean moves within 0.15 sigma.
+   Mean moves within 0.15 sigma.  (Not the skew a joint fit of several ROIs shares,
+   `fit_peaks_in_spectra_LM(...)`: that gets its full range, except
+   for the values not fit by default - the GADRAS powers and tail extents.)
    */
   SmallAmplitudeRefinementOnly  = 0x10,
 

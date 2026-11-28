@@ -31,6 +31,8 @@
 #undef isnormal
 #endif
 
+#include <numeric>
+
 #include "ceres/ceres.h"
 
 /** How a ROI is fit by Poisson maximum likelihood - by default only the sparse ones (see
@@ -412,6 +414,11 @@ const double sm_irls_min_variance_frac = 1.0E-3;
 
 /** Maximum number of reweighted (IRLS) passes after the initial chi2 fit. */
 const size_t sm_max_irls_passes = 12;
+
+/** Maximum number of rounds of a joint fit's solve - each finds the parameters a bound blocks, then
+ solves with them held (or without, if there are none) - see `solve` in `run_ceres_fit(...)`.
+ */
+const size_t sm_max_active_set_rounds = 6;
 
 /** A reweighted pass that lowers the Poisson deviance by less than this has converged: a deviance
  change of 1E-4 corresponds to moving the parameters by about 0.01 of their uncertainty.
@@ -1481,6 +1488,18 @@ struct PeakFitDiffCostFunction
     vector<PeakType> peaks, fixed_amp_peaks;
     peaks.reserve( num_roi_peaks );
 
+    // The VoigtPlusBortel exception (see `fit_peaks_in_spectra_LM(...)`): with a Bortel or
+    //  GaussPlusBortel skew, a starting peak of VoigtPlusBortel type is fit (and reported) as
+    //  VoigtPlusBortel - its Lorentzian width (and, with a Bortel skew, its R) held at its starting
+    //  value, its tail (and R) the skew's.  For those, the input peak each of `peaks` and
+    //  `fixed_amp_peaks` was made from (only filled when the ROI has one).
+    const bool voigt_exception_type = (m_skew_type == PeakDef::SkewType::Bortel)
+                                      || (m_skew_type == PeakDef::SkewType::GaussPlusBortel);
+    const bool any_voigt = voigt_exception_type
+          && std::any_of( begin(roi.peaks), end(roi.peaks), []( const std::shared_ptr<const PeakDef> &p ){
+               return p->skewType() == PeakDef::SkewType::VoigtPlusBortel; } );
+    vector<const PeakDef *> peak_sources, fixed_amp_sources;
+
     // Compute min/max means across this ROI for sigma interpolation
     T min_mean = T( std::numeric_limits<double>::infinity() );
     T max_mean = T( -std::numeric_limits<double>::infinity() );
@@ -1634,16 +1653,40 @@ struct PeakFitDiffCostFunction
         if( num_amps_fit && (amp_uncert > 0.0) )
           peak.setAmplitudeUncert( amp_uncert );
         peaks.push_back( peak );
+        if( any_voigt )
+          peak_sources.push_back( src_peak.get() );
       }
       else
       {
         peak.setAmplitudeUncert( T( src_peak->amplitudeUncert() ) );
         fixed_amp_peaks.push_back( peak );
+        if( any_voigt )
+          fixed_amp_sources.push_back( src_peak.get() );
       }
     }//for( size_t i = 0; i < num_roi_peaks; ++i )
 
     assert( fit_sigma_num == roi.num_fit_sigmas );
-    std::sort( begin(peaks), end(peaks), &PeakType::lessThanByMean );
+    if( !any_voigt )
+    {
+      std::sort( begin(peaks), end(peaks), &PeakType::lessThanByMean );
+    }else
+    {
+      // Sort the peaks and their sources together
+      vector<size_t> order( peaks.size() );
+      std::iota( begin(order), end(order), size_t(0) );
+      std::stable_sort( begin(order), end(order), [&peaks]( const size_t lhs, const size_t rhs ){
+        return PeakType::lessThanByMean( peaks[lhs], peaks[rhs] );
+      } );
+      vector<PeakType> sorted_peaks;
+      vector<const PeakDef *> sorted_sources;
+      for( const size_t index : order )
+      {
+        sorted_peaks.push_back( peaks[index] );
+        sorted_sources.push_back( peak_sources[index] );
+      }
+      peaks = std::move( sorted_peaks );
+      peak_sources = std::move( sorted_sources );
+    }//if( no VoigtPlusBortel exception ) / else
 
     // In IndependentSkewValues mode the skew params are at the tail of this ROI's own block;
     // otherwise they are the shared (or energy-dependent) block, which starts the whole parameter
@@ -1667,6 +1710,44 @@ struct PeakFitDiffCostFunction
     const double skew_frac = roi_skew_frac( roi );
     apply_skew_to_peaks<PeakType, T>( peaks, roi_skew_ptr, skew_frac );
     apply_skew_to_peaks<PeakType, T>( fixed_amp_peaks, roi_skew_ptr, skew_frac );
+
+    // The VoigtPlusBortel exception's peaks get their own shape before any model is computed, so the
+    //  fit is of the shape they are reported with (until 2026-11 they were fit as the skew type, then
+    //  relabelled); and the linear solve is told each peak's shape.
+    vector<std::pair<PeakDef::SkewType,vector<T>>> per_peak_skews;
+    if( any_voigt )
+    {
+      const vector<T> roi_skew = skew_values( roi_skew_ptr, skew_frac );  //as the peaks just got
+      const auto voigt_pars = [&]( const PeakDef &source ) -> vector<T> {
+        const bool bortel = (m_skew_type == PeakDef::SkewType::Bortel);
+        // VoigtPlusBortel: SkewPar0 = gamma_lor, SkewPar1 = R, SkewPar2 = tau;
+        //  Bortel: SkewPar0 = tau;  GaussPlusBortel: SkewPar0 = R, SkewPar1 = tau.
+        return { T( source.coefficient( PeakDef::SkewPar0 ) ),
+                 bortel ? T( source.coefficient( PeakDef::SkewPar1 ) ) : roi_skew[0],
+                 bortel ? roi_skew[0] : roi_skew[1] };
+      };
+      const auto make_voigt = [&]( PeakType &peak, const PeakDef &source ) {
+        const vector<T> pars = voigt_pars( source );
+        peak.setSkewType( PeakDef::SkewType::VoigtPlusBortel );
+        for( size_t k = 0; k < pars.size(); ++k )
+          peak.set_coefficient( pars[k], PeakDef::CoefficientType( static_cast<int>(PeakDef::SkewPar0) + static_cast<int>(k) ) );
+      };
+
+      for( size_t i = 0; i < peaks.size(); ++i )
+      {
+        const bool voigt = (peak_sources[i]->skewType() == PeakDef::SkewType::VoigtPlusBortel);
+        if( voigt )
+          make_voigt( peaks[i], *peak_sources[i] );
+        per_peak_skews.emplace_back( voigt ? PeakDef::SkewType::VoigtPlusBortel : m_skew_type,
+                                     voigt ? voigt_pars( *peak_sources[i] ) : roi_skew );
+      }
+      for( size_t i = 0; i < fixed_amp_peaks.size(); ++i )
+      {
+        if( fixed_amp_sources[i]->skewType() == PeakDef::SkewType::VoigtPlusBortel )
+          make_voigt( fixed_amp_peaks[i], *fixed_amp_sources[i] );
+      }
+    }//if( any_voigt )
+    const vector<std::pair<PeakDef::SkewType,vector<T>>> * const peak_skews = any_voigt ? &per_peak_skews : nullptr;
 
     // --- Compute predicted channel counts for this ROI ---
     const shared_ptr<const vector<float>> &energies_ptr = roi.data->channel_energies();
@@ -1720,7 +1801,7 @@ struct PeakFitDiffCostFunction
                                     roi.offset_type, nullptr, T(roi.ref_energy),
                                     means, sigmas, fixed_amp_peaks, m_skew_type, skew_pars.data(),
                                     amplitudes, cont_coeffs, amp_uncerts, cont_uncerts, &peak_counts[0],
-                                    nonneg_amps );
+                                    nonneg_amps, peak_skews );
 
         assert( peaks.size() == amplitudes.size() );
         for( size_t pi = 0; pi < peaks.size(); ++pi )
@@ -1757,7 +1838,7 @@ struct PeakFitDiffCostFunction
                                            roi.offset_type, nullptr, T(roi.ref_energy),
                                            means, sigmas, fixed_amp_peaks, m_skew_type, skew_pars.data(),
                                            amplitudes, cont_coeffs, amp_uncerts, cont_uncerts,
-                                           &peak_counts[0], nullptr, nonneg_amps );
+                                           &peak_counts[0], peak_skews, nonneg_amps );
         }
 
         assert( peaks.size() == amplitudes.size() );
@@ -1840,7 +1921,7 @@ struct PeakFitDiffCostFunction
                                       roi.offset_type, step_coeffs.empty() ? nullptr : step_coeffs.data(),
                                       T(roi.ref_energy), means, sigmas, fixed_amp_peaks, m_skew_type,
                                       skew_pars.data(), amplitudes, cont_coeffs, amp_uncerts, cont_uncerts,
-                                      &peak_counts[0], nonneg_amps );
+                                      &peak_counts[0], nonneg_amps, peak_skews );
       }else
       {
         PeakFit::fit_amp_and_offset_imp( energies, channel_counts, nullptr, nchannel,
@@ -1849,7 +1930,7 @@ struct PeakFitDiffCostFunction
                                          T(roi.ref_energy),
                                          means, sigmas, fixed_amp_peaks, m_skew_type, skew_pars.data(),
                                          amplitudes, cont_coeffs, amp_uncerts, cont_uncerts,
-                                         &peak_counts[0], nullptr, nonneg_amps );
+                                         &peak_counts[0], peak_skews, nonneg_amps );
       }
       assert( peaks.size() == amplitudes.size() );
       for( size_t pi = 0; pi < peaks.size(); ++pi )
@@ -2128,14 +2209,27 @@ struct PeakFitDiffCostFunction
       peaks[mapping.second].inheritUserSelectedOptions( *roi.peaks[mapping.first], true );
     }
 
-    // VoigtPlusBortel special case: when global skew is Bortel or GaussPlusBortel
-    // but an individual starting peak had VoigtPlusBortel type, remap the skew coefficients.
-    // gamma_lor (SkewPar0) and R (SkewPar1, for Bortel global) are taken directly from the
-    // stored original peak values (not fitted separately), since they are not in the global
-    // parameter set.
-    if( (m_skew_type == PeakDef::SkewType::Bortel)
-        || (m_skew_type == PeakDef::SkewType::GaussPlusBortel) )
+    // VoigtPlusBortel exception (see `any_voigt` above): the peaks were fit as VoigtPlusBortel, but
+    //  `apply_skew_to_peaks(...)` (for the uncertainties) has just given them the skew type's values;
+    //  put back their shape.  The Lorentzian width (and, with a Bortel skew, R) is the input peak's -
+    //  it is not fit; the tail (and R) are the skew's values at this ROI, with their uncertainties.
+    if( any_voigt )
     {
+      // A fitted peak's skew value `k`, and its uncertainty (zero for a `ceres::Jet` peak, which has none)
+      const auto skew_value = []( const PeakType &peak, const size_t k ) -> T {
+        if constexpr ( std::is_same_v<PeakType, PeakDef> )
+          return T( peak.coefficient( PeakDef::CoefficientType( static_cast<int>(PeakDef::SkewPar0) + static_cast<int>(k) ) ) );
+        else
+          return peak.skew_parameters()[k];
+      };
+      const auto skew_uncert = []( const PeakType &peak, const size_t k ) -> T {
+        if constexpr ( std::is_same_v<PeakType, PeakDef> )
+          return T( peak.uncertainty( PeakDef::CoefficientType( static_cast<int>(PeakDef::SkewPar0) + static_cast<int>(k) ) ) );
+        else
+          return T( 0.0 );
+      };
+
+      const bool bortel = (m_skew_type == PeakDef::SkewType::Bortel);
       for( const auto &mapping : old_to_new )
       {
         const std::shared_ptr<const PeakDef> &orig = roi.peaks[mapping.first];
@@ -2144,38 +2238,25 @@ struct PeakFitDiffCostFunction
         if( orig->skewType() != PeakDef::SkewType::VoigtPlusBortel )
           continue;
 
-        if( m_skew_type == PeakDef::SkewType::Bortel )
+        // Bortel: SkewPar0 = tau;  GaussPlusBortel: SkewPar0 = R, SkewPar1 = tau;
+        //  VoigtPlusBortel: SkewPar0 = gamma_lor, SkewPar1 = R, SkewPar2 = tau.
+        const T tau = skew_value( fitted, bortel ? 0 : 1 );
+        const T tau_uncert = skew_uncert( fitted, bortel ? 0 : 1 );
+        const T R = bortel ? T( orig->coefficient( PeakDef::SkewPar1 ) ) : skew_value( fitted, 0 );
+        const T R_uncert = bortel ? T( 0.0 ) : skew_uncert( fitted, 0 );
+
+        fitted.setSkewType( PeakDef::SkewType::VoigtPlusBortel );
+        fitted.set_coefficient( T( orig->coefficient( PeakDef::SkewPar0 ) ), PeakDef::SkewPar0 );
+        fitted.set_coefficient( R, PeakDef::SkewPar1 );
+        fitted.set_coefficient( tau, PeakDef::SkewPar2 );
+        if( uncertainties )
         {
-          // Bortel: SkewPar0=tau
-          // VoigtPlusBortel: SkewPar0=gamma_lor, SkewPar1=R, SkewPar2=tau
-          // roi_skew_ptr[0] is always tau for Bortel, whether shared or per-ROI.
-          const T tau = roi_skew_ptr[0];
-          fitted.setSkewType( PeakDef::SkewType::VoigtPlusBortel );
-          fitted.set_coefficient( T(orig->coefficient(PeakDef::SkewPar0)), PeakDef::SkewPar0 ); // gamma_lor from orig
-          fitted.set_coefficient( T(orig->coefficient(PeakDef::SkewPar1)), PeakDef::SkewPar1 ); // R from orig
-          fitted.set_coefficient( tau, PeakDef::SkewPar2 );  // tau from skew block
-          if( roi_skew_uncert_ptr )
-            fitted.set_uncertainty( roi_skew_uncert_ptr[0], PeakDef::SkewPar2 );
-        }
-        else // GaussPlusBortel
-        {
-          // GaussPlusBortel: SkewPar0=R, SkewPar1=tau
-          // VoigtPlusBortel: SkewPar0=gamma_lor, SkewPar1=R, SkewPar2=tau
-          // roi_skew_ptr[0]/[1] are R and tau, whether shared or per-ROI.
-          const T R_global   = roi_skew_ptr[0]; // GaussPlusBortel SkewPar0=R
-          const T tau_global = roi_skew_ptr[1]; // GaussPlusBortel SkewPar1=tau
-          fitted.setSkewType( PeakDef::SkewType::VoigtPlusBortel );
-          fitted.set_coefficient( T(orig->coefficient(PeakDef::SkewPar0)), PeakDef::SkewPar0 ); // gamma_lor from orig
-          fitted.set_coefficient( R_global,   PeakDef::SkewPar1 );
-          fitted.set_coefficient( tau_global, PeakDef::SkewPar2 );
-          if( roi_skew_uncert_ptr )
-          {
-            fitted.set_uncertainty( roi_skew_uncert_ptr[0], PeakDef::SkewPar1 );
-            fitted.set_uncertainty( roi_skew_uncert_ptr[1], PeakDef::SkewPar2 );
-          }
+          fitted.set_uncertainty( T( 0.0 ), PeakDef::SkewPar0 );
+          fitted.set_uncertainty( R_uncert, PeakDef::SkewPar1 );
+          fitted.set_uncertainty( tau_uncert, PeakDef::SkewPar2 );
         }
       }//for( const auto &mapping : old_to_new )
-    }//if( global skew is Bortel or GaussPlusBortel )
+    }//if( any_voigt )
 
     return peaks;
   }//roi_to_peaks(...)
@@ -2695,14 +2776,29 @@ struct PeakFitDiffCostFunction
     const bool restrict_skew_range = m_options.test( PeakFitLM::PeakFitLMOptions::SmallAmplitudeRefinementOnly )
                                      || m_options.test( PeakFitLM::PeakFitLMOptions::MediumAmplitudeRefinementOnly );
 
+    // ...except the skew shared by the ROIs of a joint fit, which gets its full range: a window kept it
+    //  short of where the fit of all the ROIs puts it (the fit then ended on the window's edge,
+    //  wherever that was), and made where it ended depend on how the fit got there.  On JRC and other
+    //  HPGe spectra, joint fits without the window ended lower than with it in most cases, the others
+    //  mostly within ~1 chi2 (2026-11; worse: some ExGauss fits, and one GADRAS Make DRF fit by 48).
+    //  Values not fit by default (`skew_parameter_fit_by_default( type, coef )`: the GADRAS powers and
+    //  tail extents) keep the window: fit over their full range together with the rest, they can end
+    //  in a worse local minimum (a noise-free GADRAS spectrum: extent 15.3 instead of the true 4.0),
+    //  where moving the shape a window at a time (as Make Detector Response does) finds the truth.
+    //  The peaks' own refinement limits are unchanged; so is where the skew starts.
+    const auto restrict_skew_bounds = [this, restrict_skew_range]( const PeakDef::CoefficientType ct ) -> bool {
+      return restrict_skew_range
+             && ((m_rois.size() < 2) || !PeakDef::skew_parameter_fit_by_default( m_skew_type, ct ));
+    };
+
     // A refinement keeps the given values (tails that really are zero shouldnt restart each refit)
     if( !restrict_skew_range )
       PeakDef::avoid_stationary_skew_start( m_skew_type, starting_value, fit_parameter );
 
     // A refinement of peaks that already have an energy dependence starts on it - the line through
-    //  their values - with each anchor kept near its own start; so refining again goes on from the
-    //  dependence found, rather than from one value (the last peak's) at both anchors, whose window
-    //  the other end of a steep dependence can be outside of.  Peaks that all have one value (those
+    //  their values - so refining again goes on from the dependence found, rather than from one value
+    //  (the last peak's) at both anchors.  (When the skew was windowed, the other end of a steep
+    //  dependence could be outside of that one value's window.)  Peaks that all have one value (those
     //  not fit before) start as they always did.
     vector<double> upper_anchor_start = starting_value;
     if( restrict_skew_range && m_fit_skew_energy_dependence && (num_matching_peaks > 1) )
@@ -2729,7 +2825,7 @@ struct PeakFitDiffCostFunction
 
       if( fit_parameter[skew_index] )
       {
-        if( restrict_skew_range )
+        if( restrict_skew_bounds( PeakDef::CoefficientType( static_cast<int>(PeakDef::SkewPar0) + static_cast<int>(skew_index) ) ) )
         {
           const pair<double,double> bounds = restricted_skew_bounds( starting_value[skew_index],
                                                         lower_values[skew_index], upper_values[skew_index] );
@@ -2763,7 +2859,7 @@ struct PeakFitDiffCostFunction
         pars[upper_idx] = upper_anchor_start[i];
         if( fit_parameter[i] )
         {
-          if( restrict_skew_range )
+          if( restrict_skew_bounds( ct ) )
           {
             const pair<double,double> bounds = restricted_skew_bounds( upper_anchor_start[i],
                                                                        lower_values[i], upper_values[i] );
@@ -3446,11 +3542,16 @@ struct CeresFitResult
 
   /** The solve was aborted by the cancel flag; nothing else is valid. */
   bool cancelled = false;
+
+  /** For a joint fit with the active set: the parameters (whole-vector indices) on a bound at the
+   reported point, with the gradient pointing out of it (those its last solve held).  Empty otherwise. */
+  vector<int> held_parameters;
 };
 
 
 static CeresFitResult run_ceres_fit( PeakFitDiffCostFunction &cost_functor, const size_t total_num_peaks,
-                                     const std::shared_ptr<const std::atomic<bool>> &cancel_flag = nullptr );
+                                     const std::shared_ptr<const std::atomic<bool>> &cancel_flag = nullptr,
+                                     const bool active_set = true );
 
 
 /** Evaluates the model at the starting parameters, for a problem where every Ceres parameter is held
@@ -4733,6 +4834,7 @@ public:
    `num_roi_free(roi)`), from the last evaluation with Jacobians. */
   const vector<double> &skew_jacobian( const size_t roi ) const { return m_jac_skew[roi]; }
   const vector<double> &roi_jacobian( const size_t roi ) const { return m_jac_roi[roi]; }
+  const vector<double> &roi_residuals( const size_t roi ) const { return m_residuals[roi]; }
   bool roi_ok( const size_t roi ) const { return m_have_point && m_ok[roi]; }
   bool have_jacobians() const { return m_have_point && m_have_jacobians; }
 
@@ -5272,11 +5374,14 @@ static void check_joint_fit_covariance( const PeakFitDiffCostFunction &cost_func
  solution is kept.  (In a joint fit of several ROIs with shared skew, refitting the sparse ROIs also
  moves the shared parameters, so the other ROIs change a little too.)
 
+ A joint fit holds the parameters its bounds block (see `solve` below), unless `active_set` is false.
+
  Returns the fitted peaks, and the raw fit parameter/uncertainty/covariance data.
  Throws on failure.  If `cancel_flag` is set during the solve, returns with `cancelled` set.
  */
 static CeresFitResult run_ceres_fit( PeakFitDiffCostFunction &cost_functor, const size_t total_num_peaks,
-                                     const std::shared_ptr<const std::atomic<bool>> &cancel_flag )
+                                     const std::shared_ptr<const std::atomic<bool>> &cancel_flag,
+                                     const bool active_set )
 {
   const size_t num_fit_pars = cost_functor.number_parameters();
   const PeakFitDiffCostFunction::ProblemSetup prob_setup = cost_functor.get_problem_setup();
@@ -5526,10 +5631,128 @@ static CeresFitResult run_ceres_fit( PeakFitDiffCostFunction &cost_functor, cons
     record_solve_diagnostics( summary );
   };//ceres_solve
 
+  // The free parameters of a joint fit that are on one of their bounds with the cost's gradient
+  //  pointing out of it - from the gradient at `parameters` of the problem as it is weighted now.
+  //  Sorted.
+  const auto bound_blocked_parameters = [&]() -> vector<int> {
+    vector<int> blocked;
+    joint->forget_last_point();
+    joint->set_values( parameters );
+    joint->evaluate_all( true );
+
+    // Whether the parameter is blocked by a bound it is on, given the cost's derivative with respect
+    //  to it (both are checked: the two bounds can be equal).
+    const auto is_blocked = [&]( const size_t index, const double gradient ) -> bool {
+      const std::optional<double> &lower = prob_setup.m_lower_bounds[index];
+      const std::optional<double> &upper = prob_setup.m_upper_bounds[index];
+      const bool at_lower = lower.has_value()
+                            && (parameters[index] <= (*lower + 1.0E-9*std::max( 1.0, fabs(*lower) )));
+      const bool at_upper = upper.has_value()
+                            && (parameters[index] >= (*upper - 1.0E-9*std::max( 1.0, fabs(*upper) )));
+      return (at_lower && (gradient > 0.0)) || (at_upper && (gradient < 0.0));
+    };
+
+    const size_t nskew = joint->num_skew_free();
+    vector<double> skew_gradient( nskew, 0.0 );
+    for( size_t r = 0; r < joint->num_rois(); ++r )
+    {
+      if( !joint->roi_in_problem( r ) )
+        continue;
+      if( !joint->roi_ok( r ) )
+        return {};  //(the solve that got here would not have, either)
+
+      const vector<double> &res = joint->roi_residuals( r );
+      const vector<double> &jac_roi = joint->roi_jacobian( r ), &jac_skew = joint->skew_jacobian( r );
+      const size_t nfree = joint->num_roi_free( r );
+      for( size_t i = 0; i < res.size(); ++i )
+        for( size_t k = 0; k < nskew; ++k )
+          skew_gradient[k] += res[i] * jac_skew[i*nskew + k];
+
+      for( size_t k = 0; k < nfree; ++k )
+      {
+        const size_t index = joint->roi_free( r )[k];
+        const std::optional<double> &lower = prob_setup.m_lower_bounds[index];
+        const std::optional<double> &upper = prob_setup.m_upper_bounds[index];
+        if( !lower.has_value() && !upper.has_value() )
+          continue;
+        double gradient = 0.0;
+        for( size_t i = 0; i < res.size(); ++i )
+          gradient += res[i] * jac_roi[i*nfree + k];
+        if( is_blocked( index, gradient ) )
+          blocked.push_back( static_cast<int>(index) );
+      }
+    }//for( loop over ROIs )
+
+    for( size_t k = 0; k < nskew; ++k )
+    {
+      const size_t index = joint->skew_free()[k];
+      if( is_blocked( index, skew_gradient[k] ) )
+        blocked.push_back( static_cast<int>(index) );
+    }
+
+    joint->forget_last_point();
+    std::sort( begin(blocked), end(blocked) );
+    return blocked;
+  };//bound_blocked_parameters
+
+  // One solve of a joint fit from `parameters` with the parameters `blocked` (whole-vector indices)
+  //  also held.  Returns 1 if it ran (`parameters` then at the best point found), 0 if it could not,
+  //  and -1 if cancelled.
+  const auto solve_held = [&]( const vector<int> &blocked ) -> int {
+    PeakFitDiffCostFunction::ProblemSetup held_setup = prob_setup;
+    held_setup.m_parameters = parameters;
+    held_setup.m_constant_parameters.insert( end(held_setup.m_constant_parameters), begin(blocked), end(blocked) );
+    std::sort( begin(held_setup.m_constant_parameters), end(held_setup.m_constant_parameters) );
+    held_setup.m_constant_parameters.erase( std::unique( begin(held_setup.m_constant_parameters),
+                                                         end(held_setup.m_constant_parameters) ),
+                                            end(held_setup.m_constant_parameters) );
+    if( held_setup.m_constant_parameters.size() >= num_fit_pars )
+      return 0;
+
+    JointFitBlocks held_blocks( cost_functor, held_setup );
+    std::shared_ptr<ceres::ParameterBlockOrdering> held_ordering;
+    std::unique_ptr<ceres::Problem> held_problem = make_joint_problem( held_blocks, held_setup, false,
+                                                                       held_ordering );
+    if( !held_problem->NumResidualBlocks() )
+      return 0;
+
+    ceres::Solver::Summary summary;
+    const auto held_solve = [&]( const int max_iterations ){
+      options.max_num_iterations = max_iterations;
+      options.linear_solver_ordering = std::make_shared<ceres::ParameterBlockOrdering>( *held_ordering );
+      summary = ceres::Solver::Summary();
+      ceres::Solve( options, held_problem.get(), &summary );
+      // (the ordering points to `held_blocks`' memory, which goes away with this lambda's caller)
+      options.linear_solver_ordering.reset();
+      options.max_num_iterations = max_num_iterations;
+      record_solve_diagnostics( summary );
+    };
+
+    held_solve( max_num_iterations );
+
+    // As for the unheld solve: one that ran out of iterations is given another go, from where it
+    //  stopped (Ceres leaves the blocks at the best point it found).
+    if( !was_cancelled() && (summary.termination_type == ceres::NO_CONVERGENCE) )
+    {
+      held_solve( 5000 );
+      tl_fit_objective_diagnostics.num_iteration_limit_retries += 1;
+    }
+
+    if( was_cancelled() )
+      return -1;
+
+    if( (summary.termination_type != ceres::CONVERGENCE)
+       && (summary.termination_type != ceres::USER_SUCCESS) )
+      return 0;
+
+    held_blocks.get_values( parameters );
+    return 1;
+  };//solve_held
+
   // Solves from the current `parameters`, retrying from where it stopped if it did not converge, and
   //  then with numerical differentiation if that failed too (which replaces `problem`).  Returns
   //  false if cancelled; throws if the solve fails.
-  const auto solve = [&]() -> bool {
+  const auto solve_plain = [&]() -> bool {
     options.max_num_iterations = max_num_iterations;
 
     // (the functor's channel variances may have been changed since the last solve)
@@ -5676,6 +5899,70 @@ static CeresFitResult run_ceres_fit( PeakFitDiffCostFunction &cost_functor, cons
     }//switch( summary.termination_type )
 
     return true;
+  };//solve_plain lambda
+
+
+  // Ceres takes a bound into account only by projecting each trust-region step back onto it, but
+  //  predicts the step's gain from the unprojected step.  So a parameter pressed against a bound -
+  //  in a joint fit, typically a ROI's width, mean or CDF step at the limit `SmallRefinementOnly`
+  //  gives it, or a skew value at the end of its range - caps the ratio of the actual to the
+  //  predicted gain: every step is taken, yet the trust region shrinks by ~1.7x each time, and the
+  //  solve ends on the function tolerance far from the minimum (each IRLS pass's fresh trust region
+  //  then crawls it a little further).  So a joint fit holds those parameters: each round finds the parameters
+  //  blocked at the current point, and solves with them held (or, with none, without), until the
+  //  set found is the one just held.  (Single-ROI fits do not: see `PeakFitCostFunction`.)
+  //  Returns false if cancelled; throws if the solve fails.
+  const auto solve = [&]() -> bool {
+    if( !joint || !active_set )
+      return solve_plain();
+
+    // Whether a solve in this call has already got somewhere: a later one that fails then leaves
+    //  `parameters` as that one left them, rather than failing the fit.
+    bool solved = false;
+
+    // The unheld solve; returns 1 if it ran, -1 if cancelled, and 0 if it failed after an earlier
+    //  solve of this call did not (without one, a failure throws, as it always has).
+    const auto unheld_solve = [&]() -> int {
+      if( !solved )
+        return solve_plain() ? 1 : -1;
+
+      const vector<double> before = parameters;
+      try
+      {
+        return solve_plain() ? 1 : -1;
+      }catch( std::exception & )
+      {
+        parameters = before;
+        return 0;
+      }
+    };//unheld_solve
+
+    vector<int> held;
+    for( size_t round = 0; round < sm_max_active_set_rounds; ++round )
+    {
+      const vector<int> blocked = bound_blocked_parameters();
+      if( round && (blocked == held) )
+        break;
+
+      const int status = blocked.empty() ? unheld_solve() : solve_held( blocked );
+      if( status < 0 )
+        return false;
+
+      if( status == 0 )
+      {
+        // A held solve that could not run or did not converge: as the solve has always been, if
+        //  nothing else has run yet
+        if( !solved && !blocked.empty() && (unheld_solve() < 0) )
+          return false;
+        break;
+      }
+
+      solved = true;
+      held = blocked;
+    }//for( rounds of holding the bound-blocked parameters )
+
+    joint->forget_last_point();
+    return true;
   };//solve lambda
 
   CeresFitResult result;
@@ -5798,6 +6085,10 @@ static CeresFitResult run_ceres_fit( PeakFitDiffCostFunction &cost_functor, cons
     tl_fit_objective_diagnostics.irls_converged = false;
   }//try / catch( IRLS refit )
 
+  // For a joint fit with the active set: the parameters a bound blocks at the point reported, as the
+  //  fit is now weighted - which a solve that was undone, above, does not change.
+  if( joint && active_set )
+    result.held_parameters = bound_blocked_parameters();
 
   {// For evaluation tools: the free parameters that ended on one of their bounds
     size_t num_on_bound = 0;
@@ -6039,6 +6330,113 @@ static vector<PeakDef> polish_rois_at_joint_skew( const vector<PeakDef> &joint_p
 
   return answer;
 }//polish_rois_at_joint_skew(...)
+
+
+/** Whether the last solve of a joint fit with shared skew (`run_ceres_fit(...)` with the active set)
+ held a shared skew value at its own limit - the end of its whole range (`PeakDef::skew_parameter_range`),
+ not of a refinement window.
+ */
+static bool shared_skew_held_at_limit( const PeakFitDiffCostFunction &functor, const PeakDef::SkewType skew_type,
+                                       const CeresFitResult &result )
+{
+  // The coefficient each value of the skew block is of: the skew values, then the upper-energy anchors
+  //  of those that depend on energy (when the fit has that dependence)
+  const size_t num_skew_pars = PeakDef::num_skew_parameters( skew_type );
+  vector<PeakDef::CoefficientType> coefs;
+  for( size_t i = 0; i < num_skew_pars; ++i )
+    coefs.push_back( PeakDef::CoefficientType( static_cast<int>(PeakDef::SkewPar0) + static_cast<int>(i) ) );
+  for( size_t i = 0; functor.m_fit_skew_energy_dependence && (i < num_skew_pars); ++i )
+  {
+    if( PeakDef::is_energy_dependent( skew_type, coefs[i] ) )
+      coefs.push_back( coefs[i] );
+  }
+
+  const size_t num_skew_block = std::min( functor.skew_parameter_count(), coefs.size() );
+  for( const int index : result.held_parameters )
+  {
+    if( (index < 0) || (static_cast<size_t>(index) >= num_skew_block)
+       || (static_cast<size_t>(index) >= result.parameters.size()) )
+      continue;
+
+    double lower = 0.0, upper = 0.0, start = 0.0, step = 0.0;
+    if( !PeakDef::skew_parameter_range( skew_type, coefs[index], lower, upper, start, step ) )
+      continue;
+
+    const double value = result.parameters[index];
+    if( (fabs(value - lower) <= 1.0E-9*std::max( 1.0, fabs(lower) ))
+       || (fabs(value - upper) <= 1.0E-9*std::max( 1.0, fabs(upper) )) )
+      return true;
+  }//for( loop over the held parameters )
+
+  return false;
+}//shared_skew_held_at_limit(...)
+
+
+/** The statistic a joint fit minimizes, for its peaks `peaks` (by spectrum): the sum over the ROIs of
+ the Poisson deviance of those fit by likelihood, and the chi2 of the others.  Which ROIs are fit by
+ likelihood (the sparse ones, by default) is decided from `classify_by` - so two fits of the same
+ ROIs are scored alike.
+ */
+static double joint_fit_statistic( const vector<vector<PeakDef>> &peaks, const vector<vector<PeakDef>> &classify_by,
+                                   const vector<SpectrumPeaks> &spectra, const Wt::WFlags<PeakFitLMOptions> options,
+                                   const PeakFitDiffCostFunction &functor )
+{
+  const bool all_by_likelihood = (functor.m_objective != FitObjective::NeymanChi2)
+                                 || options.test( PeakFitLMOptions::ForcePoissonLikelihood );
+  const bool none_by_likelihood = !all_by_likelihood
+                                  && options.test( PeakFitLMOptions::NoSparseDataLikelihood );
+
+  // The ROIs of a spectrum's peaks, in order of energy (so the sum is in the same order each run)
+  const auto by_roi = []( const vector<PeakDef> &spec_peaks ) {
+    map<shared_ptr<const PeakContinuum>, vector<shared_ptr<const PeakDef>>> rois;
+    for( const PeakDef &p : spec_peaks )
+      rois[p.continuum()].push_back( make_shared<PeakDef>( p ) );
+
+    vector<pair<shared_ptr<const PeakContinuum>, vector<shared_ptr<const PeakDef>>>> ordered( begin(rois), end(rois) );
+    std::stable_sort( begin(ordered), end(ordered), []( const auto &lhs, const auto &rhs ) -> bool {
+      const double lhs_lower = lhs.first ? lhs.first->lowerEnergy() : 0.0;
+      const double rhs_lower = rhs.first ? rhs.first->lowerEnergy() : 0.0;
+      if( lhs_lower != rhs_lower )
+        return lhs_lower < rhs_lower;
+      const double lhs_upper = lhs.first ? lhs.first->upperEnergy() : 0.0;
+      const double rhs_upper = rhs.first ? rhs.first->upperEnergy() : 0.0;
+      if( lhs_upper != rhs_upper )
+        return lhs_upper < rhs_upper;
+      return (lhs.second.empty() || rhs.second.empty()) ? false : (lhs.second.front()->mean() < rhs.second.front()->mean());
+    } );
+    return ordered;
+  };
+
+  double total = 0.0;
+  for( size_t spec_index = 0; (spec_index < peaks.size()) && (spec_index < spectra.size()); ++spec_index )
+  {
+    const shared_ptr<const SpecUtils::Measurement> &data = spectra[spec_index].data;
+
+    set<pair<double,double>> sparse_rois;  //by energy range
+    if( !all_by_likelihood && !none_by_likelihood && (spec_index < classify_by.size()) )
+    {
+      for( const auto &roi : by_roi( classify_by[spec_index] ) )
+      {
+        if( roi.first && is_sparse_roi( roi.second, data ) )
+          sparse_rois.insert( { roi.first->lowerEnergy(), roi.first->upperEnergy() } );
+      }
+    }//if( which ROIs are fit by likelihood depends on the data )
+
+    for( const auto &roi : by_roi( peaks[spec_index] ) )
+    {
+      const shared_ptr<const PeakContinuum> &cont = roi.first;
+      if( !cont )
+        continue;
+      const int lower_channel = static_cast<int>( data->find_gamma_channel( cont->lowerEnergy() ) );
+      const int upper_channel = static_cast<int>( data->find_gamma_channel( cont->upperEnergy() ) );
+      const bool by_likelihood = all_by_likelihood
+                                 || (sparse_rois.count( { cont->lowerEnergy(), cont->upperEnergy() } ) > 0);
+      total += roi_fit_statistic( roi.second, data, lower_channel, upper_channel, by_likelihood );
+    }
+  }//for( loop over spectra )
+
+  return total;
+}//joint_fit_statistic(...)
 
 
 /** The significance tests and cleanup of a fit's peaks, for one spectrum: removes peaks that are not
@@ -6293,90 +6691,152 @@ MultiSpectrumFitResults fit_peaks_in_spectra_LM( const vector<SpectrumPeaks> &sp
     bool have_skew_relation = false;
 
     {// Begin joint fit
+      // The joint fit: the fit of all the ROIs together, then the per-ROI polish (and the joint fit
+      //  again from it).  Leaves the peaks by spectrum in `fit_peaks`, and the joint fit kept in
+      //  `fit_result`.  Throws if cancelled.
+      const auto fit_jointly = [&]( PeakFitDiffCostFunction &cost_functor, const bool active_set,
+                                    vector<vector<PeakDef>> &fit_peaks, CeresFitResult &fit_result ) {
+        CeresFitResult ceres_result = run_ceres_fit( cost_functor, num_gauss_peaks, cancel_flag, active_set );
+        if( ceres_result.cancelled )
+          throw runtime_error( "fit cancelled." );
+
+        vector<vector<PeakDef>> joint_peaks = cost_functor.peaks_by_spectrum( std::move(ceres_result.final_peaks) );
+
+        // The joint fit can leave a ROI stuck in a poor state - e.g., one peak of a close doublet slid
+        //  toward its neighbor while the shared skew was far from its final value (AEGIS Eu-152 45/46 keV
+        //  doublet: chi2 41, against 18.7 at the same skew).  So refit each ROI with the joint skew held,
+        //  and if any improved, run the joint fit again from there, keeping whichever is better.
+        if( (cost_functor.m_rois.size() > 1) && (PeakDef::num_skew_parameters( target_skew ) > 0)
+           && !options.test( PeakFitLMOptions::IndependentSkewValues ) )
+        {
+          try
+          {
+            bool any_polished = false;
+            vector<vector<PeakDef>> polished( num_spectra );
+            for( size_t spec_index = 0; spec_index < num_spectra; ++spec_index )
+            {
+              if( !joint_peaks[spec_index].empty() )
+                polished[spec_index] = polish_rois_at_joint_skew( joint_peaks[spec_index], spectra[spec_index].data,
+                                                                 res_type, options, target_skew, cancel_flag );
+              if( polished[spec_index].empty() )
+                polished[spec_index] = joint_peaks[spec_index];
+              else
+                any_polished = true;
+            }//for( loop over spectra )
+
+            if( any_polished && !was_cancelled() )
+            {
+              vector<SpectrumPeaks> polished_ptrs( num_spectra );
+              for( size_t spec_index = 0; spec_index < num_spectra; ++spec_index )
+              {
+                polished_ptrs[spec_index].data = spectra[spec_index].data;
+                for( const PeakDef &p : polished[spec_index] )
+                  polished_ptrs[spec_index].peaks.push_back( make_shared<PeakDef>( p ) );
+              }
+
+              PeakFitDiffCostFunction refit_functor( polished_ptrs, target_skew, res_type, options );
+              const size_t num_skew_block = cost_functor.skew_parameter_count();
+              assert( refit_functor.skew_parameter_count() == num_skew_block );
+              refit_functor.m_skew_block_start.assign( begin(ceres_result.parameters),
+                                                       begin(ceres_result.parameters) + num_skew_block );
+
+              CeresFitResult refit_result = run_ceres_fit( refit_functor, num_gauss_peaks, cancel_flag, active_set );
+              if( refit_result.cancelled )
+                throw runtime_error( "fit cancelled." );
+
+              const size_t num_refit_peaks = refit_result.final_peaks.size();
+              vector<vector<PeakDef>> refit_peaks = refit_functor.peaks_by_spectrum( std::move(refit_result.final_peaks) );
+
+              double refit_chi2 = 0.0, polished_chi2 = 0.0;
+              for( size_t spec_index = 0; spec_index < num_spectra; ++spec_index )
+              {
+                vector<shared_ptr<const PeakDef>> refit_spec_ptrs;
+                for( const PeakDef &p : refit_peaks[spec_index] )
+                  refit_spec_ptrs.push_back( make_shared<PeakDef>( p ) );
+
+                if( !refit_spec_ptrs.empty() )
+                  refit_chi2 += chi2_for_region( refit_spec_ptrs, spectra[spec_index].data, 0, 0 );
+                if( !polished_ptrs[spec_index].peaks.empty() )
+                  polished_chi2 += chi2_for_region( polished_ptrs[spec_index].peaks, spectra[spec_index].data, 0, 0 );
+              }//for( loop over spectra )
+
+              if( (num_refit_peaks == num_gauss_peaks) && (refit_chi2 <= polished_chi2) )
+              {
+                joint_peaks = std::move( refit_peaks );
+                ceres_result = std::move( refit_result );
+              }else
+              {
+                // The skew relation (ceres_result.parameters) is unchanged by the polish
+                joint_peaks = std::move( polished );
+              }
+            }//if( any_polished )
+          }catch( std::exception &e )
+          {
+  #if( PRINT_VERBOSE_PEAK_FIT_LM_INFO )
+            cerr << "fit_peaks_in_spectra_LM: per-ROI polish failed: " << e.what() << endl;
+  #endif
+          }
+        }//if( a shared skew over multiple ROIs )
+
+        if( was_cancelled() )
+          throw runtime_error( "fit cancelled." );
+
+        fit_peaks = std::move( joint_peaks );
+        fit_result = std::move( ceres_result );
+      };//fit_jointly
+
       // PeakFitDiffCostFunction handles VoigtPlusBortel exception and multi-ROI grouping internally
       PeakFitDiffCostFunction cost_functor( to_fit, target_skew, res_type, options );
+      CeresFitResult ceres_result;
+      fit_jointly( cost_functor, true, joint_peaks, ceres_result );
 
-      CeresFitResult ceres_result = run_ceres_fit( cost_functor, num_gauss_peaks, cancel_flag );
-      if( ceres_result.cancelled )
-        throw runtime_error( "fit cancelled." );
-
-      joint_peaks = cost_functor.peaks_by_spectrum( std::move(ceres_result.final_peaks) );
-
-      // The joint fit can leave a ROI stuck in a poor state - e.g., one peak of a close doublet slid
-      //  toward its neighbor while the shared skew was far from its final value (AEGIS Eu-152 45/46 keV
-      //  doublet: chi2 41, against 18.7 at the same skew).  So refit each ROI with the joint skew held,
-      //  and if any improved, run the joint fit again from there, keeping whichever is better.
-      if( (cost_functor.m_rois.size() > 1) && (PeakDef::num_skew_parameters( target_skew ) > 0)
-         && !options.test( PeakFitLMOptions::IndependentSkewValues ) )
+      // The active set (see `run_ceres_fit(...)`) converges to a constrained minimum.  When that holds a
+      //  shared skew value at its own limit (e.g., a tail at zero), the fit without it - which keeps
+      //  taking steps that can leave the limit - has been seen to end in a lower one (2026-11: an
+      //  ExGauss fit with both tail values at zero, 89 lower; a 235U ExpGaussExp fit, 28 lower).  So
+      //  then the fit is also made without the active set, and the better kept.
+      //
+      //  What it cost and bought, 2026-11 (107 fits of JRC and other HPGe spectra, joint and Make DRF;
+      //  see scratch/20261127_joint_converge/BEFORE_AFTER.md, kept outside the repository):
+      //   - Fires in 40 of the 107 (17 of 19 DSCB, 6 GADRAS, 8 ExpGaussExp, 5 ExGauss, 4 GaussExp),
+      //     as with the window gone many skew values end on their own limits.  Changes 3, all lower:
+      //     the 89 and 28 above, and a 0.09.  Of 58 second fits, 3 were kept.
+      //   - Costs +49 % line-search steps over the fit without it; a fit it fires on takes up to
+      //     1.5-2.3x Phase 5's time (all together still ~0.7x Phase 5's).  In Make DRF it fires in
+      //     15 of 32 fits, every round it is called, and changed none (e.g., at 6 cm DSCB 0.6 -> 4.1 s).
+      //   - Alternatives measured: firing only when the value sits at its "no skew" limit
+      //     (`PeakDef::skew_no_skew_value`) gave the same results on all 107, firing in 19, +16 % -
+      //     but lost gains on synthetic shape-mismatch fits (DSCB with n at 100: 5023 -> 5676);
+      //     skipping it after Make DRF's first round was not measured.  Kept as is, the more general
+      //     test, for robustness.
+      if( shared_skew_held_at_limit( cost_functor, target_skew, ceres_result ) )
       {
         try
         {
-          bool any_polished = false;
-          vector<vector<PeakDef>> polished( num_spectra );
-          for( size_t spec_index = 0; spec_index < num_spectra; ++spec_index )
+          PeakFitDiffCostFunction other_functor( to_fit, target_skew, res_type, options );
+          vector<vector<PeakDef>> other_peaks;
+          CeresFitResult other_result;
+          fit_jointly( other_functor, false, other_peaks, other_result );
+
+          const auto num_peaks = []( const vector<vector<PeakDef>> &by_spectrum ) -> size_t {
+            size_t n = 0;
+            for( const vector<PeakDef> &peaks : by_spectrum )
+              n += peaks.size();
+            return n;
+          };
+
+          if( (num_peaks( other_peaks ) == num_peaks( joint_peaks ))
+             && (joint_fit_statistic( other_peaks, joint_peaks, spectra, options, cost_functor )
+                 < joint_fit_statistic( joint_peaks, joint_peaks, spectra, options, cost_functor )) )
           {
-            if( !joint_peaks[spec_index].empty() )
-              polished[spec_index] = polish_rois_at_joint_skew( joint_peaks[spec_index], spectra[spec_index].data,
-                                                               res_type, options, target_skew, cancel_flag );
-            if( polished[spec_index].empty() )
-              polished[spec_index] = joint_peaks[spec_index];
-            else
-              any_polished = true;
-          }//for( loop over spectra )
-
-          if( any_polished && !was_cancelled() )
-          {
-            vector<SpectrumPeaks> polished_ptrs( num_spectra );
-            for( size_t spec_index = 0; spec_index < num_spectra; ++spec_index )
-            {
-              polished_ptrs[spec_index].data = spectra[spec_index].data;
-              for( const PeakDef &p : polished[spec_index] )
-                polished_ptrs[spec_index].peaks.push_back( make_shared<PeakDef>( p ) );
-            }
-
-            PeakFitDiffCostFunction refit_functor( polished_ptrs, target_skew, res_type, options );
-            const size_t num_skew_block = cost_functor.skew_parameter_count();
-            assert( refit_functor.skew_parameter_count() == num_skew_block );
-            refit_functor.m_skew_block_start.assign( begin(ceres_result.parameters),
-                                                     begin(ceres_result.parameters) + num_skew_block );
-
-            CeresFitResult refit_result = run_ceres_fit( refit_functor, num_gauss_peaks, cancel_flag );
-            if( refit_result.cancelled )
-              throw runtime_error( "fit cancelled." );
-
-            const size_t num_refit_peaks = refit_result.final_peaks.size();
-            vector<vector<PeakDef>> refit_peaks = refit_functor.peaks_by_spectrum( std::move(refit_result.final_peaks) );
-
-            double refit_chi2 = 0.0, polished_chi2 = 0.0;
-            for( size_t spec_index = 0; spec_index < num_spectra; ++spec_index )
-            {
-              vector<shared_ptr<const PeakDef>> refit_spec_ptrs;
-              for( const PeakDef &p : refit_peaks[spec_index] )
-                refit_spec_ptrs.push_back( make_shared<PeakDef>( p ) );
-
-              if( !refit_spec_ptrs.empty() )
-                refit_chi2 += chi2_for_region( refit_spec_ptrs, spectra[spec_index].data, 0, 0 );
-              if( !polished_ptrs[spec_index].peaks.empty() )
-                polished_chi2 += chi2_for_region( polished_ptrs[spec_index].peaks, spectra[spec_index].data, 0, 0 );
-            }//for( loop over spectra )
-
-            if( (num_refit_peaks == num_gauss_peaks) && (refit_chi2 <= polished_chi2) )
-            {
-              joint_peaks = std::move( refit_peaks );
-              ceres_result = std::move( refit_result );
-            }else
-            {
-              // The skew relation (ceres_result.parameters) is unchanged by the polish
-              joint_peaks = std::move( polished );
-            }
-          }//if( any_polished )
-        }catch( std::exception &e )
+            joint_peaks = std::move( other_peaks );
+            ceres_result = std::move( other_result );
+          }
+        }catch( std::exception & )
         {
-#if( PRINT_VERBOSE_PEAK_FIT_LM_INFO )
-          cerr << "fit_peaks_in_spectra_LM: per-ROI polish failed: " << e.what() << endl;
-#endif
+          // Keep the active-set fit (cancellation is checked just below)
         }
-      }//if( a shared skew over multiple ROIs )
+      }//if( a shared skew value is held at its limit )
 
       if( was_cancelled() )
         throw runtime_error( "fit cancelled." );
