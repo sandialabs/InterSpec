@@ -6797,7 +6797,7 @@ MultiSpectrumFitResults fit_peaks_in_spectra_LM( const vector<SpectrumPeaks> &sp
       //  then the fit is also made without the active set, and the better kept.
       //
       //  What it cost and bought, 2026-11 (107 fits of JRC and other HPGe spectra, joint and Make DRF;
-      //  see scratch/20261127_joint_converge/BEFORE_AFTER.md, kept outside the repository):
+      //  see scratch/20261128_joint_fit_work/3_joint_converge/BEFORE_AFTER.md - local, not in git):
       //   - Fires in 40 of the 107 (17 of 19 DSCB, 6 GADRAS, 8 ExpGaussExp, 5 ExGauss, 4 GaussExp),
       //     as with the window gone many skew values end on their own limits.  Changes 3, all lower:
       //     the 89 and 28 above, and a 0.09.  Of 58 second fits, 3 were kept.
