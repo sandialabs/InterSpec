@@ -40,6 +40,11 @@ namespace rapidxml
   template<class Ch> class xml_document;
 }//namespace rapidxml
 
+namespace ceelo
+{
+  class ContentHasher;
+}//namespace ceelo
+
 
 /** Optional uncertainty description for a detector efficiency curve.
 
@@ -257,8 +262,8 @@ public:
                               const std::map<std::string,std::string> &parts,
                               const std::string &prefix );
 
-  /** Combines all defined content into `seed` via boost::hash_combine. */
-  void appendToHash( std::size_t &seed ) const;
+  /** Feeds all defined content to `hasher` (for the hash of a detector with content newer than v1.0.14). */
+  void appendToHash( ceelo::ContentHasher &hasher ) const;
 
   /** Exact (bitwise) comparison of all members. */
   bool operator==( const DetectorEfficiencyUncert &rhs ) const;
@@ -523,8 +528,8 @@ public:
   /** Parses a "MeasuredEffPoints" node; throws std::runtime_error on error. */
   void fromXml( const ::rapidxml::xml_node<char> *node );
 
-  /** Combines all content into `seed` via boost::hash_combine. */
-  void appendToHash( std::size_t &seed ) const;
+  /** Feeds all content to `hasher` (for the hash of a detector with content newer than v1.0.14). */
+  void appendToHash( ceelo::ContentHasher &hasher ) const;
 
   bool operator==( const MeasuredDrfPoints &rhs ) const;
 
@@ -700,8 +705,8 @@ public:
                               const std::map<std::string,std::string> &parts,
                               const std::string &prefix );
 
-  /** Combines all defined content into `seed` via boost::hash_combine. */
-  void appendToHash( std::size_t &seed ) const;
+  /** Feeds all defined content to `hasher` (for the hash of a detector with content newer than v1.0.14). */
+  void appendToHash( ceelo::ContentHasher &hasher ) const;
 
   /** Exact (bitwise) comparison of all members (availability-only for the
    parsed formula function).

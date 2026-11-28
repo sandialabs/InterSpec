@@ -32,11 +32,15 @@
 #include <map>
 #include <array>
 #include <cmath>
+#include <limits>
 #include <string>
 #include <vector>
 #include <fstream>
 #include <sstream>
 #include <iostream>
+#include <functional>
+
+#include <boost/version.hpp>
 
 #include "SpecUtils/Filesystem.h"
 #include "SpecUtils/StringAlgo.h"
@@ -53,6 +57,7 @@
 #include "InterSpec/MassAttenuationTool.h"
 
 #include "cross_sections/CrossSectionData.h"
+#include "io/ContentHasher.h"
 #include "io/DetectorResponse.h"
 
 using namespace std;
@@ -781,13 +786,21 @@ BOOST_AUTO_TEST_CASE( test_shipped_gadras_drfs_unchanged )
   const string base = SpecUtils::append_path( g_data_dir, "GenericGadrasDetectors" );
   BOOST_REQUIRE_MESSAGE( SpecUtils::is_directory(base), "Missing " + base );
 
-  // 2026-11-24: "HPGe 10%" moves, deliberately - CeeLoUtils::restateOnActiveFace puts it on its
+  // Re-recorded 2026-11-27 (on macOS arm64) for a platform-independent definition.  Every one of these has
+  //  content newer than InterSpec v1.0.14 (a total-efficiency curve; all but "HPGe 40%" also a geometry and
+  //  a curve-transfer response), so it is hashed through ceelo::ContentHasher (64-bit FNV-1a over fixed-width
+  //  little-endian values - DetectorPeakResponse::stableHashValue), not boost::hash_combine on a size_t,
+  //  whose values depend on the word size and Boost version.  And its response is identified by its
+  //  recipe - the geometry it was traced through and the transfer settings, each number at float
+  //  precision, and its tables only quantized - rather than by the tables' exact values, whose last bits
+  //  can differ between compilers and math libraries (see add_ceelo_response_identity in DetectorPeakResponse.cpp, and
+  //  test_shipped_gadras_drf_hash_ignores_response_rounding).  Before, the values below were Linux ones
+  //  that macOS never reproduced.  A detector v1.0.14 could have stored keeps its boost hash.
+  //
+  // 2026-11-24: "HPGe 10%" moved, deliberately - CeeLoUtils::restateOnActiveFace puts it on its
   //  active crystal face (its 1.2 mm dead layer makes that 52.9 mm across and 6.2 mm back, vs the
   //  55.3 mm / 5 mm GADRAS states), re-quoting its Efficiency.csv curve x1.093 so every far-field
-  //  efficiency is unchanged.  The other twelve are bit-for-bit what they were (verified on macOS,
-  //  whose clang gives different hashes than the Linux values below for all of them).  Its entry is
-  //  0 - warned about, not checked - until it is re-recorded with --record-gadras-hashes on Linux
-  //  (the old Linux value was 15868306160279589289).
+  //  efficiency is unchanged.
   //
   // name -> hash, re-recorded 2026-11-11 (--record-gadras-hashes): the baseline had gone stale in
   //  committed code, with 12 of 13 differing at 1a691640.  The CeeLo response work since 11-02 (side & back incidence responses, the full-spectrum approximation,
@@ -828,23 +841,23 @@ BOOST_AUTO_TEST_CASE( test_shipped_gadras_drfs_unchanged )
   //  on the DRF and attaching a measured-curve transfer response to it - deliberately: they answer
   //  off-axis and near-field now.
   //
-  //  "HPGe 40%" is the one entry that never changes: its Detector.dat states a zero crystal length
-  //  (parameter 10), so no geometry can be built for it, it carries no CeeLo response, and it keeps
-  //  the flat-disk treatment.  If that data file is ever corrected, this hash moves too.
+  //  "HPGe 40%" changed only with the 2026-11-27 hash definition: its Detector.dat states a zero crystal
+  //  length (parameter 10), so no geometry can be built for it, it carries no CeeLo response, and it
+  //  keeps the flat-disk treatment.  If that data file is ever corrected, this hash moves too.
   static const std::map<string,uint64_t> sm_expected = {
-    { "HPGe 10%", 0ull },  //restated 2026-11-24 - see above; record on Linux
-    { "HPGe 20%", 15963005348349011949ull },
-    { "HPGe 40%", 11793998863736797277ull },
-    { "LaBr 10%", 2569978972837259952ull },
-    { "LaBr 5%", 1963266313632310317ull },
-    { "NaI 10%", 2389213144760221116ull },
-    { "NaI 12%", 5818195351422606132ull },
-    { "NaI 1x1", 16566449193565827550ull },
-    { "NaI 25%", 3990384251145164456ull },
-    { "NaI 2x2", 7742908148380759215ull },
-    { "NaI 30%", 4947827741542378314ull },
-    { "NaI 3x3", 7589943717332403011ull },
-    { "NaI 5%", 673031480929778251ull }
+    { "HPGe 10%", 10162351888098245731ull },
+    { "HPGe 20%", 12717163197493702645ull },
+    { "HPGe 40%", 1262458908536986000ull },
+    { "LaBr 10%", 14242542045788751632ull },
+    { "LaBr 5%", 13288975255213718184ull },
+    { "NaI 10%", 14852890441122601507ull },
+    { "NaI 12%", 14317860594554181330ull },
+    { "NaI 1x1", 17390381420744773600ull },
+    { "NaI 25%", 16824841165467163120ull },
+    { "NaI 2x2", 9572575831926943547ull },
+    { "NaI 30%", 14012789355135379996ull },
+    { "NaI 3x3", 14074297860172810939ull },
+    { "NaI 5%", 3167928475348030607ull }
   };
 
   bool record = false;
@@ -901,6 +914,166 @@ BOOST_AUTO_TEST_CASE( test_shipped_gadras_drfs_unchanged )
     BOOST_CHECK_MESSAGE( checked >= 13, "Only checked " + std::to_string(checked)
                          + " shipped detectors" );
 }//test_shipped_gadras_drfs_unchanged
+
+
+/** A detector InterSpec v1.0.14 could have stored keeps the boost::hash_combine hash it had then (users'
+ databases and parent-hash lineage hold it), and one with anything newer is hashed through ceelo::ContentHasher,
+ whose values do not depend on the platform.
+ */
+BOOST_AUTO_TEST_CASE( test_drf_hash_paths )
+{
+  // ceelo::ContentHasher: the fixed-width little-endian encoding, against a value computed independently
+  //  from it (Python, 2026-11-27): 1.5, "Ge", 7, -2, 0.25, -0.0 (as +0), true.
+  {
+    ceelo::ContentHasher hasher;
+    hasher.number( 1.5 );
+    hasher.text( "Ge" );
+    hasher.integer( 7 );
+    hasher.integer( -2 );
+    hasher.number( 0.25 );
+    hasher.number( -0.0 );
+    hasher.flag( true );
+    BOOST_CHECK_EQUAL( hasher.value(), 6054918162008936980ull );
+  }
+
+  // Two hand-built v1.0.14-style detectors (no newer content) keep their boost hash.  Those values depend
+  //  on std::size_t and on the Boost version (>= 1.81 changed the algorithm) - deliberately, as stored -
+  //  so they are only checked where they were recorded: a 64-bit build with Boost >= 1.81.
+  const auto legacy_drf = []( const DetectorPeakResponse::EffGeometryType geom, const double setback ){
+    DetectorPeakResponse drf( "synthetic", "a hand-built DRF" );
+    drf.fromExpOfLogPowerSeries( { -1.2f, -0.5f, 0.03f }, { 0.1f, 0.02f, 0.001f }, 25.0f*PhysicalUnits::cm,
+                                 5.08f*PhysicalUnits::cm, PhysicalUnits::keV, 30.0f, 3000.0f, geom );
+    drf.setFwhmCoefficients( { 1.0f, 2.0f, 0.5f }, DetectorPeakResponse::kSqrtPolynomial );
+    if( setback > 0.0 )
+      drf.setDetectorSetback( setback );
+    return drf;
+  };
+
+  const DetectorPeakResponse intrinsic = legacy_drf( DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic, 0.0 );
+  const DetectorPeakResponse absolute = legacy_drf( DetectorPeakResponse::EffGeometryType::FarFieldAbsolute,
+                                                    1.5f*PhysicalUnits::cm );
+  if( (sizeof(std::size_t) == 8) && (BOOST_VERSION >= 108100) )
+  {
+    BOOST_CHECK_EQUAL( intrinsic.hashValueWithSource( intrinsic.drfSource() ), 5026314057933748442ull );
+    BOOST_CHECK_EQUAL( absolute.hashValueWithSource( absolute.drfSource() ), 5463629159321257120ull );
+  }
+
+  // Newer content moves a detector to the ceelo::ContentHasher hash - a total-efficiency curve here - whose
+  //  value is the same on every platform, so it can be pinned anywhere (recorded 2026-11-28).
+  DetectorPeakResponse with_total = intrinsic;
+  with_total.setTotalEfficiencyCurve( intrinsic.efficiencyCurve() );
+  BOOST_CHECK_EQUAL( with_total.hashValueWithSource( with_total.drfSource() ), 7151591827140898106ull );
+}//test_drf_hash_paths
+
+
+/** A shipped GADRAS detector's hash must be the same on every platform.  Its response is a curve
+ transfer computed as the DRF loads, whose tables differ in their last bits between compilers and math
+ libraries (exp/log, fused multiply-adds); so the DRF hash must not depend on those bits - while still
+ changing when the transfer's recipe, or what the response is, changes.
+ */
+BOOST_AUTO_TEST_CASE( test_shipped_gadras_drf_hash_ignores_response_rounding )
+{
+  BOOST_REQUIRE_MESSAGE( !g_data_dir.empty(), "Need --datadir" );
+  const string base = SpecUtils::append_path( g_data_dir, "GenericGadrasDetectors" );
+  BOOST_REQUIRE_MESSAGE( SpecUtils::is_directory(base), "Missing " + base );
+
+  // A DRF copy carrying a fresh copy of `drf`s response, edited by `edit`.
+  const auto with_edited_response = []( const DetectorPeakResponse &drf,
+                                        const std::function<void(ceelo::DetectorResponse &)> &edit ) {
+    const shared_ptr<ceelo::DetectorResponse> resp
+                     = ceelo::DetectorResponse::from_xml_string( drf.ceeloResponse()->to_xml_string() );
+    edit( *resp );
+    DetectorPeakResponse copy = drf;
+    copy.setCeeloResponse( resp );
+    return copy;
+  };
+
+  // Moves every stored number by one ulp - the size of the difference another platform gives.
+  const auto nudge = []( vector<double> &values ){
+    for( double &v : values )
+      v = std::nextafter( v, std::numeric_limits<double>::infinity() );
+  };
+
+  size_t num_checked = 0;
+  for( const string &dir : SpecUtils::ls_directories_in_directory( base ) )
+  {
+    const string name = SpecUtils::filename( dir );
+    if( !SpecUtils::is_file( SpecUtils::append_path(dir, "Efficiency.csv") ) )
+      continue;
+
+    DetectorPeakResponse drf;
+    BOOST_REQUIRE_NO_THROW( drf.fromGadrasDirectory( dir ) );
+    const shared_ptr<const ceelo::DetectorResponse> resp = drf.ceeloResponse();
+    if( !resp )
+      continue;   //e.g., "HPGe 40%", whose Detector.dat states no crystal length
+    BOOST_REQUIRE( resp->provenance.method == ceelo::ProductionMethod::CurveTransfer );
+
+    const DetectorPeakResponse same = with_edited_response( drf, []( ceelo::DetectorResponse & ){} );
+    BOOST_CHECK_MESSAGE( same.hashValue() == drf.hashValue(), name + ": re-attaching its response moved the hash" );
+
+    uint64_t nudged_content = 0;
+    const DetectorPeakResponse nudged = with_edited_response( drf, [&]( ceelo::DetectorResponse &r ){
+      nudge( r.eta_fep.ln_eta );
+      nudge( r.eta_fep.frac_sigma );
+      for( ceelo::MuTable &t : r.mu_tables )
+      {
+        nudge( t.mu_pe );
+        nudge( t.mu_cs );
+        nudge( t.mu_rs );
+        nudge( t.mu_pp );
+      }
+      nudge( r.tot_eff.ln_b );
+      nudge( r.grounding.knot_ln_energies );
+      nudge( r.grounding.ln_k );
+      nudge( r.grounding.cov );
+      nudged_content = r.content_hash();
+    } );
+    BOOST_CHECK( nudged_content != resp->content_hash() );  //the nudge did change the response
+    BOOST_CHECK_MESSAGE( nudged.hashValue() == drf.hashValue(),
+                         name + ": the last bits of its response's tables moved the DRF hash" );
+
+    const DetectorPeakResponse other_recipe = with_edited_response( drf, []( ceelo::DetectorResponse &r ){
+      r.provenance.kernel_n_rays += 1;
+    } );
+    BOOST_CHECK_MESSAGE( other_recipe.hashValue() != drf.hashValue(), name + ": a different transfer recipe kept the hash" );
+
+    // The recipe's own numbers (a computed crystal radius, mass fractions, ...) are hashed at float
+    //  precision, so their last bits may move too - but a real change in them may not.
+    const DetectorPeakResponse geometry_last_bits = with_edited_response( drf, [&]( ceelo::DetectorResponse &r ){
+      nudge( r.descriptor.dimensions_cm );
+      r.efficiency_scale = std::nextafter( r.efficiency_scale, 2.0*r.efficiency_scale );
+    } );
+    BOOST_CHECK_MESSAGE( geometry_last_bits.hashValue() == drf.hashValue(),
+                         name + ": the last bits of its geometry moved the DRF hash" );
+
+    // A transfer anchored elsewhere (a typed reference distance, an imported grid) differs only in its tables.
+    const DetectorPeakResponse other_anchor = with_edited_response( drf, []( ceelo::DetectorResponse &r ){
+      for( double &v : r.eta_fep.ln_eta )
+        v += 1.0E-3;  //0.1% more efficient everywhere
+    } );
+    BOOST_CHECK_MESSAGE( other_anchor.hashValue() != drf.hashValue(), name + ": a transfer with other tables kept the hash" );
+
+    const DetectorPeakResponse other_geometry = with_edited_response( drf, []( ceelo::DetectorResponse &r ){
+      r.descriptor.dimensions_cm.front() *= 1.0001;
+    } );
+    BOOST_CHECK_MESSAGE( other_geometry.hashValue() != drf.hashValue(), name + ": a different geometry kept the hash" );
+
+    // A response that is data of its own (here, as if Monte Carlo made it) is hashed by its content.
+    const DetectorPeakResponse mc = with_edited_response( drf, []( ceelo::DetectorResponse &r ){
+      r.provenance.method = ceelo::ProductionMethod::FullMc;
+    } );
+    const DetectorPeakResponse mc_nudged = with_edited_response( drf, [&]( ceelo::DetectorResponse &r ){
+      r.provenance.method = ceelo::ProductionMethod::FullMc;
+      nudge( r.eta_fep.ln_eta );
+    } );
+    BOOST_CHECK_MESSAGE( mc.hashValue() != drf.hashValue(), name + ": a Monte Carlo response hashed as a transfer" );
+    BOOST_CHECK_MESSAGE( mc_nudged.hashValue() != mc.hashValue(), name + ": a Monte Carlo response's tables were not hashed" );
+
+    num_checked += 1;
+  }//for( const string &dir : dirs )
+
+  BOOST_CHECK_GE( num_checked, 12u );
+}//test_shipped_gadras_drf_hash_ignores_response_rounding
 
 
 /** Every shipped GADRAS detector that gets a response is put on its active crystal face, so the

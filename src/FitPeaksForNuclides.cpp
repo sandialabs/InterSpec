@@ -2869,7 +2869,18 @@ AutomaticRoiPartitionResult partition_automatic_roi_pair(
     if( chk.valid )
       return r;
 #if( PERFORM_DEVELOPER_CHECKS )
-    assert( 0 && "partition_automatic_roi_pair produced an invalid transaction" );
+    {
+      // The pair can arrive already cutting an atom's core (adjacent cores that overlap, or a
+      //  narrower margin where it was built); only a violation this partition introduced is a bug.
+      const AutomaticRoiTransactionCheck own = validate_automatic_roi_transaction(
+          { left, right }, r.components, r.orphaned_atoms, foreground, fwhm_at_energy,
+          constraints.peak_core_num_fwhm, true );
+      if( !own.valid )
+      {
+        cerr << "partition_automatic_roi_pair produced an invalid transaction: " << own.failure_reason << endl;
+        assert( 0 && "partition_automatic_roi_pair produced an invalid transaction" );
+      }
+    }
 #endif
     if( left.protected_geometry || right.protected_geometry )
       return r;  // cannot merge across protected geometry; keep the (flagged) result
@@ -3652,7 +3663,8 @@ AutomaticRoiTransactionCheck validate_automatic_roi_transaction(
     const std::vector<RoiAtom> &reported_orphans,
     const std::shared_ptr<const SpecUtils::Measurement> &foreground,
     const std::function<double(double)> &fwhm_at_energy,
-    const double peak_core_num_fwhm )
+    const double peak_core_num_fwhm,
+    const bool cores_relative_to_before )
 {
   AutomaticRoiTransactionCheck chk;
 
@@ -3699,6 +3711,16 @@ AutomaticRoiTransactionCheck validate_automatic_roi_transaction(
   const double spec_lo = have_cal ? foreground->gamma_channel_lower( 0 ) : 0.0;
   const double spec_hi = have_cal
       ? foreground->gamma_channel_upper( foreground->num_gamma_channels() - 1 ) : 0.0;
+
+  // Each atom's component extent before the transaction, if cores are only checked against it.
+  std::map<uint64_t,std::pair<double,double>> before_extent;
+  if( cores_relative_to_before )
+  {
+    for( const AutomaticRoiComponent &c : before )
+      for( const RoiAtom &a : c.atoms )
+        before_extent[a.id] = { c.lower, c.upper };
+  }
+
   for( const AutomaticRoiComponent &c : after )
   {
     for( const RoiAtom &a : c.atoms )
@@ -3711,8 +3733,14 @@ AutomaticRoiTransactionCheck validate_automatic_roi_transaction(
       const double hw = atomlayer_core_halfwidth( a.energy, fwhm_at_energy, peak_core_num_fwhm );
       if( std::isfinite(hw) && have_cal )
       {
-        const double clo = std::max( a.energy - hw, spec_lo );
-        const double chi = std::min( a.energy + hw, spec_hi );
+        double clo = std::max( a.energy - hw, spec_lo );
+        double chi = std::min( a.energy + hw, spec_hi );
+        const auto prev = before_extent.find( a.id );
+        if( prev != std::end(before_extent) )
+        {
+          clo = std::max( clo, prev->second.first );
+          chi = std::min( chi, prev->second.second );
+        }
         if( (clo < c.lower - 1.0e-6) || (chi > c.upper + 1.0e-6) )
         {
           std::ostringstream message;
@@ -3949,7 +3977,21 @@ static AutomaticRoiReconcileResult reconcile_automatic_components_impl(
   out.failure_reason = converged ? chk.failure_reason
                                   : "automatic ROI reconciliation did not converge";
 #if( PERFORM_DEVELOPER_CHECKS )
-  assert( out.valid );
+  if( !out.valid )
+  {
+    // As in partition_automatic_roi_pair: the components can arrive already cutting an atom's core,
+    //  and only a violation this reconcile introduced (or not converging) is a bug.
+    const AutomaticRoiTransactionCheck own = converged
+        ? validate_automatic_roi_transaction( before, out.components, out.orphaned_atoms, foreground,
+                                              fwhm_at_energy, constraints.peak_core_num_fwhm, true )
+        : AutomaticRoiTransactionCheck{};
+    if( !own.valid )
+    {
+      cerr << "reconcile_automatic_components: invalid result: "
+           << (converged ? own.failure_reason : out.failure_reason) << endl;
+      assert( 0 && "reconcile_automatic_components produced an invalid result" );
+    }
+  }
 #endif
   return out;
 }//reconcile_automatic_components_impl

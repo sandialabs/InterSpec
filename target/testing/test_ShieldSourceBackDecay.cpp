@@ -797,7 +797,9 @@ namespace
     chi_input.foreground = foreground;
     chi_input.background = background;
     chi_input.foreground_peaks = fore_peaks;
-    chi_input.background_peaks = background ? back_peaks : nullptr;
+    // As the GUI does: background peaks are only handed over for subtraction (create() asserts on
+    //  them otherwise, in dev builds).  Not subtracting still leaves them in the foreground peak.
+    chi_input.background_peaks = (background && background_peak_subtract) ? back_peaks : nullptr;
     chi_input.supplemental_options.compute = false;
 
     const pair<shared_ptr<GammaInteractionCalc::ShieldingSourceChi2Fcn>, ShieldingSourceFitCalc::FitParameters> fcn_pars

@@ -1149,8 +1149,8 @@ BOOST_AUTO_TEST_CASE( solver_fixed_distance )
     BOOST_CHECK_LT( info.solid_angle, 1.0E-4 );
     for( const CascadeInfo::LineFactor &line : info.lines )
       BOOST_CHECK_SMALL( line.factor - 1.0, 1.0E-4 );
-    // The model is the same to a part in 1e5; the answer only to the half percent this problem's two nearby
-    //  minima are apart (chi2 123.1 and 123.7), since which of them a solve ends in turns on its last digits.
+    // The model is the same to a part in 1e5; the answer only to the half percent nearby minima of this
+    //  problem can be apart, since which of them a solve ends in turns on its last digits.
     BOOST_CHECK_CLOSE( mass_fraction( far_sol, "U235" ), u235_off, 1.0 );
     BOOST_CHECK_CLOSE( far_sol.m_chi2, off.m_chi2, 1.0 );
     BOOST_CHECK_EQUAL( far_sol.m_final_parameters.size(), off.m_final_parameters.size() + 1 );
@@ -1160,6 +1160,18 @@ BOOST_AUTO_TEST_CASE( solver_fixed_distance )
   options.rel_eff_curves[0].cascade_summing.distance = 1.0*PhysicalUnits::cm;
   const RelActCalcAuto::RelActAutoSolution near_sol = solve_problem( problem, options );
   BOOST_REQUIRE( near_sol.m_phys_model_results[0] && near_sol.m_phys_model_results[0]->cascade_summing );
+
+  // The spectrum is of a 100 g, 60%-enriched uranium-metal sphere 1.08 cm in radius (about 1 m away), so its
+  //  self-attenuation is large - 41 g/cm2 through its centre, 27 g/cm2 along a mean chord - and the factors
+  //  checked below are those of a thick source.  (Until 2026-11-27 the automated-search peaks led the solve
+  //  to a thin source behind ~2 cm of iron instead, at 25% U-235: a wrong basin of nearly the same chi2.)
+  {
+    const auto &self_atten = near_sol.m_phys_model_results[0]->self_atten;
+    BOOST_REQUIRE( self_atten.has_value() );
+    const double areal_density = self_atten->areal_density / (PhysicalUnits::g/PhysicalUnits::cm2);
+    BOOST_CHECK_MESSAGE( areal_density > 10.0, "the fit's self-attenuation is " << areal_density
+                         << " g/cm2 - not the thick source the spectrum is of" );
+  }
   {
     const CascadeInfo &info = *near_sol.m_phys_model_results[0]->cascade_summing;
     BOOST_CHECK( !info.distance_was_fit );
@@ -1184,22 +1196,25 @@ BOOST_AUTO_TEST_CASE( solver_fixed_distance )
       return answer;
     };
 
-    // U-235's 185.7 keV and Pa-234m's 766.4 keV have little in coincidence; 202.1 and 258.3 keV a lot.  (This
-    //  fit puts 2 cm of iron in front of the source, whose scattered photons add to every line's loss.)
+    // U-235's 185.7 keV and Pa-234m's 766.4 keV have little in coincidence; 202.1 and 258.3 keV a lot.  (In this
+    //  thick source a line's factor is averaged over the depths its own photons escape from, which also sets
+    //  how its coincident partners are attenuated on the way out - so 258.3 keV loses ~21%.)
     BOOST_CHECK_SMALL( factor( "U235", 185.71 ) - 1.0, 5.0E-3 );
     BOOST_CHECK_SMALL( factor( "U238", 766.37 ) - 1.0, 2.0E-2 );
     BOOST_CHECK_LT( factor( "U235", 202.11 ), 0.99 );
     BOOST_CHECK_GT( factor( "U235", 202.11 ), 0.90 );
     BOOST_CHECK_LT( factor( "U238", 258.26 ), 0.98 );
-    BOOST_CHECK_GT( factor( "U238", 258.26 ), 0.80 );
+    BOOST_CHECK_GT( factor( "U238", 258.26 ), 0.75 );
     BOOST_CHECK_LT( 1.0 - factor( "U238", 766.37 ), 0.25*(1.0 - factor( "U238", 258.26 )) );
     BOOST_CHECK_LT( 1.0 - factor( "U235", 185.71 ), 0.25*(1.0 - factor( "U235", 202.11 )) );
 
     // The decay x-rays the fit models (those within reach of a ROI: K lines of thorium, protactinium and
     //  uranium, from the alpha and beta decays of the chains) are corrected too; the K lines of one element
-    //  in one source's chain alike, as they share their vacancies.  (U-238's uranium K lines lose ~30%, most of
-    //  it from Pa-234's cascade-rich decay - a level scheme CeeLo rejects, so summed out pairwise; its thorium
-    //  ones, from U-238's own alpha decay, nothing.)
+    //  in one source's chain nearly alike, as they share their vacancies - nearly, as in this thick source each
+    //  line's factor is averaged over the depths its own photons escape from, deeper for the higher-energy
+    //  lines, so they spread a little with energy (1.6% between U-238's 98 and 116 keV uranium K lines).
+    //  (Those lose ~34%, most of it from Pa-234's cascade-rich decay - a level scheme CeeLo rejects, so summed
+    //  out pairwise; its thorium ones, from U-238's own alpha decay, nothing.)
     size_t num_xray_lines = 0;
     map<pair<string,int>,vector<double>> element_factors;  //(source, element Z) -> K line factors
     for( const CascadeInfo::LineFactor &line : info.lines )
@@ -1221,7 +1236,7 @@ BOOST_AUTO_TEST_CASE( solver_fixed_distance )
     for( const auto &shell_factors : element_factors )
     {
       for( const double f : shell_factors.second )
-        BOOST_CHECK_CLOSE( f, shell_factors.second.front(), 0.5 );  //node weights differ a little by line
+        BOOST_CHECK_CLOSE( f, shell_factors.second.front(), 3.0 );  //the escape depth differs by line
     }
 
     bool have_sum = false;

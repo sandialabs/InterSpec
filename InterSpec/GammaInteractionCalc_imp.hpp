@@ -1811,7 +1811,21 @@ T DistributedSrcCalcT<T>::eval_spherical( const double xx[], const int ndim ) co
 
     // The source shell: out to its own surface, less whatever the core took.
     const T r_src = m_shells[m_materialIndex].dims[0];
-    T t_prev = -pw + sqrt( pw*pw + r_src*r_src - p2 );
+    T t_prev;
+    if( m_materialIndex == 0 )
+    {
+      // A single source shell from the origin has p = r_src*q, with the radius-free q = x_r*dir, so
+      //  factor r_src out of the radical as sphere_exit_distance_scaled does for the centre ray:
+      //  the direct form below is sqrt(0) as the radius vanishes, whose Jet lane is 0/0.
+      const double st = std::sin( theta );
+      const double q[3] = { x_r*st*std::cos(phi), x_r*st*std::sin(phi), x_r*std::cos(theta) };
+      const T qw = q[0]*w[0] + q[1]*w[1] + q[2]*w[2];
+      const T G = qw*qw + T(1.0 - x_r*x_r);
+      t_prev = (scalar_of(G) > 0.0) ? (r_src * (sqrt( G ) - qw)) : T(0.0);
+    }else
+    {
+      t_prev = -pw + sqrt( pw*pw + r_src*r_src - p2 );
+    }
     tau += m_shells[m_materialIndex].fep_trans_len_coef * (t_prev - chord_inner);
 
     // Outer shells: each contributes the segment between its surface and the one below it.
@@ -1894,7 +1908,10 @@ T DistributedSrcCalcT<T>::eval_spherical( const double xx[], const int ndim ) co
         const T diff = exit_point[i] - original_point[i];
         srcDist2 += diff*diff;
       }//for( int i = 0; i < 3; ++i )
-      const T src_shell_dist = sqrt(srcDist2);
+      // A source point ON the inner shell's surface (every point of a zero-thickness source shell)
+      //  enters the core where it starts: a zero path, whose sqrt(0) Jet lane would be 0/0 - so take
+      //  it directly, as for the air path below.
+      const T src_shell_dist = (scalar_of(srcDist2) > 0.0) ? sqrt(srcDist2) : T(0.0);
       trans += (srcTransCoef * src_shell_dist);
       record_path( m_shells[m_materialIndex], src_shell_dist );
 

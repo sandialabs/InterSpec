@@ -34,8 +34,6 @@
 #include <algorithm>
 #include <stdexcept>
 
-#include <boost/functional/hash.hpp>
-
 #include <Eigen/Dense>  // eigenvalues for the positive-semi-definite check, Cholesky for the URL form
 
 #include "rapidxml/rapidxml.hpp"
@@ -43,8 +41,10 @@
 #include "SpecUtils/StringAlgo.h"
 #include "SpecUtils/RapidXmlUtils.hpp"
 
-#include "InterSpec/DetectorEfficiency.h"
+#include "io/ContentHasher.h"
+
 #include "InterSpec/PhysicalUnits.h"
+#include "InterSpec/DetectorEfficiency.h"
 #include "InterSpec/DetectorPeakResponse.h"
 
 using namespace std;
@@ -947,24 +947,27 @@ shared_ptr<DetectorEfficiencyUncert> DetectorEfficiencyUncert::fromUrlParts(
 }//DetectorEfficiencyUncert::fromUrlParts(...)
 
 
-void DetectorEfficiencyUncert::appendToHash( std::size_t &seed ) const
+void DetectorEfficiencyUncert::appendToHash( ceelo::ContentHasher &hasher ) const
 {
+  hasher.integer( static_cast<int64_t>(m_covEnergies.size()) );
   for( const float val : m_covEnergies )
-    boost::hash_combine( seed, val );
+    hasher.number( val );
 
+  hasher.integer( static_cast<int64_t>(m_covMatrix.size()) );
   for( const float val : m_covMatrix )
-    boost::hash_combine( seed, val );
+    hasher.number( val );
 
+  hasher.integer( static_cast<int64_t>(m_coefCovMatrix.size()) );
   for( const float val : m_coefCovMatrix )
-    boost::hash_combine( seed, val );
+    hasher.number( val );
 
+  hasher.flag( m_corrLength > 0.0 );  //only as saved
   if( m_corrLength > 0.0 )
-    boost::hash_combine( seed, m_corrLength );
+    hasher.number( m_corrLength );
 
   // The correlated/uncorrelated split is presentation-only provenance, and is dropped by the
   //  URL/QR encoding - hashing it would make the same DRF hash differently depending on how it
-  //  reached us, and would change the identity of every .ecc DRF already in a users database.
-  //  The covariance it describes is already hashed above.
+  //  reached us.  The covariance it describes is already hashed above.
 }//DetectorEfficiencyUncert::appendToHash(...)
 
 
@@ -1468,54 +1471,56 @@ void MeasuredDrfPoints::fromXml( const ::rapidxml::xml_node<char> *node )
 }//MeasuredDrfPoints::fromXml(...)
 
 
-void MeasuredDrfPoints::appendToHash( std::size_t &seed ) const
+void MeasuredDrfPoints::appendToHash( ceelo::ContentHasher &hasher ) const
 {
+  hasher.integer( static_cast<int64_t>(m_points.size()) );
   for( const MeasuredEffPoint &p : m_points )
   {
-    boost::hash_combine( seed, p.energy );
-    boost::hash_combine( seed, p.efficiency );
-    boost::hash_combine( seed, p.fracStatUncert );
-    boost::hash_combine( seed, p.fracCertUncert );
-    boost::hash_combine( seed, p.sourceKey );
-    boost::hash_combine( seed, p.distance );
+    hasher.number( p.energy );
+    hasher.number( p.efficiency );
+    hasher.number( p.fracStatUncert );
+    hasher.number( p.fracCertUncert );
+    hasher.text( p.sourceKey );
+    hasher.number( p.distance );
 
-    // Provenance is hashed only when present, so DRFs stored before it existed keep their hash.
+    hasher.flag( p.hasProvenance() );
     if( p.hasProvenance() )
     {
-      boost::hash_combine( seed, p.peakArea );
-      boost::hash_combine( seed, p.peakAreaUncert );
-      boost::hash_combine( seed, p.liveTime );
-      boost::hash_combine( seed, p.distanceUncert );
-      boost::hash_combine( seed, p.bkgPeakArea );
-      boost::hash_combine( seed, p.bkgPeakAreaUncert );
-      boost::hash_combine( seed, p.fileName );
-      boost::hash_combine( seed, p.sampleNumbers );
+      hasher.number( p.peakArea );
+      hasher.number( p.peakAreaUncert );
+      hasher.number( p.liveTime );
+      hasher.number( p.distanceUncert );
+      hasher.number( p.bkgPeakArea );
+      hasher.number( p.bkgPeakAreaUncert );
+      hasher.text( p.fileName );
+      hasher.text( p.sampleNumbers );
     }
 
-    // Likewise the summing correction, only when the point has one
+    hasher.flag( p.summingCorrected() );
     if( p.summingCorrected() )
     {
-      boost::hash_combine( seed, p.summingFactor );
-      boost::hash_combine( seed, p.cascadeFactor );
-      boost::hash_combine( seed, p.pileupLoss );
-      boost::hash_combine( seed, p.pileupRate );
-      boost::hash_combine( seed, p.randomSumInPerTau );
+      hasher.number( p.summingFactor );
+      hasher.number( p.cascadeFactor );
+      hasher.number( p.pileupLoss );
+      hasher.number( p.pileupRate );
+      hasher.number( p.randomSumInPerTau );
     }
   }//for( const MeasuredEffPoint &p : m_points )
 
+  hasher.integer( static_cast<int64_t>(m_sources.size()) );
   for( const MeasuredSourceInfo &s : m_sources )
   {
-    boost::hash_combine( seed, s.sourceKey );
-    boost::hash_combine( seed, s.nuclide );
-    boost::hash_combine( seed, s.activity );
-    boost::hash_combine( seed, s.fracActivityUncert );
-    boost::hash_combine( seed, s.age );
-    boost::hash_combine( seed, s.distance );
-    boost::hash_combine( seed, s.distanceUncert );
-    boost::hash_combine( seed, s.shieldAtomicNumber );
-    boost::hash_combine( seed, s.shieldArealDensity );
-    boost::hash_combine( seed, s.shieldMaterial );
-    boost::hash_combine( seed, s.assayInfo );
+    hasher.text( s.sourceKey );
+    hasher.text( s.nuclide );
+    hasher.number( s.activity );
+    hasher.number( s.fracActivityUncert );
+    hasher.number( s.age );
+    hasher.number( s.distance );
+    hasher.number( s.distanceUncert );
+    hasher.number( s.shieldAtomicNumber );
+    hasher.number( s.shieldArealDensity );
+    hasher.text( s.shieldMaterial );
+    hasher.text( s.assayInfo );
   }//for( const MeasuredSourceInfo &s : m_sources )
 }//MeasuredDrfPoints::appendToHash(...)
 
@@ -2257,27 +2262,31 @@ shared_ptr<DetectorEfficiencyCurve> DetectorEfficiencyCurve::fromUrlParts(
 }//DetectorEfficiencyCurve::fromUrlParts(...)
 
 
-void DetectorEfficiencyCurve::appendToHash( std::size_t &seed ) const
+void DetectorEfficiencyCurve::appendToHash( ceelo::ContentHasher &hasher ) const
 {
-  boost::hash_combine( seed, static_cast<int>(m_form) );
-  boost::hash_combine( seed, m_energyUnits );
+  hasher.integer( static_cast<int64_t>(m_form) );
+  hasher.number( m_energyUnits );
 
+  hasher.integer( static_cast<int64_t>(m_energyEfficiencies.size()) );
   for( const DetectorPeakResponse::EnergyEfficiencyPair &p : m_energyEfficiencies )
   {
-    boost::hash_combine( seed, p.energy );
-    boost::hash_combine( seed, p.efficiency );
+    hasher.number( p.energy );
+    hasher.number( p.efficiency );
   }
 
-  boost::hash_combine( seed, m_formula );
+  hasher.text( m_formula );
 
+  hasher.integer( static_cast<int64_t>(m_expOfLogCoeffs.size()) );
   for( const float val : m_expOfLogCoeffs )
-    boost::hash_combine( seed, val );
+    hasher.number( val );
 
+  hasher.integer( static_cast<int64_t>(m_expOfLogCoeffUncerts.size()) );
   for( const float val : m_expOfLogCoeffUncerts )
-    boost::hash_combine( seed, val );
+    hasher.number( val );
 
+  hasher.flag( !!m_uncert );
   if( m_uncert )
-    m_uncert->appendToHash( seed );
+    m_uncert->appendToHash( hasher );
 }//DetectorEfficiencyCurve::appendToHash(...)
 
 

@@ -13031,29 +13031,15 @@ void InterSpec::doFinishupSetSpectrumWork( std::shared_ptr<SpecMeas> meas,
 {
   if( !meas || workers.empty() )
     return;
-  
-  bool modified, modifiedSinceDecode;
-  
-  {//begin codeblock to access meas
-    std::lock_guard<std::recursive_mutex> scoped_lock( meas->mutex() );
-    modified = meas->modified();
-    modifiedSinceDecode = meas->modified_since_decode();
-  }//end codeblock to access meas
-  
-  {
-    SpecUtilsAsync::ThreadPool pool;
-    for( size_t i = 0; i < workers.size(); ++i )
-      pool.post( workers[i] );
-    pool.join();
-  }
-  
-  {//begin codeblock to access meas
-    std::lock_guard<std::recursive_mutex> scoped_lock( meas->mutex() );
-    if( !modified )
-      meas->reset_modified();
-    if( !modifiedSinceDecode )
-      meas->reset_modified_since_decode();
-  }//end codeblock to access meas
+
+  // The workers do not modify `meas` here; anything that does (e.g., setting a DRF) is posted back
+  //  to the session thread, which keeps the files modified state itself.  So `meas`s modified
+  //  flags must not be saved and restored around this off-thread work: that discarded whatever the
+  //  user changed meanwhile (e.g., a peak added while the DRF lookup ran), which then wasnt saved.
+  SpecUtilsAsync::ThreadPool pool;
+  for( size_t i = 0; i < workers.size(); ++i )
+    pool.post( workers[i] );
+  pool.join();
 }//void InterSpec::doFinishupSetSpectrumWork( std::function<void(void)> workers )
 
 

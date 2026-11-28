@@ -1755,8 +1755,20 @@ protected:
 
   void computeHash();
 
-  /** The value #computeHash stores, as if #m_efficiencySource were `source`. */
+  /** The value #computeHash stores, as if #m_efficiencySource were `source`: #legacyHashValue for a
+   detector InterSpec v1.0.14 could have stored, #stableHashValue for one with anything newer. */
   uint64_t computeHashValue( const DrfSource source ) const;
+
+  /** True if the detector has content the v1.0.14 hash did not cover (FWHM uncertainties, an efficiency
+   uncertainty or total efficiency, measured points, a CeeLo response or geometry, a fixed-geometry
+   setup, an efficiency multiple). */
+  bool hasContentNewerThanV1014() const;
+
+  /** The v1.0.14 hash, through boost::hash_combine - frozen, as users' databases hold it. */
+  uint64_t legacyHashValue( const DrfSource source ) const;
+
+  /** A hash of all the content through ceelo::ContentHasher, so the same on every platform. */
+  uint64_t stableHashValue( const DrfSource source ) const;
   
 protected:
   /** Returns the multiplication factor to convert from absolute to intrinsic efficiency.

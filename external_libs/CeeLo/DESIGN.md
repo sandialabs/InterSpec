@@ -733,9 +733,10 @@ factor ~0.44 → 0.31 at contact) and matches GEANT4 per-decay peak areas to <1%
   separate quadratures are joined with `append_rays`. Against per-ray vectors this made tracing
   1.3-1.7x and the per-energy kernel ~1.2x faster, bit-identical (Release, 2026-11).
 - **`content_hash()`** identifies a response by exactly what `to_xml_string()` stores - the
-  certificate and the version stamp excluded - but is hashed from the members (FNV-1a over raw
-  values, length-prefixed, presence-flagged) rather than from the formatted XML, which cost ~1 ms a
-  call. It mirrors `serialize_xml` field by field and condition by condition, so a new stored field
+  certificate and the version stamp excluded - but is hashed from the members (`ContentHasher`,
+  `src/io/ContentHasher.h`: FNV-1a over fixed-width little-endian values, -0 as +0 and one NaN,
+  length-prefixed, presence-flagged - the same value on every platform) rather than from the
+  formatted XML, which cost ~1 ms a call. It mirrors `serialize_xml` field by field and condition by condition, so a new stored field
   must be added to both - and an optional one (written only when present or non-default) must
   contribute nothing to the hash when absent and a uniquely named `tag()` plus its content when
   present, so existing responses keep their hash, as they keep their bytes.

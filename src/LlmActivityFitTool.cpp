@@ -3323,8 +3323,11 @@ nlohmann::json executeActivityFitOneOff(
       throw runtime_error( "random_sum_time_us must be between 0 and 50 (microseconds)" );
     chi_input.config.options.random_sum.resolving_time = tau_us * 1.0E-6 * PhysicalUnits::second;
   }
-  
-  
+
+  // Background peaks are only for subtraction (as in the GUI): ShieldingSourceChi2Fcn::create
+  //  treats being handed them with subtraction off as a caller error.
+  if( !chi_input.config.options.background_peak_subtract )
+    chi_input.background_peaks = nullptr;
 
   // Build source definitions from peaks or parse from parameters
   chi_input.config.sources.clear();
