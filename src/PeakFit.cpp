@@ -2088,6 +2088,193 @@ vector<shared_ptr<const PeakDef>> refitPeaksWithFixedSkew( const shared_ptr<cons
 }//refitPeaksWithFixedSkew(...)
 
 
+namespace
+{
+  /** Where a peak's shape falls to half its maximum, below and above the maximum. */
+  struct ShapeHalfMax
+  {
+    double lower = 0.0, upper = 0.0;
+  };
+
+
+  /** The half-maximum points of the shape of `peak` - found numerically, from the shape's integral
+   over narrow intervals, so for any skew type.  Empty if they can not be found.
+   */
+  std::optional<ShapeHalfMax> shape_half_max( const PeakDef &peak )
+  {
+    const double mean = peak.mean(), sigma = peak.sigma();
+    if( !std::isfinite( mean ) || !std::isfinite( sigma ) || (sigma <= 0.0) )
+      return std::nullopt;
+
+    if( peak.skewType() == PeakDef::SkewType::NoSkew )
+    {
+      const double half_width = sqrt( 2.0*log( 2.0 ) ) * sigma;
+      return ShapeHalfMax{ mean - half_width, mean + half_width };
+    }
+
+    PeakDef unit( peak );
+    unit.setAmplitude( 1.0 );
+
+    // The density, as the area over an interval narrow enough to not blur the shape
+    const double h = 0.01*sigma;
+    const auto density = [&unit,h]( const double x ) -> double {
+      return unit.gauss_integral( x - 0.5*h, x + 0.5*h ) / h;
+    };
+
+    // Every shape has its maximum within a few widths of its mean
+    const double step = 0.1*sigma;
+    const int num_steps = 80;  //(so +-8 sigma)
+    std::vector<double> grid( 2*num_steps + 1 );
+    int max_index = 0;
+    for( int i = 0; i <= 2*num_steps; ++i )
+    {
+      grid[i] = density( mean + (i - num_steps)*step );
+      if( !std::isfinite( grid[i] ) )
+        return std::nullopt;
+      if( grid[i] > grid[max_index] )
+        max_index = i;
+    }
+
+    if( !(grid[max_index] > 0.0) || (max_index == 0) || (max_index == 2*num_steps) )
+      return std::nullopt;
+
+    // The maximum, between the grid points either side of the highest (golden-section search on them)
+    const double golden = 0.5*(sqrt( 5.0 ) - 1.0);
+    double a = mean + (max_index - 1 - num_steps)*step, b = mean + (max_index + 1 - num_steps)*step;
+    double c = b - golden*(b - a), d = a + golden*(b - a);
+    double fc = density( c ), fd = density( d );
+    for( int iter = 0; iter < 25; ++iter )
+    {
+      if( fc > fd )
+      {
+        b = d; d = c; fd = fc;
+        c = b - golden*(b - a);
+        fc = density( c );
+      }else
+      {
+        a = c; c = d; fc = fd;
+        d = a + golden*(b - a);
+        fd = density( d );
+      }
+    }//for( golden-section iterations )
+
+    ShapeHalfMax answer;
+    const double half_max = 0.5*std::max( {grid[max_index], fc, fd} );
+
+    // Where the shape falls through half its maximum: stepped out to from the highest grid point (a
+    //  long tail may take it past the grid), then bisected
+    for( const int direction : { -1, 1 } )
+    {
+      int i = max_index;
+      double inside = mean + (i - num_steps)*step, outside = inside;
+      bool found = false;
+      for( int n = 1; !found && (n <= 400); ++n )
+      {
+        i += direction;
+        outside = mean + (i - num_steps)*step;
+        const double value = ((i >= 0) && (i <= 2*num_steps)) ? grid[i] : density( outside );
+        if( !std::isfinite( value ) )
+          return std::nullopt;
+        if( value < half_max )
+          found = true;
+        else
+          inside = outside;
+      }//for( step out from the maximum )
+
+      if( !found )
+        return std::nullopt;
+
+      for( int iter = 0; iter < 25; ++iter )
+      {
+        const double middle = 0.5*(inside + outside);
+        if( density( middle ) >= half_max )
+          inside = middle;
+        else
+          outside = middle;
+      }//for( bisection )
+
+      if( direction < 0 )
+        answer.lower = 0.5*(inside + outside);
+      else
+        answer.upper = 0.5*(inside + outside);
+    }//for( below, then above, the maximum )
+
+    if( !(answer.upper > answer.lower) )
+      return std::nullopt;
+
+    return answer;
+  }//shape_half_max(...)
+}//namespace
+
+
+bool keep_peak_half_max_points( PeakDef &peak, const PeakDef &before )
+{
+  // (Matching the maximum instead of the half-maximum points' center, or only moving the mean, did
+  //  about as well on Make DRF's skew fits of JRC HPGe spectra.  But an ExGauss tail longer than about
+  //  0.8 sigma widens the peak at half maximum by more than a small refinement of the width reaches.)
+  // (a data-defined peak has no shape to move)
+  if( !peak.gausPeak() || !before.gausPeak() )
+    return false;
+
+  try
+  {
+    const std::optional<ShapeHalfMax> target = shape_half_max( before );
+    if( !target.has_value() )
+      return false;
+
+    PeakDef trial( peak );
+    std::optional<ShapeHalfMax> now = shape_half_max( trial );
+    if( !now.has_value() )
+      return false;
+
+    // The width: the full width at half maximum is about proportional to it (exactly, for the shapes
+    //  whose skew values are in units of it)
+    if( peak.fitFor( PeakDef::CoefficientType::Sigma ) )
+    {
+      const double target_width = target->upper - target->lower;
+      for( int iter = 0; iter < 8; ++iter )
+      {
+        const double ratio = target_width / (now->upper - now->lower);
+        if( !std::isfinite( ratio ) || (ratio <= 0.0) )
+          return false;
+
+        if( fabs( ratio - 1.0 ) < 1.0E-5 )
+          break;
+
+        trial.setSigma( ratio * trial.sigma() );
+        now = shape_half_max( trial );
+        if( !now.has_value() )
+          return false;
+      }//for( iterate the width )
+    }//if( the width is fit )
+
+    if( peak.fitFor( PeakDef::CoefficientType::Mean ) )
+    {
+      const double shift = 0.5*(target->lower + target->upper) - 0.5*(now->lower + now->upper);
+      if( !std::isfinite( shift ) )
+        return false;
+      trial.setMean( trial.mean() + shift );
+    }//if( the mean is fit )
+
+    // (a shape so unlike the one it replaces is left where it is; one that already has the same
+    //  half-maximum points, to the precision they are found to, is left as it is)
+    const double sigma_ratio = trial.sigma() / peak.sigma();
+    const double mean_change = fabs( trial.mean() - peak.mean() ) / peak.sigma();
+    if( !(sigma_ratio > 0.5) || !(sigma_ratio < 2.0) || !(mean_change < 5.0) )
+      return false;
+    if( (mean_change < 1.0E-4) && (fabs( sigma_ratio - 1.0 ) < 1.0E-4) )
+      return false;
+
+    peak.setSigma( trial.sigma() );
+    peak.setMean( trial.mean() );
+    return true;
+  }catch( std::exception & )
+  {
+    return false;
+  }
+}//keep_peak_half_max_points(...)
+
+
 double evaluate_chi2dof_for_range( const std::vector<PeakDef> &peaks,
                                   const std::shared_ptr<const Measurement> &dataH,
                                   const double startx,
