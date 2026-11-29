@@ -52,8 +52,11 @@
 #include "SpecUtils/RapidXmlUtils.hpp"
 #include "SpecUtils/EnergyCalibration.h"
 
+#include "io/DetectorResponse.h"
+
 #include "InterSpec/PeakDef.h"
 #include "InterSpec/SpecMeas.h"
+#include "InterSpec/CeeLoUtils.h"
 
 #if( USE_LLM_INTERFACE )
 #include "InterSpec/LlmConversationHistory.h"
@@ -2489,8 +2492,15 @@ void SpecMeas::addRadItemsToN42( ::rapidxml::xml_node<char> *RadInstrumentData )
       xml_node<char> * const eff_node = doc->allocate_node( node_element, "IntrinsicFullEnergyPeakEfficiencyCalibration" );
       RadInstrumentData->insert_node( first_meas, eff_node );
       add_attribute( eff_node, "id", eff_cal_id );
+      // The disk the table is per photon on: an attached response's active crystal face (which
+      //  intrinsicEfficiencyEval evaluates against, whatever diameter a saved DRF states), else the
+      //  stated diameter
+      const shared_ptr<const ceelo::DetectorResponse> table_resp = m_detector->ceeloResponse();
+      const double table_diameter = table_resp
+                  ? (2.0 * CeeLoUtils::activeFaceRadius( table_resp->descriptor ) * PhysicalUnits::cm)
+                  : static_cast<double>( m_detector->detectorDiameter() );
       add_child( eff_node, "Remark", "Detector response '" + m_detector->name() + "': the efficiency"
-                 " for photons incident on a " + PhysicalUnits::printToBestLengthUnits( m_detector->detectorDiameter(), 4 )
+                 " for photons incident on a " + PhysicalUnits::printToBestLengthUnits( table_diameter, 4 )
                  + " diameter detector face.  A table of the response InterSpec keeps in full." );
       add_child( eff_node, "EnergyValues", energies );
       add_child( eff_node, "EfficiencyValues", effs );

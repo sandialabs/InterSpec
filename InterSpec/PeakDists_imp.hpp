@@ -299,7 +299,7 @@ void gauss_exp_integral( const T peak_mean,
         {
           const double simple_answer = peak_amplitude * PeakDists::gauss_exp_integral( peak_mean, peak_sigma, skew, lower_energy, tail_end );
           const double diff = fabs(val - simple_answer);
-          const double frac_diff = diff / std::max(val, simple_answer);
+          const double frac_diff = diff / std::max( fabs(val), fabs(simple_answer) );
           if( !((frac_diff < 1.0E-6) || (diff < 1.0E-12)) )
             cerr << "gauss_exp_integral assert fail: peak_mean=" << peak_mean << " peak_sigma=" << peak_sigma
                  << " skew=" << skew << " lower_energy=" << lower_energy << " upper_energy=" << tail_end
@@ -321,7 +321,7 @@ void gauss_exp_integral( const T peak_mean,
         {
           const double simple_answer = peak_amplitude * PeakDists::gauss_exp_integral( peak_mean, peak_sigma, skew, lower_energy, upper_energy );
           const double diff = fabs(val - simple_answer);
-          const double frac_diff = diff / std::max(val, simple_answer);
+          const double frac_diff = diff / std::max( fabs(val), fabs(simple_answer) );
           if( !((frac_diff < 1.0E-6) || (diff < 1.0E-12)) )
             cerr << "gauss_exp_integral assert fail: peak_mean=" << peak_mean << " peak_sigma=" << peak_sigma
                  << " skew=" << skew << " lower_energy=" << lower_energy << " upper_energy=" << upper_energy
@@ -356,7 +356,7 @@ void gauss_exp_integral( const T peak_mean,
     {
       const double simple_answer = peak_amplitude * PeakDists::gauss_exp_integral( peak_mean, peak_sigma, skew, lower_energy, upper_energy );
       const double diff = fabs(val - simple_answer);
-      const double frac_diff = diff / std::max(val, simple_answer);
+      const double frac_diff = diff / std::max( fabs(val), fabs(simple_answer) );
       if( !((frac_diff < 1.0E-5) || (diff < 1.0E-7) || (fabs(peak_mean - 0.5*(lower_energy + upper_energy)) > (5.0*peak_sigma))) )
         cerr << "gauss_exp_integral assert fail: peak_mean=" << peak_mean << " peak_sigma=" << peak_sigma
              << " skew=" << skew << " lower_energy=" << lower_energy << " upper_energy=" << upper_energy
@@ -373,23 +373,41 @@ void gauss_exp_integral( const T peak_mean,
 }//void gauss_exp_integral(...)
   
   
+/** The error function, by the implementation each scalar type uses for the peak shapes. */
 template<typename T>
-T bortel_indefinite_integral( const double x, const T mean, const T sigma, const T skew )
+inline T peak_erf( const T &x )
 {
+  if constexpr ( std::is_same_v<T, double> )
+    return boost_erf_imp( x );
+  else
+    return erf( x );
+}
+
+
+/** The exponential-tail term of the Bortel distribution's indefinite integral, at
+ `t = (x - mean)/sigma`: the integral is `0.5*(erf(t/sqrt(2)) + bortel_tail_term(t,sigma,skew))`.
+
+ It is its own function so the shapes that mix a Gaussian with one or two Bortels (which share the
+ mean and sigma) evaluate the `erf` once per channel edge.
+ */
+template<typename T>
+T bortel_tail_term( const T &t, const T &sigma, const T &skew )
+{
+  using std::exp;
   const double one_div_root_two = boost::math::constants::one_div_root_two<double>();
 
-  const T t = (x - mean) / sigma;
-  const T erf_arg = one_div_root_two*t;
+  if( skew <= 0.0 )
+  {
+    // A degenerate Bortel is a pure Gaussian: there is no tail.  As skew (tau) goes to zero the
+    //  tail vanishes like `sqrt(2/pi) (tau/sigma) exp(-t^2/2)`; returning that at zero, rather
+    //  than a constant zero, gives the fit the derivative with respect to tau, which is not zero
+    //  there - without it a tau that gets to zero can never leave it.
+    const double root_two_div_pi = boost::math::constants::root_two_div_pi<double>();
+    return (root_two_div_pi * exp( -0.5*t*t ) / sigma) * std::max( skew, T(0.0) );
+  }
+
   const T exp_arg = sigma*(2.0*skew*t + sigma) / (2.0*skew*skew);
   const T erfc_arg = one_div_root_two*(t + (sigma/skew));
-
-  if( skew <= 0.0 )   // degenerate Bortel == pure Gaussian
-  {
-    if constexpr ( !std::is_same_v<T, double> )
-      return 0.5 * erf(erf_arg);
-    else
-      return 0.5 * boost_erf_imp(erf_arg);
-  }
 
   // Tail term exp(exp_arg)*erfc(erfc_arg).  Before 20260615 we dropped this term
   //  (returned just 0.5*erf) when exp_arg>87 || erfc_arg>10 -- a value+Jacobian discontinuity worth
@@ -399,25 +417,22 @@ T bortel_indefinite_integral( const double x, const T mean, const T sigma, const
   //  common case, and every erfc_arg<0 (where exp_arg<0 is provable, so no overflow) -- keep the
   //  fast direct product.  The two forms are equal and C-infinity smooth at the switch (no
   //  discontinuity), and erfcx never sees the very-negative args that would overflow it.
-  T tail;
   if( (exp_arg > 87.0) || (erfc_arg > 10.0) )
-  {
-    if constexpr ( !std::is_same_v<T, double> )
-      tail = FaddeevaT::erfcx_real(erfc_arg) * exp(-0.5*t*t);
-    else
-      tail = FaddeevaT::erfcx_real(erfc_arg) * std::exp(-0.5*t*t);
-  }else
-  {
-    if constexpr ( !std::is_same_v<T, double> )
-      tail = exp(exp_arg) * erfc(erfc_arg);
-    else
-      tail = std::exp(exp_arg) * boost_erfc_imp(erfc_arg);
-  }
+    return FaddeevaT::erfcx_real(erfc_arg) * exp(-0.5*t*t);
 
   if constexpr ( !std::is_same_v<T, double> )
-    return 0.5*(erf(erf_arg) + tail);
+    return exp(exp_arg) * erfc(erfc_arg);
   else
-    return 0.5*(boost_erf_imp(erf_arg) + tail);
+    return exp(exp_arg) * boost_erfc_imp(erfc_arg);
+}//bortel_tail_term(...)
+
+
+template<typename T>
+T bortel_indefinite_integral( const double x, const T mean, const T sigma, const T skew )
+{
+  const double one_div_root_two = boost::math::constants::one_div_root_two<double>();
+  const T t = (x - mean) / sigma;
+  return 0.5*(peak_erf( T(one_div_root_two*t) ) + bortel_tail_term( t, sigma, skew ));
 }//double bortel_indefinite
   
   
@@ -431,10 +446,11 @@ void bortel_integral( const T mean, const T sigma, const T amp, const T skew,
 
   if constexpr ( std::is_same_v<T, double> )
   {
-    // Guard zero/negative amplitude only for the double path; for a Ceres::Jet we must keep
-    //  computing so the d(channel)/d(amp)=shape derivative at amp==0 survives (matches every
-    //  sibling distribution, e.g. gaussian_integral / crystal_ball_integral).
-    if( amp <= 0.0 )
+    // Skip a zero amplitude only for the double path; for a Ceres::Jet we must keep computing so
+    //  the d(channel)/d(amp)=shape derivative at amp==0 survives (matches every sibling
+    //  distribution, e.g. gaussian_integral / crystal_ball_integral).  A negative amplitude is
+    //  computed like any other: the fit allows a peak's area to be negative.
+    if( amp == 0.0 )
       return;
   }
 
@@ -654,7 +670,7 @@ void crystal_ball_integral( const T peak_mean,
       const double simple_answer = peak_amplitude * PeakDists::crystal_ball_integral( peak_mean,
                                     peak_sigma, alpha, power_law, lower_energy, upper_energy );
       const double diff = fabs(val - simple_answer);
-      const double frac_diff = diff / std::max(val, simple_answer);
+      const double frac_diff = diff / std::max( fabs(val), fabs(simple_answer) );
 
       // Post the cancellation-free rewrite the templated and scalar forms are algebraically
       //  identical (both via crystal_ball_tail_indefinite_t), so they agree to ~1e-12.  Keep the
@@ -742,19 +758,13 @@ void exp_gauss_exp_integral( const T peak_mean,
   }//if constexpr ( std::is_same_v<T, double> )
 
 
-  // TODO: estimate where we should actually start and stop computing values for, using `exp_gauss_exp_coverage_limits(...)`, but need to check if it actually saves time
-  //const double zero_amp_point_nsigma = 8.0;
-  const T start_energy( static_cast<double>(energies[0]) ); //peak_mean - zero_amp_point_nsigma*peak_sigma;
-  const T stop_energy( static_cast<double>(energies[nchannel]) ); //peak_mean + zero_amp_point_nsigma*peak_sigma;
-  
-  size_t channel = 0;
-  while( (channel < nchannel) && (static_cast<double>(energies[channel+1]) < start_energy) )
-  {
-    channel += 1;
-  }
-  
-  if( channel == nchannel )
+  // Every channel is computed (TODO: start and stop at `exp_gauss_exp_coverage_limits(...)`, if that
+  //  saves time).  The left tail, Gaussian core, and right tail are integrated in turn; a channel
+  //  that a junction falls in gets the part of each on its side.
+  if( nchannel == 0 )
     return;
+
+  size_t channel = 0;
   
   
   auto left_tail_indefinite_non_norm = [peak_mean,peak_sigma,skew_left]( const T x ) -> T {
@@ -817,7 +827,7 @@ void exp_gauss_exp_integral( const T peak_mean,
       {
         const double simple_answer = peak_amplitude * PeakDists::exp_gauss_exp_integral( peak_mean, peak_sigma, skew_left, skew_right, lower_energy, left_tail_end );
         const double diff = fabs(val - simple_answer);
-        const double frac_diff = diff / std::max(val, simple_answer);
+        const double frac_diff = diff / std::max( fabs(val), fabs(simple_answer) );
         if( !((frac_diff < 1.0E-6) || (diff < 1.0E-12)) )
           cerr << "exp_gauss_exp_integral assert fail: peak_mean=" << peak_mean << " peak_sigma=" << peak_sigma
                << " skew_left=" << skew_left << " skew_right=" << skew_right
@@ -832,7 +842,7 @@ void exp_gauss_exp_integral( const T peak_mean,
       }else
       {
         const T indefinite_high = left_tail_indefinite_non_norm( upper_energy );
-        const T val = norm * (indefinite_high - indefinite_low);;
+        const T val = norm * (indefinite_high - indefinite_low);
 
         check_jet_for_NaN( indefinite_high );
         check_jet_for_NaN( val );
@@ -845,7 +855,7 @@ void exp_gauss_exp_integral( const T peak_mean,
       {
         const double simple_answer = peak_amplitude * PeakDists::exp_gauss_exp_integral( peak_mean, peak_sigma, skew_left, skew_right, lower_energy, upper_energy );
         const double diff = fabs(val - simple_answer);
-        const double frac_diff = diff / std::max(val, simple_answer);
+        const double frac_diff = diff / std::max( fabs(val), fabs(simple_answer) );
         if( !((frac_diff < 1.0E-6) || (diff < 1.0E-12)) )
           cerr << "exp_gauss_exp_integral assert fail: peak_mean=" << peak_mean << " peak_sigma=" << peak_sigma
                << " skew_left=" << skew_left << " skew_right=" << skew_right
@@ -888,7 +898,7 @@ void exp_gauss_exp_integral( const T peak_mean,
       {
         const double simple_answer = peak_amplitude * PeakDists::exp_gauss_exp_integral( peak_mean, peak_sigma, skew_left, skew_right, lower_energy, right_tail_start );
         const double diff = fabs(val - simple_answer);
-        const double frac_diff = diff / std::max(val, simple_answer);
+        const double frac_diff = diff / std::max( fabs(val), fabs(simple_answer) );
         if( !((frac_diff < 1.0E-6) || (diff < 1.0E-12)) )
           cerr << "exp_gauss_exp_integral assert fail: peak_mean=" << peak_mean << " peak_sigma=" << peak_sigma
                << " skew_left=" << skew_left << " skew_right=" << skew_right
@@ -916,7 +926,7 @@ void exp_gauss_exp_integral( const T peak_mean,
       {
         const double simple_answer = peak_amplitude * PeakDists::exp_gauss_exp_integral( peak_mean, peak_sigma, skew_left, skew_right, lower_energy, upper_energy );
         const double diff = fabs(val - simple_answer);
-        const double frac_diff = diff / std::max(val, simple_answer);
+        const double frac_diff = diff / std::max( fabs(val), fabs(simple_answer) );
         if( !((frac_diff < 1.0E-6) || (diff < 1.0E-12)) )
           cerr << "exp_gauss_exp_integral assert fail: peak_mean=" << peak_mean << " peak_sigma=" << peak_sigma
                << " skew_left=" << skew_left << " skew_right=" << skew_right
@@ -930,7 +940,7 @@ void exp_gauss_exp_integral( const T peak_mean,
       indefinite_low = indefinite_high;
       channel += 1;
     }
-  }//while( (channel < nchannel) && (energies[channel] < stop_energy) )
+  }//while( (channel < nchannel) && (energies[channel] < right_tail_start) )
 
 
   if( channel >= nchannel )
@@ -941,69 +951,37 @@ void exp_gauss_exp_integral( const T peak_mean,
   lower_energy = max( T(static_cast<double>(energies[channel])), right_tail_start);
   indefinite_low = right_tail_indefinite_non_norm( lower_energy );
   
-  while( (channel < nchannel) && (static_cast<double>(energies[channel]) < stop_energy) )
+  // The rest of the channels are all in the right tail
+  for( ; channel < nchannel; ++channel )
   {
     const T upper_energy( static_cast<double>(energies[channel+1]) );
+    const T indefinite_high = right_tail_indefinite_non_norm( upper_energy );
+    const T val = norm * (indefinite_high - indefinite_low);
+
+    check_jet_for_NaN( indefinite_high );
+    check_jet_for_NaN( val );
+    check_jet_for_NaN( channels[channel] );
+
+    channels[channel] += val;
     
-    if( upper_energy > stop_energy )
-    {
-      const T indefinite_high = right_tail_indefinite_non_norm( right_tail_start );
-      const T val = norm * (indefinite_high - indefinite_low);
-
-      check_jet_for_NaN( indefinite_high );
-      check_jet_for_NaN( val );
-      check_jet_for_NaN( channels[channel] );
-
-      channels[channel] += val;
-      
 #if( PERFORM_DEVELOPER_CHECKS && !defined(NDEBUG) )
-      if constexpr ( std::is_same_v<T, double> )
-      {
-        const double simple_answer = peak_amplitude * PeakDists::exp_gauss_exp_integral( peak_mean, peak_sigma, skew_left, skew_right, lower_energy, right_tail_start );
-        const double diff = fabs(val - simple_answer);
-        const double frac_diff = diff / std::max(val, simple_answer);
-        if( !((frac_diff < 1.0E-6) || (diff < 1.0E-12)) )
-          cerr << "exp_gauss_exp_integral assert fail: peak_mean=" << peak_mean << " peak_sigma=" << peak_sigma
-               << " skew_left=" << skew_left << " skew_right=" << skew_right
-               << " lower_energy=" << lower_energy << " upper_energy=" << right_tail_start
-               << " val=" << val << " simple_answer=" << simple_answer << " diff=" << diff << " frac_diff=" << frac_diff << endl;
-        assert( (frac_diff < 1.0E-6) || (diff < 1.0E-12) );
-      }
+    if constexpr ( std::is_same_v<T, double> )
+    {
+      const double simple_answer = peak_amplitude * PeakDists::exp_gauss_exp_integral( peak_mean, peak_sigma, skew_left, skew_right, lower_energy, upper_energy );
+      const double diff = fabs(val - simple_answer);
+      const double frac_diff = diff / std::max( fabs(val), fabs(simple_answer) );
+      if( !((frac_diff < 1.0E-4) || (diff < 1.0E-5)) )
+        cerr << "exp_gauss_exp_integral assert fail: peak_mean=" << peak_mean << " peak_sigma=" << peak_sigma
+             << " skew_left=" << skew_left << " skew_right=" << skew_right
+             << " lower_energy=" << lower_energy << " upper_energy=" << upper_energy
+             << " val=" << val << " simple_answer=" << simple_answer << " diff=" << diff << " frac_diff=" << frac_diff << endl;
+      assert( (frac_diff < 1.0E-4) || (diff < 1.0E-5) );
+    }
 #endif
 
-      lower_energy = right_tail_start;
-      break;
-    }else
-    {
-      const T indefinite_high = right_tail_indefinite_non_norm( upper_energy );
-      const T val = norm * (indefinite_high - indefinite_low);
-
-      check_jet_for_NaN( indefinite_high );
-      check_jet_for_NaN( val );
-      check_jet_for_NaN( channels[channel] );
-
-      channels[channel] += val;
-      
-#if( PERFORM_DEVELOPER_CHECKS && !defined(NDEBUG) )
-      if constexpr ( std::is_same_v<T, double> )
-      {
-        const double simple_answer = peak_amplitude * PeakDists::exp_gauss_exp_integral( peak_mean, peak_sigma, skew_left, skew_right, lower_energy, upper_energy );
-        const double diff = fabs(val - simple_answer);
-        const double frac_diff = diff / std::max(val, simple_answer);
-        if( !((frac_diff < 1.0E-4) || (diff < 1.0E-5)) )
-          cerr << "exp_gauss_exp_integral assert fail: peak_mean=" << peak_mean << " peak_sigma=" << peak_sigma
-               << " skew_left=" << skew_left << " skew_right=" << skew_right
-               << " lower_energy=" << lower_energy << " upper_energy=" << upper_energy
-               << " val=" << val << " simple_answer=" << simple_answer << " diff=" << diff << " frac_diff=" << frac_diff << endl;
-        assert( (frac_diff < 1.0E-4) || (diff < 1.0E-5) );
-      }
-#endif
-
-      lower_energy = upper_energy;
-      indefinite_low = indefinite_high;
-      channel += 1;
-    }//if( upper_energy > stop_energy ) / else
-  }//while( (channel < nchannel) && (energies[channel] < stop_energy) )
+    lower_energy = upper_energy;
+    indefinite_low = indefinite_high;
+  }//for( ; channel < nchannel; ++channel )
 }//exp_gauss_exp_integral(...)
   
   
@@ -1085,22 +1063,13 @@ void double_sided_crystal_ball_integral( const T peak_mean,
   check_jet_array_for_NaN( channels, nchannel );
 
 
-  // TODO: estimate where we should actually start and stop computing values for, using `double_sided_crystal_ball_coverage_limits(...)`, but need to check if it actually saves time
-  //const double zero_amp_point_nsigma = 8.0;
-  const T start_energy( static_cast<double>(energies[0]) ); // peak_mean - zero_amp_point_nsigma*peak_sigma );
-  const T stop_energy( static_cast<double>(energies[nchannel]) ); // peak_mean + zero_amp_point_nsigma*peak_sigma );
-
-  check_jet_for_NaN( start_energy );
-  check_jet_for_NaN( stop_energy );
+  // Every channel is computed (TODO: start and stop at `double_sided_crystal_ball_coverage_limits(...)`,
+  //  if that saves time).  The left tail, Gaussian core, and right tail are integrated in turn; a
+  //  channel that a junction falls in gets the part of each on its side.
+  if( nchannel == 0 )
+    return;
 
   size_t channel = 0;
-  while( (channel < nchannel) && (energies[channel+1] < start_energy) )
-  {
-    channel += 1;
-  }
-  
-  if( channel == nchannel )
-    return;
   
   const T exp_lower_aa = exp(-0.5*lower_alpha*lower_alpha);
   const T exp_upper_aa = exp(-0.5*upper_alpha*upper_alpha);
@@ -1169,7 +1138,7 @@ void double_sided_crystal_ball_integral( const T peak_mean,
 
     while( (channel < nchannel) && (energies[channel] < left_tail_end) )
     {
-      const T upper_energy( static_cast<T>(energies[channel+1]) );
+      const T upper_energy( static_cast<double>(energies[channel+1]) );
 
       check_jet_for_NaN( upper_energy );
 
@@ -1192,7 +1161,7 @@ void double_sided_crystal_ball_integral( const T peak_mean,
                                                                                               lower_energy, left_tail_end );
 
           const double diff = fabs(val - alt_val);
-          const double frac_diff = diff / std::max(val, alt_val);
+          const double frac_diff = diff / std::max( fabs(val), fabs(alt_val) );
           if( !((frac_diff < 1.0E-6) || (diff < 1.0E-5)) )
             cerr << "double_sided_crystal_ball_integral assert fail: peak_mean=" << peak_mean << " peak_sigma=" << peak_sigma
                  << " lower_alpha=" << lower_alpha << " lower_power_law=" << lower_power_law
@@ -1226,7 +1195,7 @@ void double_sided_crystal_ball_integral( const T peak_mean,
                                                                                               lower_energy, upper_energy );
 
           const double diff = fabs(val - alt_val);
-          const double frac_diff = diff / std::max(val, alt_val);
+          const double frac_diff = diff / std::max( fabs(val), fabs(alt_val) );
           if( !((frac_diff < 1.0E-6) || (diff < 1.0E-9)) )
             cerr << "double_sided_crystal_ball_integral assert fail: peak_mean=" << peak_mean << " peak_sigma=" << peak_sigma
                  << " lower_alpha=" << lower_alpha << " lower_power_law=" << lower_power_law
@@ -1282,7 +1251,7 @@ void double_sided_crystal_ball_integral( const T peak_mean,
                                                                                               lower_energy, right_tail_start );
 
           const double diff = fabs(val - alt_val);
-          const double frac_diff = diff / std::max(val, alt_val);
+          const double frac_diff = diff / std::max( fabs(val), fabs(alt_val) );
           if( !((frac_diff < 1.0E-6) || (diff < 1.0E-5)) )
             cerr << "double_sided_crystal_ball_integral assert fail: peak_mean=" << peak_mean << " peak_sigma=" << peak_sigma
                  << " lower_alpha=" << lower_alpha << " lower_power_law=" << lower_power_law
@@ -1316,7 +1285,7 @@ void double_sided_crystal_ball_integral( const T peak_mean,
                                                                                               lower_energy, upper_energy );
 
           const double diff = fabs(val - alt_val);
-          const double frac_diff = diff / std::max(val, alt_val);
+          const double frac_diff = diff / std::max( fabs(val), fabs(alt_val) );
           if( !((frac_diff < 1.0E-6) || (diff < 1.0E-9)) )
             cerr << "double_sided_crystal_ball_integral assert fail: peak_mean=" << peak_mean << " peak_sigma=" << peak_sigma
                  << " lower_alpha=" << lower_alpha << " lower_power_law=" << lower_power_law
@@ -1331,7 +1300,7 @@ void double_sided_crystal_ball_integral( const T peak_mean,
       indefinite_low = indefinite_high;
       channel += 1;
     }
-  }//while( (channel < nchannel) && (energies[channel] < stop_energy) )
+  }//while( (channel < nchannel) && (energies[channel] < right_tail_start) )
 
 
   if( channel >= nchannel )
@@ -1344,83 +1313,46 @@ void double_sided_crystal_ball_integral( const T peak_mean,
   check_jet_for_NaN( indefinite_low );
   check_jet_for_NaN( lower_energy );
 
-  while( (channel < nchannel) && (energies[channel] < stop_energy) )
+  // The rest of the channels are all in the right tail
+  for( ; channel < nchannel; ++channel )
   {
     const T upper_energy( static_cast<double>(energies[channel+1]) );
 
     check_jet_for_NaN( upper_energy );
 
-    if( upper_energy > stop_energy )
-    {
-      const T indefinite_high = right_tail_indefinite_non_norm( right_tail_start );
-      const T val = norm * (indefinite_high - indefinite_low);
+    const T indefinite_high = right_tail_indefinite_non_norm( upper_energy );
+    const T val = norm * (indefinite_high - indefinite_low);
 
-      check_jet_for_NaN( indefinite_high );
-      check_jet_for_NaN( val );
+    check_jet_for_NaN( indefinite_high );
+    check_jet_for_NaN( val );
 
-      channels[channel] += val;
+    channels[channel] += val;
 
-      check_jet_for_NaN( channels[channel] );
+    check_jet_for_NaN( channels[channel] );
 
 #if( PERFORM_DEVELOPER_CHECKS && !defined(NDEBUG) )
-        if constexpr ( std::is_same_v<T, double> )
-        {
-          const double alt_val = peak_amplitude * PeakDists::double_sided_crystal_ball_integral( peak_mean, peak_sigma,
-                                                                                              lower_alpha, lower_power_law,
-                                                                                              upper_alpha, upper_power_law,
-                                                                                              lower_energy, right_tail_start );
-
-          const double diff = fabs(val - alt_val);
-          const double frac_diff = diff / std::max(val, alt_val);
-          if( !((frac_diff < 1.0E-6) || (diff < 1.0E-9)) )
-            cerr << "double_sided_crystal_ball_integral assert fail: peak_mean=" << peak_mean << " peak_sigma=" << peak_sigma
-                 << " lower_alpha=" << lower_alpha << " lower_power_law=" << lower_power_law
-                 << " upper_alpha=" << upper_alpha << " upper_power_law=" << upper_power_law
-                 << " lower_energy=" << lower_energy << " upper_energy=" << right_tail_start
-                 << " val=" << val << " alt_val=" << alt_val << " diff=" << diff << " frac_diff=" << frac_diff << endl;
-          assert( (frac_diff < 1.0E-6) || (diff < 1.0E-9) );
-        }//if constexpr ( std::is_same_v<T, double> )
-#endif
-
-      lower_energy = right_tail_start;
-      break;
-    }else
+    if constexpr ( std::is_same_v<T, double> )
     {
-      const T indefinite_high = right_tail_indefinite_non_norm( upper_energy );
-      const T val = norm * (indefinite_high - indefinite_low);
+      const double alt_val = peak_amplitude * PeakDists::double_sided_crystal_ball_integral( peak_mean, peak_sigma,
+                                                                                          lower_alpha, lower_power_law,
+                                                                                          upper_alpha, upper_power_law,
+                                                                                          lower_energy, upper_energy );
 
-      check_jet_for_NaN( indefinite_high );
-      check_jet_for_NaN( val );
-
-      channels[channel] += val;
-
-      check_jet_for_NaN( channels[channel] );
-
-#if( PERFORM_DEVELOPER_CHECKS && !defined(NDEBUG) )
-        if constexpr ( std::is_same_v<T, double> )
-        {
-          const double alt_val = peak_amplitude * PeakDists::double_sided_crystal_ball_integral( peak_mean, peak_sigma,
-                                                                                              lower_alpha, lower_power_law,
-                                                                                              upper_alpha, upper_power_law,
-                                                                                              lower_energy, upper_energy );
-
-          const double diff = fabs(val - alt_val);
-          const double frac_diff = diff / std::max(val, alt_val);
-          if( !((frac_diff < 1.0E-6) || (diff < 1.0E-9)) )
-            cerr << "double_sided_crystal_ball_integral assert fail: peak_mean=" << peak_mean << " peak_sigma=" << peak_sigma
-                 << " lower_alpha=" << lower_alpha << " lower_power_law=" << lower_power_law
-                 << " upper_alpha=" << upper_alpha << " upper_power_law=" << upper_power_law
-                 << " lower_energy=" << lower_energy << " upper_energy=" << upper_energy
-                 << " val=" << val << " alt_val=" << alt_val << " diff=" << diff << " frac_diff=" << frac_diff << endl;
-          assert( (frac_diff < 1.0E-6) || (diff < 1.0E-9) );
-        }//if constexpr ( std::is_same_v<T, double> )
+      const double diff = fabs(val - alt_val);
+      const double frac_diff = diff / std::max( fabs(val), fabs(alt_val) );
+      if( !((frac_diff < 1.0E-6) || (diff < 1.0E-9)) )
+        cerr << "double_sided_crystal_ball_integral assert fail: peak_mean=" << peak_mean << " peak_sigma=" << peak_sigma
+             << " lower_alpha=" << lower_alpha << " lower_power_law=" << lower_power_law
+             << " upper_alpha=" << upper_alpha << " upper_power_law=" << upper_power_law
+             << " lower_energy=" << lower_energy << " upper_energy=" << upper_energy
+             << " val=" << val << " alt_val=" << alt_val << " diff=" << diff << " frac_diff=" << frac_diff << endl;
+      assert( (frac_diff < 1.0E-6) || (diff < 1.0E-9) );
+    }//if constexpr ( std::is_same_v<T, double> )
 #endif
 
-      lower_energy = upper_energy;
-      indefinite_low = indefinite_high;
-      channel += 1;
-    }
-  }//while( (channel < nchannel) && (energies[channel] < stop_energy) )
+    lower_energy = upper_energy;
+    indefinite_low = indefinite_high;
+  }//for( ; channel < nchannel; ++channel )
 
   check_jet_array_for_NaN( channels, nchannel );
 }//double_sided_crystal_ball_integral(...)
@@ -1545,30 +1477,29 @@ inline T gadras_stable_tail_term( const T exp_arg, const T erfc_arg, const T z )
   }
 }
 
-/** CDF (in standard zeta units, sigma==1) of a unit-Gaussian convolved with a one-sided
- *left* exponential tail of scale `s` (density (1/s) exp(z/s) for z<=0).  EMG, negative
- skew.  F_left(z) = Phi(z) + exp(z/s + 1/(2 s^2)) Phi(-z - 1/s). */
+/** What a left exponential tail of scale `s` adds to the unit Gaussian's CDF: with `F_left` the CDF
+ (sigma == 1) of a unit Gaussian convolved with a one-sided left exponential tail (density
+ (1/s) exp(z/s) for z <= 0; EMG, negative skew), `F_left(z) - Phi(z) = exp(z/s + 1/(2 s^2)) Phi(-z - 1/s)`. */
 template<typename T>
-inline T gadras_left_tail_cdf( const T z, const T s )
+inline T gadras_left_tail_term( const T z, const T s )
 {
   const double inv_sqrt2 = 0.70710678118654752440;
   const T exp_arg  = z / s + 1.0 / (2.0 * s * s);
   const T erfc_arg = (z + 1.0 / s) * inv_sqrt2;
-  return gadras_std_normal_cdf( z ) + gadras_stable_tail_term( exp_arg, erfc_arg, z );
+  return gadras_stable_tail_term( exp_arg, erfc_arg, z );
 }
 
-/** CDF (sigma==1) of a unit-Gaussian convolved with a one-sided *right* exponential tail
- of scale `s` (density (1/s) exp(-z/s) for z>=0).  EMG, positive skew.
- F_right(z) = Phi(z) - exp(-z/s + 1/(2 s^2)) Phi(z - 1/s). */
+/** What a right exponential tail of scale `s` takes from the unit Gaussian's CDF: with `F_right` the
+ CDF (sigma == 1) of a unit Gaussian convolved with a one-sided right exponential tail (density
+ (1/s) exp(-z/s) for z >= 0; EMG, positive skew), `Phi(z) - F_right(z) = exp(-z/s + 1/(2 s^2)) Phi(z - 1/s)`. */
 template<typename T>
-inline T gadras_right_tail_cdf( const T z, const T s )
+inline T gadras_right_tail_term( const T z, const T s )
 {
   const double inv_sqrt2 = 0.70710678118654752440;
   const T exp_arg  = -z / s + 1.0 / (2.0 * s * s);
   const T erfc_arg = (1.0 / s - z) * inv_sqrt2;
-  return gadras_std_normal_cdf( z ) - gadras_stable_tail_term( exp_arg, erfc_arg, z );
+  return gadras_stable_tail_term( exp_arg, erfc_arg, z );
 }
-
 
 /** For a truncated tail (exponential of scale `s` restricted to [0, `reach`]), the weight
  `e^{-reach/s}` of the shifted copy subtracted off; zero (no truncation) when that is
@@ -1581,28 +1512,6 @@ inline T gadras_trunc_weight( const T &s, const T &reach )
   using std::exp;
   return exp( -reach / s );
 }
-
-/** Left (low-energy) tail CDF, with the tail truncated at `-reach` when `trunc_wt > 0`.
- `trunc_wt` must be `gadras_trunc_weight(s,reach)`. */
-template<typename T>
-inline T gadras_left_tail_cdf_tr( const T z, const T s, const T &reach, const T &trunc_wt )
-{
-  if( gadras_scalar(trunc_wt) <= 0.0 )
-    return gadras_left_tail_cdf( z, s );
-  return (gadras_left_tail_cdf( z, s ) - trunc_wt*gadras_left_tail_cdf( T(z + reach), s ))
-         / (1.0 - trunc_wt);
-}
-
-/** Right (high-energy) tail CDF, with the tail truncated at `+reach` when `trunc_wt > 0`. */
-template<typename T>
-inline T gadras_right_tail_cdf_tr( const T z, const T s, const T &reach, const T &trunc_wt )
-{
-  if( gadras_scalar(trunc_wt) <= 0.0 )
-    return gadras_right_tail_cdf( z, s );
-  return (gadras_right_tail_cdf( z, s ) - trunc_wt*gadras_right_tail_cdf( T(z - reach), s ))
-         / (1.0 - trunc_wt);
-}
-
 
 /** Owen's T function, T(h,a), with derivatives propagated for ceres::Jet.
  dT/dh = -phi(h) erf(a h/sqrt2)/2,  dT/da = exp(-h^2 (1+a^2)/2) / (2 pi (1+a^2)). */
@@ -1887,11 +1796,50 @@ inline T gadras_peak_shape_cdf( const T zeta, const GadrasPeakShape<T> &s )
   const T z_shape = zeta * factor;
   const T shape_gauss = gadras_std_normal_cdf( z_shape );
 
+  // Each tail component changes the Gaussian's CDF by `weight*(F_tail(z) - Phi(z))`, which is
+  //  summed directly from the components' tail terms - so `Phi` is evaluated once, not for every
+  //  component (and then subtracted back off).  A truncated tail, of weight `w` for its shifted
+  //  copy, is `(F(z) - w*F(z'))/(1 - w)`, with `z' = z + reach` (low side) or `z - reach` (high
+  //  side), so changes the CDF by `(+-tail(z) -+ w*tail(z') + w*(Phi(z) - Phi(z')))/(1 - w)`;
+  //  `Phi(z')` is the same for both of a side's components.
   T shape = shape_gauss;
+
+  T low_shift_gauss( 0.0 );
+  bool have_low_shift = false;
   for( int i = 0; i < s.n_low; ++i )
-    shape += s.low_weight[i] * (gadras_left_tail_cdf_tr( z_shape, s.low_scale[i], s.low_reach, s.low_trunc_wt[i] ) - shape_gauss);
+  {
+    T change = gadras_left_tail_term( z_shape, s.low_scale[i] );
+    const T &trunc_wt = s.low_trunc_wt[i];
+    if( gadras_scalar(trunc_wt) > 0.0 )
+    {
+      const T z_shift = z_shape + s.low_reach;
+      if( !have_low_shift )
+        low_shift_gauss = gadras_std_normal_cdf( z_shift );
+      have_low_shift = true;
+      change = (change - trunc_wt*gadras_left_tail_term( z_shift, s.low_scale[i] )
+                + trunc_wt*(shape_gauss - low_shift_gauss)) / (1.0 - trunc_wt);
+    }
+    shape += s.low_weight[i] * change;
+  }//for( the low tail components )
+
+  T high_shift_gauss( 0.0 );
+  bool have_high_shift = false;
   for( int i = 0; i < s.n_high; ++i )
-    shape += s.high_weight[i] * (gadras_right_tail_cdf_tr( z_shape, s.high_scale[i], s.high_reach, s.high_trunc_wt[i] ) - shape_gauss);
+  {
+    T change = -gadras_right_tail_term( z_shape, s.high_scale[i] );
+    const T &trunc_wt = s.high_trunc_wt[i];
+    if( gadras_scalar(trunc_wt) > 0.0 )
+    {
+      const T z_shift = z_shape - s.high_reach;
+      if( !have_high_shift )
+        high_shift_gauss = gadras_std_normal_cdf( z_shift );
+      have_high_shift = true;
+      change = (change + trunc_wt*gadras_right_tail_term( z_shift, s.high_scale[i] )
+                + trunc_wt*(shape_gauss - high_shift_gauss)) / (1.0 - trunc_wt);
+    }
+    shape += s.high_weight[i] * change;
+  }//for( the high tail components )
+
   if( s.pvt_high_tail )
     shape += s.pvt_weight * (gadras_half_gauss_tail_cdf( z_shape, s.pvt_width ) - shape_gauss);
 
@@ -2482,44 +2430,23 @@ void gauss_plus_bortel_integral( const T peak_mean, const T sigma,
   if( channel == nchannel )
     return;
 
-  // For Gaussian: integral from -inf to x is 0.5*(1 + erf((x-mean)/(sigma*sqrt(2))))
-  // So integral from x0 to x1 is 0.5*(erf((x1-mean)/(sigma*sqrt2)) - erf((x0-mean)/(sigma*sqrt2)))
-  const double sqrt2 = boost::math::constants::root_two<double>();
-  const T sqrt2sigma = sqrt2 * sigma;
-  const T one_minus_R = T(1.0) - R;
-  const T half_one_minus_R = T(0.5) * one_minus_R;
-
-  // Use boost_erf_imp for the Gaussian part on the double path (matching bortel_indefinite_integral
-  //  and the scalar peak_cdf GaussPlusBortel case), so the Gaussian and Bortel parts share one erf
-  //  implementation here; the Jet path uses ceres::erf.
-  auto erf_T = []( const T &a ) -> T {
-    if constexpr ( !std::is_same_v<T, double> )
-      return erf( a );
-    else
-      return boost_erf_imp( a );
+  // The Gaussian and the Bortel have the same mean and sigma, so the indefinite integral is
+  //  `(1-R)*0.5*erf(t/sqrt2) + R*0.5*(erf(t/sqrt2) + tail(t)) = 0.5*(erf(t/sqrt2) + R*tail(t))`:
+  //  one `erf` per channel edge.
+  const double one_div_root_two = boost::math::constants::one_div_root_two<double>();
+  const auto indefinite = [&]( const float energy ) -> T {
+    const T t = (static_cast<double>(energy) - peak_mean) / sigma;
+    return 0.5*(peak_erf( T(one_div_root_two*t) ) + R*bortel_tail_term( t, sigma, tau ));
   };
 
-  // Cache the lower energy indefinite integrals
-  T erfarg_low = ( static_cast<double>(energies[channel]) - peak_mean ) / sqrt2sigma;
-  T erf_low = erf_T( erfarg_low );
-  T bortel_val_low = bortel_indefinite_integral( static_cast<double>(energies[channel]), peak_mean, sigma, tau );
+  T val_low = indefinite( energies[channel] );
 
   while( (channel < nchannel) && (energies[channel] < stop_energy) )
   {
-    const T erfarg_high = ( static_cast<double>(energies[channel + 1]) - peak_mean ) / sqrt2sigma;
-    const T erf_high = erf_T( erfarg_high );
-    const T bortel_val_high = bortel_indefinite_integral( static_cast<double>(energies[channel + 1]), peak_mean, sigma, tau );
+    const T val_high = indefinite( energies[channel + 1] );
+    channels[channel] += peak_amplitude * (val_high - val_low);
 
-    // Gaussian integral: 0.5 * (erf_high - erf_low)
-    const T gauss_part = half_one_minus_R * ( erf_high - erf_low );
-    // Bortel integral: bortel_val_high - bortel_val_low (bortel_indefinite_integral is already normalized)
-    const T bortel_part = R * ( bortel_val_high - bortel_val_low );
-    const T val = peak_amplitude * ( gauss_part + bortel_part );
-
-    channels[channel] += val;
-
-    erf_low = erf_high;
-    bortel_val_low = bortel_val_high;
+    val_low = val_high;
     channel += 1;
   }//while( (channel < nchannel) && (energies[channel] < stop_energy) )
 
@@ -2569,25 +2496,24 @@ void double_bortel_integral( const T peak_mean, const T sigma,
   if( channel == nchannel )
     return;
 
+  // The two Bortels have the same mean and sigma, so the indefinite integral is
+  //  `0.5*(erf(t/sqrt2) + (1-eta)*tail_1(t) + eta*tail_2(t))`: one `erf` per channel edge.
+  const double one_div_root_two = boost::math::constants::one_div_root_two<double>();
   const T one_minus_eta = T(1.0) - eta;
+  const auto indefinite = [&]( const float energy ) -> T {
+    const T t = (static_cast<double>(energy) - peak_mean) / sigma;
+    return 0.5*(peak_erf( T(one_div_root_two*t) ) + one_minus_eta*bortel_tail_term( t, sigma, tau1 )
+                                                  + eta*bortel_tail_term( t, sigma, tau2 ));
+  };
 
-  // Cache the lower energy indefinite integrals
-  T bortel1_val_low = bortel_indefinite_integral( static_cast<double>(energies[channel]), peak_mean, sigma, tau1 );
-  T bortel2_val_low = bortel_indefinite_integral( static_cast<double>(energies[channel]), peak_mean, sigma, tau2 );
+  T val_low = indefinite( energies[channel] );
 
   while( (channel < nchannel) && (energies[channel] < stop_energy) )
   {
-    const T bortel1_val_high = bortel_indefinite_integral( static_cast<double>(energies[channel + 1]), peak_mean, sigma, tau1 );
-    const T bortel2_val_high = bortel_indefinite_integral( static_cast<double>(energies[channel + 1]), peak_mean, sigma, tau2 );
+    const T val_high = indefinite( energies[channel + 1] );
+    channels[channel] += peak_amplitude * (val_high - val_low);
 
-    const T bortel1_part = one_minus_eta * ( bortel1_val_high - bortel1_val_low );
-    const T bortel2_part = eta * ( bortel2_val_high - bortel2_val_low );
-    const T val = peak_amplitude * ( bortel1_part + bortel2_part );
-
-    channels[channel] += val;
-
-    bortel1_val_low = bortel1_val_high;
-    bortel2_val_low = bortel2_val_high;
+    val_low = val_high;
     channel += 1;
   }//while( (channel < nchannel) && (energies[channel] < stop_energy) )
 

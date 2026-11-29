@@ -63,6 +63,7 @@
 #include "SandiaDecay/SandiaDecay.h"
 
 // CeeLo (external_libs/CeeLo/src)
+#include "io/ContentHasher.h"
 #include "io/DetectorResponse.h"
 
 #include "InterSpec/PeakDef.h"
@@ -723,18 +724,18 @@ BOOST_AUTO_TEST_CASE( kept_with_the_detector )
   pt.efficiency = 0.001f;
   pt.fracStatUncert = 0.01f;
   plain.setPoints( { pt } );
-  size_t seed_plain = 0, seed_default = 0;
-  plain.appendToHash( seed_plain );
+  ceelo::ContentHasher hash_plain, hash_default;
+  plain.appendToHash( hash_plain );
   MeasuredEffPoint with = pt;
   with.summingFactor = with.cascadeFactor = with.pileupLoss = 1.0f;
   corrected.setPoints( { with } );
-  corrected.appendToHash( seed_default );
-  BOOST_CHECK_EQUAL( seed_plain, seed_default );
+  corrected.appendToHash( hash_default );
+  BOOST_CHECK_EQUAL( hash_plain.value(), hash_default.value() );
   with.summingFactor = 0.99f;
   corrected.setPoints( { with } );
-  size_t seed_corrected = 0;
-  corrected.appendToHash( seed_corrected );
-  BOOST_CHECK_NE( seed_plain, seed_corrected );
+  ceelo::ContentHasher hash_corrected;
+  corrected.appendToHash( hash_corrected );
+  BOOST_CHECK_NE( hash_plain.value(), hash_corrected.value() );
 
   // The characterization file restores the option
   const shared_ptr<SpecMeas> file = MakeDrfCalc::assembleCalFile( ws.calFileInput( drf ) );

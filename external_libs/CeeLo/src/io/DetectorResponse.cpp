@@ -26,6 +26,7 @@
 /// @brief Storable MC-parameterized detector response (see DetectorResponse.h).
 
 #include "io/DetectorResponse.h"
+#include "io/ContentHasher.h"
 
 #include "cross_sections/CrossSectionData.h"
 
@@ -140,46 +141,6 @@ double fold_phi_deg(double phi_deg, double span_deg) {
     if (p > span_deg) p = 2.0 * span_deg - p;
     return p;
 }
-
-/// 64-bit FNV-1a over the bytes of a response's stored content; see DetectorResponse::content_hash.
-/// Each variable-length field is preceded by its length, and an optional part contributes nothing
-/// at all when absent and a #tag naming it ahead of its content when present - so a field added
-/// later, absent from every existing response, leaves their hashes unchanged.  Numbers are hashed in
-/// native byte order - little-endian on every platform built for.
-class ContentHasher {
-public:
-    /// Names the optional part whose content follows; unique within the response.
-    void tag(const char* name) { text(name); }
-    void flag(bool b) {
-        const unsigned char c = b ? 1 : 0;
-        bytes(&c, 1);
-    }
-    void integer(int64_t v) { bytes(&v, sizeof(v)); }
-    void number(double v) {
-        // A NaN's payload is not stored (the text form is just "nan"), so it must not count.
-        if (std::isnan(v)) v = std::numeric_limits<double>::quiet_NaN();
-        bytes(&v, sizeof(v));
-    }
-    void numbers(const std::vector<double>& v) {
-        integer(static_cast<int64_t>(v.size()));
-        for (const double d : v) number(d);
-    }
-    void text(const std::string& s) {
-        integer(static_cast<int64_t>(s.size()));
-        bytes(s.data(), s.size());
-    }
-    uint64_t value() const { return h_; }
-
-private:
-    void bytes(const void* p, size_t n) {
-        const unsigned char* c = static_cast<const unsigned char*>(p);
-        for (size_t i = 0; i < n; ++i) {
-            h_ ^= c[i];
-            h_ *= 1099511628211ULL;
-        }
-    }
-    uint64_t h_ = 14695981039346656037ULL;
-};
 
 using XmlNode = rapidxml::xml_node<char>;
 using XmlDoc = rapidxml::xml_document<char>;

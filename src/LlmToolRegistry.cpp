@@ -9445,10 +9445,11 @@ nlohmann::json ToolRegistry::buildDrfInfoJson( const std::shared_ptr<DetectorPea
   {
     result["detectorDiameter"] = drf->detectorDiameter();
 
-    // Where the crystal sits: distances are always given from the detector face, and the crystal is
-    //  this far behind it - for a geometry-modeled detector, as its geometry places it.
-    result["crystalDiameter"] = PhysicalUnits::printToBestLengthUnits( drf->modeledCrystalDiameter(), 4 );
-    result["crystalSetbackBehindFace"] = PhysicalUnits::printToBestLengthUnits( drf->modeledCrystalSetback(), 4 );
+    // Where the active crystal sits: distances are always given from the detector face, and the
+    //  active crystal face (less side and front dead layers) is this far behind it - for a
+    //  geometry-modeled detector, as its geometry places it.
+    result["activeCrystalFaceDiameter"] = PhysicalUnits::printToBestLengthUnits( drf->modeledCrystalDiameter(), 4 );
+    result["activeCrystalFaceSetbackBehindFace"] = PhysicalUnits::printToBestLengthUnits( drf->modeledCrystalSetback(), 4 );
   }
 
   // Every efficiency is this times the one modeled element's (e.g., identical crystals summed)
@@ -9532,7 +9533,7 @@ nlohmann::json ToolRegistry::buildDrfInfoJson( const std::shared_ptr<DetectorPea
 
       try
       {
-        // Per photon reaching the crystal described by crystalDiameter/crystalSetbackBehindFace, so
+        // Per photon reaching the disk activeCrystalFaceDiameter/activeCrystalFaceSetbackBehindFace describe, so
         //  the two multiply to the efficiency - which the stated-diameter curve does not, for a
         //  geometry-modeled detector whose stated diameter is not its crystal's.
         const float eff = drf->isFixedGeometry()

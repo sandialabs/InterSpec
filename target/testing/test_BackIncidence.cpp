@@ -1026,7 +1026,7 @@ BOOST_AUTO_TEST_CASE( VolumetricSceneMeasure )
           if( (string( kind ) == "fullmc_coarse") && !resp->back_near_field.empty()
               && (flag != ceelo::ResponseFlag::NeedsMc) )
           {
-            const double tol = (sc.name == "sphere_behind") ? std::max( 0.015, 3.0*mc.fep_sig/mc.fep ) : 0.027;
+            const double tol = (string( sc.name ) == "sphere_behind") ? std::max( 0.015, 3.0*mc.fep_sig/mc.fep ) : 0.027;
             BOOST_CHECK_MESSAGE( std::fabs( rel ) <= tol, det.name << " " << sc.name << " @ " << e << " keV: line/MC - 1 = "
                                  << 100.0*rel << "% exceeds " << 100.0*tol << "%" );
           }

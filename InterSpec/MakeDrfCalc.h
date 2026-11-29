@@ -67,14 +67,15 @@ namespace MakeDrfCalc
     std::shared_ptr<const ceelo::GeometryDescriptor> geometry;
 
     /** The diameter the efficiency curve is quoted against, PhysicalUnits - the DRF's stated
-     detector diameter: the crystal's for a plain flat disk, the whole object's
-     (2*transverse_half_extent) for Make Detector Response's geometry mode.  Used by the flat-disk
-     model, as the far-field footing of the kernel factor (see #intrinsicFitPoints), and recorded on
-     the DRF either way. */
+     detector diameter: the one entered for a plain flat disk, the active crystal face's
+     (2*CeeLoUtils::activeFaceRadius) for Make Detector Response's geometry mode.  Used by the
+     flat-disk model, as the far-field footing of the kernel factor (see #intrinsicFitPoints), and
+     recorded on the DRF either way. */
     double diameter = 0.0;
 
-    /** Distance from the detector face to the crystal, PhysicalUnits; flat-disk model only (with a
-     full geometry it follows from the layers). */
+    /** Distance from the detector face to the (active) crystal, PhysicalUnits; flat-disk model only
+     (with a full geometry it follows from the layers and front dead layer -
+     CeeLoUtils::activeFaceSetback). */
     double setback = 0.0;
 
     /** True for the fixed-geometry (e.g. activity per area) efficiency types: the measured points

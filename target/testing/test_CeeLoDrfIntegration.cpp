@@ -578,7 +578,7 @@ BOOST_AUTO_TEST_CASE( cached_queries_match_fresh_quadrature )
     const Eigen::Vector3d far_pos = CeeLoUtils::farFieldSourcePosition( gd );
     const ceelo::ApertureQuadrature far_quad = resp->make_quadrature( far_pos );
     const double far_cm = CeeLoUtils::farFieldDistanceCm( gd );
-    const double omega_crystal = ceelo::disk_solid_angle_fraction( far_cm, CeeLoUtils::crystalHalfExtent( gd ) );
+    const double omega_crystal = ceelo::disk_solid_angle_fraction( far_cm, CeeLoUtils::activeFaceRadius( gd ) );
     const double omega_drf = DetectorPeakResponse::fractionalSolidAngle( drf.detectorDiameter(),
                                                 far_cm*PhysicalUnits::cm + drf.detectorSetback() );
 
@@ -1907,13 +1907,13 @@ BOOST_AUTO_TEST_CASE( response_angle_series_json )
   BOOST_CHECK_EQUAL( legacy->responseAngleSeriesJSON( 25.0*PhysicalUnits::cm ), string("null") );
 
   // MC/transfer DRF: build a transfer response on the nai3x3 geometry.  The DRF's diameter is
-  //  the CRYSTAL's, not the transverse half-extent, so that the intrinsic comparison below
+  //  the active crystal face's, not the transverse half-extent, so that the intrinsic comparison below
   //  divides by the same disk intrinsicEfficiencyEval quotes against - see
-  //  CeeLoUtils::crystalHalfExtent.
+  //  CeeLoUtils::activeFaceRadius.
   const ceelo::GeometryDescriptor geom = golden_descriptor( "nai3x3" );
   const double a_cm = geom.transverse_half_extent();
   shared_ptr<DetectorPeakResponse> det
-                    = synthetic_curve_drf( 2.0*CeeLoUtils::crystalHalfExtent(geom) );
+                    = synthetic_curve_drf( 2.0*CeeLoUtils::activeFaceRadius(geom) );
   const CeeLoUtils::TransferAnchor anchor
                        = CeeLoUtils::transferAnchorForDrf( det, geom, -1.0 );
   det->setCeeloResponse( CeeLoUtils::makeTransferResponse( geom, anchor,
@@ -2323,7 +2323,7 @@ BOOST_AUTO_TEST_CASE( backbone_efficiency_from_response )
   BOOST_TEST_MESSAGE( "backbone curve vs CeeLo dispatch: worst " << 100.0*worst
                       << "% at " << worst_energy << " keV" );
   // The gap is interpolation between backbone points only - both sides now quote the
-  //  intrinsic against the same crystal disk (CeeLoUtils::crystalHalfExtent), so the
+  //  intrinsic against the same active-face disk (CeeLoUtils::activeFaceRadius), so the
   //  measured worst is 0.05% and the gate is 0.5%.  It used to be 5%, which is what a
   //  systematic solid-angle-convention error looks like: intrinsicEfficiencyEval was
   //  dividing by the transverse half-extent, 1.03x too big here and 2.0x for the CZT box.
@@ -2476,15 +2476,18 @@ BOOST_AUTO_TEST_CASE( flat_disk_snapshot_matches_response )
   BOOST_CHECK( CeeLoUtils::flatDiskSnapshotAt( golden, 0.0 ) == golden );
   BOOST_CHECK( !CeeLoUtils::flatDiskSnapshotAt( nullptr, 25.0*PhysicalUnits::cm ) );
 
-  // The snapshot carries the source's setback into its own solid angle, so a DRF with one
-  //  still reproduces its response.
+  // The snapshot stands in for the response, so it is quoted against the response's active crystal
+  //  face - diameter and setback - whatever the DRF it came from states, and still reproduces the
+  //  response at its distance.
   auto with_setback = make_shared<DetectorPeakResponse>( *golden );
   with_setback->setDetectorSetback( 2.0*PhysicalUnits::cm );
   const double dist = 30.0*PhysicalUnits::cm;
   const shared_ptr<const DetectorPeakResponse> sb_snap
                               = CeeLoUtils::flatDiskSnapshotAt( with_setback, dist );
   BOOST_REQUIRE( sb_snap && (sb_snap != with_setback) );
-  BOOST_CHECK_CLOSE( sb_snap->detectorSetback(), 2.0*PhysicalUnits::cm, 1.0E-6 );
+  const ceelo::GeometryDescriptor &golden_gd = golden->ceeloResponse()->descriptor;
+  BOOST_CHECK_CLOSE( sb_snap->detectorSetback(), CeeLoUtils::activeFaceSetback( golden_gd )*PhysicalUnits::cm, 1.0E-6 );
+  BOOST_CHECK_CLOSE( sb_snap->detectorDiameter(), 2.0*CeeLoUtils::activeFaceRadius( golden_gd )*PhysicalUnits::cm, 1.0E-4 );
   BOOST_CHECK_CLOSE( sb_snap->efficiency( 661.7f, dist ),
                      with_setback->fepEfficiencyEval( 661.7f, 0.0, 0.0, dist ).value, 5.0 );
 }//flat_disk_snapshot_matches_response
@@ -3391,6 +3394,19 @@ BOOST_AUTO_TEST_CASE( angle_extended_source_cross_validation )
 }//angle_extended_source_cross_validation
 
 
+/** Options for comparing the analytic summing factors with ANGLE's: angular correlation off.
+ ANGLE's corrections leave it out - with it off all seven lines of the unit-test geometry sit at a
+ uniform 0.98-0.99 of ANGLE's, with it on they spread (Co-60 0.97, Y-88 1.00, Cs-134 0.95).  These
+ providers know no geometry either, so with it on they get the collinear W(0) (Co-60 ~1.11), which
+ over-states the correlation this close in. */
+static ceelo::AnalyticCascadeOptions angle_comparable_cascade_options()
+{
+  ceelo::AnalyticCascadeOptions opts;
+  opts.apply_angular_correlation = false;
+  return opts;
+}
+
+
 /** Cross-check InterSpec's analytic true-coincidence-summing (TCS) factors
  against ANGLE's own <cascadeSummingCorrections> for the RACCOONS contact
  geometry, where summing is large (factors ~0.7-0.8, plus a summing-IN line
@@ -3507,7 +3523,7 @@ BOOST_AUTO_TEST_CASE( angle_cascade_summing_cross_validation )
       windows.push_back( ceelo::PeakWindow{ e, 1.5 } );
 
     const vector<ceelo::AnalyticPeakResult> res =
-          ceelo::compute_cascade_analytic( casc, windows, provider, ceelo::AnalyticCascadeOptions{} );
+          ceelo::compute_cascade_analytic( casc, windows, provider, angle_comparable_cascade_options() );
     BOOST_REQUIRE_EQUAL( res.size(), nc.energies.size() );
 
     for( size_t i = 0; i < res.size(); ++i )
@@ -3648,7 +3664,7 @@ BOOST_AUTO_TEST_CASE( angle_cascade_summing_unit_test )
       windows.push_back( ceelo::PeakWindow{ e, 1.5 } );
 
     const vector<ceelo::AnalyticPeakResult> res =
-          ceelo::compute_cascade_analytic( casc, windows, provider, ceelo::AnalyticCascadeOptions{} );
+          ceelo::compute_cascade_analytic( casc, windows, provider, angle_comparable_cascade_options() );
     BOOST_REQUIRE_EQUAL( res.size(), nc.energies.size() );
 
     for( size_t i = 0; i < res.size(); ++i )
@@ -3674,14 +3690,14 @@ BOOST_AUTO_TEST_CASE( angle_cascade_summing_unit_test )
                       << "%  max=" << 100.0*errs.back() << "%  (n=" << errs.size() << ")" );
 
   // The summing-IN line (Cs-134 1365 keV) is the sharpest cross-check of the
-  //  cascade combinatorics + W(theta) correlations, and (being a ratio fed by
+  //  cascade combinatorics, and (being a ratio fed by
   //  our own efficiencies) is nearly independent of the absolute efficiency
   //  model - it should match ANGLE tightly.
   const vector<ceelo::DecayCascade> cs134 =
         ceelo::cascade_adapter::build_cascades( db, "Cs134", ceelo::cascade_adapter::CascadeOptions{} );
   const vector<ceelo::AnalyticPeakResult> cs134_res =
         ceelo::compute_cascade_analytic( cs134, { ceelo::PeakWindow{ 1365.2, 1.5 } },
-                                         provider, ceelo::AnalyticCascadeOptions{} );
+                                         provider, angle_comparable_cascade_options() );
   BOOST_REQUIRE_EQUAL( cs134_res.size(), 1u );
   BOOST_CHECK_GT( cs134_res[0].summing_factor, 1.0 );  //summing-IN raises the peak
 
@@ -3689,7 +3705,8 @@ BOOST_AUTO_TEST_CASE( angle_cascade_summing_unit_test )
   //  factor is a ratio of our own efficiencies, so most of any crystal-shape
   //  error cancels here - modeling the fillet and rounded bore tip only moves
   //  this median 1.25% -> 0.75% (and the endcap-offset fix moved it back to
-  //  ~1.45%, which is that cancellation working as advertised).  Gated at 2%
+  //  ~1.45%, which is that cancellation working as advertised; 1.3% now, with the angular
+  //  correlation off as in ANGLE).  Gated at 2%
   //  rather than at the measured
   //  value: it is a genuine accuracy check, but the regression detector for
   //  that geometry is the max-error gate in angle_efficiency_cross_validation.
@@ -3755,7 +3772,8 @@ BOOST_AUTO_TEST_CASE( far_field_factor_matches_flat_disk_far_away )
 {
   const ceelo::GeometryDescriptor geom = golden_descriptor( "nai3x3" );
   const double a_cm = geom.transverse_half_extent();
-  const double diam = 2.0 * a_cm * PhysicalUnits::cm;
+  const double face_a_cm = CeeLoUtils::activeFaceRadius( geom );  //the default footing
+  const double diam = 2.0 * face_a_cm * PhysicalUnits::cm;
 
   CeeLoUtils::GeometryKernel kernel( geom );
   BOOST_CHECK_CLOSE( kernel.farFieldDistanceCm(), std::max( 1000.0*a_cm, 100.0 ), 1.0e-9 );
@@ -3774,7 +3792,7 @@ BOOST_AUTO_TEST_CASE( far_field_factor_matches_flat_disk_far_away )
   // At the far-field definition distance the factor IS the disk solid angle
   const double d_far = kernel.farFieldDistanceCm();
   BOOST_CHECK_CLOSE( kernel.intrinsicFactor( 662.0, d_far ),
-                     ceelo::disk_solid_angle_fraction( d_far, a_cm ), 1.0e-6 );
+                     ceelo::disk_solid_angle_fraction( d_far, face_a_cm ), 1.0e-6 );
 
   // Close in, the chord/attenuation physics departs from the flat disk (a few percent at 5 cm)
   const double g_near = kernel.intrinsicFactor( 122.0, 5.0 );
@@ -3863,17 +3881,16 @@ BOOST_AUTO_TEST_CASE( curve_anchor_covariance_flows_to_drf )
   const double d_far = d_far_cm * PhysicalUnits::cm;
 
   // The far-field INTRINSIC is NOT the stored curve, and must not be asserted to be: the two
-  //  quote against different disks.  intrinsicEfficiencyEval divides by the CRYSTAL disk
-  //  (CeeLoUtils::crystalHalfExtent), because "intrinsic" means per photon crossing the crystal
-  //  face, while this curve is stored against `diam_cm` - the whole object's transverse extent -
-  //  and CeeLoUtils::GeometryKernel::intrinsicFactor converts with that same object disk, so the
-  //  transfer reproduces the absolute efficiency rather than the intrinsic.  The gap is exactly
-  //  the ratio of the two disks: ~2.7% for this nai3x3, and 2.0x for the czt_box, whose
-  //  transverse half-extent is its half-DIAGONAL.  Pinned here rather than gated away, so a
-  //  change in either convention fails loudly.
+  //  quote against different disks.  intrinsicEfficiencyEval divides by the active crystal face
+  //  (CeeLoUtils::activeFaceRadius), while this curve is stored against `diam_cm` - the whole
+  //  object's transverse extent - and the response is attached directly here, not through
+  //  CeeLoUtils::attachCurveTransferResponse (which would re-quote the curve onto the active face),
+  //  so the transfer reproduces the absolute efficiency rather than the intrinsic.  The gap is
+  //  exactly the ratio of the two disks.  Pinned here rather than gated away, so a change in either
+  //  convention fails loudly.
   const double omega_obj = DetectorPeakResponse::fractionalSolidAngle( diam_cm*PhysicalUnits::cm, d_far );
   const double omega_crys = DetectorPeakResponse::fractionalSolidAngle(
-                              2.0*CeeLoUtils::crystalHalfExtent(geom)*PhysicalUnits::cm, d_far );
+                              2.0*CeeLoUtils::activeFaceRadius(geom)*PhysicalUnits::cm, d_far );
   BOOST_REQUIRE( omega_crys > 0.0 );
   const double disk_ratio = omega_obj / omega_crys;
 
@@ -3930,14 +3947,15 @@ BOOST_AUTO_TEST_CASE( modeled_crystal_placement )
 {
   const double cm = PhysicalUnits::cm;
 
-  // A response-backed DRF whose stated setback (0) is not its geometry's endcap offset
+  // A response-backed DRF whose stated setback (0) is not its geometry's active-face setback (the
+  //  endcap layers plus any front dead layer)
   const shared_ptr<DetectorPeakResponse> drf = drf_with_golden( "nai3x3" );
   const ceelo::GeometryDescriptor &gd = drf->ceeloResponse()->descriptor;
-  const double offset = gd.endcap_front_offset_cm() * cm;
+  const double offset = CeeLoUtils::activeFaceSetback( gd ) * cm;
   BOOST_REQUIRE_GT( offset, 0.0 );
   BOOST_REQUIRE_EQUAL( drf->detectorSetback(), 0.0 );
 
-  const double crystal_diam = 2.0 * CeeLoUtils::crystalHalfExtent( gd ) * cm;
+  const double crystal_diam = 2.0 * CeeLoUtils::activeFaceRadius( gd ) * cm;
   BOOST_CHECK_CLOSE( drf->modeledCrystalDiameter(), crystal_diam, 1.0e-10 );
   BOOST_CHECK_CLOSE( drf->modeledCrystalSetback(), offset, 1.0e-10 );
 
@@ -3969,10 +3987,10 @@ BOOST_AUTO_TEST_CASE( modeled_crystal_placement )
 }//modeled_crystal_placement
 
 
-/** A curve re-sampled from a response is quoted against the response's crystal, so the flat-disk
- model has to put that crystal where the response does - whatever setback the DRF had before.
+/** A curve re-sampled from a response is quoted against the response's active crystal face, so the
+ flat-disk model has to put that face where the response does - whatever setback the DRF had before.
  */
-BOOST_AUTO_TEST_CASE( legacy_curve_from_response_takes_endcap_setback )
+BOOST_AUTO_TEST_CASE( legacy_curve_from_response_takes_active_face_setback )
 {
   const double cm = PhysicalUnits::cm;
   const shared_ptr<const ceelo::DetectorResponse> resp = drf_with_golden( "nai3x3" )->ceeloResponse();
@@ -3983,9 +4001,9 @@ BOOST_AUTO_TEST_CASE( legacy_curve_from_response_takes_endcap_setback )
   drf.setDetectorSetback( 3.0 * cm );   //a setback the response's geometry does not have
   CeeLoUtils::setLegacyEfficiencyFromResponse( drf, resp );
 
-  BOOST_CHECK_CLOSE( drf.detectorSetback(), resp->descriptor.endcap_front_offset_cm() * cm, 1.0e-10 );
-  BOOST_CHECK_CLOSE( drf.detectorDiameter(), 2.0 * CeeLoUtils::crystalHalfExtent( resp->descriptor ) * cm, 1.0e-4 );
-}//legacy_curve_from_response_takes_endcap_setback
+  BOOST_CHECK_CLOSE( drf.detectorSetback(), CeeLoUtils::activeFaceSetback( resp->descriptor ) * cm, 1.0e-10 );
+  BOOST_CHECK_CLOSE( drf.detectorDiameter(), 2.0 * CeeLoUtils::activeFaceRadius( resp->descriptor ) * cm, 1.0e-4 );
+}//legacy_curve_from_response_takes_active_face_setback
 
 
 /** The curve transfer must preserve the ABSOLUTE efficiency the DRF it is built from gives - so the
@@ -4001,9 +4019,9 @@ BOOST_AUTO_TEST_CASE( curve_anchor_quoted_on_drf_diameter )
   {
     const ceelo::GeometryDescriptor geom = golden_descriptor( preset );
 
-    // Quoted against the CRYSTAL disk, as a curve sampled from a response, a GADRAS import or a
-    //  typed-in crystal diameter leave it
-    const shared_ptr<DetectorPeakResponse> det = synthetic_curve_drf( 2.0 * CeeLoUtils::crystalHalfExtent( geom ) );
+    // Quoted against the active crystal face, as a curve sampled from a response, or a GADRAS
+    //  import or typed-in diameter re-quoted by CeeLoUtils::restateOnActiveFace, leave it
+    const shared_ptr<DetectorPeakResponse> det = synthetic_curve_drf( 2.0 * CeeLoUtils::activeFaceRadius( geom ) );
 
     const CeeLoUtils::TransferAnchor anchor = CeeLoUtils::curveAnchorWithCovarianceForDrf( det, geom, -1.0 );
     const shared_ptr<ceelo::DetectorResponse> resp
@@ -4061,7 +4079,7 @@ BOOST_AUTO_TEST_CASE( fit_points_quoted_on_choice_diameter )
   for( const char *preset : { "nai3x3", "czt_box" } )
   {
     const ceelo::GeometryDescriptor geom = golden_descriptor( preset );
-    const double crystal_diam = 2.0 * CeeLoUtils::crystalHalfExtent( geom ) * cm;
+    const double crystal_diam = 2.0 * CeeLoUtils::activeFaceRadius( geom ) * cm;
 
     MakeDrfCalc::GeometryChoice choice;
     choice.geometry = make_shared<const ceelo::GeometryDescriptor>( geom );
@@ -5612,3 +5630,275 @@ BOOST_AUTO_TEST_CASE( envelope_refuse_grade_terms )
                       << n_shadow << " shadow points -> " << out_path );
   BOOST_CHECK_GT( n_behind, 10u );
 }//envelope_refuse_grade_terms
+
+
+// ===========================================================================
+//  The active crystal face: the one disk a geometry-modeled detector's intrinsic efficiency, its
+//  stated diameter and setback, and its flat-disk model are all quoted against.
+// ===========================================================================
+
+/** Radius less the side dead layer (the equal-area circle for a box); setback the endcap layers
+ plus the front dead layer.
+ */
+BOOST_AUTO_TEST_CASE( active_face_radius_and_setback )
+{
+  // A cylinder with HPGe-like dead layers (the JRC coax's: 0.76 mm front, 0.9125 mm side)
+  ceelo::GeometryDescriptor cyl = golden_descriptor( "nai3x3" );
+  BOOST_REQUIRE( cyl.shape == ceelo::DetectorShape::Cylinder );
+  const double radius = cyl.dimensions_cm.at( 0 );
+  const double endcap = cyl.endcap_front_offset_cm();
+  BOOST_REQUIRE_GT( endcap, 0.0 );
+
+  cyl.dead_layer = ceelo::DeadLayerConfig{ 0.076, 0.09125, 0.0 };
+  BOOST_CHECK_CLOSE( CeeLoUtils::activeFaceRadius( cyl ), radius - 0.09125, 1.0e-10 );
+  BOOST_CHECK_CLOSE( CeeLoUtils::activeFaceSetback( cyl ), endcap + 0.076, 1.0e-10 );
+
+  // Where the source is placed does not move: the dead layer is inside the crystal solid
+  BOOST_CHECK_CLOSE( cyl.endcap_front_offset_cm(), endcap, 1.0e-12 );
+
+  // No dead layer: the crystal itself, at the endcap offset
+  cyl.dead_layer.reset();
+  BOOST_CHECK_CLOSE( CeeLoUtils::activeFaceRadius( cyl ), radius, 1.0e-10 );
+  BOOST_CHECK_CLOSE( CeeLoUtils::activeFaceSetback( cyl ), endcap, 1.0e-10 );
+
+  // A dead layer that would leave nothing falls back to the crystal
+  cyl.dead_layer = ceelo::DeadLayerConfig{ 0.0, 2.0*radius, 0.0 };
+  BOOST_CHECK_CLOSE( CeeLoUtils::activeFaceRadius( cyl ), radius, 1.0e-10 );
+
+  // A box: the circle with the active face's area - not the half-width, nor the half-diagonal
+  ceelo::GeometryDescriptor box = golden_descriptor( "czt_box" );
+  BOOST_REQUIRE( box.shape == ceelo::DetectorShape::Box );
+  const double hx = box.dimensions_cm.at( 0 ), hy = box.dimensions_cm.at( 1 );
+  box.dead_layer = ceelo::DeadLayerConfig{ 0.01, 0.02, 0.0 };
+  const double r_box = CeeLoUtils::activeFaceRadius( box );
+  BOOST_CHECK_CLOSE( PhysicalUnits::pi * r_box * r_box, (2.0*hx - 0.04) * (2.0*hy - 0.04), 1.0e-9 );
+  BOOST_CHECK_CLOSE( CeeLoUtils::activeFaceSetback( box ), box.endcap_front_offset_cm() + 0.01, 1.0e-10 );
+
+  box.dead_layer.reset();
+  const double r_bare = CeeLoUtils::activeFaceRadius( box );
+  BOOST_CHECK_CLOSE( PhysicalUnits::pi * r_bare * r_bare, 4.0 * hx * hy, 1.0e-9 );
+}//active_face_radius_and_setback
+
+
+/** Attaching a response to a detector stated on some other disk puts it on the active face, without
+ moving any far-field efficiency: the curve is re-quoted, the response is untouched, and afterwards
+ the stored curve is the response's intrinsic efficiency.
+ */
+BOOST_AUTO_TEST_CASE( restate_on_active_face_keeps_far_field )
+{
+  const double cm = PhysicalUnits::cm;
+
+  auto to_text_and_back = []( const shared_ptr<const DetectorPeakResponse> &drf )
+                                                          -> shared_ptr<DetectorPeakResponse> {
+    rapidxml::xml_document<char> doc;
+    rapidxml::xml_node<char> *root = doc.allocate_node( rapidxml::node_element, "root" );
+    doc.append_node( root );
+    drf->toXml( root, &doc );
+    string xml;
+    rapidxml::print( std::back_inserter(xml), doc, 0 );
+    vector<char> buf( xml.begin(), xml.end() );
+    buf.push_back( '\0' );
+    rapidxml::xml_document<char> doc2;
+    doc2.parse<0>( buf.data() );
+    auto restored = make_shared<DetectorPeakResponse>();
+    restored->fromXml( doc2.first_node("root")->first_node("DetectorPeakResponse") );
+    return restored;
+  };
+
+  for( const char *preset : { "hpge_coax", "czt_box" } )
+  {
+    const string name = preset;
+    const ceelo::GeometryDescriptor geom = golden_descriptor( preset );
+
+    // Quoted against the whole object's width and placed at the endcap offset, as Make Detector
+    //  Response used to state a geometry it fit
+    const double object_diam = 2.0 * geom.transverse_half_extent() * cm;
+    const shared_ptr<DetectorPeakResponse> before = synthetic_curve_drf( object_diam / cm );
+    before->setDetectorSetback( geom.endcap_front_offset_cm() * cm );
+    before->setGeometry( make_shared<const ceelo::GeometryDescriptor>( geom ) );
+
+    auto after = make_shared<DetectorPeakResponse>( *before );
+    BOOST_REQUIRE( CeeLoUtils::attachCurveTransferResponse( *after ) );
+    BOOST_REQUIRE( after->ceeloResponse() );
+
+    const double face_diam = 2.0 * CeeLoUtils::activeFaceRadius( geom ) * cm;
+    const double face_setback = CeeLoUtils::activeFaceSetback( geom ) * cm;
+    BOOST_REQUIRE_GT( std::fabs( object_diam - face_diam ), 0.01*face_diam );  //a real change
+
+    BOOST_CHECK_CLOSE( after->detectorDiameter(), face_diam, 1.0e-4 );
+    BOOST_CHECK_CLOSE( after->modeledCrystalDiameter(), face_diam, 1.0e-4 );
+    if( std::fabs( face_setback - before->detectorSetback() ) > 0.002*cm )
+      BOOST_CHECK_CLOSE( after->detectorSetback(), face_setback, 1.0e-8 );
+    else
+      BOOST_CHECK_EQUAL( after->detectorSetback(), before->detectorSetback() );
+
+    const double scale = (object_diam / face_diam) * (object_diam / face_diam);
+    const double d_far = CeeLoUtils::farFieldDistanceCm( geom ) * cm;
+    for( const float energy : { 80.0f, 200.0f, 662.0f, 1200.0f } )
+    {
+      const string ctx = name + " at " + std::to_string(energy) + " keV";
+
+      // The curve is per photon over the (smaller) active face, so larger by the area ratio...
+      BOOST_CHECK_CLOSE( after->farFieldIntrinsicEfficiency( energy ),
+                         scale * before->farFieldIntrinsicEfficiency( energy ), 1.0e-4 );
+
+      // ...which makes it the response's own intrinsic efficiency (they used to differ by the ratio)
+      const double resp_int = after->intrinsicEfficiencyEval( energy ).value;
+      BOOST_CHECK_MESSAGE( std::fabs( resp_int / after->farFieldIntrinsicEfficiency( energy ) - 1.0 ) < 0.005,
+                           ctx + ": response intrinsic " << resp_int << " vs stored curve "
+                           << after->farFieldIntrinsicEfficiency( energy ) );
+
+      // ...and every far-field efficiency is what it was, by the response and by the flat disk
+      BOOST_CHECK_CLOSE( after->efficiency( energy, d_far ), before->flatDiskEfficiency( energy, d_far ), 0.3 );
+      BOOST_CHECK_CLOSE( after->flatDiskEfficiency( energy, d_far ), before->flatDiskEfficiency( energy, d_far ), 0.01 );
+    }//for( energies )
+
+    // Already on the face: nothing to do, and nothing changes
+    const uint64_t hash = after->hashValue();
+    BOOST_CHECK( !CeeLoUtils::restateOnActiveFace( *after ) );
+    BOOST_CHECK_EQUAL( after->hashValue(), hash );
+
+    // The formula text itself carries the factor, so it survives a save
+    const shared_ptr<DetectorPeakResponse> restored = to_text_and_back( after );
+    BOOST_CHECK_NE( restored->efficiencyFormula().find( "*(" ), string::npos );
+    BOOST_CHECK_CLOSE( restored->detectorDiameter(), after->detectorDiameter(), 1.0e-6 );
+    for( const float energy : { 80.0f, 662.0f } )
+      BOOST_CHECK_CLOSE( restored->farFieldIntrinsicEfficiency( energy ),
+                         after->farFieldIntrinsicEfficiency( energy ), 1.0e-4 );
+  }//for( presets )
+
+  vector<DetectorPeakResponse::EnergyEffPoint> pts;
+  for( const float energy : { 60.0f, 662.0f, 1332.0f } )
+  {
+    DetectorPeakResponse::EnergyEffPoint p;
+    p.energy = energy;
+    p.efficiency = 1.0e-3f;
+    pts.push_back( p );
+  }
+
+  // An absolute curve is the measurement: it stays, the disk changes, and the efficiency at the
+  //  measured distance is exactly what it was - only the intrinsic it implies follows the new disk
+  {
+    auto absolute = make_shared<DetectorPeakResponse>( "absolute", "" );
+    absolute->setEfficiencyPoints( pts, static_cast<float>( 7.62*cm ), 25.0*cm,
+                                   DetectorPeakResponse::EffGeometryType::FarFieldAbsolute );
+    auto abs_total = make_shared<DetectorEfficiencyCurve>();
+    abs_total->setFromPairs( { {60.0f, 0.5f}, {662.0f, 0.2f}, {1332.0f, 0.1f} }, 1.0f );
+    absolute->setTotalEfficiencyCurve( abs_total );
+    const DetectorPeakResponse abs_before( *absolute );
+    const double eff_before = absolute->efficiency( 662.0f, 25.0*cm );
+    const double int_before = absolute->farFieldIntrinsicEfficiency( 662.0f );
+    absolute->restateReferenceDisk( 5.0*cm, 0.4*cm );
+    BOOST_CHECK_CLOSE( absolute->detectorDiameter(), 5.0*cm, 1.0e-5 );
+    BOOST_CHECK_CLOSE( absolute->detectorSetback(), 0.4*cm, 1.0e-10 );
+    BOOST_CHECK_CLOSE( absolute->efficiency( 662.0f, 25.0*cm ), eff_before, 1.0e-4 );
+    BOOST_CHECK_GT( absolute->farFieldIntrinsicEfficiency( 662.0f ), 1.5*int_before );  //smaller disk
+
+    // The total curve (intrinsic, for either) is re-quoted so it too is what it was at the measured
+    //  distance, and the peak-to-total is unchanged at every distance
+    const auto total_at = []( const DetectorPeakResponse &d, const double dist ) -> double {
+      return DetectorPeakResponse::fractionalSolidAngle( d.detectorDiameter(), dist + d.detectorSetback() )
+             * d.totalIntrinsicEfficiency( 662.0f );
+    };
+    BOOST_CHECK_CLOSE( total_at( *absolute, 25.0*cm ), total_at( abs_before, 25.0*cm ), 1.0e-4 );
+    for( const double dist : { 5.0*cm, 25.0*cm, 200.0*cm } )
+      BOOST_CHECK_CLOSE( absolute->efficiency( 662.0f, dist ) / total_at( *absolute, dist ),
+                         abs_before.efficiency( 662.0f, dist ) / total_at( abs_before, dist ), 1.0e-4 );
+  }
+
+  // A fixed-geometry efficiency has no disk to re-quote against
+  {
+    auto fixed = make_shared<DetectorPeakResponse>( "fixed", "" );
+    fixed->setIntrinsicEfficiencyFormula( "0.01", 0.0f, PhysicalUnits::keV, 0.0f, 0.0f,
+                                          DetectorPeakResponse::EffGeometryType::FixedGeomTotalAct );
+    BOOST_CHECK_THROW( fixed->restateReferenceDisk( 5.0*cm, 0.0 ), std::exception );
+  }
+
+  // The exp-of-log form - what Make Detector Response fits - shifts its constant term by ln(factor),
+  //  keeping the other coefficients, their uncertainties, and the fractional covariance
+  {
+    const vector<float> coefs{ -1.2f, -0.4f, -0.12f, 0.01f };
+    const vector<float> uncerts{ 0.02f, 0.01f, 0.004f, 0.001f };
+    auto eqn = make_shared<DetectorPeakResponse>( "eqn", "" );
+    eqn->fromExpOfLogPowerSeries( coefs, uncerts, 0.0, static_cast<float>( 8.0*cm ), 1000.0f,
+                                  50.0f, 3000.0f, DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic );
+    const vector<double> energies{ 100.0, 662.0, 2000.0 };
+    const vector<double> cov_before = eqn->efficiencyFracCovariance( energies );
+    const double eff_before = eqn->farFieldIntrinsicEfficiency( 662.0f );
+
+    eqn->restateReferenceDisk( 4.0*cm, 0.0 );
+    BOOST_CHECK_EQUAL( eqn->efficiencyFcnType(), DetectorPeakResponse::kExpOfLogPowerSeries );
+    const vector<float> &after = eqn->efficiencyExpOfLogsCoeffs();
+    BOOST_REQUIRE_EQUAL( after.size(), coefs.size() );
+    BOOST_CHECK_CLOSE( after[0], coefs[0] + std::log( 4.0 ), 1.0e-4 );
+    for( size_t i = 1; i < coefs.size(); ++i )
+      BOOST_CHECK_EQUAL( after[i], coefs[i] );
+    BOOST_CHECK_CLOSE( eqn->farFieldIntrinsicEfficiency( 662.0f ), 4.0*eff_before, 1.0e-4 );
+    BOOST_REQUIRE( eqn->efficiencyCurve() );
+    BOOST_CHECK( eqn->efficiencyCurve()->expOfLogPowerSeriesUncerts() == uncerts );
+    const vector<double> cov_after = eqn->efficiencyFracCovariance( energies );
+    BOOST_REQUIRE_EQUAL( cov_after.size(), cov_before.size() );
+    for( size_t i = 0; i < cov_after.size(); ++i )
+      BOOST_CHECK_CLOSE( cov_after[i], cov_before[i], 1.0e-6 );
+  }
+
+  // Pairs are scaled point by point, and a total-efficiency curve along with the full-energy one
+  auto pairs = make_shared<DetectorPeakResponse>( "pairs", "" );
+  pairs->setEfficiencyPoints( pts, static_cast<float>( 10.0*cm ), -1.0,
+                              DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic );
+  auto total = make_shared<DetectorEfficiencyCurve>();
+  total->setFromPairs( { {60.0f, 0.5f}, {662.0f, 0.2f}, {1332.0f, 0.1f} }, 1.0f );
+  pairs->setTotalEfficiencyCurve( total );
+  pairs->restateReferenceDisk( 5.0*cm, 0.3*cm );
+  BOOST_CHECK_CLOSE( pairs->detectorDiameter(), 5.0*cm, 1.0e-5 );
+  BOOST_CHECK_CLOSE( pairs->detectorSetback(), 0.3*cm, 1.0e-10 );
+  BOOST_CHECK_CLOSE( pairs->farFieldIntrinsicEfficiency( 662.0f ), 4.0e-3, 1.0e-4 );
+  BOOST_REQUIRE( pairs->totalEfficiencyCurve() );
+  BOOST_CHECK_CLOSE( pairs->totalEfficiencyCurve()->efficiency( 662.0f ), 0.8, 1.0e-4 );
+}//restate_on_active_face_keeps_far_field
+
+
+/** Taking a detector's curve from a response (as Modify Detector Response does when the anchor is
+ removed) puts it on the active face - and a total-efficiency curve the detector already had goes with
+ it, keeping its far-field efficiency, rather than being read against a disk it was not quoted for.
+ */
+BOOST_AUTO_TEST_CASE( legacy_curve_from_response_restates_total )
+{
+  const double cm = PhysicalUnits::cm;
+  const ceelo::GeometryDescriptor geom = golden_descriptor( "hpge_coax" );
+  const double object_diam = 2.0 * geom.transverse_half_extent() * cm;
+  const double face_diam = 2.0 * CeeLoUtils::activeFaceRadius( geom ) * cm;
+  const double face_setback = CeeLoUtils::activeFaceSetback( geom ) * cm;
+  BOOST_REQUIRE_GT( object_diam, 1.01*face_diam );
+
+  // A response of the geometry
+  const shared_ptr<DetectorPeakResponse> with_resp = synthetic_curve_drf( object_diam / cm );
+  with_resp->setGeometry( make_shared<const ceelo::GeometryDescriptor>( geom ) );
+  BOOST_REQUIRE( CeeLoUtils::attachCurveTransferResponse( *with_resp ) );
+  const shared_ptr<const ceelo::DetectorResponse> resp = with_resp->ceeloResponse();
+  BOOST_REQUIRE( resp );
+
+  // A detector stated on the whole object's width with a total-efficiency curve (as a GADRAS one
+  //  has, on its own disk), given the response's curve
+  const shared_ptr<DetectorPeakResponse> before = synthetic_curve_drf( object_diam / cm );
+  before->setDetectorSetback( face_setback );
+  auto total = make_shared<DetectorEfficiencyCurve>();
+  total->setFromPairs( { {60.0f, 0.5f}, {662.0f, 0.2f}, {1332.0f, 0.1f} }, 1.0f );
+  before->setTotalEfficiencyCurve( total );
+
+  DetectorPeakResponse legacy( *before );
+  CeeLoUtils::setLegacyEfficiencyFromResponse( legacy, resp );
+  BOOST_CHECK_CLOSE( legacy.detectorDiameter(), face_diam, 1.0e-4 );
+  BOOST_CHECK_CLOSE( legacy.detectorSetback(), face_setback, 1.0e-8 );
+  BOOST_REQUIRE( legacy.totalEfficiencyCurve() );
+
+  const double d_far = CeeLoUtils::farFieldDistanceCm( geom ) * cm;
+  for( const float energy : { 60.0f, 662.0f, 1332.0f } )
+  {
+    const double far_before = DetectorPeakResponse::fractionalSolidAngle( before->detectorDiameter(),
+                                                     d_far + before->detectorSetback() ) * before->totalIntrinsicEfficiency( energy );
+    const double far_after = DetectorPeakResponse::fractionalSolidAngle( legacy.detectorDiameter(),
+                                                     d_far + legacy.detectorSetback() ) * legacy.totalIntrinsicEfficiency( energy );
+    BOOST_CHECK_CLOSE( far_after, far_before, 0.01 );
+  }
+}//legacy_curve_from_response_restates_total

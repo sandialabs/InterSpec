@@ -2042,8 +2042,9 @@ nlohmann::json set_detector_geometry( const nlohmann::json &params, InterSpec *i
       //The volumes are only for information
     }
 
-    derived["detector_diameter_the_drf_is_quoted_against"] = length_text( 2.0*gd.transverse_half_extent()*PhysicalUnits::cm );
+    derived["detector_diameter_the_drf_is_quoted_against"] = length_text( 2.0*CeeLoUtils::activeFaceRadius(gd)*PhysicalUnits::cm );
     derived["face_to_crystal_distance"] = length_text( gd.endcap_front_offset_cm()*PhysicalUnits::cm );
+    derived["face_to_active_crystal_distance"] = length_text( CeeLoUtils::activeFaceSetback(gd)*PhysicalUnits::cm );
     if( gd.back_structure_extent_cm() <= 0.0 )
       geom.notes.push_back( "Nothing is described behind the crystal (no back plate, cold finger, or"
                             " electronics); that only matters for sources beside or behind the detector." );

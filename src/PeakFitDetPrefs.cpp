@@ -650,6 +650,9 @@ void apply_prefs_skew_to_peak( PeakDef &peak, const PeakFitDetPrefs &prefs,
   const PeakDef::SkewType prefs_skew = prefs.m_peak_skew_type;
   const size_t num_skew = PeakDef::num_skew_parameters( prefs_skew );
 
+  // A peak that did not have this skew type (e.g., a new peak) has no values for it.
+  const bool new_skew_type = (peak.skewType() != prefs_skew);
+
   peak.setSkewType( prefs_skew );
 
   for( size_t i = 0; i < num_skew; ++i )
@@ -679,7 +682,13 @@ void apply_prefs_skew_to_peak( PeakDef &peak, const PeakFitDetPrefs &prefs,
     {
       peak.set_coefficient( skew_starting_value( prefs_skew, ct, &prefs, drf_prefs ), ct );
       peak.setFitFor( ct, false );
-    }//if( skew param value specified ) / else if( not fit by default )
+    }else if( new_skew_type )
+    {
+      // To be fit, from where a fit of it should start - a new peak's coefficients are all zero, which
+      //  for the skewed types is a pure Gaussian (one a fit can not leave, for some).
+      peak.set_coefficient( skew_starting_value( prefs_skew, ct, &prefs, drf_prefs ), ct );
+      peak.setFitFor( ct, true );
+    }//if( skew param value specified ) / else if( not fit by default ) / else if( new skew type )
   }//for( loop over skew parameters )
 }//apply_prefs_skew_to_peak(...)
 

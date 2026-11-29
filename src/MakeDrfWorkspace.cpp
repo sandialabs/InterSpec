@@ -52,6 +52,7 @@
 
 #include "InterSpec/PeakDef.h"
 #include "InterSpec/PeakFitLM.h"
+#include "InterSpec/CeeLoUtils.h"
 #include "InterSpec/MakeDrfFit.h"
 #include "InterSpec/MaterialDB.h"
 #include "InterSpec/MakeDrfCalc.h"
@@ -1008,11 +1009,11 @@ MakeDrfCalc::GeometryChoice MakeDrfWorkspace::geometryChoice() const
 
   if( m_geometry.descriptor )
   {
-    // As Make Detector Response's geometry mode: the DRF is quoted against the whole detector's
-    //  width, and the geometry places the crystal behind the face.
+    // As Make Detector Response's geometry mode: the DRF is quoted against the active crystal face,
+    //  as far behind the detector face as the geometry places it.
     choice.geometry = m_geometry.descriptor;
-    choice.diameter = 2.0 * m_geometry.descriptor->transverse_half_extent() * PhysicalUnits::cm;
-    choice.setback = m_geometry.descriptor->endcap_front_offset_cm() * PhysicalUnits::cm;
+    choice.diameter = 2.0 * CeeLoUtils::activeFaceRadius( *m_geometry.descriptor ) * PhysicalUnits::cm;
+    choice.setback = CeeLoUtils::activeFaceSetback( *m_geometry.descriptor ) * PhysicalUnits::cm;
   }else
   {
     choice.diameter = m_geometry.diameter;

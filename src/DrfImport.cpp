@@ -610,11 +610,13 @@ Source makeSource( shared_ptr<const ParsedFile> a, shared_ptr<const ParsedFile> 
           {
             const shared_ptr<DetectorPeakResponse> generic = CeeLoUtils::buildAngleSeedDrf( contents );
             generic->setGeometry( geometry );
-            // The crystal sits the endcap layers behind the face; record that as the setback, so a
-            //  flat-disk evaluation (the response not attached, or turned off) agrees with the
-            //  geometry, and the transfer anchor below is formed at the right crystal distance.
-            if( (generic->detectorSetback() <= 0.0) && (geometry->endcap_front_offset_cm() > 0.0) )
-              generic->setDetectorSetback( geometry->endcap_front_offset_cm() * PhysicalUnits::cm );
+            // The active crystal sits the endcap layers (and front dead layer) behind the face;
+            //  record that as the setback, so a flat-disk evaluation agrees with the geometry even
+            //  if the transfer below cannot be made (when it is, attaching it restates the DRF onto
+            //  the active face - diameter and setback - anyway).
+            const double active_setback_cm = CeeLoUtils::activeFaceSetback( *geometry );
+            if( (generic->detectorSetback() <= 0.0) && (active_setback_cm > 0.0) )
+              generic->setDetectorSetback( active_setback_cm * PhysicalUnits::cm );
             CeeLoUtils::attachCurveTransferResponse( *generic );
             src.generic = generic;
           }catch( std::exception &e )

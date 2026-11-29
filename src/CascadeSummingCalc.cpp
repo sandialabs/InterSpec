@@ -501,11 +501,14 @@ std::shared_ptr<const DetectorPeakResponse> CascadeSummingCalc::exampleDetector(
 
 
 double CascadeSummingCalc::estimateMaxSummingMagnitude(
-                              const std::shared_ptr<const DetectorPeakResponse> &drf,
+                              const std::shared_ptr<const DetectorPeakResponse> &input_drf,
                               const double distance )
 {
-  if( !drfHasNeededInfo(drf) )
+  if( !drfHasNeededInfo(input_drf) )
     return 0.0;
+
+  // A stated geometry with no response through its curve transfer, as the fit's default (Auto) model has it.
+  const std::shared_ptr<const DetectorPeakResponse> drf = CeeLoUtils::geometryModeledDrf( input_drf );
 
   double max_tot = 0.0;
   for( const double energy : { 150.0, 300.0, 600.0, 1000.0, 1500.0 } )

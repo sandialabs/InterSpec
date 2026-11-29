@@ -55,7 +55,9 @@
 #include "io/DetectorResponse.h"
 
 #include "InterSpec/PeakDef.h"
+#include "InterSpec/PeakFit.h"
 #include "InterSpec/SpecMeas.h"
+#include "InterSpec/PeakFitLM.h"
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/CeeLoUtils.h"
 #include "InterSpec/MakeDrfFit.h"
@@ -897,8 +899,24 @@ BOOST_AUTO_TEST_CASE( full_geometry_fit )
 
   const MakeDrfCalc::GeometryChoice choice = ws.geometryChoice();
   BOOST_CHECK( choice.geometry == geom.descriptor );
-  BOOST_CHECK_CLOSE( choice.setback, 6.0*PhysicalUnits::mm, 1.0E-6 );
-  BOOST_CHECK_GT( choice.diameter, 7.0*PhysicalUnits::cm );  //the endcap's, not the crystal's
+  // The active crystal face - not the endcap's width, which is what this used to state: the
+  //  crystal less its side dead layer, 6 mm of endcap layers plus the 0.7 mm front dead layer back
+  BOOST_CHECK_CLOSE( choice.setback, 6.7*PhysicalUnits::mm, 1.0E-6 );
+  BOOST_CHECK_CLOSE( choice.diameter, 6.0*PhysicalUnits::cm, 1.0E-6 );  //no side dead layer given
+  BOOST_CHECK_LT( choice.diameter, 2.0*geom.descriptor->transverse_half_extent()*PhysicalUnits::cm );
+
+  // ...and with a side dead layer, the crystal less twice it
+  {
+    ceelo::GeometryDescriptor with_side = *geom.descriptor;
+    with_side.dead_layer = ceelo::DeadLayerConfig{ 0.07, 0.09, 0.0 };
+    Workspace::Geometry side_geom;
+    side_geom.descriptor = make_shared<const ceelo::GeometryDescriptor>( with_side );
+    Workspace side_ws;
+    side_ws.setGeometry( side_geom );
+    const MakeDrfCalc::GeometryChoice side_choice = side_ws.geometryChoice();
+    BOOST_CHECK_CLOSE( side_choice.diameter, (6.0 - 2.0*0.09)*PhysicalUnits::cm, 1.0E-6 );
+    BOOST_CHECK_CLOSE( side_choice.setback, 6.7*PhysicalUnits::mm, 1.0E-6 );
+  }
 
   // The areas are a smooth curve's, whatever they would be for this detector: the fit puts each
   //  point on the geometry's footing, and the DRF made of it must give each back at its distance.
@@ -1803,6 +1821,194 @@ BOOST_AUTO_TEST_CASE( peak_shape_energy_dependent )
   BOOST_CHECK_CLOSE( *fit.prefs->m_lower_energy_skew[0], truth_lower, 5.0 );
   BOOST_CHECK_SMALL( *fit.prefs->m_upper_energy_skew[0] - truth_upper, 0.35 );
 }//BOOST_AUTO_TEST_CASE( peak_shape_energy_dependent )
+
+
+BOOST_AUTO_TEST_CASE( peak_shape_location_not_at_maximum )
+{
+  set_data_dir();
+
+  // The density of a unit-area peak's shape at `x`
+  const auto density = []( const PeakDef &peak, const double x ) -> double {
+    const double h = 1.0E-3*peak.sigma();
+    return peak.gauss_integral( x - 0.5*h, x + 0.5*h ) / (h*peak.amplitude());
+  };
+
+  // An ExGauss shape (exponential tail convolved with the Gaussian) has its maximum below its mean,
+  //  and is wider at half maximum than its Gaussian: moved to the half-maximum points of a Gaussian,
+  //  its mean goes up, and its width down.
+  {
+    const PeakDef gaussian( 356.0, 0.7, 1.0E5 );
+    PeakDef exgauss( gaussian );
+    exgauss.setSkewType( PeakDef::Bortel );
+    exgauss.set_coefficient( 0.7, PeakDef::SkewPar0 );  //tau, in keV: one sigma
+    BOOST_REQUIRE( keep_peak_half_max_points( exgauss, gaussian ) );
+    BOOST_CHECK_GT( exgauss.mean() - gaussian.mean(), 0.6*gaussian.sigma() );
+    BOOST_CHECK_LT( exgauss.sigma(), 0.85*gaussian.sigma() );
+
+    double max_density = 0.0;
+    for( double x = gaussian.mean() - 5.0*gaussian.sigma(); x < gaussian.mean() + 5.0*gaussian.sigma(); x += 0.001 )
+      max_density = std::max( max_density, density( exgauss, x ) );
+
+    const double half_width = sqrt( 2.0*log( 2.0 ) ) * gaussian.sigma();
+    BOOST_CHECK_CLOSE( density( exgauss, gaussian.mean() - half_width ), 0.5*max_density, 0.1 );
+    BOOST_CHECK_CLOSE( density( exgauss, gaussian.mean() + half_width ), 0.5*max_density, 0.1 );
+
+    // Only a mean that is fit is moved
+    PeakDef held_mean( gaussian );
+    held_mean.setSkewType( PeakDef::Bortel );
+    held_mean.set_coefficient( 0.7, PeakDef::SkewPar0 );
+    held_mean.setFitFor( PeakDef::Mean, false );
+    BOOST_REQUIRE( keep_peak_half_max_points( held_mean, gaussian ) );
+    BOOST_CHECK_EQUAL( held_mean.mean(), gaussian.mean() );
+    BOOST_CHECK_CLOSE( held_mean.sigma(), exgauss.sigma(), 1.0E-6 );
+  }
+
+  // A Gaussian core reaching past half maximum keeps the mean and width (GaussExp: the tail starts
+  //  1.5 sigma below the mean)
+  {
+    const PeakDef gaussian( 356.0, 0.7, 1.0E5 );
+    PeakDef gauss_exp( gaussian );
+    gauss_exp.setSkewType( PeakDef::GaussExp );
+    gauss_exp.set_coefficient( 1.5, PeakDef::SkewPar0 );
+    BOOST_CHECK( !keep_peak_half_max_points( gauss_exp, gaussian ) );
+    BOOST_CHECK_EQUAL( gauss_exp.mean(), gaussian.mean() );
+    BOOST_CHECK_EQUAL( gauss_exp.sigma(), gaussian.sigma() );
+  }
+
+  // Make DRF's skew fit, of ExGauss peaks that were fit as Gaussians: each peak is refit, with the
+  //  shared skew held, from its Gaussian fit - a small refinement, which must start where the new
+  //  shape needs, to get to the peak.
+  const double tau = 0.6;  //keV, about one sigma
+  const vector<vector<double>> lines{ {81.0, 0.60, 6.0E5}, {276.40, 0.68, 2.0E5}, {302.85, 0.69, 4.0E5},
+                                      {356.01, 0.71, 8.0E5}, {383.85, 0.72, 2.0E5} };
+
+  const shared_ptr<SpecUtils::Measurement> spectrum = make_spectrum( static_cast<float>(sm_live_time), 60.0 );
+  const shared_ptr<const vector<float>> energies = spectrum->channel_energies();
+  BOOST_REQUIRE( energies && (energies->size() > spectrum->num_gamma_channels()) );
+  vector<double> added( spectrum->num_gamma_channels(), 0.0 );
+  for( const vector<double> &line : lines )
+  {
+    PeakDef shape( line[0], line[1], line[2] );
+    shape.setSkewType( PeakDef::Bortel );
+    shape.set_coefficient( tau, PeakDef::SkewPar0 );
+    shape.gauss_integral( &((*energies)[0]), &(added[0]), added.size() );
+  }
+
+  const shared_ptr<vector<float>> counts = make_shared<vector<float>>( *spectrum->gamma_counts() );
+  for( size_t i = 0; i < added.size(); ++i )
+    (*counts)[i] += static_cast<float>( added[i] );
+  spectrum->set_gamma_counts( counts, static_cast<float>(sm_live_time), static_cast<float>(sm_live_time) );
+
+  // The peaks, as Gaussian fits to the data
+  MakeDrfCalc::SkewFitSpectrum input;
+  input.spectrum = spectrum;
+  for( const vector<double> &line : lines )
+  {
+    const shared_ptr<const PeakDef> start = make_roi_peak( nullptr, line[0], line[1], line[2],
+                                                           line[0] - 9.0*line[1], line[0] + 5.0*line[1], spectrum );
+    const vector<shared_ptr<const PeakDef>> gaussian
+                      = PeakFitLM::fit_peaks_in_roi_LM( { start }, spectrum, PeakFitUtils::CoarseResolutionType::High );
+    BOOST_REQUIRE( (gaussian.size() == 1) && gaussian[0] && (gaussian[0]->skewType() == PeakDef::NoSkew) );
+
+    // (the Gaussian is below the mean, and wider, by more than a small refinement could make up)
+    BOOST_REQUIRE_GT( line[0] - gaussian[0]->mean(), 0.3*line[1] );
+    BOOST_REQUIRE_GT( gaussian[0]->sigma(), 1.15*line[1] );
+    input.peaks.push_back( gaussian[0] );
+  }
+  input.fitPeaks = input.peaks;
+
+  const MakeDrfCalc::SkewFit fit = MakeDrfCalc::fitSharedSkew( { input }, PeakDef::Bortel, nullptr );
+  BOOST_REQUIRE_MESSAGE( fit.error.empty(), fit.error );
+  BOOST_REQUIRE( fit.prefs && (fit.peaks.size() == 1) && (fit.peaks[0].size() == lines.size()) );
+  BOOST_CHECK_EQUAL( fit.notRefit.size(), 0u );
+  BOOST_CHECK_LT( fit.chi2DofAfter, 0.1 );  //(the data has no statistical scatter)
+
+  for( size_t i = 0; i < lines.size(); ++i )
+  {
+    const shared_ptr<const PeakDef> &peak = fit.peaks[0][i];
+    BOOST_REQUIRE( peak );
+    BOOST_CHECK( peak->skewType() == PeakDef::Bortel );
+    BOOST_CHECK_CLOSE( peak->coefficient( PeakDef::SkewPar0 ), tau, 2.0 );
+    BOOST_CHECK_SMALL( peak->mean() - lines[i][0], 0.02*lines[i][1] );
+    BOOST_CHECK_CLOSE( peak->sigma(), lines[i][1], 1.0 );
+    BOOST_CHECK_CLOSE( peak->amplitude(), lines[i][2], 0.5 );
+  }
+}//BOOST_AUTO_TEST_CASE( peak_shape_location_not_at_maximum )
+
+
+BOOST_AUTO_TEST_CASE( peak_shape_czt_from_gaussian_fits )
+{
+  set_data_dir();
+
+  // A GADRAS CZT shape at low energy is a narrow core on a broad base: a Gaussian fit follows the body,
+  //  so its width is about the shape's, though the shape is narrower at half maximum.  Moving the
+  //  peaks to the Gaussians' half-maximum points would widen them past what the refit can take back;
+  //  the refit from the peaks as they were must win.  (Noise-free spectrum, 1 keV channels.)
+  const vector<double> truth_skew{ 35.8, 16.0, 0.0, 0.693, 6.57, 1.92 };
+  const vector<double> energies{ 32.0, 59.5, 81.0, 122.1, 356.0, 662.0 };
+  const auto sigma_at = []( const double e ){ return 0.025*sqrt( 662.0*e )/2.355 + 0.3; };
+  const size_t nchannel = 3000;
+
+  vector<float> edges( nchannel + 1 );
+  for( size_t i = 0; i <= nchannel; ++i )
+    edges[i] = static_cast<float>( i );
+  vector<double> expected( nchannel, 20.0 );
+  vector<PeakDef> truths;
+  for( const double e : energies )
+  {
+    PeakDef peak( e, sigma_at( e ), 2.0E5 );
+    peak.setSkewType( PeakDef::GadrasCZT );
+    for( size_t p = 0; p < truth_skew.size(); ++p )
+      peak.set_coefficient( truth_skew[p], PeakDef::CoefficientType( PeakDef::SkewPar0 + p ) );
+    peak.gauss_integral( &(edges[0]), &(expected[0]), nchannel );
+    truths.push_back( peak );
+  }
+
+  const shared_ptr<vector<float>> counts = make_shared<vector<float>>( expected.begin(), expected.end() );
+  const shared_ptr<SpecUtils::Measurement> spectrum = make_shared<SpecUtils::Measurement>();
+  spectrum->set_gamma_counts( counts, 1000.0f, 1000.0f );
+  const shared_ptr<SpecUtils::EnergyCalibration> cal = make_shared<SpecUtils::EnergyCalibration>();
+  cal->set_polynomial( nchannel, { 0.0f, 1.0f }, {} );
+  spectrum->set_energy_calibration( cal );
+
+  MakeDrfCalc::SkewFitSpectrum input;
+  input.spectrum = spectrum;
+  for( const PeakDef &truth : truths )
+  {
+    const double e = truth.mean(), sigma = truth.sigma();
+    const shared_ptr<PeakDef> start = make_shared<PeakDef>( e, sigma, truth.amplitude() );
+    start->continuum()->calc_linear_continuum_eqn( spectrum, e, std::max( 2.0, e - 5.0*sigma ), e + 4.0*sigma, 2, 2 );
+    const vector<shared_ptr<const PeakDef>> gaussian
+                      = PeakFitLM::fit_peaks_in_roi_LM( { start }, spectrum, PeakFitUtils::CoarseResolutionType::CZT );
+    BOOST_REQUIRE( (gaussian.size() == 1) && gaussian[0] && (gaussian[0]->skewType() == PeakDef::NoSkew) );
+    input.peaks.push_back( gaussian[0] );
+  }
+  input.fitPeaks = input.peaks;
+
+  // (the fit starts from the true shape)
+  const shared_ptr<PeakFitDetPrefs> prefs = make_shared<PeakFitDetPrefs>();
+  prefs->m_det_type = PeakFitUtils::CoarseResolutionType::CZT;
+  prefs->m_peak_skew_type = PeakDef::GadrasCZT;
+  for( size_t p = 0; p < truth_skew.size(); ++p )
+  {
+    prefs->m_lower_energy_skew[p] = truth_skew[p];
+    if( PeakDef::is_energy_dependent( PeakDef::GadrasCZT, PeakDef::CoefficientType( PeakDef::SkewPar0 + p ) ) )
+      prefs->m_upper_energy_skew[p] = truth_skew[p];
+  }
+
+  const MakeDrfCalc::SkewFit fit = MakeDrfCalc::fitSharedSkew( { input }, PeakDef::GadrasCZT, prefs );
+  BOOST_REQUIRE_MESSAGE( fit.error.empty(), fit.error );
+  BOOST_REQUIRE( (fit.peaks.size() == 1) && (fit.peaks[0].size() == truths.size()) );
+  BOOST_CHECK_LT( fit.chi2DofAfter, 1.0 );
+
+  for( size_t i = 0; i < truths.size(); ++i )
+  {
+    const shared_ptr<const PeakDef> &peak = fit.peaks[0][i];
+    BOOST_REQUIRE( peak );
+    BOOST_CHECK_CLOSE( peak->sigma(), truths[i].sigma(), 2.0 );
+    BOOST_CHECK_CLOSE( peak->amplitude(), truths[i].amplitude(), 4.0 );
+  }
+}//BOOST_AUTO_TEST_CASE( peak_shape_czt_from_gaussian_fits )
 
 
 BOOST_AUTO_TEST_CASE( peak_shape_gadras_fit_all )

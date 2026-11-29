@@ -31,8 +31,7 @@
 #include <stdexcept>
 #include <algorithm>
 
-#include <boost/functional/hash.hpp>
-
+#include "io/ContentHasher.h"
 #include "io/DetectorResponse.h"
 
 #include "InterSpec/CeeLoUtils.h"
@@ -633,6 +632,10 @@ bool applyResolvingTimeChange( DetectorPeakResponse &working, const double origT
       working.setCeeloResponse( nullptr );
       const shared_ptr<const DetectorPeakResponse> drf_ptr( shared_ptr<const void>(), &working );  //not owning
       working.setCeeloResponse( MakeDrfCalc::curveTransferResponse( drf_ptr, geometry ) );
+
+      // A detector saved stating another disk (Make Detector Response used to state the end-cap's)
+      //  is put on the active crystal face its response quotes the intrinsic against.
+      CeeLoUtils::restateOnActiveFace( working );
     }catch( std::exception &e )
     {
       problems.push_back( Problem( "dmw-err-pileup-reground", e.what() ) );
@@ -660,6 +663,7 @@ bool applyResolvingTimeChange( DetectorPeakResponse &working, const double origT
     CeeLoUtils::groundResponseToFacePoints( *copy, CeeLoUtils::groundingPoints( new_measured->points() ),
                                             /*curve_derived=*/false, CeeLoUtils::measuredPointGroundingOptions() );
     working.setCeeloResponse( copy );
+    CeeLoUtils::restateOnActiveFace( working );   //as for the curve transfer, above
   }catch( std::exception &e )
   {
     problems.push_back( Problem( "dmw-err-pileup-reground", e.what() ) );
@@ -950,46 +954,58 @@ bool sigmaRhoFromLegacyUncerts( const DetectorPeakResponse &drf,
 }//sigmaRhoFromLegacyUncerts(...)
 
 
+namespace
+{
+  /** Feeds the efficiency itself - the curve, both covariances and the measured points. */
+  void add_efficiency( ceelo::ContentHasher &hasher, const DetectorPeakResponse &drf )
+  {
+    const shared_ptr<const DetectorEfficiencyCurve> curve = drf.efficiencyCurve();
+    hasher.flag( !!curve );
+    if( curve )
+      curve->appendToHash( hasher );  //covers the representation AND its uncertainty, both covariances
+
+    const shared_ptr<const MeasuredDrfPoints> points = drf.measuredPoints();
+    hasher.flag( points && !points->empty() );
+    if( points && !points->empty() )
+      points->appendToHash( hasher );
+  }//add_efficiency(...)
+}//namespace
+
+
 std::size_t efficiencyFingerprint( const DetectorPeakResponse &drf )
 {
-  std::size_t seed = 0;
-
-  const shared_ptr<const DetectorEfficiencyCurve> curve = drf.efficiencyCurve();
-  if( curve )
-    curve->appendToHash( seed );  //covers the representation AND its uncertainty, both covariances
-
-  const shared_ptr<const MeasuredDrfPoints> points = drf.measuredPoints();
-  if( points && !points->empty() )
-    points->appendToHash( seed );
-
-  return seed;
+  ceelo::ContentHasher hasher;
+  add_efficiency( hasher, drf );
+  return static_cast<std::size_t>( hasher.value() );
 }//efficiencyFingerprint(...)
 
 
 std::size_t seedFingerprint( const DetectorPeakResponse &drf )
 {
-  std::size_t seed = efficiencyFingerprint( drf );
+  ceelo::ContentHasher hasher;
+  add_efficiency( hasher, drf );
 
   // The geometry a response is ray-traced for.  Read the member-or-response geometry, so that
   //  attaching a response generated for the same geometry does not by itself look like a change.
   const shared_ptr<const ceelo::GeometryDescriptor> geom = drf.geometry();
+  hasher.flag( !!geom );
   if( geom )
-    boost::hash_combine( seed, geom->to_xml_string() );
+    hasher.text( geom->to_xml_string() );
 
   // Things a transfer or grounding anchor depends on beyond the curve itself.  The energy range and
   //  the air-attenuation flag are in here because the anchor builders read them: the range picks the
   //  energies a curve-derived anchor is sampled at (CeeLoUtils::transferAnchorForDrf,
   //  curveAnchorWithCovarianceForDrf, MakeMcResponseForDrf::groundingPointsForDrf), and the flag
   //  changes what `farFieldIntrinsicEfficiency` returns for an absolute curve, which is what they sample.
-  boost::hash_combine( seed, drf.detectorDiameter() );
-  boost::hash_combine( seed, drf.detectorSetback() );
-  boost::hash_combine( seed, static_cast<int>(drf.geometryType()) );
-  boost::hash_combine( seed, drf.absoluteEfficiencyDistance() );
-  boost::hash_combine( seed, drf.absEffCorrectForAirAtten() );
-  boost::hash_combine( seed, drf.lowerEnergy() );
-  boost::hash_combine( seed, drf.upperEnergy() );
+  hasher.number( drf.detectorDiameter() );
+  hasher.number( drf.detectorSetback() );
+  hasher.integer( static_cast<int64_t>(drf.geometryType()) );
+  hasher.number( drf.absoluteEfficiencyDistance() );
+  hasher.flag( drf.absEffCorrectForAirAtten() );
+  hasher.number( drf.lowerEnergy() );
+  hasher.number( drf.upperEnergy() );
 
-  return seed;
+  return static_cast<std::size_t>( hasher.value() );
 }//seedFingerprint(...)
 
 

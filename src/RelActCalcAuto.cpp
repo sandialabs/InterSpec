@@ -5842,10 +5842,17 @@ struct RelActAutoCostFcn
                                    0.0, max_solid_angle ) / max_solid_angle;
 
           parameters[cascade->par_index] = RelActAutoCostFcn::sm_cascade_par_offset + fraction;
-          lower_bounds[cascade->par_index] = RelActAutoCostFcn::sm_cascade_par_offset;
-          upper_bounds[cascade->par_index] = RelActAutoCostFcn::sm_cascade_par_offset + 1.0;
           if( inert || !input.fit_distance )
+          {
+            // Held: no bounds (a constant gets none - see where the Ceres bounds are set)
             constant_parameters.push_back( static_cast<int>(cascade->par_index) );
+            lower_bounds[cascade->par_index].reset();
+            upper_bounds[cascade->par_index].reset();
+          }else
+          {
+            lower_bounds[cascade->par_index] = RelActAutoCostFcn::sm_cascade_par_offset;
+            upper_bounds[cascade->par_index] = RelActAutoCostFcn::sm_cascade_par_offset + 1.0;
+          }
         }//for( loop over relative efficiency curves )
       }catch( std::exception &e )
       {
@@ -5869,12 +5876,18 @@ struct RelActAutoCostFcn
       upper_bounds[time_index + 1] = RelActAutoCostFcn::sm_random_sum_max_xray;
 
       // A scale no ROI can determine stays where it starts: a typical resolving time, and no x-ray sums.
+      //  Held, it gets no bounds (a constant gets none - see where the Ceres bounds are set).
+      const auto hold = [&]( const size_t index ){
+        constant_parameters.push_back( static_cast<int>(index) );
+        lower_bounds[index].reset();
+        upper_bounds[index].reset();
+      };
       if( !sums || !sums->fit_time )
-        constant_parameters.push_back( static_cast<int>(time_index) );
+        hold( time_index );
       if( !sums || !sums->fit_xray )
       {
         parameters[time_index + 1] = 0.0;
-        constant_parameters.push_back( static_cast<int>(time_index + 1) );
+        hold( time_index + 1 );
       }
     }//if( cost_functor->m_num_random_sum_pars )
 
@@ -8180,13 +8193,17 @@ struct RelActAutoCostFcn
 
             if( src_act_ratio_constr )
             {
-              // We already set all "fixed" values for this nuclide a few hundred lines ago, but we'll make sure
+              // A successful manual estimate already pinned this activity to the -1 sentinel and made it
+              //  constant (the nuclide pass a few hundred lines up).  When that estimate was skipped (a
+              //  covering warm start) or threw (possibly part way through that pass), it may not have
+              //  happened yet - so pin it here.
               const RelActCalcAuto::RelEffCurveInput::ActRatioConstraint &nuc_constraint = *src_act_ratio_constr;
               assert( nuc_constraint.constrained_source == nuc.source );
-              assert( parameters[act_index] == -1.0 );
-              assert( cost_functor->m_nuclides[re_eff_index][nuc_num].activity_multiple == -1.0 );
-              auto pos = std::find( constant_parameters.begin(), constant_parameters.end(), static_cast<int>(act_index) );
-              assert( pos != constant_parameters.end() );
+              const auto pos = std::find( constant_parameters.begin(), constant_parameters.end(), static_cast<int>(act_index) );
+              assert( !succesfully_estimated_re_and_ra
+                      || ((parameters[act_index] == -1.0)
+                          && (cost_functor->m_nuclides[re_eff_index][nuc_num].activity_multiple == -1.0)
+                          && (pos != constant_parameters.end())) );
               if( pos == constant_parameters.end() )
               {
                 parameters[act_index] = -1.0;
@@ -22536,8 +22553,32 @@ T eval_fwhm( const T energy, const FwhmForm form, const T * const pars, const si
   //  relative rather than the absolute 0.01 keV it used to lead with.  1e-4 matches the sibling
   //  float-vs-double check in the NotApplicable branch above.
   const double fwhm_diff = fabs( answer_scalar - drf_answer );
+
+  // Where the form's terms nearly cancel (e.g., an optimizer trial whose sqrt(A + B*E + C/E) radicand
+  //  is ~1E-4 of its ~10 keV^2 terms), that float rounding is amplified far past any fixed relative
+  //  tolerance.  So also allow the reference's own sensitivity to its float inputs: what moving each
+  //  of them by one ulp does to it.
+  double float_sensitivity = 0.0;
+  if( fwhm_diff >= 1.0E-3*(std::max)(fabs(answer_scalar), fabs(drf_answer)) )
+  {
+    const auto reference = [fctntype, energy_scalar]( const float e, const vector<float> &p ) -> double {
+      const double val = DetectorPeakResponse::peakResolutionFWHM( e, fctntype, p );
+      return DetectorPeakResponse::upper_c1_continuation(
+                          DetectorPeakResponse::positive_c1_continuation( val, 1.0e-6 ), energy_scalar );
+    };
+    const float flt_max = std::numeric_limits<float>::max();
+    float_sensitivity += fabs( reference( std::nextafter( energy_kev, flt_max ), drf_pars ) - drf_answer );
+    for( size_t i = 0; i < drf_pars.size(); ++i )
+    {
+      vector<float> nudged = drf_pars;
+      nudged[i] = std::nextafter( nudged[i], (nudged[i] >= 0.0f) ? flt_max : -flt_max );
+      float_sensitivity += fabs( reference( energy_kev, nudged ) - drf_answer );
+    }
+  }//if( outside the relative tolerance )
+
   assert( (fwhm_diff < 1.0E-3*(std::max)(fabs(answer_scalar), fabs(drf_answer)))
-          || (fwhm_diff < 1.0E-7) );
+          || (fwhm_diff < 1.0E-7)
+          || (fwhm_diff < 4.0*float_sensitivity) );
 #endif
 
   return answer;
@@ -32223,7 +32264,14 @@ pair<double,double> RelActAutoSolution::relative_efficiency_with_uncert( const d
     //  routes (wrong basis, wrong index, an unscaled or non-symmetric covariance) is order-unity.
     allowed_sq = (std::max)( allowed_sq, 1.0E-10*(std::max)(fabs(manual_sq), fabs(uncert_sq)) );
 
-    assert( fabs(manual_sq - uncert_sq) <= allowed_sq );
+    // Both routes evaluate the exponential forms through RelActCalc::continued_exp, which leaves
+    //  exp(u) at |u| = 50; past that join the auto-diff derivative is the continuation's slope, while
+    //  eval_eqn_uncertainty() takes dy/du = y, so the routes legitimately differ there.  Only a
+    //  degenerate fit gets there (a rel. eff. below ~2E-22 or above ~5E21).
+    const bool beyond_exp_join = is_exp_form
+                                 && ((manual_rel_eff < std::exp(-50.0)) || (manual_rel_eff > std::exp(50.0)));
+
+    assert( beyond_exp_join || (fabs(manual_sq - uncert_sq) <= allowed_sq) );
     // ...and that the basis copy the bound is built from still matches what eval_eqn_uncertainty()
     //  actually sums over, so neither can drift from the other unnoticed.
     assert( fabs(manual_sq_local - manual_sq) <= allowed_sq );

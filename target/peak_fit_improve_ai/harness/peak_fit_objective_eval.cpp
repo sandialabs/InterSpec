@@ -363,7 +363,9 @@ vector<shared_ptr<const PeakDef>> make_start_peaks( const Problem &prob, const d
     {
       const PeakDef::CoefficientType ct = static_cast<PeakDef::CoefficientType>( PeakDef::SkewPar0 + i );
       double val = (i < prob.skew_pars.size()) ? prob.skew_pars[i] : 0.0;
-      if( perturb && prob.fit_skew )
+      // (every parameter of most skew types; only the two tail amplitudes of the GADRAS shapes)
+      const bool fit_par = prob.fit_skew && PeakDef::skew_parameter_fit_by_default( prob.skew_type, ct );
+      if( perturb && fit_par )
       {
         double lower = 0.0, upper = 0.0, start = 0.0, step = 0.0;
         PeakDef::skew_parameter_range( prob.skew_type, ct, lower, upper, start, step );
@@ -371,7 +373,7 @@ vector<shared_ptr<const PeakDef>> make_start_peaks( const Problem &prob, const d
         val = std::min( std::max( val, lower ), upper );
       }
       p->set_coefficient( val, ct );
-      p->setFitFor( ct, prob.fit_skew );
+      p->setFitFor( ct, fit_par );
     }
     p->setContinuum( cont );
     peaks.push_back( p );
@@ -431,8 +433,9 @@ string fmt_num( const double v )
 }
 
 
-/** `cont` is the fitted continuum name: NoOffset, Constant, Linear, Quadratic, FlatStep (generated
- as FlatStepCDF), FlatStepCDF or LinearStepCDF.  `topo` is single, doublet11 or doublet51 (second
+/** `cont` is the fitted continuum name: NoOffset, Constant, Linear, Quadratic, Cubic, the data-step
+ types FlatStep, LinearStep and BiLinearStep (generated as their peak-CDF step analogues), or
+ FlatStepCDF, LinearStepCDF or BiLinearStepCDF.  `topo` is single, doublet11 or doublet51 (second
  peak 1.5 FWHM above, with equal or one-fifth the area).
  */
 Problem make_synthetic_problem( const string &suite, const DetClass &det, const double fwhm_ch,
@@ -472,7 +475,34 @@ Problem make_synthetic_problem( const string &suite, const DetClass &det, const 
     case PeakDef::SkewType::DoubleSidedCrystalBall:
       prob.skew_pars = { 1.0, 3.0, 2.0, 6.0 };
       break;
-    default:
+    case PeakDef::SkewType::CrystalBall:
+      prob.skew_pars = { 1.2, 3.0 };
+      break;
+    case PeakDef::SkewType::ExpGaussExp:
+      prob.skew_pars = { 1.2, 1.8 };
+      break;
+
+    // The exponential tails of the Bortel family are lengths in keV, so scale with the peak width
+    //  (but stay inside the parameter ranges, which are fixed in keV).
+    case PeakDef::SkewType::Bortel:
+      prob.skew_pars = { std::min( 0.6*sigma, 12.0 ) };
+      break;
+    case PeakDef::SkewType::GaussPlusBortel:   // R, tau
+      prob.skew_pars = { 0.3, std::min( 1.0*sigma, 12.0 ) };
+      break;
+    case PeakDef::SkewType::DoubleBortel:      // tau1, tau2 - tau1, eta
+      prob.skew_pars = { std::min( 0.4*sigma, 6.0 ), std::min( 1.5*sigma, 8.0 ), 0.2 };
+      break;
+    case PeakDef::SkewType::VoigtPlusBortel:   // Lorentzian HWHM, R, tau
+      prob.skew_pars = { std::min( 0.15*sigma, 8.0 ), 0.2, std::min( 0.8*sigma, 8.0 ) };
+      break;
+
+    case PeakDef::SkewType::GadrasGeneric:     // low, high, low power, high power, low extent, high extent
+    case PeakDef::SkewType::GadrasCZT:
+      prob.skew_pars = { 8.0, 2.0, 0.3, 0.0, 0.0, 0.0 };
+      break;
+
+    case PeakDef::SkewType::NumSkewType:
       throw runtime_error( "make_synthetic_problem: unsupported skew type" );
   }//switch( skew )
 
@@ -505,15 +535,24 @@ Problem make_synthetic_problem( const string &suite, const DetClass &det, const 
   {
     gen_type = PeakContinuum::OffsetType::Quadratic;
     gen_pars = { c0, -0.3*c0/roi_width, 0.6*c0/(roi_width*roi_width) };
+  }else if( cont == "Cubic" )
+  {
+    gen_type = PeakContinuum::OffsetType::Cubic;
+    gen_pars = { c0, -0.3*c0/roi_width, 0.6*c0/(roi_width*roi_width), -0.5*c0/(roi_width*roi_width*roi_width) };
   }else if( cont == "FlatStep" || cont == "FlatStepCDF" )
   {
     // density = p0 + s0*SUM(amp*CDFbar); the low-energy side is 25% higher than the high side.
     gen_type = PeakContinuum::OffsetType::FlatStepCDF;
     gen_pars = { 1.125*c0, -0.25*c0/total_area };
-  }else if( cont == "LinearStepCDF" )
+  }else if( cont == "LinearStep" || cont == "LinearStepCDF" )
   {
     gen_type = PeakContinuum::OffsetType::LinearStepCDF;
     gen_pars = { 1.125*c0, -0.2*c0/roi_width, -0.25*c0/total_area };
+  }else if( cont == "BiLinearStep" || cont == "BiLinearStepCDF" )
+  {
+    // The step's size itself changes a little across the ROI
+    gen_type = PeakContinuum::OffsetType::BiLinearStepCDF;
+    gen_pars = { 1.125*c0, -0.2*c0/roi_width, -0.25*c0/total_area, 0.05*c0/(total_area*roi_width) };
   }else
   {
     throw runtime_error( "Unknown continuum '" + cont + "'" );
@@ -580,6 +619,14 @@ Problem make_synthetic_problem( const string &suite, const DetClass &det, const 
     prob.fit_cont_type = PeakContinuum::OffsetType::FlatStepCDF;
   else if( cont == "LinearStepCDF" )
     prob.fit_cont_type = PeakContinuum::OffsetType::LinearStepCDF;
+  else if( cont == "Cubic" )
+    prob.fit_cont_type = PeakContinuum::OffsetType::Cubic;
+  else if( cont == "LinearStep" )
+    prob.fit_cont_type = PeakContinuum::OffsetType::LinearStep;
+  else if( cont == "BiLinearStep" )
+    prob.fit_cont_type = PeakContinuum::OffsetType::BiLinearStep;
+  else if( cont == "BiLinearStepCDF" )
+    prob.fit_cont_type = PeakContinuum::OffsetType::BiLinearStepCDF;
 
   const string skew_str = PeakDef::to_string( skew );
   const string skew_fit_str = (skew == PeakDef::SkewType::NoSkew) ? "-" : (fit_skew ? "fit" : "fixed");
@@ -659,6 +706,29 @@ vector<Problem> build_synthetic_problems( const set<string> &suites )
             for( const bool fit_skew : { true, false } )
               add( make_synthetic_problem( "skew", df.first, df.second, area, level, "Linear", skew, fit_skew, "single" ) );
   }//if( skew )
+
+  // The skew and continuum types the two suites above do not have, so every type is exercised.
+  if( suites.count( "skewall" ) )
+  {
+    for( const pair<DetClass,double> &df : reduced_det )
+      for( const double area : reduced_areas )
+        for( const double level : { 1.0, 100.0 } )
+          for( const PeakDef::SkewType skew : { PeakDef::SkewType::Bortel, PeakDef::SkewType::CrystalBall,
+                    PeakDef::SkewType::ExpGaussExp, PeakDef::SkewType::GaussPlusBortel,
+                    PeakDef::SkewType::DoubleBortel, PeakDef::SkewType::VoigtPlusBortel,
+                    PeakDef::SkewType::GadrasGeneric, PeakDef::SkewType::GadrasCZT } )
+            for( const bool fit_skew : { true, false } )
+              add( make_synthetic_problem( "skewall", df.first, df.second, area, level, "Linear", skew, fit_skew, "single" ) );
+  }//if( skewall )
+
+  if( suites.count( "contall" ) )
+  {
+    for( const pair<DetClass,double> &df : reduced_det )
+      for( const double area : reduced_areas )
+        for( const double level : reduced_levels )
+          for( const char *cont : { "Cubic", "LinearStep", "BiLinearStep", "FlatStepCDF", "BiLinearStepCDF" } )
+            add( make_synthetic_problem( "contall", df.first, df.second, area, level, cont, noskew, true, "single" ) );
+  }//if( contall )
 
   if( suites.count( "topo" ) )
   {
@@ -930,6 +1000,9 @@ struct FitRecord
   size_t irls_passes = 0;
   bool irls_converged = false;
   size_t sparse_rois = 0;
+
+  // The solver's work, also from the diagnostics
+  PeakFitLM::FitObjectiveDiagnostics solver;
 };
 
 
@@ -944,7 +1017,7 @@ struct RunOptions
   string path = "core";        // core: fit_peaks_in_roi_LM; refit: peak-search chi2 fit, then refitPeaksThatShareROI_LM
   double scale = 1.0;          // inject: multiply expected counts
   vector<string> objectives;   // empty = all available
-  set<string> suites{ "primary", "cont", "skew", "topo" };
+  set<string> suites{ "primary", "cont", "skew", "topo", "skewall", "contall" };
   string only;                 // substring filter on problem ids
   long only_replica = -1;
   bool no_pseudo = false;
@@ -1166,6 +1239,7 @@ vector<FitRecord> run_one( const vector<Problem> &problems, const size_t prob_in
       r.irls_passes = diag.irls_passes;
       r.irls_converged = diag.irls_converged;
       r.sparse_rois = diag.sparse_rois;
+      r.solver = diag;
       r.neyman_chi2 = neyman;
       r.deviance = deviance;
       const shared_ptr<const PeakDef> &p = matched[pi];
@@ -1291,7 +1365,9 @@ void write_outputs( const string &out_dir, const vector<Problem> &problems, cons
     ofstream out( SpecUtils::append_path( out_dir, "per_fit.tsv" ) );
     out << "problem\treplica\tobjective\tpeak\tstatus\ttruth_mean\ttruth_fwhm\ttruth_area\tpseudo_area"
            "\tarea\tarea_unc\tmean\tmean_unc\tfwhm\tfwhm_unc\tchi2dof_stamp\tneyman_chi2\tdeviance\tnchan\tcpu_s\tmessage"
-           "\tfell_back\tirls_passes\tirls_converged\tsp_min\tsp_mean\tsp_roi\tsp_peak\tsp_nt\tsparse_rois\n";
+           "\tfell_back\tirls_passes\tirls_converged\tsp_min\tsp_mean\tsp_roi\tsp_peak\tsp_nt\tsparse_rois"
+           "\tsolves\tsteps_ok\tsteps_bad\tevals_d\tevals_j\tls_steps\tretries\tnumdiff\ton_bound"
+           "\tsolver_res\tsolver_jac\tsolver_s\n";
     for( const FitRecord &r : records )
     {
       const Problem &prob = problems[r.problem];
@@ -1308,7 +1384,13 @@ void write_outputs( const string &out_dir, const vector<Problem> &problems, cons
           << "\t" << fmt(r.cpu_s) << "\t" << msg
           << "\t" << (r.fell_back ? 1 : 0) << "\t" << r.irls_passes << "\t" << (r.irls_converged ? 1 : 0)
           << "\t" << fmt(r.sp_min) << "\t" << fmt(r.sp_mean) << "\t" << fmt(r.sp_roi) << "\t" << fmt(r.sp_peak)
-          << "\t" << fmt(r.sp_nt) << "\t" << r.sparse_rois << "\n";
+          << "\t" << fmt(r.sp_nt) << "\t" << r.sparse_rois
+          << "\t" << r.solver.num_solves << "\t" << r.solver.num_successful_steps
+          << "\t" << r.solver.num_unsuccessful_steps << "\t" << r.solver.num_double_evals
+          << "\t" << r.solver.num_jet_evals << "\t" << r.solver.num_line_search_steps
+          << "\t" << r.solver.num_iteration_limit_retries << "\t" << r.solver.num_numeric_diff_fallbacks
+          << "\t" << r.solver.num_pars_on_bound << "\t" << r.solver.num_residual_evals
+          << "\t" << r.solver.num_jacobian_evals << "\t" << fmt(r.solver.solver_seconds) << "\n";
     }
   }
 
@@ -1498,7 +1580,8 @@ void print_usage()
           "  --no-pseudo                   skip the noise-free pseudo-truth fits\n"
           "  --datadir=DIR                 InterSpec data directory (default: searched for)\n"
           " synthetic:\n"
-          "  --suites=primary,cont,skew,topo  which parts of the grid (default all)\n"
+          "  --suites=primary,cont,skew,topo,skewall,contall\n"
+          "                                which parts of the grid (default all)\n"
           " inject:\n"
           "  --inject-dir=DIR              peak_fit_accuracy_inject_compact directory\n"
           "  --dets=A,B,...                detector directories (default: a 10-detector subset)\n"

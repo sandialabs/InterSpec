@@ -1158,6 +1158,16 @@ void ShieldingSourceChi2Fcn::resolveVolumetricEffMethod()
       return nullptr;
     }
 
+    // A detector with no response of its own gets the transfer every other tool models it with
+    //  (the same anchor and geometry as below), so the fit and e.g. the isotopics agree - and it is
+    //  then built once per detector, rather than on every create().
+    if( !m_detector->ceeloResponse() )
+    {
+      const std::shared_ptr<const DetectorPeakResponse> modeled = CeeLoUtils::geometryModeledDrf( m_detector );
+      if( modeled && modeled->ceeloResponse() )
+        return modeled->ceeloResponse();
+    }//if( no response of its own )
+
     try
     {
       const CeeLoUtils::TransferAnchor anchor = CeeLoUtils::transferAnchorForDrf( m_detector, *geom, 0.0 );
@@ -1189,8 +1199,8 @@ void ShieldingSourceChi2Fcn::resolveVolumetricEffMethod()
 
     case VolumetricEffMethod::EffTran:
     {
-      // A curve-transfer response may already be attached to the DRF - InterSpec builds one at load
-      //  for any geometry-bearing DRF (CeeLoUtils::attachCurveTransferResponse).  Rebuilding an
+      // A curve-transfer response may already be attached to the DRF - InterSpec builds one when a
+      //  geometry-bearing DRF is imported (CeeLoUtils::attachCurveTransferResponse).  Rebuilding an
       //  equivalent one here would repeat that work on every create(), i.e. on every interactive
       //  chart update.  Reuse it - unless it is an imported .par grid, which is not a transfer of
       //  the DRF's curve (asking for EFFTRAN on such a DRF means wanting a real one).
@@ -4691,8 +4701,8 @@ void ShieldingSourceChi2Fcn::modelCrystalPlacement( double &diameter, double &se
 
   if( (pointSourceEffModel() == ShieldingSourceFitCalc::PointEffModel::Response) && m_volEffResponse )
   {
-    diameter = 2.0 * CeeLoUtils::crystalHalfExtent( m_volEffResponse->descriptor ) * PhysicalUnits::cm;
-    setback = m_volEffResponse->descriptor.endcap_front_offset_cm() * PhysicalUnits::cm;
+    diameter = 2.0 * CeeLoUtils::activeFaceRadius( m_volEffResponse->descriptor ) * PhysicalUnits::cm;
+    setback = CeeLoUtils::activeFaceSetback( m_volEffResponse->descriptor ) * PhysicalUnits::cm;
     return;
   }
 
@@ -5329,11 +5339,18 @@ DetectorPeakResponse::EffEval ShieldingSourceChi2Fcn::pointSourceTotEff( const d
       //  Cascade summing is gated upstream on DetectorPeakResponse::hasAnyTotalEfficiencyInfo(),
       //  which is false for exactly those responses, so a fit does not reach this refusal.
       //  The exception is a response that characterizes no total while the DRF still has one (an
-      //  imported grid on a DRF that also carries a legacy total curve): a coarser model then, not
-      //  a silent zero that would turn the requested cascade correction into a no-op.
+      //  imported grid on a DRF that also carries a legacy total curve): the response's own
+      //  full-energy efficiency here times the curves' peak-to-total (as
+      //  DetectorPeakResponse::totalEfficiencyEval does), not a silent zero that would turn the
+      //  requested cascade correction into a no-op.
       if( !m_volEffResponse->tot_eff.characterized() )
       {
-        answer = m_detector->totalEfficiencyEval( energy_f, theta, phi, true_dist );
+        const double ratio = m_detector->curveTotalToPeak( energy_f );
+        const EffEval fep = pointSourceFepEff( energy );
+        answer.value = ratio * fep.value;
+        answer.sigma = ratio * fep.sigma;
+        answer.sigmaModel = ratio * fep.sigmaModel;
+        answer.flag = (ratio > 0.0) ? fep.flag : DetectorPeakResponse::EffFlag::NeedsMc;
         break;
       }
 

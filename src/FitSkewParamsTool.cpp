@@ -695,31 +695,16 @@ void FitSkewParamsTool::doFit()
     spectra.push_back( std::move(spectrum) );
   }//for( const size_t index : m_fitSpectrumIndices )
 
-  // The refinement fit below keeps the starting skew as given, but a fit could never leave both
-  //  GADRAS tail amplitudes at zero (e.g., the shipped generic GADRAS detectors) - so start from the
-  //  defaults instead.  GADRAS skew has no energy dependence, so all peaks have the same values.
-  if( !allPeaks.empty() && (nparams > 0) )
+  // The refinement fit below keeps the starting skew as given, but a fit could never leave both GADRAS
+  //  tail amplitudes at zero (e.g., the shipped generic GADRAS detectors) - so start from the defaults
+  //  instead.  Only for GADRAS, as when a refinement kept the skew near its start.  (A joint fit's
+  //  shared skew now has its whole range, but whether another type's stationary start - Double
+  //  Bortel's single tail - should also be moved has not been measured.)
+  if( (skewType == PeakDef::SkewType::GadrasGeneric) || (skewType == PeakDef::SkewType::GadrasCZT) )
   {
-    vector<double> startValues( nparams, 0.0 );
-    vector<bool> isFit( nparams, false );
-    for( size_t p = 0; p < nparams; ++p )
-    {
-      const PeakDef::CoefficientType coefType = PeakDef::CoefficientType( PeakDef::SkewPar0 + p );
-      startValues[p] = allPeaks.front()->coefficient( coefType );
-      isFit[p] = allPeaks.front()->fitFor( coefType );
-    }
-
-    const vector<double> origValues = startValues;
-    PeakDef::avoid_stationary_skew_start( skewType, startValues, isFit );
-    if( startValues != origValues )
-    {
-      for( const shared_ptr<PeakDef> &peak : allPeaks )
-      {
-        for( size_t p = 0; p < nparams; ++p )
-          peak->set_coefficient( startValues[p], PeakDef::CoefficientType( PeakDef::SkewPar0 + p ) );
-      }
-    }//if( moved off the stationary point )
-  }//if( !allPeaks.empty() )
+    for( const shared_ptr<PeakDef> &peak : allPeaks )
+      PeakDef::avoid_stationary_skew_start( *peak );
+  }
 
   // Get detector type
   shared_ptr<const SpecMeas> meas

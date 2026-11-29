@@ -244,6 +244,11 @@ namespace
       drf.setEfficiencyMultiple( response->efficiency_scale );
     drf.setCeeloResponse( response );
     assert( drf.efficiencyMultiple() == response->efficiency_scale );
+
+    // A seed's curve is quoted against whatever diameter it states (typed for a diameter-only
+    //  characterization, say); put it on the active crystal face the response quotes its intrinsic
+    //  against, so the response, the curve and the flat-disk model share one disk.
+    CeeLoUtils::restateOnActiveFace( drf );
   }//attach_generated_response(...)
 }//namespace
 
@@ -1540,7 +1545,7 @@ void MakeMcResponseForDrf::updateResponseChart()
 
   if( !preview )
   {
-    const double a_cm = m_result->transverse_half_extent();
+    const double a_cm = CeeLoUtils::activeFaceRadius( m_result->descriptor );
     preview = make_shared<DetectorPeakResponse>( "preview", "" );
     preview->setIntrinsicEfficiencyFormula( "1.0", 2.0*a_cm*PhysicalUnits::cm,
                     PhysicalUnits::keV, 0.0f, 0.0f,

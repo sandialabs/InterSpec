@@ -1543,11 +1543,12 @@ T DistributedSrcCalcT<T>::cascade_correction_factor( const T &det_factor,
   //  Making these legs genuinely consistent with the per-ray primary means replacing
   //  `det_factor * partner_fep_int[j]` with the response's ABSOLUTE efficiency at the partner
   //  energy - not scaling it.  That is what `legs` carries: the line path builds it per field node
-  //  on one shared aperture (build_cascade_fields) wherever a response with a characterized total
-  //  is resolved, in front of the detector as well as beside or behind it (since 2026-11-20; see
-  //  sm_cascade_response_legs_front for the truth-scene numbers).  The flat-disk legs below remain
-  //  for the flat-disk model, a response without a total, and the element path (the line path's
-  //  validation reference), where they are at least self-consistent.
+  //  on one shared aperture (build_cascade_fields) wherever a response is resolved, in front of the
+  //  detector as well as beside or behind it (since 2026-11-20; see sm_cascade_response_legs_front
+  //  for the truth-scene numbers) - a response without a total of its own giving its full-energy
+  //  legs times the DRF curves' peak-to-total.  The flat-disk legs below remain for the flat-disk
+  //  model and the element path (the line path's validation reference), where they are at least
+  //  self-consistent.
   //
   //  That geometry is the DRF's STATED diameter and setback, even on a response-modeled fit whose
   //  response puts the crystal elsewhere - deliberately.  Moving the legs onto the response's own
@@ -1810,7 +1811,21 @@ T DistributedSrcCalcT<T>::eval_spherical( const double xx[], const int ndim ) co
 
     // The source shell: out to its own surface, less whatever the core took.
     const T r_src = m_shells[m_materialIndex].dims[0];
-    T t_prev = -pw + sqrt( pw*pw + r_src*r_src - p2 );
+    T t_prev;
+    if( m_materialIndex == 0 )
+    {
+      // A single source shell from the origin has p = r_src*q, with the radius-free q = x_r*dir, so
+      //  factor r_src out of the radical as sphere_exit_distance_scaled does for the centre ray:
+      //  the direct form below is sqrt(0) as the radius vanishes, whose Jet lane is 0/0.
+      const double st = std::sin( theta );
+      const double q[3] = { x_r*st*std::cos(phi), x_r*st*std::sin(phi), x_r*std::cos(theta) };
+      const T qw = q[0]*w[0] + q[1]*w[1] + q[2]*w[2];
+      const T G = qw*qw + T(1.0 - x_r*x_r);
+      t_prev = (scalar_of(G) > 0.0) ? (r_src * (sqrt( G ) - qw)) : T(0.0);
+    }else
+    {
+      t_prev = -pw + sqrt( pw*pw + r_src*r_src - p2 );
+    }
     tau += m_shells[m_materialIndex].fep_trans_len_coef * (t_prev - chord_inner);
 
     // Outer shells: each contributes the segment between its surface and the one below it.
@@ -1893,7 +1908,10 @@ T DistributedSrcCalcT<T>::eval_spherical( const double xx[], const int ndim ) co
         const T diff = exit_point[i] - original_point[i];
         srcDist2 += diff*diff;
       }//for( int i = 0; i < 3; ++i )
-      const T src_shell_dist = sqrt(srcDist2);
+      // A source point ON the inner shell's surface (every point of a zero-thickness source shell)
+      //  enters the core where it starts: a zero path, whose sqrt(0) Jet lane would be 0/0 - so take
+      //  it directly, as for the air path below.
+      const T src_shell_dist = (scalar_of(srcDist2) > 0.0) ? sqrt(srcDist2) : T(0.0);
       trans += (srcTransCoef * src_shell_dist);
       record_path( m_shells[m_materialIndex], src_shell_dist );
 
@@ -6135,8 +6153,14 @@ ShieldingSourceChi2Fcn::PointSrcAttenContext<T>
     ctx.fan_fep_abs = [this, params, widths]( const double energy ) -> T {
       return pointFanEfficiencies<T>( params, std::vector<double>{ energy }, widths, false ).front();
     };
-    ctx.fan_tot_abs = [this, params, widths]( const double energy ) -> T {
-      return pointFanEfficiencies<T>( params, std::vector<double>{ energy }, widths, true ).front();
+    // A response with no total of its own: its full-energy fan times the DRF curves' peak-to-total
+    //  (see pointSourceTotEff) - the total fan would be zero, and summing-out with it.
+    const bool have_total = m_volEffResponse && m_volEffResponse->tot_eff.characterized();
+    ctx.fan_tot_abs = [this, params, widths, have_total]( const double energy ) -> T {
+      if( have_total )
+        return pointFanEfficiencies<T>( params, std::vector<double>{ energy }, widths, true ).front();
+      return pointFanEfficiencies<T>( params, std::vector<double>{ energy }, widths, false ).front()
+             * m_detector->curveTotalToPeak( static_cast<float>(energy) );
     };
   }
 

@@ -359,6 +359,13 @@ add_test( NAME TPeakFitLM_Likelihood
   WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
 )
 
+add_executable( test_PeakFitLM_LinearSolve test_PeakFitLM_LinearSolve.cpp )
+target_link_libraries( test_PeakFitLM_LinearSolve PRIVATE InterSpecLib )
+add_test( NAME TPeakFitLM_LinearSolve
+  COMMAND $<TARGET_FILE:test_PeakFitLM_LinearSolve> ${BOOST_TEST_CL_ARGS}
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
+
 add_executable( test_PeakContinuumCdfStep test_PeakContinuumCdfStep.cpp )
 target_link_libraries( test_PeakContinuumCdfStep PRIVATE InterSpecLib )
 add_test( NAME TPeakContinuumCdfStep

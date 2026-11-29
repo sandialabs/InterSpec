@@ -180,7 +180,7 @@ double peak_cdf( const double x, const double mean, const double sigma,
    @param peak_mean
    @param peak_sigma
    @param peak_amplitude
-   @param skew The Bortel skew of the peak (between 0 and 10)
+   @param skew The Bortel skew of the peak, tau, in keV (zero or more; see #PeakDef::skew_parameter_range)
    @param energies Array of lower channel energies; must have at least one more entry than
           `nchannel`
    @param channels Channel count array integrals of Gaussian and Skew will be _added_ to (e.g.,
@@ -202,7 +202,8 @@ double peak_cdf( const double x, const double mean, const double sigma,
    */
   double bortel_pdf( const double mean, const double sigma, const double skew_low, const double x );
 
-  /** Returns the indefinite integral (e.g., from negative infinity up to `x`) of a unit-area Bortel function
+  /** Returns an indefinite integral of a unit-area Bortel function: the CDF (the integral from
+   negative infinity up to `x`) minus 0.5, so it runs from -0.5 far below the peak to 0.5 far above.
    */
   template<typename T>
   T bortel_indefinite_integral( const double x, const T mean, const T sigma, const T skew );
@@ -221,7 +222,7 @@ double peak_cdf( const double x, const double mean, const double sigma,
    
    @param mean The peak mean
    @param sigma The peak width
-   @param skew The Bortel skew of the peak (between 0 and 10)
+   @param skew The Bortel skew of the peak, tau, in keV (zero or more; see #PeakDef::skew_parameter_range)
    @param The fraction of the distribution you want to be outside of the returned range; must
           be between 1.0E-11 and 0.999.
    
@@ -229,7 +230,8 @@ double peak_cdf( const double x, const double mean, const double sigma,
    `0.5*p` will be above the second element, so the fraction of the distribution between the
    returned limits is `1 - p`.
    
-   The area above and below the retuned limits is accurate to within 0.02 of requested area (i.e. `0.02*p`).
+   The area above and below the returned limits is accurate to within about 1E-4 of the requested
+   area (i.e. `1E-4*p`), for tails of any length.
    
    Throws error on invalid input.
    */

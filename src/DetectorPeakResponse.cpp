@@ -66,6 +66,7 @@
 
 // CeeLo (external_libs/CeeLo/src): the Monte-Carlo-parameterized response.
 #include "io/SolidAngle.h"
+#include "io/ContentHasher.h"
 #include "io/DetectorResponse.h"
 
 #if( SpecUtils_ENABLE_URI_SPECTRA )
@@ -977,8 +978,192 @@ void DetectorPeakResponse::computeHash()
 }//void computeHash()
 
 
+namespace
+{
+  /** Feeds a value at float precision (~7 significant digits) - for a number that is computed rather than
+   read, whose last bits can depend on the compiler and math library.  (Rounding a double to the nearest
+   float is exact IEEE arithmetic, so the same on every platform.) */
+  void add_rounded( ceelo::ContentHasher &hasher, const double value )
+  {
+    hasher.number( static_cast<float>(value) );
+  }
+
+
+  /** Feeds `text` with every number in it rounded by #add_rounded, and everything else as it is.  A number is
+   exactly `[+-]digits[.digits][(e|E)[+-]digits]` (or with no digits before the point) not preceded by a word
+   character - so the "3" of "U3O8" stays text, and "6061-T6" or "5-10" keep their every character. */
+  void add_text_rounding_numbers( ceelo::ContentHasher &hasher, const std::string &text )
+  {
+    const auto is_digit = []( const char c ){ return std::isdigit( static_cast<unsigned char>(c) ) != 0; };
+    const auto is_word_char = []( const char c ){ return std::isalnum( static_cast<unsigned char>(c) ) || (c == '_'); };
+
+    // The end of the number starting at `pos`, or `pos` itself if none does.
+    const auto number_end = [&]( size_t pos ) -> size_t {
+      const size_t start = pos;
+      if( (pos < text.size()) && ((text[pos] == '+') || (text[pos] == '-')) )
+        ++pos;
+      size_t num_digits = 0;
+      while( (pos < text.size()) && is_digit( text[pos] ) )
+        ++pos, ++num_digits;
+      if( (pos < text.size()) && (text[pos] == '.') )
+      {
+        ++pos;
+        while( (pos < text.size()) && is_digit( text[pos] ) )
+          ++pos, ++num_digits;
+      }
+      if( !num_digits )
+        return start;
+      if( (pos < text.size()) && ((text[pos] == 'e') || (text[pos] == 'E')) )
+      {
+        size_t exp_pos = pos + 1;
+        if( (exp_pos < text.size()) && ((text[exp_pos] == '+') || (text[exp_pos] == '-')) )
+          ++exp_pos;
+        if( (exp_pos < text.size()) && is_digit( text[exp_pos] ) )
+        {
+          pos = exp_pos;
+          while( (pos < text.size()) && is_digit( text[pos] ) )
+            ++pos;
+        }
+      }
+      // Run into a word or another number ("1.0.14", "6061-T6"): not a number on its own.
+      if( (pos < text.size()) && (is_word_char( text[pos] ) || (text[pos] == '.')) )
+        return start;
+      return pos;
+    };//number_end
+
+    size_t text_start = 0, pos = 0;
+    while( pos < text.size() )
+    {
+      const size_t end = ((pos > 0) && (is_word_char( text[pos-1] ) || (text[pos-1] == '.'))) ? pos : number_end( pos );
+      double value = 0.0;
+      if( (end == pos) || !SpecUtils::parse_double( text.data() + pos, end - pos, value ) || !std::isfinite(value) )
+      {
+        ++pos;
+        continue;
+      }
+
+      hasher.text( text.substr( text_start, pos - text_start ) );
+      add_rounded( hasher, value );
+      text_start = pos = end;
+    }//while( pos < text.size() )
+
+    hasher.text( text.substr( text_start ) );
+  }//add_text_rounding_numbers(...)
+
+
+  /** Feeds what identifies an attached CeeLo response.
+
+   A curve-transfer response, made by ceelo::make_transfer_response with no Monte Carlo (as every shipped
+   GADRAS detector is given when it is loaded), is computed by a fixed recipe from things the DRF hash
+   already covers - its efficiency curve(s) and geometry.  Its tables come out of exp/log and fused
+   multiply-adds, whose last bits can differ between compilers and math libraries, so it is identified by
+   its recipe instead: the geometry it was traced through and the transfer settings, each number at float
+   precision (#add_rounded), since even those include computed values (a crystal radius, a material's mass
+   fractions and density) - and by its tables quantized, for the anchor they were made against.
+
+   A response that is data of its own - Monte Carlo generated, grounded on measured points, or given Monte
+   Carlo near-field tables - is identified by its whole content (ceelo::DetectorResponse::content_hash): it
+   is stored, and its XML reproduces it bit for bit.
+   */
+  void add_ceelo_response_identity( ceelo::ContentHasher &hasher, const ceelo::DetectorResponse &resp )
+  {
+    const ceelo::ResponseProvenance &prov = resp.provenance;
+    const bool is_recipe_only = (prov.method == ceelo::ProductionMethod::CurveTransfer)
+                                && (resp.grounding.empty() || resp.grounding.curve_derived)
+                                && resp.near_field.empty() && resp.back_near_field.empty()
+                                && (resp.tot_eff.tier != ceelo::TotEffTier::EtaTotTable)
+                                && resp.tot_eff.near_field.empty() && resp.tot_eff.back_near_field.empty();
+    if( !is_recipe_only )
+    {
+      hasher.tag( "ResponseContent" );
+      hasher.integer( static_cast<int64_t>(resp.content_hash()) );
+      return;
+    }
+
+    hasher.tag( "CurveTransfer" );
+    add_text_rounding_numbers( hasher, resp.descriptor.to_xml_string() );
+    hasher.integer( static_cast<int64_t>(prov.profile) );
+    hasher.integer( prov.kernel_n_rays );
+    hasher.integer( static_cast<int64_t>(resp.tot_eff.tier) );
+    for( const double v : { prov.fep_window_keV, prov.valid_e_min_keV, prov.valid_e_max_keV,
+                            resp.efficiency_scale, resp.scatter_in_recapture,
+                            resp.floors.fep_far, resp.floors.fep_near, resp.floors.tot_far, resp.floors.tot_near } )
+      add_rounded( hasher, v );
+    add_rounded( hasher, resp.floors.near_regime_a );
+    const auto add_transfer_model = [&hasher]( const ceelo::SigmaTransferModel &t ){
+      for( const double v : { t.far_onaxis, t.offaxis_mid, t.offaxis_low_e, t.low_e_ref_keV,
+                              t.mid_e_ref_keV, t.near_contact, t.near_gate_a, t.offaxis_s2_half } )
+        add_rounded( hasher, v );
+    };
+    hasher.flag( resp.model_transfer.has_value() );
+    if( resp.model_transfer )
+      add_transfer_model( *resp.model_transfer );
+
+    // What the transfer was anchored on - a typed reference distance, or an imported grid it replaced - is in
+    //  neither the DRF nor the settings above, only in the tables it produced.  So those go in too, their logs
+    //  quantized to 1e-5 (0.001%): a different anchor moves them far more, a last-bit difference between
+    //  platforms cannot (measured: no difference at all with and without fused multiply-adds).
+    const auto add_quantized_logs = [&hasher]( const std::vector<double> &ln_values ){
+      hasher.integer( static_cast<int64_t>( ln_values.size() ) );
+      for( const double v : ln_values )
+        hasher.integer( std::isfinite(v) ? static_cast<int64_t>( std::llround( 1.0E5 * v ) )
+                                         : std::numeric_limits<int64_t>::min() );
+    };
+    const auto add_rounded_all = [&hasher]( const std::vector<double> &values ){
+      hasher.integer( static_cast<int64_t>( values.size() ) );
+      for( const double v : values )
+        add_rounded( hasher, v );
+    };
+    add_rounded_all( resp.eta_fep.energies_keV );
+    add_rounded_all( resp.eta_fep.cos_thetas );
+    add_rounded_all( resp.eta_fep.phis_deg );
+    add_quantized_logs( resp.eta_fep.ln_eta );
+    add_rounded_all( resp.tot_eff.b_energies_keV );
+    add_quantized_logs( resp.tot_eff.ln_b );
+    hasher.flag( !resp.grounding.empty() );
+    if( !resp.grounding.empty() )
+    {
+      add_quantized_logs( resp.grounding.knot_ln_energies );
+      add_quantized_logs( resp.grounding.ln_k );
+      add_rounded_all( resp.grounding.cov );
+      add_rounded( hasher, resp.grounding.line_frac_sigma );
+      add_transfer_model( resp.grounding.transfer );
+    }
+  }//add_ceelo_response_identity(...)
+}//namespace
+
+
+bool DetectorPeakResponse::hasContentNewerThanV1014() const
+{
+  // Exactly what the v1.0.14 hash did not cover (#legacyHashValue).
+  const std::shared_ptr<const DetectorEfficiencyUncert> eff_uncert = m_efficiency->uncertainty();
+  return (!m_resolutionUncerts.empty() && (m_resolutionUncerts.size() == m_resolutionCoeffs.size()))
+         || (eff_uncert && !eff_uncert->isEmpty())
+         || m_totalEfficiency
+         || (m_measuredPoints && !m_measuredPoints->empty())
+         || m_ceeloResponse
+         || m_geometry
+         || !m_fixedGeomSetupXml.empty()
+         || m_efficiencyMultiple.has_value();
+}//bool hasContentNewerThanV1014() const
+
+
 uint64_t DetectorPeakResponse::computeHashValue( const DrfSource source ) const
 {
+  // A detector InterSpec v1.0.14 could have stored keeps the hash it gave it; one with anything newer
+  //  gets a hash that is the same on every platform (#stableHashValue).
+  return hasContentNewerThanV1014() ? stableHashValue( source ) : legacyHashValue( source );
+}//uint64_t computeHashValue( const DrfSource source ) const
+
+
+uint64_t DetectorPeakResponse::legacyHashValue( const DrfSource source ) const
+{
+  // FROZEN: these values, in this order, through boost::hash_combine, are the identity v1.0.14 gave a
+  //  detector, kept in users' databases and parent-hash lineage.  Its dependence on the platform's
+  //  std::size_t and the Boost version (>= 1.81 changed the algorithm) is part of what was stored, so it
+  //  must not be "fixed" either.  New content belongs in #stableHashValue (and #hasContentNewerThanV1014).
+  assert( !hasContentNewerThanV1014() );
+
   std::size_t seed = 0;
 
   // Note: the full-energy efficiency lives in #m_efficiency now, but the hash
@@ -996,10 +1181,6 @@ uint64_t DetectorPeakResponse::computeHashValue( const DrfSource source ) const
   boost::hash_combine( seed, m_resolutionForm );
   for( const float val : m_resolutionCoeffs )
     boost::hash_combine( seed, val );
-  // Only when present, so DRFs stored before FWHM uncertainties were kept retain their hash
-  if( m_resolutionUncerts.size() == m_resolutionCoeffs.size() )
-    for( const float val : m_resolutionUncerts )
-      boost::hash_combine( seed, val );
 
   boost::hash_combine( seed, source );
   boost::hash_combine( seed, eff.form() );
@@ -1048,52 +1229,96 @@ uint64_t DetectorPeakResponse::computeHashValue( const DrfSource source ) const
       break;
   }//switch( m_geomType )
 
-  // Only hash the optional efficiency uncertainty and total efficiency when
-  //  present, so legacy DRFs keep their existing hash values.
-  const std::shared_ptr<const DetectorEfficiencyUncert> eff_uncert = eff.uncertainty();
-  if( eff_uncert && !eff_uncert->isEmpty() )
-    eff_uncert->appendToHash( seed );
-
-  if( m_totalEfficiency )
-    m_totalEfficiency->appendToHash( seed );
-
-  // Only hash the optional raw measured points and MC-parameterized response
-  //  when present, so legacy DRFs keep their existing hash values.
-  if( m_measuredPoints && !m_measuredPoints->empty() )
-    m_measuredPoints->appendToHash( seed );
-
-  if( m_ceeloResponse )
-  {
-    boost::hash_combine( seed, m_ceeloResponse->content_hash() );
-
-    // An imported grid stays on its imported geometry, so a geometry the user edited is not covered
-    //  by the response's hash - but it is what Monte Carlo runs use (#monteCarloGeometry).
-    if( geometryModifiedFromImport() )
-      boost::hash_combine( seed, m_geometry->to_xml_string() );
-  }else if( m_geometry )
-  {
-    boost::hash_combine( seed, m_geometry->to_xml_string() );
-
-    // Only when set, so every DRF from before the flag existed keeps its hash - but it has to be in
-    //  it, or switching to Flat Disk would collapse onto the geometry-enabled row in the database.
-    if( m_geometryDisabled )
-      boost::hash_combine( seed, std::string("GeometryDisabled") );
-  }
-
-  // Embedded fixed-geometry source setup: only hashed when present, so legacy
-  //  DRFs keep their hashes.
-  if( !m_fixedGeomSetupXml.empty() )
-    boost::hash_combine( seed, m_fixedGeomSetupXml );
-
-  // Only when stored here; an attached response's scale is in its content hash above.
-  if( m_efficiencyMultiple )
-  {
-    boost::hash_combine( seed, std::string("EfficiencyMultiple") );
-    boost::hash_combine( seed, *m_efficiencyMultiple );
-  }
-
   return seed;
-}//uint64_t computeHashValue( const DrfSource source ) const
+}//uint64_t legacyHashValue( const DrfSource source ) const
+
+
+uint64_t DetectorPeakResponse::stableHashValue( const DrfSource source ) const
+{
+  // Free of compatibility constraints (only detectors with content newer than v1.0.14 get it): arrays go
+  //  in with their length and optional parts with a presence flag.  But only what the detector IS goes
+  //  in - a value that means nothing in its state (an absolute-efficiency distance on an intrinsic curve,
+  //  the disabled flag without a geometry) is left out, as it need not survive a save, a URL or a copy.
+  //  Changing what goes in, or its order, changes every such detector's identity.
+  ceelo::ContentHasher hasher;
+  hasher.tag( "InterSpec DRF" );
+
+  const DetectorEfficiencyCurve &eff = *m_efficiency;
+
+  hasher.text( m_name );
+  hasher.text( m_description );
+  hasher.number( m_detectorDiameter );
+  add_rounded( hasher, m_detectorSetback );  //a double the database keeps as a float
+  hasher.number( eff.energyUnits() );
+  hasher.integer( static_cast<int64_t>(m_resolutionForm) );
+  hasher.integer( static_cast<int64_t>(m_resolutionCoeffs.size()) );
+  for( const float val : m_resolutionCoeffs )
+    hasher.number( val );
+  // Only as saved: with one uncertainty per coefficient
+  const bool have_res_uncerts = (m_resolutionUncerts.size() == m_resolutionCoeffs.size());
+  hasher.integer( static_cast<int64_t>( have_res_uncerts ? m_resolutionUncerts.size() : 0 ) );
+  for( size_t i = 0; have_res_uncerts && (i < m_resolutionUncerts.size()); ++i )
+    hasher.number( m_resolutionUncerts[i] );
+
+  hasher.integer( static_cast<int64_t>(source) );
+  hasher.integer( static_cast<int64_t>(eff.form()) );
+  hasher.integer( static_cast<int64_t>(eff.energyEfficiencies().size()) );
+  for( const EnergyEfficiencyPair &a : eff.energyEfficiencies() )
+  {
+    hasher.number( a.energy );
+    hasher.number( a.efficiency );
+  }
+  hasher.text( eff.formula() );
+  hasher.integer( static_cast<int64_t>(eff.expOfLogPowerSeriesCoeffs().size()) );
+  for( const float val : eff.expOfLogPowerSeriesCoeffs() )
+    hasher.number( val );
+  hasher.integer( static_cast<int64_t>(eff.expOfLogPowerSeriesUncerts().size()) );
+  for( const float val : eff.expOfLogPowerSeriesUncerts() )
+    hasher.number( val );
+
+  add_rounded( hasher, m_lowerEnergy );
+  add_rounded( hasher, m_upperEnergy );
+  hasher.integer( static_cast<int64_t>(m_geomType) );
+  if( m_geomType == EffGeometryType::FarFieldAbsolute )
+  {
+    add_rounded( hasher, m_absoluteEfficiencyDistance );  //a double the database keeps as a float
+    hasher.flag( m_absEffCorrectForAirAtten );
+  }
+
+  const std::shared_ptr<const DetectorEfficiencyUncert> eff_uncert = eff.uncertainty();
+  hasher.flag( eff_uncert && !eff_uncert->isEmpty() );
+  if( eff_uncert && !eff_uncert->isEmpty() )
+    eff_uncert->appendToHash( hasher );
+
+  hasher.flag( !!m_totalEfficiency );
+  if( m_totalEfficiency )
+    m_totalEfficiency->appendToHash( hasher );
+
+  hasher.flag( m_measuredPoints && !m_measuredPoints->empty() );
+  if( m_measuredPoints && !m_measuredPoints->empty() )
+    m_measuredPoints->appendToHash( hasher );
+
+  // The response; or, without one, the stated geometry.  An imported grid stays on its imported
+  //  geometry, so a geometry the user edited is not covered by the response's identity - but it is what
+  //  Monte Carlo runs use (#monteCarloGeometry).
+  hasher.flag( !!m_ceeloResponse );
+  if( m_ceeloResponse )
+    add_ceelo_response_identity( hasher, *m_ceeloResponse );
+  const bool hash_geometry = m_geometry && (!m_ceeloResponse || geometryModifiedFromImport());
+  hasher.flag( hash_geometry );
+  if( hash_geometry )
+    add_text_rounding_numbers( hasher, m_geometry->to_xml_string() );
+  hasher.flag( geometryDisabled() );
+
+  hasher.text( m_fixedGeomSetupXml );
+
+  // Only when stored here; an attached response's scale is part of its identity above.
+  hasher.flag( m_efficiencyMultiple.has_value() );
+  if( m_efficiencyMultiple )
+    add_rounded( hasher, *m_efficiencyMultiple );
+
+  return hasher.value();
+}//uint64_t stableHashValue( const DrfSource source ) const
 
 
 //isValid(): Tells wether or not this DetectorPeakResponse has been properly
@@ -1381,6 +1606,22 @@ float DetectorPeakResponse::totalIntrinsicEfficiency( const float energy ) const
 }//totalIntrinsicEfficiency(...)
 
 
+double DetectorPeakResponse::curveTotalToPeak( const float energy ) const
+{
+  if( !m_totalEfficiency || !isValid() )
+    return 0.0;
+
+  // A curve that gives no positive total here says nothing about the total - the same rule the
+  //  volumetric partner legs apply to their tables of these two curves (build_cascade_fields).
+  const double fep = farFieldIntrinsicEfficiency( energy );
+  const double total = totalIntrinsicEfficiency( energy );
+  if( !(fep > 0.0) || !(total > 0.0) || !std::isfinite(fep) || !std::isfinite(total) )
+    return 0.0;
+
+  return std::max( 1.0, total / fep );
+}//curveTotalToPeak(...)
+
+
 double DetectorPeakResponse::totalEfficiency( const float energy, const double dist ) const
 {
   // Mirrors #efficiency: dispatches to an attached response.  The predicate is widened from
@@ -1594,21 +1835,20 @@ DetectorPeakResponse::EffEval DetectorPeakResponse::intrinsicEfficiencyEval( con
   if( m_ceeloResponse )
   {
     // Intrinsic = absolute / geometric solid angle, in the true far field of the
-    //  parameterized response.  Two DIFFERENT radii, deliberately:
+    //  parameterized response (the near-field effects - where in the crystal gammas interact,
+    //  side entry - all vanish there, so the setback drops out).  Two DIFFERENT radii, deliberately:
     //   - the far-field DISTANCE is set by `transverse_half_extent()`, which is about the
     //     whole object (crystal + dead layer + endcaps + any collimator) - that is the
     //     scale the inverse-square limit has to clear;
-    //   - the SOLID ANGLE is the CRYSTAL's, because "intrinsic" means per photon crossing
-    //     the crystal face.  This used to use the transverse extent for both, which put it
-    //     at odds with CeeLoUtils::setLegacyEfficiencyFromResponse - the function that
-    //     builds the stored curve, and that sets #m_detectorDiameter, which #efficiency
-    //     multiplies back in.  The two disagreed by (a/a_crystal)^2: 1.03x for a canned
-    //     3x3 NaI, 1.09x for an HPGe coax, 2.00x for the CZT box (a box's transverse
-    //     half-extent is its half-DIAGONAL) and 2.37x with a 2 cm lead collar.
+    //   - the SOLID ANGLE is the ACTIVE crystal face's (CeeLoUtils::activeFaceRadius: less the
+    //     side dead layer; the equal-area circle for a box), so "intrinsic" is per photon
+    //     arriving at the detector face over the active crystal - the disk
+    //     CeeLoUtils::setLegacyEfficiencyFromResponse and Make Detector Response record as
+    //     #m_detectorDiameter, which #efficiency multiplies back in.
     const Eigen::Vector3d pos = CeeLoUtils::farFieldSourcePosition( m_ceeloResponse->descriptor );
     const ceelo::EffResult res = m_ceeloResponse->eps_fep_at( energy, pos,
                                                               *ceeloCache().quadrature( pos ) );
-    const double omega = CeeLoUtils::farFieldCrystalSolidAngle( m_ceeloResponse->descriptor );
+    const double omega = CeeLoUtils::farFieldActiveFaceSolidAngle( m_ceeloResponse->descriptor );
 
     answer.value = (omega > 0.0) ? (res.value / omega) : 0.0;
     answer.sigma = (omega > 0.0) ? (res.sigma / omega) : 0.0;
@@ -1725,9 +1965,6 @@ DetectorPeakResponse::EffEval DetectorPeakResponse::totalEfficiencyEval( const f
 {
   EffEval answer;
 
-  // An FEP-only response has no total to give; fall through to the legacy curve
-  //  if one is attached, so a DRF that carries both is not made worse by the
-  //  response (`eps_total` would refuse with 0/NeedsMc).
   if( m_ceeloResponse && m_ceeloResponse->tot_eff.characterized() )
   {
     const Eigen::Vector3d pos = CeeLoUtils::sourcePositionFromFace( m_ceeloResponse->descriptor,
@@ -1746,6 +1983,22 @@ DetectorPeakResponse::EffEval DetectorPeakResponse::totalEfficiencyEval( const f
     answer.flag = EffFlag::NeedsMc;
     return answer;
   }
+
+  // An FEP-only response has no total to give (`eps_total` would refuse with 0/NeedsMc), but the
+  //  DRF's own curves do have a peak-to-total: put it on the response's full-energy efficiency at
+  //  this position, so the total is modeled with the same geometry as the full-energy efficiency -
+  //  the flat disk is wrong near the detector, and meaningless beside or behind it.  (A fixed
+  //  geometry's curves are the answer for its one setup, response or not.)
+  if( m_ceeloResponse && !isFixedGeometry() )
+  {
+    const double ratio = curveTotalToPeak( energy );
+    const EffEval fep = fepEfficiencyEval( energy, theta, phi, distance );
+    answer.value = ratio * fep.value;
+    answer.sigma = ratio * fep.sigma;
+    answer.sigmaModel = ratio * fep.sigmaModel;
+    answer.flag = (ratio > 0.0) ? fep.flag : EffFlag::NeedsMc;
+    return answer;
+  }//if( an FEP-only response )
 
   // Inlined rather than calling #totalEfficiency, which now delegates back here.
   answer.value = isFixedGeometry()
@@ -5831,6 +6084,7 @@ void DetectorPeakResponse::toXml( ::rapidxml::xml_node<char> *parent,
     if( have_res_uncerts )
     {
       stringstream uncertstrm;
+      uncertstrm << std::setprecision( float_digits );
       for( size_t i = 0; i < m_resolutionUncerts.size(); ++i )
         uncertstrm << (i?" ":"") << m_resolutionUncerts[i];
       val = doc->allocate_string( uncertstrm.str().c_str() );
@@ -6859,9 +7113,9 @@ double DetectorPeakResponse::modeledCrystalDiameter() const
   if( isFixedGeometry() )
     return 0.0;
 
-  // The crystal disk is what #intrinsicEfficiencyEval quotes a response's intrinsic against
+  // The active crystal face is what #intrinsicEfficiencyEval quotes a response's intrinsic against
   if( m_ceeloResponse )
-    return 2.0 * CeeLoUtils::crystalHalfExtent( m_ceeloResponse->descriptor ) * PhysicalUnits::cm;
+    return 2.0 * CeeLoUtils::activeFaceRadius( m_ceeloResponse->descriptor ) * PhysicalUnits::cm;
 
   return m_detectorDiameter;
 }//modeledCrystalDiameter()
@@ -6873,7 +7127,7 @@ double DetectorPeakResponse::modeledCrystalSetback() const
     return 0.0;
 
   if( m_ceeloResponse )
-    return m_ceeloResponse->descriptor.endcap_front_offset_cm() * PhysicalUnits::cm;
+    return CeeLoUtils::activeFaceSetback( m_ceeloResponse->descriptor ) * PhysicalUnits::cm;
 
   return m_detectorSetback;
 }//modeledCrystalSetback()
@@ -7695,6 +7949,79 @@ void DetectorPeakResponse::setDetectorDiameter( const float diameter )
 }
 
 
+void DetectorPeakResponse::restateReferenceDisk( const double diameter, const double setback )
+{
+  const bool absolute = (m_geomType == EffGeometryType::FarFieldAbsolute);
+  if( (m_geomType != EffGeometryType::FarFieldIntrinsic) && !absolute )
+    throw runtime_error( "restateReferenceDisk: a fixed-geometry efficiency has no reference disk." );
+
+  if( !m_efficiency || !m_efficiency->isValid() )
+    throw runtime_error( "restateReferenceDisk: no efficiency curve to re-quote." );
+
+  if( !(m_detectorDiameter > 0.0f) )
+    throw runtime_error( "restateReferenceDisk: the current diameter is not positive." );
+
+  if( !(diameter > 0.0) || IsInf(diameter) || IsNan(diameter) )
+    throw runtime_error( "restateReferenceDisk: the new diameter must be greater than zero." );
+
+  if( (setback < 0.0) || IsInf(setback) || IsNan(setback) )
+    throw runtime_error( "restateReferenceDisk: the setback must be non-negative." );
+
+  // Per photon crossing the disk, so the curve scales inversely with its area: the far-field
+  //  efficiency, curve x (pi r^2 / 4 pi d^2), is then the same number.
+  const double ratio = static_cast<double>( m_detectorDiameter ) / diameter;
+  const double factor = ratio * ratio;
+
+  // The total-efficiency curve is intrinsic whatever the full-energy one is.  Kept as the measurement,
+  //  an absolute curve gives an intrinsic that moves by Omega_old(D)/Omega_new(D)
+  //  (#absoluteToIntrinsicMultiple), so the total moves by the same: both then stay exact at the
+  //  measured distance D, and their ratio - the peak-to-total - at every distance.
+  double total_factor = factor;
+  if( absolute )
+  {
+    total_factor = 1.0;
+    if( m_absoluteEfficiencyDistance >= 0.0 )
+    {
+      const double old_omega = fractionalSolidAngle( m_detectorDiameter, m_absoluteEfficiencyDistance + m_detectorSetback );
+      const double new_omega = fractionalSolidAngle( diameter, m_absoluteEfficiencyDistance + setback );
+      if( (old_omega > 0.0) && (new_omega > 0.0) )
+        total_factor = old_omega / new_omega;
+    }
+  }//if( absolute )
+
+  const auto requoted = []( const DetectorEfficiencyCurve &curve, const double factor ) -> shared_ptr<const DetectorEfficiencyCurve> {
+    // scaledByConstant wraps a formula's parsed function but keeps its text, which is what gets
+    //  serialized - so rewrite the formula itself, keeping the (separately held) uncertainty.
+    if( curve.form() == kFunctialEfficienyForm )
+    {
+      char factor_str[64];
+      snprintf( factor_str, sizeof(factor_str), "%.9g", factor );
+      auto answer = make_shared<DetectorEfficiencyCurve>( curve );
+      answer->setRawFields( kFunctialEfficienyForm, curve.energyUnits(), {},
+                            string(factor_str) + "*(" + curve.formula() + ")", {}, {} );
+      return answer;
+    }//if( a formula )
+
+    return make_shared<DetectorEfficiencyCurve>( curve.scaledByConstant( factor ) );
+  };//requoted
+
+  // Build both before assigning either, so a throw leaves this DRF as it was.  An absolute curve
+  //  is the measurement itself - what it is divided by to give the intrinsic (#absoluteToIntrinsicMultiple)
+  //  follows the new disk on its own, keeping the efficiency at the measured distance exact.
+  const bool requote_fep = !absolute && (fabs(factor - 1.0) > 1.0e-12);
+  const bool requote_total = m_totalEfficiency && m_totalEfficiency->isValid() && (fabs(total_factor - 1.0) > 1.0e-12);
+  const shared_ptr<const DetectorEfficiencyCurve> fep = requote_fep ? requoted( *m_efficiency, factor ) : m_efficiency;
+  const shared_ptr<const DetectorEfficiencyCurve> total
+                                  = requote_total ? requoted( *m_totalEfficiency, total_factor ) : m_totalEfficiency;
+  m_efficiency = fep;
+  m_totalEfficiency = total;
+
+  m_detectorDiameter = static_cast<float>( diameter );
+  m_detectorSetback = setback;
+  computeHash();
+}//restateReferenceDisk(...)
+
+
 void DetectorPeakResponse::setAbsoluteEfficiencyDistance( const double distance )
 {
   if( m_geomType != DetectorPeakResponse::EffGeometryType::FarFieldAbsolute )
@@ -8134,7 +8461,7 @@ std::string DetectorPeakResponse::responseAngleSeriesJSON( const double distance
 
   // The chart's dashed far-field reference is the stored curve, which is quoted against the stated
   //  diameter - so the intrinsic view divides by that disk's solid angle, but with the crystal where
-  //  the response actually puts it (its endcap offset, which the stated setback need not match), so
+  //  the response actually puts it (its active face, which the stated setback need not match), so
   //  a near-field departure from the reference is the response's physics, not a bookkeeping offset.
   //  For a DRF whose curve was sampled from its response the two placements are the same.
   const double diam = detectorDiameter();

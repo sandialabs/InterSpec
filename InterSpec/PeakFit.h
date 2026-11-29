@@ -331,6 +331,27 @@ std::vector<std::shared_ptr<const PeakDef>>
                              const PeakFitUtils::CoarseResolutionType det_type );
 
 
+/** Moves the mean and width of `peak`, whose shape (skew type or values) has been changed from that of
+ `before`, so that its shape falls to half its maximum at the same two energies as that of `before`.
+
+ A shape's location parameter is not always where its maximum is: an exponential tail convolved with
+ the Gaussian (ExGauss) moves the maximum away from the mean, and widens the peak.  A fit that starts
+ from the mean and width of a Gaussian, and refines them only a little (#refitPeaksWithFixedSkew),
+ can then not reach the data; this moves them to where the new shape matches the old one.  Shapes
+ with a Gaussian core reaching past half maximum (GaussExp, Crystal Ball, ...) are left about where
+ they were.
+
+ Only a mean, and width, that are fit for are changed.  Returns whether the peak was changed; it is
+ not if it (or `before`) is not a Gaussian-type peak, the half-maximum points can not be found, the
+ change would be implausibly large, or it would be negligible (under 1E-4 of the width).
+
+ The half-maximum points are not always where a fit of the new shape would put them: a Gaussian fit
+ follows the body of a peak with a narrow core on a broad base (GADRAS CZT shapes at low energy), not
+ its half maximum.  So a refit should also be tried from the unmoved peak (as `fitSharedSkew` does).
+ */
+bool keep_peak_half_max_points( PeakDef &peak, const PeakDef &before );
+
+
 enum MultiPeakInitialGuessMethod
 {
   UniformInitialGuess,    //With a rough prefit performed

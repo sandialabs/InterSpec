@@ -623,14 +623,20 @@ namespace detail
   /** Verify a proposed replacement transaction preserves every invariant: atom-ID multiset
    (before == after together with reported orphans, each exactly once), sorted channel-disjoint
    components, atom energy + clamped-core containment, bit-identical protected bounds/metadata,
-   and orphan reasons restricted to protected-straddle / spectrum-edge.  Cheap; always run. */
+   and orphan reasons restricted to protected-straddle / spectrum-edge.  Cheap; always run.
+
+   With `cores_relative_to_before`, an atom's core need only stay covered as far as its component
+   in `before` covered it - i.e., the check is of what the transaction did, not of its input, which
+   can already cut a core (adjacent cores that overlap, or a narrower margin where the components
+   were built).  The developer checks use that; decisions use the default, absolute, check. */
   AutomaticRoiTransactionCheck validate_automatic_roi_transaction(
     const std::vector<AutomaticRoiComponent> &before,
     const std::vector<AutomaticRoiComponent> &after,
     const std::vector<RoiAtom> &reported_orphans,
     const std::shared_ptr<const SpecUtils::Measurement> &foreground,
     const std::function<double(double)> &fwhm_at_energy,
-    const double peak_core_num_fwhm );
+    const double peak_core_num_fwhm,
+    const bool cores_relative_to_before = false );
 
 
   /** One requested source's in-range photon lines, pre-expanded by the caller so that
