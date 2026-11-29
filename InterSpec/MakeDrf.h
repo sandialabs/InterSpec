@@ -72,7 +72,7 @@ namespace Wt
   class WSuggestionPopup;
 }
 
-namespace { class DrfPeak; }
+namespace { class DrfPeak; class DrfSpecFileSample; }
 
 class MakeDrf;
 struct SrcLibLineInfo;
@@ -270,6 +270,13 @@ protected:
   void handlePeakFitPrefsChanged();
   
   void peakPreviewShown( DrfPeak *peak );
+
+  /** Opens the dialog to adjust the peaks of a sample (see MakeDrfPeakEditWindow). */
+  void showSamplePeakEditor( DrfSpecFileSample *sample );
+
+  /** The peaks of a sample were edited: redraws them in the main chart if it is shown there, and
+   brings the sample's peak rows, and so the fit, up to date. */
+  void handleSamplePeaksEdited( DrfSpecFileSample *sample );
   
   void fitFwhmEqn( std::vector< std::shared_ptr<const PeakDef> > peaks );
   void updateFwhmEqn( std::vector<float> coefs, std::vector<float> uncerts,
@@ -521,6 +528,10 @@ protected:
   /** The open Store/Export dialog, if any.  Its download resources point at this widget, so it is
    closed in the destructor (e.g. a phone rotation closes the tool under it). */
   Wt::Core::observing_ptr<AuxWindow> m_saveAsWindow;
+
+  /** The open dialog to adjust a sample's peaks, if any; closed in the destructor, as it edits the
+   peaks of samples of this widget. */
+  Wt::Core::observing_ptr<AuxWindow> m_peakEditWindow;
   
   /** Identifies current fit for FWHM.  Fits are done in an auxiliary thread,
    and the user may change things before the fit is done, and some fits take a

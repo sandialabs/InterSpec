@@ -310,9 +310,50 @@
   margin-top: 10px;
 }
 
+/* One line: a long title is cut short with an ellipsis (its tooltip has all of it), while the peak
+   count and the buttons keep their size, the buttons at the right end */
 .DrfSpecFileSample > .titlebar {
   padding-top: 6px;
   padding-left: 0px;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+}
+
+.DrfSpecFileSample > .titlebar > .Wt-collapse-button {
+  order: 0;
+  flex: 0 0 auto;
+}
+
+.DrfSpecFileSample > .titlebar > .DrfSpecFileSampleTitle {
+  order: 1;
+  flex: 0 1 auto;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-right: 0;
+}
+
+.DrfSpecFileSample > .titlebar > .DrfSpecFileSampleCount {
+  order: 2;
+  flex: 0 0 auto;
+  white-space: pre;  /* keeps the leading space between it and the title */
+  margin-left: 0;
+  margin-right: auto;
+  padding-right: 0.5em;
+}
+
+.DrfSpecFileSample > .titlebar > .DrfSpecFileEditPeaksBtn {
+  order: 3;
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.DrfSpecFileSample > .titlebar > .DrfSpecFileAllNoneSomeCb {
+  order: 4;
+  flex: 0 0 auto;
+  white-space: nowrap;
 }
 
 .DrfSpecFileSample > .titlebar > span {
@@ -386,6 +427,20 @@
 
 .DrfSpecFileAllNoneSomeCb {
   float: right;
+}
+
+/* "Edit Peaks..." in a sample's title bar (floats right, as a .LinkBtn) */
+.DrfSpecFileEditPeaksBtn {
+  margin-right: 10px;
+  padding-top: 0;
+  padding-bottom: 0;
+}
+
+.MakeDrfPeakEditInstructions {
+  display: block;
+  padding: 4px 8px;
+  font-size: smaller;
+  color: var(--interspec-label-color);
 }
 
 
