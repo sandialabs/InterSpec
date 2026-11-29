@@ -48,7 +48,8 @@
 
   <message id='cfm-swap-back-with-foreground-btn'>előtér↔háttér</message>
   <message id='cfm-tt-swap-back-with-foreground-btn'>Az előtér és háttér spektrumok felcserélése</message>
-  <message id='cfm-title-with-name'>Cím: {1}</message>
+  <message id='cfm-title-label'>Cím:</message>
+  <message id='cfm-title-placeholder'>kattintson a hozzáadáshoz</message>
   <message id='cfm-swap-secondary-with-foreground-btn'>előtér↔másodlagos</message>
   <message id='cfm-tt-swap-secondary-with-foreground-btn'>Az előtér és másodlagos spektrumok felcserélése</message>
 </messages>

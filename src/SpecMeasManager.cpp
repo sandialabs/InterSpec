@@ -72,6 +72,7 @@
 #include <Wt/WDateTime.h>
 #include <Wt/WCheckBox.h>
 #include <Wt/WComboBox.h>
+#include <Wt/WLineEdit.h>
 #include <Wt/WBoxLayout.h>
 
 #include <Wt/WGridLayout.h>
@@ -211,6 +212,48 @@ SpectrumType typeFromInt( int id ){ return SpectrumType(id); }
 
 namespace
 {
+  /** Item delegate whose line-edit editor also saves when it loses focus (the stock one only saves on
+   Enter), so a name typed into the Spectrum Manager table isnt silently dropped.
+   */
+  class SaveOnBlurItemDelegate : public WItemDelegate
+  {
+  protected:
+    virtual std::unique_ptr<WWidget> createEditor( const WModelIndex &index,
+                                                  WFlags<ViewItemRenderFlag> flags ) const override
+    {
+      std::unique_ptr<WWidget> editor = WItemDelegate::createEditor( index, flags );
+      
+      WContainerWidget * const container = dynamic_cast<WContainerWidget *>( editor.get() );
+      WLineEdit * const edit = (container && container->count())
+                                 ? dynamic_cast<WLineEdit *>( container->widget(0) ) : nullptr;
+      assert( edit );
+      if( edit )
+      {
+        WWidget * const editorPtr = editor.get();
+        edit->blurred().connect( this, [this, editorPtr](){ closeEditor().emit( editorPtr, true ); } );
+
+        // Select the existing text, so typing replaces it (e.g., a generated "Combination-..." name).
+        edit->focussed().connect( "function(o,e){ o.select(); }" );
+      }
+      
+      return editor;
+    }//createEditor(...)
+  };//class SaveOnBlurItemDelegate
+  
+  
+  /** Text as a single-line input gives it back (browsers drop line breaks from `<input>` values),
+   without leading/trailing whitespace; comparing names/titles this way keeps opening and leaving an
+   editor, without changing anything, from editing the file.
+   */
+  std::string as_edited_text( std::string text )
+  {
+    text.erase( std::remove_if( begin(text), end(text), []( const char c ){ return (c == '\r') || (c == '\n'); } ),
+                end(text) );
+    SpecUtils::trim( text );
+    return text;
+  }//as_edited_text(...)
+  
+  
   /** Largest file recognized as Batch Decay input when dropped on the app.  Every input becomes a row
    of widgets, so this bounds the work; it is ~10x the largest real file seen (1400 rows, 110 kB).
    */
@@ -1640,6 +1683,15 @@ SpecMeasManager::SpecMeasManager( InterSpec *viewer )
   m_fileModel = std::make_shared<SpectraFileModel>();
   m_treeView->setModel( m_fileModel );
   m_treeView->selectionChanged().connect( this, [this](){ selectionChanged(); } );
+  
+  // File names and titles can be edited in the table; see `SpectraFileModel::isEditable(...)`.
+  //  Not `EditOption::SaveWhenClosed`, which would make Escape save instead of cancel; the delegate
+  //  saves when the editor loses focus, and `deleteSpectrumManager()` saves any open editor.
+  m_treeView->setEditTriggers( EditTrigger::DoubleClicked );
+  m_treeView->setEditOptions( EditOption::SingleEditor );
+  // One delegate per column, as the view connects to each delegates `closeEditor()` per column set.
+  m_treeView->setItemDelegateForColumn( SpectraFileModel::kDisplayName, make_shared<SaveOnBlurItemDelegate>() );
+  m_treeView->setItemDelegateForColumn( SpectraFileModel::kTitle, make_shared<SaveOnBlurItemDelegate>() );
 
   // TODO: (20241028) it doesn't appear necessary to show and then delete the spectrum manager window - but leaving until after v1.0.13 release
   startSpectrumManager(); //initializes
@@ -1736,6 +1788,31 @@ void SpecMeasManager::startSpectrumManager()
     importButton->setMargin(2, Wt::Side::Left);
 
 #endif
+    
+    // Lets the user choose which table columns are shown; saved as the "SpecMgrColumns" preference.
+    WPushButton *columnsBtn = uploadDiv->addNew<WPushButton>();
+    columnsBtn->setStyleClass( "SpecMgrColumnsBtn" );
+    HelpSystem::attachToolTipOn( columnsBtn, WString::tr("smm-tt-columns-menu"), showToolTips );
+    {
+      // A plain WPopupMenu, like "Display as", so it stays a compact dropdown on phones too.
+      //  The items are not checkable ones - Wt toggles those twice when their checkbox is clicked
+      //  (once for the checkbox, once for the click reaching the item) - instead each click toggles
+      //  the column, and the "ColShown" style class draws a check mark.
+      auto columnsMenuOwned = std::make_unique<WPopupMenu>();
+      columnsMenuOwned->setHideOnSelect( false );
+      columnsMenuOwned->addStyleClass( "SpecMgrColumnsMenu" );
+      const vector<bool> shown = shownColumns();
+      for( int col = SpectraFileModel::kDisplayName + 1; col < SpectraFileModel::NumDisplayFields; ++col )
+      {
+        WMenuItem *item = columnsMenuOwned->addItem( Wt::asString( m_fileModel->headerData( col ) ) );
+        item->toggleStyleClass( "ColShown", shown[col] );
+        item->triggered().connect( this, [this, col, item](){
+          setColumnShown( col, !shownColumns()[col] );
+          item->toggleStyleClass( "ColShown", shownColumns()[col] );
+        } );
+      }
+      columnsBtn->setMenu( std::move(columnsMenuOwned) );
+    }
 
     Wt::WContainerWidget *treeDiv   = createTreeViewDiv();
     Wt::WContainerWidget *buttonBar = createButtonBar();
@@ -6093,6 +6170,9 @@ void SpecMeasManager::newFileFromSelection()
       selectionChanged();
       
       m_treeView->scrollTo( index, Wt::ScrollHint::EnsureVisible );
+      
+      // So the user can replace the generated name right away.
+      m_treeView->edit( index );
     }// if( index.isValid() )
   }catch( std::exception &e )
   {
@@ -6141,6 +6221,9 @@ void SpecMeasManager::sumSelectedSpectra()
       selectionChanged();
       
       m_treeView->scrollTo( index, Wt::ScrollHint::EnsureVisible );
+      
+      // So the user can replace the generated name right away.
+      m_treeView->edit( index );
     }// if( index.isValid() )
   }catch( std::exception &e )
   {
@@ -6153,6 +6236,144 @@ void SpecMeasManager::sumSelectedSpectra()
   }//try / catch
 }//void SpecMeasManager::sumSelectedSpectra()
 
+
+
+std::vector<bool> SpecMeasManager::shownColumns() const
+{
+  try
+  {
+    return SpectraFileModel::visibleColumnsFromString(
+                            UserPreferences::preferenceValue<std::string>( "SpecMgrColumns", m_viewer ) );
+  }catch( std::exception &e )
+  {
+    Wt::log("error") << "Failed to get SpecMgrColumns preference: " << e.what();
+  }
+  
+  return vector<bool>( SpectraFileModel::NumDisplayFields, true );
+}//std::vector<bool> shownColumns() const
+
+
+void SpecMeasManager::setColumnShown( const int column, const bool shown )
+{
+  if( (column <= SpectraFileModel::kDisplayName) || (column >= SpectraFileModel::NumDisplayFields) )
+    return;
+  
+  vector<bool> columns = shownColumns();
+  columns[column] = shown;
+  
+  try
+  {
+    UserPreferences::setPreferenceValue( "SpecMgrColumns",
+                                         SpectraFileModel::visibleColumnsToString( columns ), m_viewer );
+  }catch( std::exception &e )
+  {
+    Wt::log("error") << "Failed to set SpecMgrColumns preference: " << e.what();
+  }
+  
+  updateColumnLayout();
+}//void setColumnShown( const int column, const bool shown )
+
+
+void SpecMeasManager::updateColumnLayout()
+{
+  if( !m_treeView )
+    return;
+  
+  const vector<bool> shown = shownColumns();
+  
+  for( int col = 0; col < SpectraFileModel::NumDisplayFields; ++col )
+  {
+    double width = 14.0; // In units of FontEx
+    switch( SpectraFileModel::DisplayFields(col) )
+    {
+      case SpectraFileModel::kDisplayName:     width = 17.0; break;
+      case SpectraFileModel::kTitle:           width = 20.0; break;
+      case SpectraFileModel::kNumMeasurements: width = 10.0; break;
+      case SpectraFileModel::kLiveTime:        width = 14.0; break;
+      case SpectraFileModel::kRealTime:        width = 14.0; break;
+      case SpectraFileModel::kGammaCounts:     width = 15.0; break;
+      case SpectraFileModel::kGammaCps:        width = 13.0; break;
+      case SpectraFileModel::kNeutronCounts:   width = 15.0; break;
+      case SpectraFileModel::kNeutronCps:      width = 13.0; break;
+      case SpectraFileModel::kSpectrumTime:    width = 18.0; break;
+      case SpectraFileModel::kNumDetectors:    width = 10.0; break;
+      case SpectraFileModel::kSourceType:      width = 14.0; break;
+      case SpectraFileModel::kNumChannels:     width = 11.0; break;
+      case SpectraFileModel::kInstrument:      width = 18.0; break;
+      case SpectraFileModel::kSerialNumber:    width = 14.0; break;
+      case SpectraFileModel::kLocationName:    width = 16.0; break;
+      case SpectraFileModel::kRiidResult:      width = 16.0; break;
+      case SpectraFileModel::kUploadTime:      width = 16.0; break;
+      case SpectraFileModel::NumDisplayFields: break;
+    }//switch( col )
+    
+    m_treeView->setColumnHidden( col, !shown[col] );
+    
+    // Set the width after hiding: `WTreeView::setColumnHidden(...)` sets Wt's 150px default for
+    //  a column it doesnt have a width for, which `RowStretchTreeView` would take as its share.
+    m_treeView->setColumnWidth( col, WLength( width, WLength::Unit::FontEx ) );
+  }//for( loop over columns )
+  
+  m_treeView->refreshColWidthLayout();
+}//void updateColumnLayout()
+
+
+bool SpecMeasManager::setFileName( const std::shared_ptr<SpecMeas> &meas, const std::string &name )
+{
+  if( !meas )
+    return false;
+  
+  const string newName = as_edited_text( name );
+  const string oldName = meas->filename();
+  if( newName.empty() || (newName == as_edited_text( oldName )) )
+    return false;
+  
+  return m_viewer->applySpecMeasMetaEdit( meas,
+                                          [newName]( SpecMeas &m ){ m.set_filename( newName ); },
+                                          [oldName]( SpecMeas &m ){ m.set_filename( oldName ); },
+                                          false, WString::tr("smm-undo-rename-file").toUTF8() );
+}//bool setFileName(...)
+
+
+bool SpecMeasManager::setSampleTitle( const std::shared_ptr<SpecMeas> &meas, const int sample,
+                                      const std::string &title )
+{
+  if( !meas )
+    return false;
+  
+  const string newTitle = as_edited_text( title );
+  
+  // Records are looked up by detector name when undo/redo executes, so we dont hold onto them.
+  string shownTitle; //The first non-empty title, which is what the displays show, and editors start with
+  vector<pair<string,string>> oldTitles; //{detector name, title}
+  for( const shared_ptr<const SpecUtils::Measurement> &m : meas->sample_measurements( sample ) )
+  {
+    oldTitles.emplace_back( m->detector_name(), m->title() );
+    if( shownTitle.empty() )
+      shownTitle = m->title();
+  }
+  
+  // An unchanged title leaves the records alone, even if their titles differ from each other.
+  if( oldTitles.empty() || (newTitle == as_edited_text( shownTitle )) )
+    return false;
+  
+  const auto setTitles = [sample, newTitle]( SpecMeas &m ){
+    for( const shared_ptr<const SpecUtils::Measurement> &r : m.sample_measurements( sample ) )
+      m.set_title( newTitle, r );
+  };
+  
+  const auto restoreTitles = [sample, oldTitles]( SpecMeas &m ){
+    for( const pair<string,string> &det_title : oldTitles )
+    {
+      const shared_ptr<const SpecUtils::Measurement> r = m.measurement( sample, det_title.first );
+      if( r )
+        m.set_title( det_title.second, r );
+    }
+  };
+  
+  return m_viewer->applySpecMeasMetaEdit( meas, setTitles, restoreTitles, false,
+                                          WString::tr("smm-undo-set-title").toUTF8() );
+}//bool setSampleTitle(...)
 
 
 void SpecMeasManager::selectionChanged()
@@ -6303,6 +6524,10 @@ void SpecMeasManager::deleteSpectrumManager()
   if( !m_spectrumManagerWindow )
     return;
   
+  // Save any in-progress name/title edit (its undo/redo step is added once the window is gone).
+  if( m_treeView )
+    m_treeView->closeEditors( true );
+  
   // Take the table back from the window before deleting it, so it survives for reuse.
   if( m_treeView )
     m_parkedTreeView = m_spectrumManagertreeDiv->removeWidget( m_treeView.get() );
@@ -6348,16 +6573,7 @@ WContainerWidget *SpecMeasManager::createTreeViewDiv()
   m_treeView->setSortingEnabled( true );
   m_treeView->setSelectionMode( Wt::SelectionMode::Extended /*SingleSelection*/ );
   //m_treeView->setColumn1Fixed( false );  // setColumn1Fixed not available in Wt4
-  m_treeView->setColumnWidth( SpectraFileModel::kDisplayName,     WLength( 17, WLength::Unit::FontEx ) );
-  m_treeView->setColumnWidth( SpectraFileModel::kUploadTime,      WLength( 16, WLength::Unit::FontEx ) );
-  m_treeView->setColumnWidth( SpectraFileModel::kRiidResult,      WLength( 16, WLength::Unit::FontEx ) );
-  m_treeView->setColumnWidth( SpectraFileModel::kNumMeasurements, WLength( 10, WLength::Unit::FontEx ) );
-  m_treeView->setColumnWidth( SpectraFileModel::kLiveTime,        WLength( 14, WLength::Unit::FontEx ) );
-  m_treeView->setColumnWidth( SpectraFileModel::kRealTime,        WLength( 14, WLength::Unit::FontEx ) );
-  m_treeView->setColumnWidth( SpectraFileModel::kGammaCounts,     WLength( 15, WLength::Unit::FontEx ) );
-  m_treeView->setColumnWidth( SpectraFileModel::kNeutronCounts,   WLength( 15, WLength::Unit::FontEx ) );
-  m_treeView->setColumnWidth( SpectraFileModel::kSpectrumTime,    WLength( 18, WLength::Unit::FontEx ) );
-  m_treeView->setColumnWidth( SpectraFileModel::kNumDetectors,    WLength( 10, WLength::Unit::FontEx ) );
+  updateColumnLayout();
 
   auto delegate = std::make_shared<WItemDelegate>();
   delegate->setTextFormat( "%.2f" );

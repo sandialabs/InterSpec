@@ -1649,57 +1649,27 @@ void SpecFileSummary::applyEdit( const bool measurementLevel, const bool affects
   if( !meas || (measurementLevel && !rec) )
     return;
 
-  try
-  {
-    redo( *meas, rec );
-  }catch( std::exception &e )
-  {
-    passMessage( WString::fromUTF8( e.what() ), WarningWidget::WarningMsgHigh );
-    refreshDisplay( false, true );
-    return;
-  }//try / catch
-
-  // The undo/redo steps capture the record by sample number and detector name (not pointer), and
-  //  look up the InterSpec instance when executed - no widget pointers are captured.
+  // The record is looked up by sample number and detector name (not pointer) when undo/redo executes.
   const int sampleNumber = m_sampleNumber;
   const string detName = m_detName;
-  const weak_ptr<SpecMeas> weakMeas = meas;
-
-  const auto makeStep = [weakMeas, sampleNumber, detName, measurementLevel, affectsData]( MetaSetter setter )
-                                                                    -> std::function<void()> {
-    return [weakMeas, sampleNumber, detName, measurementLevel, affectsData, setter](){
-      const shared_ptr<SpecMeas> m = weakMeas.lock();
-      InterSpec *viewer = InterSpec::instance();
-      if( !m || !viewer )
-        return;
-
+  const auto forRecord = [sampleNumber, detName, measurementLevel]( MetaSetter setter )
+                                                              -> std::function<void(SpecMeas &)> {
+    return [sampleNumber, detName, measurementLevel, setter]( SpecMeas &m ){
       shared_ptr<const SpecUtils::Measurement> r;
       if( measurementLevel )
       {
-        r = m->measurement( sampleNumber, detName );
+        r = m.measurement( sampleNumber, detName );
         if( !r )
           return;
       }
-
-      try
-      {
-        setter( *m, r );
-      }catch( std::exception &e )
-      {
-        Wt::log("error") << "File Meta-Info undo/redo failed: " << e.what();
-        return;
-      }
-
-      viewer->handleSpecMeasMetaInfoEdited( m, affectsData );
+      setter( m, r );
     };
-  };//makeStep
+  };//forRecord
 
-  UndoRedoManager *undoManager = m_viewer->undoRedoManager();
-  if( undoManager && undoManager->canAddUndoRedoNow() )
-    undoManager->addUndoRedoStep( makeStep( std::move(undo) ), makeStep( std::move(redo) ),
-                                  WString::tr("sfs-undo-edit").arg( what ).toUTF8() );
-
-  m_viewer->handleSpecMeasMetaInfoEdited( meas, affectsData );
+  const string description = WString::tr("sfs-undo-edit").arg( what ).toUTF8();
+  if( !m_viewer->applySpecMeasMetaEdit( meas, forRecord( std::move(redo) ), forRecord( std::move(undo) ),
+                                        affectsData, description ) )
+    refreshDisplay( false, true );
 }//void applyEdit(...)
 
 

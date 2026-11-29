@@ -344,4 +344,15 @@
   <message id="sfm-col-n-dets">N-Dét.</message>
   <message id="sfm-col-loaded">Chargé</message>
   <message id="sfm-col-file-rid">RID fichier</message>
+  <message id="sfm-col-title">Titre</message>
+  <message id="sfm-col-gam-cps">CPS gam.</message>
+  <message id="sfm-col-neut-cps">CPS neut.</message>
+  <message id="sfm-col-src-type">Type spec.</message>
+  <message id="sfm-col-n-channels">Canaux</message>
+  <message id="sfm-col-instrument">Instrument</message>
+  <message id="sfm-col-serial-num">N° de série</message>
+  <message id="sfm-col-location">Emplacement</message>
+  <message id="smm-tt-columns-menu">Choisir les colonnes affichées dans le tableau.</message>
+  <message id="smm-undo-rename-file">Renommer le fichier de spectre</message>
+  <message id="smm-undo-set-title">Définir le titre du spectre</message>
 </messages>

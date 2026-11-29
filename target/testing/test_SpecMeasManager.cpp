@@ -38,6 +38,7 @@
 #define BOOST_TEST_MODULE TestSpecMeasManager
 #include <boost/test/included/unit_test.hpp>
 
+#include <Wt/WAny.h>
 #include <Wt/WApplication.h>
 #include <Wt/WModelIndex.h>
 #include <Wt/Test/WTestEnvironment.h>
@@ -50,7 +51,9 @@
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/InterSpecApp.h"
+#include "InterSpec/UserPreferences.h"
 #include "InterSpec/SpecMeasManager.h"
+#include "InterSpec/UndoRedoManager.h"
 #include "InterSpec/SpectraFileModel.h"
 #include "InterSpec/RowStretchTreeView.h"
 
@@ -169,6 +172,30 @@ public:
 
     return meas;
   }//make_three_record_file(...)
+  
+  /** A file with a single record (a copy of the first record of #make_three_record_file). */
+  static shared_ptr<SpecMeas> make_one_record_file( const string &filename )
+  {
+    const shared_ptr<SpecMeas> three = make_three_record_file( filename );
+    auto m = make_shared<SpecUtils::Measurement>( *three->measurement( 1, three->detector_names().front() ) );
+    auto meas = make_shared<SpecMeas>();
+    meas->add_measurement( m, true );
+    meas->set_filename( filename );
+    BOOST_REQUIRE_EQUAL( meas->sample_numbers().size(), 1 );
+    return meas;
+  }//make_one_record_file(...)
+  
+  static string title_of( const shared_ptr<const SpecMeas> &meas, const int sample )
+  {
+    const shared_ptr<const SpecUtils::Measurement> m = meas->measurement( sample, meas->detector_names().front() );
+    BOOST_REQUIRE( m );
+    return m->title();
+  }
+  
+  static string cell_text( const Wt::WModelIndex &index, const Wt::ItemDataRole role = Wt::ItemDataRole::Display )
+  {
+    return Wt::asString( index.data( role ) ).toUTF8();
+  }
 };//class SessionFixture
 }//namespace
 
@@ -355,3 +382,344 @@ BOOST_FIXTURE_TEST_CASE( ReplacedFileTakesItsPlaceEverywhere, SessionFixture )
   BOOST_CHECK( !m_manager->model()->index( original ).isValid() );
   BOOST_CHECK( m_manager->model()->index( resumed ).isValid() );
 }//ReplacedFileTakesItsPlaceEverywhere
+
+
+// Renaming a file, and setting a samples title, update the file and the table, and are undoable.
+BOOST_FIXTURE_TEST_CASE( RenameAndTitleEditsAreUndoable, SessionFixture )
+{
+  const shared_ptr<SpecMeas> meas = make_three_record_file( "rename_me.txt" );
+  const shared_ptr<SpectraFileHeader> header = m_manager->addFile( meas->filename(), meas );
+  m_interspec->setSpectrum( meas, {1}, SpecUtils::SpectrumType::Foreground, {} );
+  
+  UndoRedoManager * const undo = m_interspec->undoRedoManager();
+  BOOST_REQUIRE( undo && undo->canAddUndoRedoNow() );
+  
+  const Wt::WModelIndex file_index = m_manager->model()->index( header );
+  BOOST_REQUIRE( file_index.isValid() );
+  const string title1 = title_of( meas, 1 ), title2 = title_of( meas, 2 );
+  
+  BOOST_CHECK( m_manager->setFileName( meas, "  My Sum  " ) );
+  BOOST_CHECK_EQUAL( meas->filename(), "My Sum" );
+  BOOST_CHECK_EQUAL( cell_text( file_index ), "My Sum" );
+  BOOST_CHECK( !m_manager->setFileName( meas, "   " ) );   // an empty name is rejected
+  BOOST_CHECK( !m_manager->setFileName( meas, "My Sum" ) ); // as is no change
+  BOOST_CHECK_EQUAL( meas->filename(), "My Sum" );
+  
+  BOOST_CHECK( m_manager->setSampleTitle( meas, 2, "Second record" ) );
+  BOOST_CHECK_EQUAL( title_of( meas, 2 ), "Second record" );
+  BOOST_CHECK_EQUAL( title_of( meas, 1 ), title1 );
+  BOOST_CHECK_EQUAL( cell_text( file_index.child( 1, SpectraFileModel::kTitle ) ), "Second record" );
+  
+  undo->executeUndo();
+  BOOST_CHECK_EQUAL( title_of( meas, 2 ), title2 );
+  BOOST_CHECK_EQUAL( meas->filename(), "My Sum" );
+  
+  undo->executeUndo();
+  BOOST_CHECK_EQUAL( meas->filename(), "rename_me.txt" );
+  BOOST_CHECK_EQUAL( cell_text( file_index ), "rename_me.txt" );
+  
+  undo->executeRedo();
+  BOOST_CHECK_EQUAL( meas->filename(), "My Sum" );
+  
+  undo->executeRedo();
+  BOOST_CHECK_EQUAL( title_of( meas, 2 ), "Second record" );
+}//RenameAndTitleEditsAreUndoable
+
+
+// The table lets the user edit file names, the titles of samples, and the title of single-sample
+//  files (but not of multi-sample files, as titles are per-sample); edits go through the model.
+BOOST_FIXTURE_TEST_CASE( TableEditsNamesAndTitles, SessionFixture )
+{
+  SpectraFileModel * const model = m_manager->model();
+  
+  const shared_ptr<SpecMeas> multi = make_three_record_file( "multi.txt" );
+  const Wt::WModelIndex multi_index = model->index( m_manager->addFile( multi->filename(), multi ) );
+  const shared_ptr<SpecMeas> single = make_one_record_file( "single.txt" );
+  const Wt::WModelIndex single_index = model->index( m_manager->addFile( single->filename(), single ) );
+  BOOST_REQUIRE( multi_index.isValid() && single_index.isValid() );
+  BOOST_REQUIRE_EQUAL( model->rowCount( multi_index ), 3 );
+  BOOST_REQUIRE_EQUAL( model->rowCount( single_index ), 0 );
+  
+  const auto editable = [model]( const Wt::WModelIndex &index ) -> bool {
+    return index.isValid() && model->flags( index ).test( Wt::ItemFlag::Editable );
+  };
+  
+  const int title_col = SpectraFileModel::kTitle;
+  BOOST_CHECK( editable( multi_index ) );
+  BOOST_CHECK( !editable( model->index( multi_index.row(), title_col ) ) );
+  BOOST_CHECK( editable( multi_index.child( 0, title_col ) ) );
+  BOOST_CHECK( !editable( multi_index.child( 0, SpectraFileModel::kDisplayName ) ) );
+  BOOST_CHECK( !editable( model->index( multi_index.row(), SpectraFileModel::kLiveTime ) ) );
+  BOOST_CHECK( editable( model->index( single_index.row(), title_col ) ) );
+  
+  BOOST_CHECK( model->setData( multi_index, Wt::cpp17::any( Wt::WString("Renamed multi") ), Wt::ItemDataRole::Edit ) );
+  BOOST_CHECK_EQUAL( multi->filename(), "Renamed multi" );
+  BOOST_CHECK_EQUAL( cell_text( multi_index, Wt::ItemDataRole::Edit ), "Renamed multi" );
+  
+  // Not editable, so not changed
+  BOOST_CHECK( !model->setData( model->index( multi_index.row(), SpectraFileModel::kLiveTime ),
+                                Wt::cpp17::any( Wt::WString("5") ), Wt::ItemDataRole::Edit ) );
+  
+  // A sample row sets that samples title
+  BOOST_CHECK( model->setData( multi_index.child( 1, title_col ), Wt::cpp17::any( Wt::WString("Rec 2") ),
+                               Wt::ItemDataRole::Edit ) );
+  BOOST_CHECK_EQUAL( title_of( multi, 2 ), "Rec 2" );
+  BOOST_CHECK_EQUAL( cell_text( multi_index.child( 1, title_col ) ), "Rec 2" );
+  
+  // The file row of a multi-sample file only shows a title all its records share
+  for( const int row : {0, 2} )
+    BOOST_CHECK( model->setData( multi_index.child( row, title_col ), Wt::cpp17::any( Wt::WString("Rec 2") ),
+                                 Wt::ItemDataRole::Edit ) );
+  BOOST_CHECK_EQUAL( cell_text( model->index( multi_index.row(), title_col ) ), "Rec 2" );
+  BOOST_CHECK( model->setData( multi_index.child( 0, title_col ), Wt::cpp17::any( Wt::WString("Rec 1") ),
+                               Wt::ItemDataRole::Edit ) );
+  BOOST_CHECK_EQUAL( cell_text( model->index( multi_index.row(), title_col ) ), "" );
+  
+  // A single-sample files title, from the file row
+  BOOST_CHECK( model->setData( model->index( single_index.row(), title_col ),
+                               Wt::cpp17::any( Wt::WString("Only record") ), Wt::ItemDataRole::Edit ) );
+  BOOST_CHECK_EQUAL( title_of( single, *single->sample_numbers().begin() ), "Only record" );
+  BOOST_CHECK_EQUAL( cell_text( model->index( single_index.row(), title_col ) ), "Only record" );
+}//TableEditsNamesAndTitles
+
+
+// While the (modal) Spectrum Manager is showing, a `BlockGuiUndoRedo` is active, which drops undo
+//  steps; edits made in it must still be undoable once it closes.
+BOOST_FIXTURE_TEST_CASE( EditWhileGuiBlockedIsUndoableAfter, SessionFixture )
+{
+  const shared_ptr<SpecMeas> meas = make_three_record_file( "blocked.txt" );
+  m_manager->addFile( meas->filename(), meas );
+  m_interspec->setSpectrum( meas, {1}, SpecUtils::SpectrumType::Foreground, {} );
+  
+  UndoRedoManager * const undo = m_interspec->undoRedoManager();
+  BOOST_REQUIRE( undo && undo->canAddUndoRedoNow() );
+  
+  {
+    UndoRedoManager::BlockGuiUndoRedo blocker;
+    BOOST_REQUIRE( !undo->canAddUndoRedoNow() );
+    BOOST_CHECK( m_manager->setFileName( meas, "Renamed while blocked" ) );
+    BOOST_CHECK_EQUAL( meas->filename(), "Renamed while blocked" );
+  }
+  
+  BOOST_REQUIRE( undo->canUndo() );
+  undo->executeUndo();
+  BOOST_CHECK_EQUAL( meas->filename(), "blocked.txt" );
+  undo->executeRedo();
+  BOOST_CHECK_EQUAL( meas->filename(), "Renamed while blocked" );
+}//EditWhileGuiBlockedIsUndoableAfter
+
+
+// An undo step for a file that has since been unloaded is skipped, rather than using up an undo.
+BOOST_FIXTURE_TEST_CASE( UndoSkipsStepsOfUnloadedFiles, SessionFixture )
+{
+  const shared_ptr<SpecMeas> fore = make_three_record_file( "fore.txt" );
+  m_manager->addFile( fore->filename(), fore );
+  m_interspec->setSpectrum( fore, {1}, SpecUtils::SpectrumType::Foreground, {} );
+  
+  UndoRedoManager * const undo = m_interspec->undoRedoManager();
+  BOOST_REQUIRE( undo && undo->canAddUndoRedoNow() );
+  
+  shared_ptr<SpecMeas> other = make_three_record_file( "other.txt" );
+  m_manager->addFile( other->filename(), other );
+  
+  BOOST_CHECK( m_manager->setFileName( fore, "Fore renamed" ) );
+  BOOST_CHECK( m_manager->setFileName( other, "Other renamed" ) ); // goes in the foregrounds history
+  
+  m_manager->removeSpecMeas( other, true );
+  const weak_ptr<SpecMeas> weak_other = other;
+  other.reset();
+  BOOST_REQUIRE_MESSAGE( weak_other.expired(), "Something still holds the removed file" );
+  
+  undo->executeUndo();
+  BOOST_CHECK_EQUAL( fore->filename(), "fore.txt" );
+}//UndoSkipsStepsOfUnloadedFiles
+
+
+// Files not being displayed are written to disk and released from memory when the Spectrum Manager
+//  closes; edits to them must still be undoable (the file is re-read from its Spectrum Manager entry).
+BOOST_FIXTURE_TEST_CASE( UndoEditOfFileReleasedFromMemory, SessionFixture )
+{
+  const shared_ptr<SpecMeas> fore = make_three_record_file( "displayed.txt" );
+  m_manager->addFile( fore->filename(), fore );
+  m_interspec->setSpectrum( fore, {1}, SpecUtils::SpectrumType::Foreground, {} );
+  
+  UndoRedoManager * const undo = m_interspec->undoRedoManager();
+  BOOST_REQUIRE( undo && undo->canAddUndoRedoNow() );
+  
+  shared_ptr<SpecMeas> other = make_three_record_file( "not_displayed.txt" );
+  const shared_ptr<SpectraFileHeader> header = m_manager->addFile( other->filename(), other );
+  BOOST_CHECK( m_manager->setFileName( other, "Renamed, then released" ) );
+  
+  // Simulate the file being released and later re-read from disk (the real release writes the file
+  //  on a server thread, which doesnt run in this test environment): the entry gets a new SpecMeas.
+  const shared_ptr<SpecMeas> reread = make_shared<SpecMeas>();
+  reread->uniqueCopyContents( *other );
+  header->setMeasurmentInfo( reread );
+  const weak_ptr<SpecMeas> weak_other = other;
+  other.reset();
+  m_manager->clearTempSpectrumInfoCache();
+  BOOST_REQUIRE_MESSAGE( weak_other.expired(), "The original file object was not released" );
+  BOOST_REQUIRE( m_manager->model()->index( header ).isValid() );
+  BOOST_REQUIRE_EQUAL( reread->filename(), "Renamed, then released" );
+  
+  undo->executeUndo();
+  BOOST_CHECK_EQUAL( reread->filename(), "not_displayed.txt" );
+  BOOST_CHECK_EQUAL( header->displayName().toUTF8(), "not_displayed.txt" );
+  
+  undo->executeRedo();
+  BOOST_CHECK_EQUAL( reread->filename(), "Renamed, then released" );
+  BOOST_CHECK_EQUAL( header->displayName().toUTF8(), "Renamed, then released" );
+}//UndoEditOfFileReleasedFromMemory
+
+
+// Opening and leaving an editor without changes must not edit the file: browsers drop line breaks
+//  from text inputs, and a sample's records (detectors) may have different titles.
+BOOST_FIXTURE_TEST_CASE( UnchangedEditsLeaveTitlesAlone, SessionFixture )
+{
+  const shared_ptr<SpecMeas> three = make_three_record_file( "two_dets.txt" );
+  const shared_ptr<const SpecUtils::Measurement> base = three->measurement( 1, three->detector_names().front() );
+  BOOST_REQUIRE( base );
+  
+  // One sample, two detectors: one with a title (with a trailing line break), one without.
+  const shared_ptr<SpecMeas> meas = make_shared<SpecMeas>();
+  for( const string det : { "Aa1", "Ba1" } )
+  {
+    auto m = make_shared<SpecUtils::Measurement>( *base );
+    m->set_detector_name( det );
+    m->set_title( (det == string("Aa1")) ? "Cs137 @ 25 cm \n" : "" );
+    meas->add_measurement( m, false );
+  }
+  meas->cleanup_after_load( SpecUtils::SpecFile::CleanupAfterLoadFlags::DontChangeOrReorderSamples );
+  meas->set_filename( "two_dets.txt\n" );
+  BOOST_REQUIRE_EQUAL( meas->sample_numbers().size(), 1 );
+  BOOST_REQUIRE_EQUAL( meas->num_measurements(), 2 );
+  
+  const int sample = *meas->sample_numbers().begin();
+  const auto titles = [&meas, sample]() -> vector<string> {
+    vector<string> answer;
+    for( const auto &m : meas->sample_measurements( sample ) )
+      answer.push_back( m->title() );
+    return answer;
+  };
+  const vector<string> original = titles();
+  
+  const Wt::WModelIndex index = m_manager->model()->index( m_manager->addFile( meas->filename(), meas ) );
+  BOOST_REQUIRE( index.isValid() );
+  const Wt::WModelIndex title_index = m_manager->model()->index( index.row(), SpectraFileModel::kTitle );
+  
+  // What an <input> would give back for the shown title, and file name
+  BOOST_CHECK( !m_manager->setSampleTitle( meas, sample, "Cs137 @ 25 cm" ) );
+  BOOST_CHECK( !m_manager->model()->setData( title_index, Wt::cpp17::any( Wt::WString("Cs137 @ 25 cm ") ),
+                                             Wt::ItemDataRole::Edit ) );
+  BOOST_CHECK( !m_manager->setFileName( meas, "two_dets.txt" ) );
+  BOOST_CHECK( titles() == original );
+  BOOST_CHECK_EQUAL( meas->filename(), "two_dets.txt\n" );
+  
+  // A real edit sets every records title
+  BOOST_CHECK( m_manager->setSampleTitle( meas, sample, "Cs137 @ 50 cm" ) );
+  BOOST_CHECK( (titles() == vector<string>{ "Cs137 @ 50 cm", "Cs137 @ 50 cm" }) );
+}//UnchangedEditsLeaveTitlesAlone
+
+
+// Edits held while the (modal) Spectrum Manager blocks undo/redo are separate user actions, so each
+//  must become its own undo step - not be combined by the event loop they are released in.
+BOOST_FIXTURE_TEST_CASE( HeldEditsAreSeparateUndoSteps, SessionFixture )
+{
+  const shared_ptr<SpecMeas> meas = make_three_record_file( "held.txt" );
+  m_manager->addFile( meas->filename(), meas );
+  m_interspec->setSpectrum( meas, {1}, SpecUtils::SpectrumType::Foreground, {} );
+  
+  UndoRedoManager * const undo = m_interspec->undoRedoManager();
+  BOOST_REQUIRE( undo && undo->canAddUndoRedoNow() );
+  
+  {
+    UndoRedoManager::EventLoopSentry loop; // as `InterSpecApp::notify(...)` does
+    {
+      UndoRedoManager::BlockGuiUndoRedo blocker;
+      BOOST_CHECK( m_manager->setFileName( meas, "First" ) );
+      BOOST_CHECK( m_manager->setFileName( meas, "Second" ) );
+    }
+    // Something else done in the same event loop as releasing the block (e.g., closing the dialog)
+    BOOST_CHECK( m_manager->setSampleTitle( meas, 1, "Title in same loop" ) );
+  }
+  
+  BOOST_CHECK_EQUAL( meas->filename(), "Second" );
+  undo->executeUndo();
+  BOOST_CHECK_EQUAL( meas->filename(), "Second" ); //only the title step
+  undo->executeUndo();
+  BOOST_CHECK_EQUAL( meas->filename(), "First" );
+  undo->executeUndo();
+  BOOST_CHECK_EQUAL( meas->filename(), "held.txt" );
+}//HeldEditsAreSeparateUndoSteps
+
+
+// A file not being displayed is written to a temporary file named after it; as the user can now
+//  easily rename files, the name may contain path separators, which must not break the write.
+BOOST_FIXTURE_TEST_CASE( TempFileForRenamedFile, SessionFixture )
+{
+  const shared_ptr<SpecMeas> meas = make_three_record_file( "plain.txt" );
+  const shared_ptr<SpectraFileHeader> header = m_manager->addFile( meas->filename(), meas );
+  BOOST_REQUIRE( m_manager->setFileName( meas, "../U/Pu: mix \"A\"" ) );
+  
+  header->saveToFileSystemImmediately( meas.get() );
+  const string location = header->m_fileSystemLocation;
+  BOOST_REQUIRE_MESSAGE( !location.empty(), "No temporary file location" );
+  BOOST_CHECK_MESSAGE( SpecUtils::is_file( location ), "Temporary file not written: '" << location << "'" );
+  
+  const auto normalized_dir = []( const string &dir ) -> string {
+    string answer = SpecUtils::lexically_normalize_path( dir );
+    while( (answer.size() > 1) && ((answer.back() == '/') || (answer.back() == '\\')) )
+      answer.pop_back();
+    return answer;
+  };
+  BOOST_CHECK_EQUAL( normalized_dir( SpecUtils::parent_path( location ) ),
+                     normalized_dir( InterSpecApp::tempDirectory() ) );
+  
+  SpecMeas reread;
+  BOOST_CHECK( reread.load_file( location, SpecUtils::ParserType::N42_2012 ) );
+  BOOST_CHECK_EQUAL( reread.num_measurements(), meas->num_measurements() );
+}//TempFileForRenamedFile
+
+
+// Which columns are shown is stored as a comma-separated list of stable keys.
+BOOST_AUTO_TEST_CASE( ColumnPreferenceString )
+{
+  typedef SpectraFileModel SFM;
+  
+  const vector<bool> parsed = SFM::visibleColumnsFromString( " Title, NotAColumn,GammaCps ,File" );
+  BOOST_REQUIRE_EQUAL( parsed.size(), static_cast<size_t>(SFM::NumDisplayFields) );
+  BOOST_CHECK( parsed[SFM::kDisplayName] );  // always shown
+  BOOST_CHECK( parsed[SFM::kTitle] );
+  BOOST_CHECK( parsed[SFM::kGammaCps] );
+  BOOST_CHECK( !parsed[SFM::kLiveTime] );
+  BOOST_CHECK_EQUAL( SFM::visibleColumnsToString( parsed ), "Title,GammaCps" );
+  
+  BOOST_CHECK( SFM::visibleColumnsFromString( "" )[SFM::kDisplayName] );
+  
+  // Every column has a unique key, and all of them round-trip
+  set<string> keys;
+  for( int i = 0; i < SFM::NumDisplayFields; ++i )
+    keys.insert( SFM::columnKey( SFM::DisplayFields(i) ) );
+  BOOST_CHECK_EQUAL( keys.size(), static_cast<size_t>(SFM::NumDisplayFields) );
+  
+  const vector<bool> all( SFM::NumDisplayFields, true );
+  BOOST_CHECK( SFM::visibleColumnsFromString( SFM::visibleColumnsToString( all ) ) == all );
+}//ColumnPreferenceString
+
+
+// The default preference shows the title and the columns shown before the column menu existed.
+BOOST_FIXTURE_TEST_CASE( DefaultColumnPreference, SessionFixture )
+{
+  typedef SpectraFileModel SFM;
+  
+  const string pref = UserPreferences::preferenceValue<std::string>( "SpecMgrColumns", m_interspec );
+  const vector<bool> shown = SFM::visibleColumnsFromString( pref );
+  for( const SFM::DisplayFields f : { SFM::kDisplayName, SFM::kTitle, SFM::kNumMeasurements, SFM::kLiveTime,
+                                      SFM::kRealTime, SFM::kGammaCounts, SFM::kNeutronCounts, SFM::kSpectrumTime,
+                                      SFM::kNumDetectors, SFM::kRiidResult, SFM::kUploadTime } )
+    BOOST_CHECK_MESSAGE( shown[f], "Column " << SFM::columnKey(f) << " not shown by default" );
+  
+  for( const SFM::DisplayFields f : { SFM::kGammaCps, SFM::kNeutronCps, SFM::kSourceType, SFM::kNumChannels,
+                                      SFM::kInstrument, SFM::kSerialNumber, SFM::kLocationName } )
+    BOOST_CHECK_MESSAGE( !shown[f], "Column " << SFM::columnKey(f) << " shown by default" );
+}//DefaultColumnPreference

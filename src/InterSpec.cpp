@@ -15977,6 +15977,90 @@ void InterSpec::handleSpecMeasMetaInfoEdited( const std::shared_ptr<SpecMeas> &m
 }//void handleSpecMeasMetaInfoEdited(...)
 
 
+bool InterSpec::applySpecMeasMetaEdit( const std::shared_ptr<SpecMeas> &meas,
+                                       std::function<void(SpecMeas &)> redo,
+                                       std::function<void(SpecMeas &)> undo,
+                                       const bool dataDisplayChanged,
+                                       const std::string &description )
+{
+  if( !meas || !redo || !undo )
+    return false;
+  
+  try
+  {
+    redo( *meas );
+  }catch( std::exception &e )
+  {
+    passMessage( WString::fromUTF8( e.what() ), WarningWidget::WarningMsgHigh );
+    handleSpecMeasMetaInfoEdited( meas, dataDisplayChanged ); //Incase `redo` partially applied
+    return false;
+  }//try / catch
+  
+  handleSpecMeasMetaInfoEdited( meas, dataDisplayChanged );
+  
+  UndoRedoManager *undoManager = undoRedoManager();
+  if( !undoManager )
+    return true;
+  
+  // A file not being displayed may be written to disk and released from memory (e.g., when the
+  //  Spectrum Manager closes), so the steps find it through its Spectrum Manager entry, re-reading
+  //  it if needed; once the file is removed from the Spectrum Manager, the steps are skipped.
+  SpectraFileModel * const fileModel = m_fileManager ? m_fileManager->model() : nullptr;
+  const weak_ptr<SpectraFileHeader> weakHeader = fileModel ? fileModel->fileHeader( meas ) : nullptr;
+  const weak_ptr<SpecMeas> weakMeas = meas;
+  
+  // The files entry, if it is still in the Spectrum Manager.
+  const auto managedHeader = [weakHeader]() -> shared_ptr<SpectraFileHeader> {
+    const shared_ptr<SpectraFileHeader> header = weakHeader.lock();
+    InterSpec * const viewer = InterSpec::instance();
+    SpecMeasManager * const manager = viewer ? viewer->fileManager() : nullptr;
+    const bool inManager = (header && manager && manager->model()
+                            && manager->model()->index( header ).isValid());
+    return inManager ? header : nullptr;
+  };//managedHeader lambda
+  
+  const auto currentFile = [weakMeas, managedHeader]() -> shared_ptr<SpecMeas> {
+    shared_ptr<SpecMeas> m = weakMeas.lock();
+    if( !m )
+    {
+      const shared_ptr<SpectraFileHeader> header = managedHeader();
+      if( header )
+        m = header->parseFile();
+    }
+    return m;
+  };//currentFile lambda
+  
+  const auto fileAvailable = [weakMeas, managedHeader]() -> bool {
+    return !weakMeas.expired() || !!managedHeader();
+  };
+  
+  const auto makeStep = [currentFile, dataDisplayChanged]( std::function<void(SpecMeas &)> setter )
+                                                                           -> std::function<void()> {
+    return [currentFile, dataDisplayChanged, setter](){
+      const shared_ptr<SpecMeas> m = currentFile();
+      InterSpec *viewer = InterSpec::instance();
+      if( !m || !viewer )
+        return;
+      
+      try
+      {
+        setter( *m );
+      }catch( std::exception &e )
+      {
+        Wt::log("error") << "Meta-info undo/redo failed: " << e.what();
+      }
+      
+      viewer->handleSpecMeasMetaInfoEdited( m, dataDisplayChanged );
+    };
+  };//makeStep
+  
+  undoManager->addUndoRedoStepAfterGuiBlock( makeStep( std::move(undo) ), makeStep( std::move(redo) ),
+                                             description, fileAvailable );
+  
+  return true;
+}//bool applySpecMeasMetaEdit(...)
+
+
 void InterSpec::checkEnableViewImageMenuItem()
 {
   if( m_showMultimedia )

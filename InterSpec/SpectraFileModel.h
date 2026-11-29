@@ -98,6 +98,9 @@ public:
 
   float live_time;
   float real_time;
+  /** Live time of the records with gamma data, and the neutron live time; for count rates. */
+  float gamma_live_time_;
+  float neutron_live_time_;
   bool contained_neutron_;
   int  sample_number;
   double gamma_counts_;
@@ -107,6 +110,8 @@ public:
   std::vector<Wt::WString> detector_names;
   std::vector<int> detector_numbers_;
   std::string  remarks;
+  /** The first non-empty title of the samples records. */
+  std::string title;
   Wt::WDateTime start_time;
   bool is_derived_data;
 };//struct SpectraHeader
@@ -356,10 +361,20 @@ public:
   float m_totalRealTime;
   float m_totalGammaCounts;
   float m_totalNeutronCounts;
+  /** Sum of the records `neutron_live_time()`; for the neutron count rate. */
+  float m_totalNeutronLiveTime;
   int m_numDetectors;
   bool m_hasNeutronDetector;
   Wt::WDateTime m_spectrumTime;
   std::vector<SpectraHeader>     m_samples;
+  
+  /** The title for a single-sample file; for multiple samples, the title only if all records share it. */
+  std::string m_title;
+  /** Manufacturer and model, or if neither are known, the detector type. */
+  std::string m_instrument;
+  std::string m_serialNumber;
+  std::string m_locationName;
+  size_t m_numChannels;
   
   //m_modifiedSinceDecode: only updated when writing to file, or database, and
   //  exists to catch the edge case where the SpecMeas object has been written
@@ -437,20 +452,40 @@ class SpectraFileModel : public Wt::WAbstractItemModel
   //
 
 public:
+  /** The table columns, in display order; `kDisplayName` must stay first, as it is the tree column. */
   enum DisplayFields
   {
     kDisplayName,
+    kTitle,
     kNumMeasurements,
     kLiveTime,
     kRealTime,
     kGammaCounts,
+    kGammaCps,
     kNeutronCounts,
+    kNeutronCps,
     kSpectrumTime,
     kNumDetectors,
+    kSourceType,
+    kNumChannels,
+    kInstrument,
+    kSerialNumber,
+    kLocationName,
     kRiidResult,
     kUploadTime,
     NumDisplayFields
   };//enum DisplayFields
+  
+  /** Stable (not translated) key for a column, used to store which columns the user wants shown. */
+  static const char *columnKey( const DisplayFields field );
+  
+  /** Parses the comma-separated column keys (see #columnKey) into which columns should be shown;
+   unknown keys are ignored.  `kDisplayName` is always shown.
+   */
+  static std::vector<bool> visibleColumnsFromString( const std::string &keys );
+  
+  /** Inverse of #visibleColumnsFromString; `kDisplayName` is never included. */
+  static std::string visibleColumnsToString( const std::vector<bool> &visible );
 
   enum Level
   {
@@ -489,11 +524,11 @@ public:
 
    Does nothing if `meas` is not in this model.
 
-   TODO: SpectraFileHeader::refreshDisplayInfo rebuilds all of the per-sample entries, which
-     invalidates the sample-level model indexes (so sample selections in the Spectrum Manager are
-     lost), and is relatively slow for large search-mode files - and this is called on every
-     meta-info edit.  Updating the existing entries in place, when the samples are unchanged,
-     would fix both.
+   TODO: SpectraFileHeader::refreshDisplayInfo rebuilds all of the per-sample entries, which is
+     relatively slow for large search-mode files - and this is called on every meta-info edit.
+     (Sample selections survive it as long as the number of samples doesnt change, since the
+     rebuilt entries then reuse the same addresses #toRawIndex gives out.)  Updating the existing
+     entries in place, when the samples are unchanged, would be better.
    */
   void refreshFileHeader( const std::shared_ptr<const SpecUtils::SpecFile> &meas );
 
@@ -515,7 +550,16 @@ public:
   virtual void *toRawIndex( const Wt::WModelIndex &index ) const;
   virtual Wt::WModelIndex fromRawIndex( void *rawIndex ) const;
 
-  virtual Wt::WFlags<Wt::ItemFlag> flags( const Wt::WModelIndex &index ) const;  //should return ItemIsSelectable for SpectraFiles with one Measurement, or for SpectraHeaders
+  virtual Wt::WFlags<Wt::ItemFlag> flags( const Wt::WModelIndex &index ) const;
+  
+  /** Sets the file name (file-level `kDisplayName`), or a title (see #isEditable), via
+   `SpecMeasManager::setFileName(...)` / `SpecMeasManager::setSampleTitle(...)`, so the edit is undoable.
+   */
+  virtual bool setData( const Wt::WModelIndex &index, const Wt::cpp17::any &value,
+                        Wt::ItemDataRole role = Wt::ItemDataRole::Edit );
+  
+  /** If the user may edit the cell: a files name, the title of a single-sample file, or the title of a sample. */
+  bool isEditable( const Wt::WModelIndex &index ) const;
 
 protected:
   std::vector< std::shared_ptr<SpectraFileHeader> > m_spectra;

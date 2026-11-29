@@ -38,6 +38,7 @@ namespace Wt
   class WComboBox;
   class WLineEdit;
   class WPushButton;
+  class WInPlaceEdit;
 }//namespace Wt
 
 
@@ -98,6 +99,15 @@ public:
   
 protected:
   
+  /** Shows the title of sample `sample` of `meas` (the first non-empty title of its records), or the
+   "click to add" placeholder if it has none.
+   */
+  void updateTitle( const SpecUtils::SpectrumType type, const std::shared_ptr<const SpecMeas> &meas,
+                    const int sample );
+  
+  /** Sets the title of the displayed sample, when the user edits it. */
+  void handleTitleEdited( const SpecUtils::SpectrumType type, const Wt::WString &title );
+  
   /** Updates the displayed scale factor numbers to user.
    Does not show the "Normalize" button, or notify the parent InterSpec instance.
    */
@@ -144,11 +154,11 @@ private:
   //  changed between the last spectrum data load and the blurr.
   Wt::WString m_previousSampleTxt[3];
 
-  //When exactly one sample number is displayed, when there is exactly one
-  //  detector, if the measurement has a title, it will be displayed using
-  //  m_foregroundTitle.  In the future it may be worth while to make this a
-  //  WInPlaceEdit to allow the user an easy way to change it.
-  Wt::WText *m_titles[3];
+  /** When exactly one sample number is displayed, its title is shown, and can be clicked on to edit it
+   (editing sets the title of all the samples records); see #updateTitle.
+   */
+  Wt::WContainerWidget *m_titleRows[3];
+  Wt::WInPlaceEdit *m_titleEdits[3];
   
   /** Table giving a summary of current measurement. */
   Wt::WTable *m_summaryTables[3];
