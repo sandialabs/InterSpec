@@ -958,6 +958,14 @@ BOOST_AUTO_TEST_CASE( test_drf_hash_paths )
     BOOST_CHECK_EQUAL( absolute.hashValueWithSource( absolute.drfSource() ), 5463629159321257120ull );
   }
 
+  // FWHM coefficient uncertainties are not newer content: v1.0.14 stored and imported them (without hashing
+  //  them), so a detector with them keeps its v1.0.14 hash - else re-importing it would add a duplicate.
+  DetectorPeakResponse with_fwhm_uncerts = intrinsic;
+  with_fwhm_uncerts.setFwhmCoefficients( { 1.0f, 2.0f, 0.5f }, DetectorPeakResponse::kSqrtPolynomial,
+                                         { 0.1f, 0.2f, 0.05f } );
+  BOOST_CHECK_EQUAL( with_fwhm_uncerts.hashValueWithSource( with_fwhm_uncerts.drfSource() ),
+                     intrinsic.hashValueWithSource( intrinsic.drfSource() ) );
+
   // Newer content moves a detector to the ceelo::ContentHasher hash - a total-efficiency curve here - whose
   //  value is the same on every platform, so it can be pinned anywhere (recorded 2026-11-28).
   DetectorPeakResponse with_total = intrinsic;
