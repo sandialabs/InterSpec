@@ -979,6 +979,7 @@ namespace DataBaseVersionUpgrade
       }
 
       std::map<std::string,std::vector<UserRow>> groups;
+      std::set<long long> grouped_ids;
       for( const UserRow &user : users )
       {
         const std::string suffix = (user.deviceType == static_cast<int>( InterSpecDeviceType::Phone )) ? "_phone"
@@ -986,15 +987,36 @@ namespace DataBaseVersionUpgrade
         // (Case sensitive: InterSpec appended exactly these.)
         if( !suffix.empty() && (user.name.size() > suffix.size())
             && (user.name.compare( user.name.size() - suffix.size(), suffix.size(), suffix ) == 0) )
+        {
           groups[user.name.substr( 0, user.name.size() - suffix.size() )].push_back( user );
+          grouped_ids.insert( user.id );
+        }
       }
 
+      // The "<name>" user itself, unless it is already the per-device user of a shorter name: e.g., a
+      //  tablet user "x_tablet" is the tablet login of "x" only (logging in as "x_tablet" on a tablet looked
+      //  for "x_tablet_tablet"), so it must not also be put with an "x_tablet_phone" - in two groups, it would
+      //  be merged and renamed twice.
       for( const UserRow &user : users )
       {
         const std::map<std::string,std::vector<UserRow>>::iterator pos = groups.find( user.name );
-        if( pos != groups.end() )
+        if( (pos != groups.end()) && !grouped_ids.count( user.id ) )
           pos->second.push_back( user );
       }
+
+#if( PERFORM_DEVELOPER_CHECKS )
+      {// Every user is in at most one group
+        std::set<long long> seen;
+        for( const std::pair<const std::string,std::vector<UserRow>> &group : groups )
+        {
+          for( const UserRow &member : group.second )
+          {
+            const bool inserted = seen.insert( member.id ).second;
+            assert( inserted );
+          }
+        }
+      }
+#endif
 
       return groups;
     }//device_split_users(...)
