@@ -76,6 +76,11 @@
 #include "InterSpec/UserLibraryPackage.h"
 #include "InterSpec/UserLibraryImportDialog.h"
 
+#if( USE_DB_TO_STORE_SPECTRA )
+#include "InterSpec/SpecMeasManager.h"
+#include "InterSpec/UserStatePackage.h"
+#endif
+
 #if( BUILD_AS_OSX_APP )
 #include "target/macos/macOsUtils.h"
 #endif
@@ -116,6 +121,12 @@ struct UserLibraryWindow::Candidate
    reference-spectra folder): that folder, and the folder package paths are taken relative to.
    */
   string locationPath, root;
+
+  /** A saved app state (in the database): its `UserState` id, and the size of its spectra; read into
+   the package when it is made.  -1 otherwise.
+   */
+  long long stateId = -1;
+  size_t stateBytes = 0;
 
   /** Saved in InterSpec's database: a detector efficiency (loaded, on a worker, when creating), or
    an item whose file content is made here (a colour theme).
@@ -306,6 +317,8 @@ Wt::WString UserLibraryWindow::whereUsedLabel( const std::string &typeId )
     return WString::tr( "ul-show-make-drf" );
   if( typeId == "nuc_search_category" )
     return WString::tr( "ul-show-nuc-search" );
+  if( (typeId == "app_state") || (typeId == "app_spectrum") )
+    return WString::tr( "ul-show-app-state" );
 #if( USE_LLM_INTERFACE )
   if( typeId == "llm_skill" )
     return WString::tr( "ul-show-llm" );
@@ -336,6 +349,11 @@ void UserLibraryWindow::showWhereUsed( const std::string &typeId )
     viewer->showMakeDrfWindow();
   else if( typeId == "nuc_search_category" )
     viewer->showNuclideSearch();
+#if( USE_DB_TO_STORE_SPECTRA )
+  else if( ((typeId == UserStatePackage::TypeId) || (typeId == UserStatePackage::SpectrumTypeId))
+           && viewer->fileManager() )
+    viewer->fileManager()->browsePrevSpectraAndStatesDb();
+#endif
 #if( USE_LLM_INTERFACE )
   else if( typeId == "llm_skill" )
     viewer->createLlmTool();
@@ -434,7 +452,12 @@ UserLibraryWindow::UserLibraryWindow( InterSpec *viewer )
     m_typeSelect = controls->addNew<WComboBox>();
     type_label->setBuddy( m_typeSelect );
     for( const UserLibrary::AssetType &type : UserLibrary::assetTypes() )
+    {
+      if( type.databaseImport )
+        continue;  //saved states are managed in "Previous...", not as files
       m_typeSelect->addItem( WString::tr( type.titleKey ) );
+      m_typeIds.push_back( type.id );
+    }
     m_typeSelect->setCurrentIndex( 0 );
     m_typeSelect->changed().connect( this, &UserLibraryWindow::refreshItems );
 
@@ -447,10 +470,10 @@ UserLibraryWindow::UserLibraryWindow( InterSpec *viewer )
     m_showMe->addStyleClass( "LinkBtn" );
     m_showMe->clicked().connect( [this](){
       const int index = m_typeSelect->currentIndex();
-      if( (index < 0) || (index >= static_cast<int>( UserLibrary::assetTypes().size() )) )
+      if( (index < 0) || (index >= static_cast<int>( m_typeIds.size() )) )
         return;
       // Out of the way of the tool it opens (closing deletes this window, later).
-      const string type_id = UserLibrary::assetTypes()[index].id;
+      const string type_id = m_typeIds[index];
       hide();
       UserLibraryWindow::showWhereUsed( type_id );
     } );
@@ -845,10 +868,9 @@ void UserLibraryWindow::startUpload()
 void UserLibraryWindow::refreshItems()
 {
   const int index = m_typeSelect->currentIndex();
-  const vector<UserLibrary::AssetType> &types = UserLibrary::assetTypes();
-  if( (index < 0) || (index >= static_cast<int>( types.size() )) )
+  if( (index < 0) || (index >= static_cast<int>( m_typeIds.size() )) )
     return;
-  const string type_id = types[index].id;
+  const string type_id = m_typeIds[index];
 
   const WString show_label = whereUsedLabel( type_id );
   m_showMe->setText( show_label );
@@ -919,8 +941,9 @@ void UserLibraryWindow::renderItems()
 
   // Kinds read when InterSpec starts: changes here apply after a restart.
   const int type_index = m_typeSelect->currentIndex();
-  if( (type_index >= 0) && (type_index < static_cast<int>( UserLibrary::assetTypes().size() ))
-      && (UserLibrary::assetTypes()[type_index].apply == UserLibrary::ApplyMode::Restart) )
+  const UserLibrary::AssetType * const shown_type = ((type_index >= 0) && (type_index < static_cast<int>( m_typeIds.size() )))
+                                                    ? UserLibrary::assetType( m_typeIds[type_index] ) : nullptr;
+  if( shown_type && (shown_type->apply == UserLibrary::ApplyMode::Restart) )
     add_text( m_itemsList, WString::tr( "ul-items-restart" ), "UserLibWarn" );
 
   size_t num_shown = 0;
@@ -1302,14 +1325,78 @@ void UserLibraryWindow::refreshCandidates()
     cerr << "UserLibraryWindow: could not read colour themes: " << e.what() << endl;
   }
 
+  // Saved app states, in the database: only listed here (their spectra are read when a package is made).
+  vector<Candidate> db_states;
+#if( USE_DB_TO_STORE_SPECTRA )
+  try
+  {
+    if( sql && m_interspec->user() )
+    {
+      DataBaseUtils::DbTransaction transaction( *sql );
+      Wt::Dbo::Session &session = *sql->session();
+      const map<long long,size_t> sizes
+                     = UserStatePackage::stateBytes( session, user_id, UserStatePackage::spectrumFileBytes( session, user_id ) );
+
+      const Wt::Dbo::collection<Wt::Dbo::ptr<UserState>> states = session.find<UserState>()
+        .where( "InterSpecUser_id = ? AND StateType = ? AND SnapshotTagParent_id IS NULL" )
+        .bind( user_id )
+        .bind( static_cast<int>( UserState::kUserSaved ) )
+        .orderBy( "id" );
+
+      set<string> used_folders;
+      for( const Wt::Dbo::ptr<UserState> &state : states )
+      {
+        const string name = state->name.toUTF8();
+        const string base = UserStatePackage::folderNameFor( name );
+        string folder = base;
+        for( int i = 2; !used_folders.insert( UserLibrary::collisionKey( folder ) ).second; ++i )
+          folder = base + "_" + std::to_string( i );
+
+        Candidate c;
+        c.item.typeId = UserStatePackage::TypeId;
+        c.item.source.kind = UserLibrary::SourceKind::User;
+        c.item.names.push_back( name );
+        c.item.relPath = name;
+        c.fromDatabase = true;
+        c.stateId = state.id();
+        const map<long long,size_t>::const_iterator size_pos = sizes.find( state.id() );
+        c.stateBytes = (size_pos == end(sizes)) ? size_t(0) : size_pos->second;
+        c.generatedName = folder;
+        c.sourceKey = "database-state:" + std::to_string( state.id() );
+        c.packagePath = string( UserStatePackage::PackageFolder ) + "/" + folder;
+        db_states.push_back( c );
+      }//for( loop over states )
+      transaction.commit();
+    }//if( sql && user )
+  }catch( std::exception &e )
+  {
+    cerr << "UserLibraryWindow: could not read saved states: " << e.what() << endl;
+  }
+#endif //USE_DB_TO_STORE_SPECTRA
+
   const shared_ptr<vector<Candidate>> result = make_shared<vector<Candidate>>();
   const WidgetUtils::WidgetHandle self( this );
-  AppUtils::run_on_ioservice( [result, drf_locations, sql, user_id, ref_dirs, db_themes](){
+  // The worker scans the detectors in the database through a session only it uses: Dbo sessions (and their
+  //  pointers) are not thread safe.
+  shared_ptr<DataBaseUtils::DbSession> worker_sql;
+  try
+  {
+    if( sql )
+      worker_sql = make_shared<DataBaseUtils::DbSession>( *sql );
+  }catch( std::exception &e )
+  {
+    cerr << "UserLibraryWindow: could not open the database for the scan: " << e.what() << endl;
+  }
+
+  AppUtils::run_on_ioservice( [result, drf_locations, worker_sql, user_id, ref_dirs, db_themes, db_states](){
       set<string> seen_paths;
 
       // The user's own files in the user data folder, and items of installed packages.
       for( const UserLibrary::AssetType &type : UserLibrary::assetTypes() )
       {
+        if( type.databaseImport )
+          continue;  //never files; listed from the database above
+
         for( const UserLibrary::Item &item : UserLibrary::items( type.id, false ) )
         {
           if( item.source.kind == UserLibrary::SourceKind::BuiltIn )
@@ -1347,7 +1434,7 @@ void UserLibraryWindow::refreshCandidates()
 
       DrfLibrary::ScanRequest scan_request;
       scan_request.locations = drf_locations;
-      scan_request.sql = sql;
+      scan_request.sql = worker_sql;
       scan_request.dbUserId = user_id;
       const DrfLibrary::Snapshot snapshot = DrfLibrary::scan( scan_request );
 
@@ -1424,6 +1511,7 @@ void UserLibraryWindow::refreshCandidates()
       }//for( loop over files in added folders )
 
       result->insert( end(*result), begin(db_themes), end(db_themes) );
+      result->insert( end(*result), begin(db_states), end(db_states) );
 
       // Reference-spectra folders added in the Reference Spectra tool: each a set.
       for( const string &dir : ref_dirs )
@@ -1504,6 +1592,34 @@ void UserLibraryWindow::renderCandidates()
   for( const UserLibrary::AssetType &type : UserLibrary::assetTypes() )
   {
     WContainerWidget *group = nullptr;
+
+    // A database type's group (saved states - a user may have hundreds) starts collapsed: until opened,
+    //  it lists only the checked items, and those matching the search.
+    if( type.databaseImport )
+    {
+      int num_of_type = 0;
+      for( const Candidate &c : *m_candidates )
+        num_of_type += (c.item.typeId == type.id);
+
+      if( num_of_type )
+      {
+        const bool expanded = m_expandedGroups.count( type.id );
+        group = m_candidatesList->addNew<WContainerWidget>();
+        group->addStyleClass( "UserLibGroup" );
+        WText *title = add_text( group, WString::tr( "ul-create-group-count" ).arg( WString::tr( type.titleKey ) )
+                                          .arg( num_of_type ), "UserLibGroupTitle UserLibGroupToggle" );
+        title->toggleStyleClass( "Expanded", expanded );
+        const string type_id = type.id;
+        title->clicked().connect( [this, type_id](){
+          if( !m_expandedGroups.erase( type_id ) )
+            m_expandedGroups.insert( type_id );
+          renderCandidates();
+        } );
+        if( !expanded )
+          add_text( group, WString::tr( "ul-create-group-collapsed" ), "UserLibItemNotes" );
+      }//if( num_of_type )
+    }//if( type.databaseImport )
+
     for( const Candidate &c : *m_candidates )
     {
       if( c.item.typeId != type.id )
@@ -1520,6 +1636,9 @@ void UserLibraryWindow::renderCandidates()
         if( !match )
           continue;
       }
+
+      if( type.databaseImport && !selected && query.empty() && !m_expandedGroups.count( type.id ) )
+        continue;
 
       if( !group )
       {
@@ -1547,6 +1666,11 @@ void UserLibraryWindow::renderCandidates()
         source_label = WString::tr( "ul-source-location" ).arg( WString::fromUTF8( c.locationPath ) );
       add_text( div, source_label, "UserLibPkgMeta" );
       add_text( div, WString::fromUTF8( c.packagePath ), "UserLibPath" );
+#if( USE_DB_TO_STORE_SPECTRA )
+      if( c.stateId >= 0 )
+        add_text( div, WString::tr( "ul-create-state-size" )
+                         .arg( WString::fromUTF8( UserStatePackage::bytesText( c.stateBytes ) ) ), "UserLibItemNotes" );
+#endif
 
       if( !c.includes.empty() )
       {
@@ -1572,10 +1696,13 @@ void UserLibraryWindow::renderCandidates()
         notes->setPlaceholderText( WString::tr( "ul-create-item-notes" ) );
         notes->changed().connect( [this, key, notes](){ m_itemNotes[key] = notes->text().toUTF8(); } );
         notes->textInput().connect( [this, key, notes](){ m_itemNotes[key] = notes->text().toUTF8(); } );
-        WCheckBox *override_cb = opts->addNew<WCheckBox>( WString::tr( "ul-create-item-override" ) );
-        override_cb->setInline( false );
-        override_cb->setChecked( m_itemOverride[key] );
-        override_cb->changed().connect( [this, key, override_cb](){ m_itemOverride[key] = override_cb->isChecked(); } );
+        if( !type.databaseImport )  //a saved state replaces nothing
+        {
+          WCheckBox *override_cb = opts->addNew<WCheckBox>( WString::tr( "ul-create-item-override" ) );
+          override_cb->setInline( false );
+          override_cb->setChecked( m_itemOverride[key] );
+          override_cb->changed().connect( [this, key, override_cb](){ m_itemOverride[key] = override_cb->isChecked(); } );
+        }
       }//if( selected )
     }//for( loop over candidates )
   }//for( loop over types )
@@ -1608,6 +1735,7 @@ void UserLibraryWindow::startCreate()
   request.manifest.changes = m_areas["changes"]->text().toUTF8();
 
   vector<pair<size_t,DrfLibrary::Entry>> to_load;  //database detector efficiencies, by request item
+  vector<pair<size_t,long long>> states_to_load;   //saved app states (UserState id), by request item
   for( const Candidate &c : *m_candidates )
   {
     const map<string,bool>::const_iterator sel = m_selected.find( c.sourceKey );
@@ -1621,11 +1749,28 @@ void UserLibraryWindow::startCreate()
     ci.intendedOverride = m_itemOverride[c.sourceKey];
     ci.generatedData = c.generatedData;
     ci.generatedName = c.generatedName;
-    if( c.fromDatabase && !c.generatedData )
+    if( c.stateId >= 0 )
+      states_to_load.emplace_back( request.items.size(), c.stateId );
+    else if( c.fromDatabase && !c.generatedData )
       to_load.emplace_back( request.items.size(), c.dbEntry );
     request.items.push_back( ci );
   }
-  const shared_ptr<DataBaseUtils::DbSession> sql = m_interspec->sql();
+  const shared_ptr<DataBaseUtils::DbSession> app_sql = m_interspec->sql();
+
+  // Database detectors and saved states are read on the worker, through a database session only it uses
+  //  (Dbo sessions, and their pointers, are not thread safe).
+  shared_ptr<DataBaseUtils::DbSession> sql;
+  const long long user_id = m_interspec->user() ? m_interspec->user().id() : -1;
+  if( (!to_load.empty() || !states_to_load.empty()) && app_sql )
+  {
+    try
+    {
+      sql = make_shared<DataBaseUtils::DbSession>( *app_sql );
+    }catch( std::exception &e )
+    {
+      cerr << "UserLibraryWindow: could not open the database: " << e.what() << endl;
+    }
+  }
 
   m_creating = true;
   m_createBtn->disable();
@@ -1641,11 +1786,21 @@ void UserLibraryWindow::startCreate()
   };
   const shared_ptr<Result> result = make_shared<Result>();
   const WidgetUtils::WidgetHandle self( this );
-  AppUtils::run_on_ioservice( [request, result, to_load, sql]() mutable {
+  AppUtils::run_on_ioservice( [request, result, to_load, sql, states_to_load, user_id]() mutable {
       try
       {
         for( const pair<size_t,DrfLibrary::Entry> &load : to_load )
           request.items[load.first].databaseDrf = DrfLibrary::loadDrf( load.second, sql );
+
+#if( USE_DB_TO_STORE_SPECTRA )
+        for( const pair<size_t,long long> &load : states_to_load )
+        {
+          if( !sql )
+            throw runtime_error( "The database is not available, to read the saved states." );
+          request.items[load.first].generatedFiles
+                      = UserStatePackage::stateFiles( *sql, user_id, load.second ).files;
+        }
+#endif
 
         for( const UserLibraryPackage::PreflightIssue &issue : UserLibraryPackage::preflight( request ) )
           (issue.blocking ? result->issues : result->warnings).push_back( issue.message );

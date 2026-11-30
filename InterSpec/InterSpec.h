@@ -25,6 +25,7 @@
 
 #include "InterSpec_config.h"
 
+#include <map>
 #include <set>
 #include <deque>
 #include <tuple>
@@ -41,6 +42,7 @@
 //Without including InterSpecUser.h here, we get some weird issues with the
 //  DB optimistic versioning...
 #include "InterSpec/InterSpecUser.h"
+#include "InterSpec/SpectrumChartImage.h"
 
 class PeakDef;
 class PopupDiv;
@@ -62,6 +64,7 @@ class AddNewPeakDialog;
 class MakeDrfWindow;
 class OneOverR2Calc;
 class SpectrumChart;
+class ClientImageRasterizer;
 class UseInfoWindow;
 class WarningWidget;
 class DoseCalcWindow;
@@ -80,6 +83,7 @@ class UndoRedoManager;
 class UserPreferences;
 class GammaCountDialog;
 class PopupDivMenuItem;
+class SpecFileSummary;
 class SpectraFileHeader;
 class PopupWarningWidget;
 class UnitsConverterTool;
@@ -324,11 +328,6 @@ public:
                     const SpecUtils::SpectrumType spec_type,
                     const Wt::WFlags<SetSpectrumOptions> options = {} );
 
-  //reloadCurrentSpectrum(...): reloads the specified spectrum.  This function
-  //  is useful when you change teh SpecMeas object (e.x. live or real time),
-  //  and would like to propogate this to to the GUI componenets
-  void reloadCurrentSpectrum( SpecUtils::SpectrumType spec_type );
-
   /** Loads either the user-preferred DRF (e.g., they checked a box to always use a DRF for a
    specific serial number or model), or a DRF based on DetectorType/manufacturer/model from
    DRFs available in either the static and user data directories.
@@ -501,15 +500,25 @@ public:
    the spectra have been successfully serialized.
    
    The spectrum files are written to database entries owned by `entry`: if `entry` is a top-level
-   user-saved state (i.e., "Store"), its existing file entries are updated in place, and any of its
-   `kUserStateAutoSavedWork` states are removed; otherwise (tags, auto-saved work, end-of-session states)
-   new file entries are created.  Entries belonging to other states are never written to.
-   
+   user-saved state (i.e., "Store"), its existing file entries are updated in place (matched to the
+   files by UUID, or else by role), and any of its `kUserStateAutoSavedWork` states are removed;
+   otherwise (tags, auto-saved work, end-of-session states) new file entries are created.  Entries
+   belonging to other states are never written to.
+
+   @param otherFiles Open, but not displayed, files to also save with the state (see
+          `UserState::otherFiles`); displayed files, and duplicates, are skipped.  Files not currently in
+          memory are read back in.
+   @param skipUnstorableOtherFiles If true, an other file that is too large for the database (or can not
+          be read back in) is left out of the state; if false, the save fails.
+   @returns The other files that were saved with the state.
+
    Must not be called while a database transaction is active.
    May throw exception; if so, all database changes this call made are discarded (a new `entry` is not
    added).  std::runtime_error exceptions will contain messages that are reasonably okay to send to users.
    */
-  void saveStateToDb( Wt::Dbo::ptr<UserState> entry );
+  std::vector<std::shared_ptr<SpecMeas>> saveStateToDb( Wt::Dbo::ptr<UserState> entry,
+                         const std::vector<std::shared_ptr<SpectraFileHeader>> &otherFiles,
+                         const bool skipUnstorableOtherFiles );
   
   /** Sets the applications state to that in 'entry'.
    
@@ -528,8 +537,11 @@ public:
   void stateSave();
   /** Called from the "Store As..." menu item - creates a dialog to store current state under new name/desc. */
   void stateSaveAs();
-  /** Called from the "Store As..." dialog to save things to DB. */
-  void stateSaveAsFinish( Wt::WLineEdit *name, Wt::WTextArea *desc, AuxWindow *window );
+  /** Called from the "Store As..." dialog to save things to DB.
+   @param otherFiles The open, but not displayed, files the user chose to also save with the state.
+   */
+  void stateSaveAsFinish( Wt::WLineEdit *name, Wt::WTextArea *desc, AuxWindow *window,
+                          const std::vector<std::shared_ptr<SpectraFileHeader>> &otherFiles );
   /** Called from the "Tag..." menu item, to create a tag of the current state. */
   void stateSaveTag();
   /** Called from the "Tag..." dialog to actually create the tag in the DB. */
@@ -556,10 +568,37 @@ public:
   
   /** Called by #InterSpec::stateSaveTagFinish and #InterSpec::stateSaveAsFinish, to actually create
    the db user state, and then call `saveStateToDb(...)` and update menu items.
+
+   @param otherFiles For a new top-level state (i.e., `parent` is null; "Store As..."), the open, but not
+          displayed, files to also save with it.  Ignored for a tag, which always gets the other open files
+          of its parent state (see #stateMemberFiles).
    */
   void finishStoreStateInDb( const Wt::WString &name,
                             const Wt::WString &description,
-                            Wt::Dbo::ptr<UserState> parent );
+                            Wt::Dbo::ptr<UserState> parent,
+                            const std::vector<std::shared_ptr<SpectraFileHeader>> &otherFiles = {} );
+
+  /** The files in the file manager that are not currently displayed (as foreground, background, or
+   secondary), in the order they are listed.
+   */
+  std::vector<std::shared_ptr<SpectraFileHeader>> nonDisplayedFiles();
+
+  /** The not-displayed files that belong to the saved state with database id `stateId` (i.e., hold its id,
+   see `SpecMeas::dbStateId()`); these are the other files saving that state will save with it.
+   Returns an empty vector if `stateId` is less than zero.
+   */
+  std::vector<std::shared_ptr<SpectraFileHeader>> stateMemberFiles( const long long int stateId );
+
+  /** Clears the saved state with database id `stateId` from all open files that belong to it (so none of them
+   will connect to it anymore), and updates the menu items.  Does nothing to the database.
+   */
+  void disconnectFilesFromState( const long long int stateId );
+
+  /** To be called when the user removes a file from the file manager: if the file belongs to a saved state,
+   the next "Store" of that state drops the file from it.  (Without this, a file of the state that is not
+   open is kept as it was last stored - e.g., if it failed to load.)
+   */
+  void stateFileRemoved( const std::shared_ptr<SpectraFileHeader> &header );
   
 #if( INCLUDE_ANALYSIS_TEST_SUITE )
   void startStateTester();
@@ -598,23 +637,44 @@ public:
    */
   void saveChartToImg( const bool spectrum, const bool asPng );
 
-  /** Capture the spectrum chart as a base64-encoded image via JavaScript round-trip.
-   Delegates to D3SpectrumDisplayDiv::captureChartImage().
-   Callback receives: (base64Data, mimeType, widthPx, heightPx).
+  /** An image of the spectrum chart, as it is showing: captured from the browser's D3 chart
+   (`D3SpectrumDisplayDiv::captureChartImage()`) - or, in builds with no browser (the stdio MCP
+   server), drawn on the server (`SpectrumChartImage::paintSpectrum`, via `renderPaintedImage`).
+   `callback` is called exactly once, on the session thread, possibly before this returns.
    */
   void captureSpectrumImage( const std::string &format, int maxLongestSide,
                              std::optional<std::pair<double,double>> energyRange,
                              std::optional<bool> yAxisLog,
                              std::optional<bool> backgroundSubtract,
-                             std::function<void(std::string, std::string, int, int)> callback );
+                             SpectrumChartImage::ImageCallback callback );
 
-  /** Capture the time history chart as a base64-encoded image via JavaScript round-trip.
-   Delegates to D3TimeChart::captureChartImage().
-   Callback receives: (base64Data, mimeType, widthPx, heightPx).
+  /** As `captureSpectrumImage`, for the time history chart (`D3TimeChart::captureChartImage()`, or
+   `SpectrumChartImage::paintTimeSeries`).
    @throws std::runtime_error if time chart is not available or not visible.
    */
   void captureTimeChartImage( const std::string &format, int maxLongestSide,
-                              std::function<void(std::string, std::string, int, int)> callback );
+                              SpectrumChartImage::ImageCallback callback );
+
+  /** Renders `paint` (which paints onto the device it is given) to a `width` x `height` pixel image
+   of `format` ("png", "jpeg", or "svg"), on a `background` fill, in any build: with this build's
+   raster renderer if it has one (`SpectrumChartImage::setDefaultRasterRenderer()`), or else as SVG
+   that the connected browser rasterizes (`ClientImageRasterizer`).  Follow the painter rules in
+   SpectrumChartImage.h.  `callback` is called exactly once, on the session thread, possibly before
+   this returns.
+
+   Developer switch: the environment variable INTERSPEC_CHART_IMAGE_PATH=browser skips the raster
+   renderer (so the browser rasterizes), and =server (or =browser) makes `captureSpectrumImage` and
+   `captureTimeChartImage` use this function instead of the D3 charts.
+   */
+  void renderPaintedImage( int width, int height, const std::string &format,
+                           const Wt::WColor &background,
+                           std::function<void( Wt::WPaintDevice & )> paint,
+                           SpectrumChartImage::ImageCallback callback );
+
+  /** The session's browser-side image maker (created on first use); nullptr once this InterSpec is
+   being destroyed.
+   */
+  ClientImageRasterizer *clientImageRasterizer();
 
   //displayScaleFactor(...): the live time scale factor used by to display
   //  the histogram returned by displayedHistogram( spectrum_type ).
@@ -783,6 +843,12 @@ public:
    */
   ShieldingSourceDisplay *shieldingSourceFit( const bool create_window = true );
   void closeShieldingSourceFit();
+
+  /** If the Activity/Shielding Fit tool is open and the user has changed its model since it was
+   last saved or loaded, saves the model to the foreground SpecMeas, keyed by the displayed
+   foreground sample numbers.  Tool states are only saved for sample numbers the user actually
+   did something for; other sample numbers inherit the most recently used state.
+   */
   void saveShieldingSourceModelToForegroundSpecMeas();
 
   /** Copies into the foreground SpecMeas the state that open tools keep outside of it - the
@@ -790,6 +856,22 @@ public:
    conversation - so a save or export of the foreground includes all of the user's work.
    */
   void syncAllToolStateToForegroundSpecMeas();
+
+  /** Same as #syncAllToolStateToForegroundSpecMeas, but only the analysis tools (Activity/Shielding,
+   Isotopics by nuclides and from peaks) - not the LLM conversation.
+   Only tools the user changed something in are saved; see #saveShieldingSourceModelToForegroundSpecMeas.
+   */
+  void syncToolStatesToForegroundSpecMeas();
+
+  /** For after the displayed foreground (file or sample numbers) changed: loads into each open
+   analysis tool the state saved for the displayed foreground sample numbers.  If there isnt one,
+   the tool keeps what it is showing, which the new samples inherit (and it will only be saved for
+   them if the user then changes something) - unless `new_file`, in which case the new files most
+   recently used state is loaded, if it has one.
+
+   Call #syncToolStatesToForegroundSpecMeas before the displayed foreground changes.
+   */
+  void reloadToolStatesForDisplayedForeground( const bool new_file );
   
   /** Shows the help window; if a preselect (ex., "energy-calibration", or "getting-started"), then that topic will be set to be selected.
    */
@@ -941,9 +1023,24 @@ public:
   RelActManualGui *relActManualWidget( const bool createIfNotOpen = false );
   void handleRelActManualClose();
   
+  /** See #saveShieldingSourceModelToForegroundSpecMeas. */
   void saveRelActManualStateToForegroundSpecMeas();
   void saveRelActAutoStateToForegroundSpecMeas();
 #endif
+
+protected:
+  /** Loads into the open tool the state saved for the displayed foreground sample numbers, or if
+   there isnt one, the most recently used state of the foreground file (if `use_most_recent`).
+   Either way, the tool is then marked as not needing to be saved.
+   No undo/redo steps are added.  Returns if a state was loaded.
+   */
+  bool loadShieldingSourceModelFromForegroundSpecMeas( const bool use_most_recent );
+#if( USE_REL_ACT_TOOL )
+  bool loadRelActManualStateFromForegroundSpecMeas( const bool use_most_recent );
+  bool loadRelActAutoStateFromForegroundSpecMeas( const bool use_most_recent );
+#endif
+
+public:
   
 #if( USE_TERMINAL_WIDGET || USE_REL_ACT_TOOL )
   void handleToolTabClosed( const int tabnum );
@@ -1231,18 +1328,60 @@ public:
    */
   void checkEnableViewImageMenuItem();
   
-  void createFileParameterWindow( const SpecUtils::SpectrumType type );
+  /** Shows the "File Meta-Info" tool (View menu), creating it if necessary, set to display `type`. */
+  SpecFileSummary *showFileMetaInfoTool( const SpecUtils::SpectrumType type );
+
+  /** Closes the "File Meta-Info" tool, if open. */
+  void closeFileMetaInfoTool();
+
+  /** The "File Meta-Info" tool, if open, or nullptr; does not create it. */
+  SpecFileSummary *fileMetaInfoTool();
+
+  /** To be called after the meta-information (live/real time, start time, file name, remarks, ...)
+   of a loaded SpecMeas is edited - e.g., by the File Meta-Info tool, or its undo/redo - so the
+   displays reflect the change without a reload.
+
+   When `dataDisplayChanged` (live time, real time, start time, or source type changed), the
+   charts showing `meas` are re-summed (keeping the energy range, and any display scale factors the
+   user set), and the time chart re-rendered.  Always refreshes the files Spectrum Manager / Spectrum
+   Files entry, and the File Meta-Info tool, if open.
+
+   Does not emit #displayedSpectrumChanged.
+
+   TODO: tools whose results depend on live time, but only refresh on #displayedSpectrumChanged
+     (e.g., Quick MDA / DetectionLimitSimple, the Detection Confidence tool) are not updated by a
+     live/real-time edit until one of their own inputs changes; a lightweight "displayed data
+     changed" signal they could listen to would fix this.  (Emitting #displayedSpectrumChanged
+     instead is heavy, and makes listeners, like the File Meta-Info tool, reset their selections.)
+   */
+  void handleSpecMeasMetaInfoEdited( const std::shared_ptr<SpecMeas> &meas,
+                                     const bool dataDisplayChanged );
+  
+  /** Applies an edit to a loaded file's meta-information (file name, titles, live time, ...), with undo/redo.
+   
+   Calls `redo` on `meas` now, then #handleSpecMeasMetaInfoEdited, and adds an undo/redo step that calls
+   `undo`/`redo` (and #handleSpecMeasMetaInfoEdited) on the file - re-reading it through its Spectrum Manager
+   entry if it was released from memory; once the file is removed from the Spectrum Manager, the step is
+   skipped over.  The step is held until the modal Spectrum Manager closes, if it is showing.
+   
+   The functions must not capture `meas` or any widgets.
+   
+   Returns false, after notifying the user, if `redo` throws (in which case no step is added).
+   */
+  bool applySpecMeasMetaEdit( const std::shared_ptr<SpecMeas> &meas,
+                              std::function<void(SpecMeas &)> redo,
+                              std::function<void(SpecMeas &)> undo,
+                              const bool dataDisplayChanged,
+                              const std::string &description );
 protected:
 
-  //doFinishupSetSpectrumWork(...): intended to do things like calculate the
-  //  continuum in the background, or guess and load the detector, from a
-  //  background thread (in the WServer thread pool).  The reason this function
-  //  is necessary is so that after doing these standard operations, the
-  //  modified and modifiedSinceDecode statuses can be reset since we shouldnt
-  //  consider these standard things modifications.
-  //  Note that the WApplication::UpdateLock is not taken while the workers are
-  //  doing their thing, so you should explicitly do this if necassarry, or call
-  //  this function from within the main loop.
+  //doFinishupSetSpectrumWork(...): runs the workers (e.g., guessing the detector response, or
+  //  checking for parse warnings) on a thread pool, from a background thread (in the WServer
+  //  thread pool), and waits for them to finish.
+  //  The workers must not modify `meas` themselves: the WApplication::UpdateLock is not held while
+  //  they run, so any change to `meas` must be posted to the session (WServer::post), and if it is
+  //  not a user modification, that posted function should keep the modified/modifiedSinceDecode
+  //  flags as they were (see loadDetectorResponseFunction).
   static void doFinishupSetSpectrumWork( std::shared_ptr<SpecMeas> meas,
                             std::vector<std::function<void(void)> > workers );
   
@@ -1623,7 +1762,8 @@ public:
    */
   long long int currentAppStateDbId();
   
-  /** Disasociates apps current state from any state saved to the database.
+  /** Disasociates apps current state from any state saved to the database (clearing the connected states id
+   from all the open files that belong to it, see #disconnectFilesFromState).
    Doesnt remove state from database, or change the spectrum or any thing, just
    disables the tagging or saving over current state in the database.
    */
@@ -1648,6 +1788,15 @@ protected:
    user-saved state of this user; otherwise returns a null pointer.
    */
   Wt::Dbo::ptr<UserState> connectedUserState();
+
+  /** After storing the top-level state `stateId` ("Store" or "Store As..."), marks its files as belonging
+   to it: the displayed files, and `savedOtherFiles`.  Any other open file that belonged to
+   `previousStateId`, or to a state one of the newly-saved files belonged to, is cleared from it, so it
+   cant later re-connect to that state and (on "Store") shrink it to just the files still holding its id.
+   */
+  void setStateMembership( const long long int stateId,
+                           const std::vector<std::shared_ptr<SpecMeas>> &savedOtherFiles,
+                           const long long int previousStateId );
   
   /** Returns the most recent `UserState::kUserStateAutoSavedWork` child of the state with id `stateId`,
    or a null pointer if there isnt one.
@@ -1690,6 +1839,12 @@ protected:
   std::shared_ptr<PeakModel> m_peakModel;
   D3SpectrumDisplayDiv *m_spectrum;
   D3TimeChart *m_timeSeries;
+
+  /** See clientImageRasterizer(); destroyed early in ~InterSpec (failing any requests in progress). */
+  std::unique_ptr<ClientImageRasterizer> m_clientImageRasterizer;
+
+  /** Set at the start of ~InterSpec, so nothing new (e.g., m_clientImageRasterizer) gets created. */
+  bool m_beingDestructed;
   
   PopupDivMenu *m_detectorToShowMenu;
   Wt::Core::observing_ptr<Wt::WPushButton> m_mobileMenuButton;
@@ -1800,6 +1955,12 @@ protected:
   PopupDivMenuItem *m_saveState;
   PopupDivMenuItem *m_saveStateAs;
   PopupDivMenuItem *m_createTag;
+
+  /** For each saved state (by database id), the UUIDs of its files the user removed from the file manager
+   this session (see #stateFileRemoved).  Storing the state drops these files from it; files of the state
+   that are not open for any other reason (e.g., one that failed to load) keep their stored copy.
+   */
+  std::map<long long int,std::set<std::string>> m_removedStateFileUuids;
 #endif
   
   PopupDivMenu *m_languagesSubMenu;
@@ -1919,6 +2080,7 @@ protected:
   Wt::Core::observing_ptr<UnitsConverterTool> m_unitsConverter;
   Wt::Core::observing_ptr<FluxToolWindow> m_fluxTool;
   Wt::Core::observing_ptr<MakeDrfWindow> m_makeDrfTool;
+  Wt::Core::observing_ptr<SpecFileSummary> m_fileMetaInfoWindow;
   
   
 #if( USE_GOOGLE_MAP || USE_LEAFLET_MAP )
@@ -2108,7 +2270,7 @@ protected:
    The backstop for `~InterSpec`: those factories give ownership to `wApp`, so a dialog nobody
    explicitly tears down survives `root()->clear()` on "Clear Session..." and stays clickable with a
    dangling `InterSpec *`.  The members above are torn down by name; this catches the many dialogs
-   created *locally* with no member holding them (`SpecFileSummary`, the External RID warning, ...).
+   created *locally* with no member holding them (the External RID warning, ...).
 
    Non-owning `observing_ptr`s, so entries auto-null as dialogs are destroyed the normal way; the
    destructor only acts on survivors.  Compacted in #trackToolDialog so a long session does not

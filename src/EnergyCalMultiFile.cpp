@@ -1507,7 +1507,7 @@ void EnergyCalMultiFileModel::refreshData()
       {
         for( const PeakPtr &peak : *measpeaks )
         {
-          if( peak && peak->hasSourceGammaAssigned() )
+          if( peak && peak->hasSourceGammaAssigned() && !peak->isSumPeak() )
             samplespeaks.emplace_back( peak->useForEnergyCalibration(), peak );
         }
       }

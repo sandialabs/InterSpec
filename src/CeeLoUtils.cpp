@@ -26,6 +26,7 @@
 #include <map>
 #include <array>
 #include <cmath>
+#include <mutex>
 #include <cctype>
 #include <cstdio>
 #include <limits>
@@ -523,6 +524,13 @@ bool attachCurveTransferResponse( DetectorPeakResponse &drf )
       return false;
 
     drf.setCeeloResponse( resp );
+
+    // The anchor was formed on the DRF's stated disk, whatever it is (a GADRAS Efficiency.csv's
+    //  equal-area width, an imported diameter); put the stored curve on the active crystal face the
+    //  response quotes its intrinsic against, which leaves the response and every far-field
+    //  efficiency as they are.
+    restateOnActiveFace( drf );
+
     return true;
   }catch( std::exception & )
   {
@@ -531,6 +539,57 @@ bool attachCurveTransferResponse( DetectorPeakResponse &drf )
     return false;
   }
 }//attachCurveTransferResponse(...)
+
+
+std::shared_ptr<const DetectorPeakResponse> geometryModeledDrf(
+                                        const std::shared_ptr<const DetectorPeakResponse> &drf )
+{
+  if( !drf || drf->ceeloResponse() || !drf->geometry() || !drf->isValid() || drf->isFixedGeometry() )
+    return drf;
+
+  // The hash covers the geometry and everything the transfer is anchored on.  A detector no transfer
+  //  can be made for is remembered too (as null), so it is not retried on every call.
+  typedef pair<uint64_t,shared_ptr<const DetectorPeakResponse>> Entry;
+  static std::mutex s_mutex;
+  static vector<Entry> s_cache;
+  const size_t max_cached = 8;
+
+  const uint64_t key = drf->hashValue();
+  {
+    std::lock_guard<std::mutex> lock( s_mutex );
+    for( const Entry &entry : s_cache )
+    {
+      if( entry.first == key )
+        return entry.second ? entry.second : drf;
+    }
+  }
+
+  shared_ptr<const DetectorPeakResponse> modeled;
+  try
+  {
+    const shared_ptr<DetectorPeakResponse> copy = make_shared<DetectorPeakResponse>( *drf );
+    if( attachCurveTransferResponse( *copy ) )
+      modeled = copy;
+  }catch( std::exception & )
+  {
+    modeled.reset();
+  }
+
+  // Another thread may have built this detector meanwhile: hand out its copy, so every caller
+  //  shares one response.
+  std::lock_guard<std::mutex> lock( s_mutex );
+  for( const Entry &entry : s_cache )
+  {
+    if( entry.first == key )
+      return entry.second ? entry.second : drf;
+  }
+
+  if( s_cache.size() >= max_cached )
+    s_cache.erase( begin(s_cache) );
+  s_cache.emplace_back( key, modeled );
+
+  return modeled ? modeled : drf;
+}//geometryModeledDrf(...)
 
 
 std::shared_ptr<ceelo::DetectorResponse> makeTransferResponse(
@@ -596,7 +655,7 @@ GeometryKernel::GeometryKernel( const ceelo::GeometryDescriptor &geom, const int
   m_impl->geometry.reset( new ceelo::Geometry( geom.build_geometry( m_impl->owned ) ) );
   m_impl->n_rays = std::max( 64, n_rays );
   m_impl->a_cm = geom.transverse_half_extent();
-  m_impl->footing_a_cm = (footing_diameter_cm > 0.0) ? (0.5 * footing_diameter_cm) : m_impl->a_cm;
+  m_impl->footing_a_cm = (footing_diameter_cm > 0.0) ? (0.5 * footing_diameter_cm) : activeFaceRadius( geom );
 }//GeometryKernel(...)
 
 
@@ -825,16 +884,28 @@ unsigned monteCarloThreadCount()
 }//monteCarloThreadCount()
 
 
+void coverEnergiesInMonteCarlo( ceelo::GenerationOptions &opts, const std::vector<double> &energies_keV )
+{
+  for( const double energy : energies_keV )
+  {
+    if( !(energy > 0.0) || !std::isfinite(energy) )
+      continue;
+    opts.e_min_keV = std::min( opts.e_min_keV, std::max( 0.9*energy, 20.0 ) );
+    opts.e_max_keV = std::max( opts.e_max_keV, 1.05*energy );
+  }
+}//coverEnergiesInMonteCarlo(...)
+
+
 Eigen::Vector3d farFieldSourcePosition( const ceelo::GeometryDescriptor &gd )
 {
   return sourcePositionFromFace( gd, 0.0, 0.0, farFieldDistanceCm( gd ) );
 }//farFieldSourcePosition(...)
 
 
-double farFieldCrystalSolidAngle( const ceelo::GeometryDescriptor &gd )
+double farFieldActiveFaceSolidAngle( const ceelo::GeometryDescriptor &gd )
 {
-  return ceelo::disk_solid_angle_fraction( farFieldDistanceCm( gd ), crystalHalfExtent( gd ) );
-}//farFieldCrystalSolidAngle(...)
+  return ceelo::disk_solid_angle_fraction( farFieldDistanceCm( gd ), activeFaceRadius( gd ) );
+}//farFieldActiveFaceSolidAngle(...)
 
 
 Eigen::Vector3d sourcePositionFromFace( const ceelo::GeometryDescriptor &gd,
@@ -850,9 +921,44 @@ Eigen::Vector3d sourcePositionFromFace( const ceelo::GeometryDescriptor &gd,
 }//sourcePositionFromFace(...)
 
 
+ceelo::GroundingOptions measuredPointGroundingOptions()
+{
+  ceelo::GroundingOptions options;
+  options.estimate_line_scatter = true;
+  options.min_line_frac_sigma = 0.0025;
+  options.max_line_frac_sigma = 0.025;
+  options.outlier_z = 3.0;
+  return options;
+}//measuredPointGroundingOptions()
+
+
+std::vector<ceelo::GroundingPoint> groundingPoints( const std::vector<MeasuredEffPoint> &points )
+{
+  std::vector<ceelo::GroundingPoint> answer;
+  for( const MeasuredEffPoint &p : points )
+  {
+    if( (p.distance < 0.0f) || (p.efficiency <= 0.0f) )
+      continue;  //fixed-geometry or invalid points can not ground a geometry model
+
+    ceelo::GroundingPoint gp;
+    gp.energy_keV = p.energy;
+    gp.measured_eff = p.efficiency;
+    gp.frac_stat_sigma = p.fracStatUncert;
+    gp.frac_cert_sigma = p.fracCertUncert;
+    gp.source_key = p.sourceKey;
+    gp.distance_cm = p.distance / PhysicalUnits::cm;  //from the face; see groundResponseToFacePoints
+    gp.cos_theta = 1.0;  //Make Detector Response sources are on-axis
+    answer.push_back( std::move(gp) );
+  }//for( const MeasuredEffPoint &p : points )
+
+  return answer;
+}//groundingPoints(...)
+
+
 void groundResponseToFacePoints( ceelo::DetectorResponse &response,
                                  std::vector<ceelo::GroundingPoint> points,
-                                 const bool curve_derived )
+                                 const bool curve_derived,
+                                 const ceelo::GroundingOptions &options )
 {
   response.grounding = ceelo::GroundingBlock();
 
@@ -875,7 +981,7 @@ void groundResponseToFacePoints( ceelo::DetectorResponse &response,
     throw std::runtime_error( "the Monte-Carlo geometry passes no photons to its crystal at any"
                               " energy it would be grounded at." );
 
-  ceelo::ResponseGenerator::ground_to_points( response, std::move(usable), curve_derived );
+  ceelo::ResponseGenerator::ground_to_points( response, std::move(usable), curve_derived, options );
 }//groundResponseToFacePoints(...)
 
 
@@ -2105,12 +2211,84 @@ vector<double> responseSampleEnergies( const ceelo::DetectorResponse &response,
 }//namespace
 
 
-double crystalHalfExtent( const ceelo::GeometryDescriptor &descriptor )
+double activeFaceRadius( const ceelo::GeometryDescriptor &descriptor )
 {
-  const double a_cm = descriptor.transverse_half_extent();
-  return (descriptor.dimensions_cm.empty() || !(descriptor.dimensions_cm[0] > 0.0))
-           ? a_cm : descriptor.dimensions_cm[0];
-}//crystalHalfExtent(...)
+  const vector<double> &dims = descriptor.dimensions_cm;
+  const double side = descriptor.dead_layer ? std::max( 0.0, descriptor.dead_layer->side ) : 0.0;
+
+  switch( descriptor.shape )
+  {
+    case ceelo::DetectorShape::Cylinder:
+    {
+      if( dims.empty() || !(dims[0] > 0.0) )
+        break;
+      const double radius = dims[0];
+      return ((radius - side) > 0.0) ? (radius - side) : radius;
+    }//case Cylinder
+
+    case ceelo::DetectorShape::Box:
+    {
+      if( (dims.size() < 2) || !(dims[0] > 0.0) || !(dims[1] > 0.0) )
+        break;
+      double half_x = dims[0], half_y = dims[1];
+      if( ((half_x - side) > 0.0) && ((half_y - side) > 0.0) )
+      {
+        half_x -= side;
+        half_y -= side;
+      }
+      // The circle with the face's area: (2*half_x)*(2*half_y) = pi*r^2
+      return std::sqrt( 4.0 * half_x * half_y / PhysicalUnits::pi );
+    }//case Box
+  }//switch( descriptor.shape )
+
+  return descriptor.transverse_half_extent();
+}//activeFaceRadius(...)
+
+
+double activeFaceSetback( const ceelo::GeometryDescriptor &descriptor )
+{
+  const double front = descriptor.dead_layer ? std::max( 0.0, descriptor.dead_layer->front ) : 0.0;
+  return descriptor.endcap_front_offset_cm() + front;
+}//activeFaceSetback(...)
+
+
+bool restateOnActiveFace( DetectorPeakResponse &drf )
+{
+  // Differences smaller than these move nothing measurable, and leaving them alone keeps a detector
+  //  that already agrees (to rounding, or to a GADRAS geometry's 0.01 mm minimum layer) bit-for-bit
+  //  what it was.
+  const double rel_diam_tolerance = 1.0e-5;
+  const double setback_tolerance = 0.002 * PhysicalUnits::cm;
+
+  try
+  {
+    const shared_ptr<const ceelo::DetectorResponse> resp = drf.ceeloResponse();
+    if( !resp || drf.isFixedGeometry() )
+      return false;
+
+    const double diameter = 2.0 * activeFaceRadius( resp->descriptor ) * PhysicalUnits::cm;
+    const double setback = activeFaceSetback( resp->descriptor ) * PhysicalUnits::cm;
+    if( !(diameter > 0.0) || !std::isfinite(diameter) || !(setback >= 0.0) || !std::isfinite(setback) )
+      return false;
+
+    const double old_diameter = drf.detectorDiameter();
+    const double old_setback = drf.detectorSetback();
+    const bool same_diameter = (fabs(old_diameter - diameter) <= rel_diam_tolerance*diameter);
+    const bool same_setback = (fabs(old_setback - setback) <= setback_tolerance);
+    if( same_diameter && same_setback )
+      return false;
+
+    drf.restateReferenceDisk( same_diameter ? old_diameter : diameter,
+                              same_setback ? old_setback : setback );
+    return true;
+  }catch( std::exception & )
+  {
+    // A curve that cannot be re-quoted (an unparseable formula, say) is still a working detector:
+    //  its stated disk and curve agree with each other, and the response answers every query.
+  }
+
+  return false;
+}//restateOnActiveFace(...)
 
 
 std::shared_ptr<const DetectorPeakResponse> flatDiskSnapshotAt(
@@ -2128,18 +2306,17 @@ std::shared_ptr<const DetectorPeakResponse> flatDiskSnapshotAt(
 
   try
   {
-    // The crystal radius, not `transverse_half_extent()` - same reasoning as
-    //  setLegacyEfficiencyFromResponse below: the stored curve is quoted per photon crossing
-    //  the CRYSTAL face, and `efficiency()` multiplies it back by the solid angle of the
-    //  diameter we record here, so the two have to be the same disk.
-    const double crystal_a_cm = crystalHalfExtent( response->descriptor );
-    if( !(crystal_a_cm > 0.0) )
+    // The active crystal face, as setLegacyEfficiencyFromResponse below records it: the snapshot
+    //  stands in for the response, so it is quoted against the disk the response's intrinsic is,
+    //  and `efficiency()` multiplies the curve back by the solid angle of the diameter and setback
+    //  recorded here - so what must hold afterwards is
+    //  fracSolidAngle(diam, distance + setback) * curve == abs_eff.
+    const double face_a_cm = activeFaceRadius( response->descriptor );
+    if( !(face_a_cm > 0.0) )
       return drf;
 
-    // The setback is preserved on the snapshot, so it has to be in the divisor too: what must
-    //  hold afterwards is  fracSolidAngle(diam, distance + setback) * curve == abs_eff.
-    const double setback = drf->detectorSetback();
-    const double diameter = 2.0 * crystal_a_cm * PhysicalUnits::cm;
+    const double setback = activeFaceSetback( response->descriptor ) * PhysicalUnits::cm;
+    const double diameter = 2.0 * face_a_cm * PhysicalUnits::cm;
     const double omega = DetectorPeakResponse::fractionalSolidAngle( diameter, distance + setback );
     if( !(omega > 0.0) )
       return drf;
@@ -2188,8 +2365,7 @@ std::shared_ptr<const DetectorPeakResponse> flatDiskSnapshotAt(
     const DetectorPeakResponse::DrfSource source = drf->drfSource();
     snapshot->setEfficiencyPoints( points, static_cast<float>( diameter ), -1.0,
                                   DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic );
-    if( setback > 0.0 )
-      snapshot->setDetectorSetback( setback );
+    snapshot->setDetectorSetback( setback );
     snapshot->setDrfSource( source );
 
     // Mark it, so a snapshot that escapes into the UI or the database is recognizable, and so
@@ -2223,9 +2399,9 @@ void setLegacyEfficiencyFromResponse( DetectorPeakResponse &drf,
   //  CeeLo-backed DRF: on axis, in the response's own far field, over the same
   //  disk solid angle.  Any divergence here would put the stored curve and the
   //  live query at odds.  The far-field DISTANCE is set by the whole object's
-  //  extent; the SOLID ANGLE is the crystal's - see #crystalHalfExtent.
-  const double crystal_a_cm = crystalHalfExtent( response->descriptor );
-  const double omega = farFieldCrystalSolidAngle( response->descriptor );
+  //  extent; the SOLID ANGLE is the active crystal face's - see #activeFaceRadius.
+  const double face_a_cm = activeFaceRadius( response->descriptor );
+  const double omega = farFieldActiveFaceSolidAngle( response->descriptor );
   if( omega <= 0.0 )
     throw runtime_error( "setLegacyEfficiencyFromResponse: degenerate solid angle." );
 
@@ -2259,18 +2435,34 @@ void setLegacyEfficiencyFromResponse( DetectorPeakResponse &drf,
     throw runtime_error( "setLegacyEfficiencyFromResponse: the response gave fewer"
                          " than two positive efficiencies." );
 
+  // A total-efficiency curve the DRF already has (e.g., a GADRAS one) is per photon crossing its
+  //  stated disk: put it on the active face too, as the curve below is - else it is read against a
+  //  disk it was not quoted for.  (The full-energy curve this re-quotes is replaced just below.)
+  if( drf.totalEfficiencyCurve() && (drf.detectorDiameter() > 0.0f)
+      && (drf.geometryType() == DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic) )
+  {
+    try
+    {
+      drf.restateReferenceDisk( 2.0 * face_a_cm * PhysicalUnits::cm,
+                                activeFaceSetback( response->descriptor ) * PhysicalUnits::cm );
+    }catch( std::exception & )
+    {
+      //no valid full-energy curve to re-quote along with it (a DRF from geometry alone): nothing stated
+    }
+  }//if( the DRF has a total-efficiency curve )
+
   // setEfficiencyPoints resets the flags and the DRF source along with the curve, so carry the
   //  source across ourselves.
   const DetectorPeakResponse::DrfSource source = drf.drfSource();
 
-  drf.setEfficiencyPoints( points, static_cast<float>( 2.0 * crystal_a_cm * PhysicalUnits::cm ),
+  drf.setEfficiencyPoints( points, static_cast<float>( 2.0 * face_a_cm * PhysicalUnits::cm ),
                           -1.0, DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic );
 
   // The curve and the diameter now both come from the response, so the setback does too: the
   //  flat-disk evaluation - used when the response is not attached, or is turned off - then puts
-  //  the crystal where the response does.  Keeping a setback the DRF had before would pair this
-  //  curve with a crystal placement it was never quoted against.
-  drf.setDetectorSetback( response->descriptor.endcap_front_offset_cm() * PhysicalUnits::cm );
+  //  the active crystal face where the response does.  Keeping a setback the DRF had before would
+  //  pair this curve with a placement it was never quoted against.
+  drf.setDetectorSetback( activeFaceSetback( response->descriptor ) * PhysicalUnits::cm );
   drf.setDrfSource( source );
 }//setLegacyEfficiencyFromResponse(...)
 
@@ -2294,6 +2486,128 @@ std::shared_ptr<const ceelo::DetectorResponse> withoutGrounding( const ceelo::De
   copy->grounding = ceelo::GroundingBlock();
   return copy;
 }//withoutGrounding(...)
+
+
+bool needsNearFieldTotal( const ceelo::DetectorResponse &resp )
+{
+  return (ceelo::ResponseGenerator::near_field_total_node_count( resp ) > 0);
+}//needsNearFieldTotal(...)
+
+
+std::shared_ptr<ceelo::DetectorResponse> withNearFieldTotal( const ceelo::DetectorResponse &resp,
+                                                             const ceelo::GenerationOptions &options )
+{
+  if( !needsNearFieldTotal( resp ) )
+    throw runtime_error( "withNearFieldTotal: the response has no near-field total to add." );
+
+  const shared_ptr<ceelo::DetectorResponse> copy
+                               = ceelo::DetectorResponse::from_xml_string( resp.to_xml_string() );
+  if( !copy )
+    throw runtime_error( "withNearFieldTotal: could not copy the response." );
+
+  if( !ceelo::ResponseGenerator::add_near_field_total( *copy, options ) )
+    throw runtime_error( "withNearFieldTotal: no near-field total was added." );
+
+  return copy;
+}//withNearFieldTotal(...)
+
+
+void McUseNeeds::merge( const McUseNeeds &other )
+{
+  total_efficiency = (total_efficiency || other.total_efficiency);
+  beside_or_behind = (beside_or_behind || other.beside_or_behind);
+  if( (other.nearest_distance >= 0.0)
+      && ((nearest_distance < 0.0) || (other.nearest_distance < nearest_distance)) )
+    nearest_distance = other.nearest_distance;
+}//McUseNeeds::merge(...)
+
+
+McAssessment assessMcForUse( const DetectorPeakResponse &drf, const McUseNeeds &use )
+{
+  McAssessment answer;
+
+  // A geometry CeeLo models: an attached response's, or a stated one Flat Disk has not switched off.
+  const shared_ptr<const ceelo::GeometryDescriptor> geom = drf.geometry();
+  if( !drf.isValid() || drf.isFixedGeometry() || !geom )
+    return answer;
+
+  const shared_ptr<const ceelo::DetectorResponse> resp = drf.ceeloResponse();
+  const bool total_elsewhere = drf.hasTotalEfficiency();   //an explicit total-efficiency curve
+
+  // Distances in units of the detector's transverse half-extent (~ the crystal radius).
+  const double a = geom->transverse_half_extent() * PhysicalUnits::cm;
+  const bool known = (use.nearest_distance >= 0.0) && (a > 0.0);
+  const bool close = known && (use.nearest_distance < 2.0*a);
+  const bool close_total = use.total_efficiency && known && (use.nearest_distance < a);
+  answer.contact_profile = known && (use.nearest_distance < 0.25*a);
+  answer.back_coverage = use.beside_or_behind;
+
+  if( !resp )
+  {
+    if( close || use.beside_or_behind || (use.total_efficiency && !total_elsewhere) )
+      answer.shortfall = McShortfall::NoResponse;
+    return answer;
+  }//if( no response )
+
+  const bool no_total = use.total_efficiency && !resp->tot_eff.characterized() && !total_elsewhere;
+
+  // The detector's measured characterization: only a total is generated for it, never a new FEP.
+  if( drf.hasImportedGrid() )
+  {
+    if( no_total )
+      answer.shortfall = McShortfall::NoTotal;
+    return answer;
+  }
+
+  const bool has_back = !resp->eta_fep.cos_thetas.empty() && (resp->eta_fep.cos_thetas.front() < 0.0);
+  if( use.beside_or_behind && !has_back )
+    answer.shortfall = McShortfall::NoBackCoverage;
+  else if( no_total )
+    answer.shortfall = McShortfall::NoTotal;
+  else if( close && resp->near_field.empty() )
+    answer.shortfall = McShortfall::NoNearField;
+  else if( close_total && needsNearFieldTotal( *resp ) )
+    answer.shortfall = McShortfall::NoNearFieldTotal;
+
+  // A full characterization keeps what the response already covers.
+  answer.back_coverage = (answer.back_coverage || has_back);
+  answer.contact_profile = (answer.contact_profile
+                            || (resp->provenance.profile == ceelo::ResponseProfile::Contact));
+
+  return answer;
+}//assessMcForUse(...)
+
+
+std::string mcShortfallDescription( const McShortfall shortfall )
+{
+  switch( shortfall )
+  {
+    case McShortfall::None:
+      return "";
+    case McShortfall::NoBackCoverage:
+      return "The detector's response has no side & back coverage, but a source reaches beside or"
+             " behind the detector; a Monte-Carlo characterization with side & back coverage"
+             " (Detector Response -> Modify) would model it.";
+    case McShortfall::NoTotal:
+      return "The detector's response has no total efficiency, which cascade summing needs;"
+             " generating one (Detector Response -> Modify) would provide it.";
+    case McShortfall::NoNearField:
+      return "The detector's response has no near-field Monte Carlo, but a source is within about"
+             " two crystal radii of the detector, where near-field effects are of order percents; a"
+             " full Monte-Carlo characterization (Detector Response -> Modify) would model them.";
+    case McShortfall::NoResponse:
+      return "The detector has a modeled geometry but no Monte-Carlo characterization, which"
+             " this use needs (a close or off-axis source, or cascade summing's total efficiency);"
+             " one can be generated in Detector Response -> Modify.";
+    case McShortfall::NoNearFieldTotal:
+      return "The detector's Monte-Carlo characterization predates near-field total efficiency, so"
+             " close to the detector its total efficiency is low by up to a few percent and"
+             " cascade-summing corrections under-state summing-out; Detector Response -> Modify can"
+             " add it (a few minutes).";
+  }//switch( shortfall )
+
+  return "";
+}//mcShortfallDescription(...)
 
 
 std::string genericAttenuatorName( const double atomic_number,

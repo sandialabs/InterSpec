@@ -153,8 +153,8 @@ MakeDrfCalc::GeometryChoice nai_geometry()
 {
   MakeDrfCalc::GeometryChoice geom;
   geom.geometry = make_shared<const ceelo::GeometryDescriptor>( synthetic_nai_descriptor() );
-  geom.diameter = 2.0 * geom.geometry->transverse_half_extent() * PhysicalUnits::cm;
-  geom.setback = geom.geometry->endcap_front_offset_cm() * PhysicalUnits::cm;
+  geom.diameter = 2.0 * CeeLoUtils::activeFaceRadius( *geom.geometry ) * PhysicalUnits::cm;  //as Make DRF states it
+  geom.setback = CeeLoUtils::activeFaceSetback( *geom.geometry ) * PhysicalUnits::cm;
   return geom;
 }
 
@@ -1597,33 +1597,26 @@ BOOST_AUTO_TEST_CASE( uncert_summary_splits_data_from_model )
 
 
 
-/** "Remove anchor" in the Modify dialog: stripping the grounding from a Monte-Carlo response leaves
- the bare MC efficiency (the grounded one divided by k(E)), and the legacy curve resampled from it
- then agrees with the response.  A curve transfer has no MC under its anchor, so is never offered. */
-BOOST_AUTO_TEST_CASE( remove_anchor_gives_bare_monte_carlo )
+/** The grounded Detective-X Monte-Carlo response in the test-file directory (`--testfiledir=`). */
+std::shared_ptr<const ceelo::DetectorResponse> load_dx_grounded_response()
 {
-  set_data_dir();
-
-  // The test-file directory, for the grounded Monte-Carlo response.
   string testfiledir;
+  const int argc = boost::unit_test::framework::master_test_suite().argc;
+  char ** const argv = boost::unit_test::framework::master_test_suite().argv;
+  for( int i = 1; i < argc; ++i )
   {
-    const int argc = boost::unit_test::framework::master_test_suite().argc;
-    char ** const argv = boost::unit_test::framework::master_test_suite().argv;
-    for( int i = 1; i < argc; ++i )
+    const string arg = argv[i];
+    if( SpecUtils::istarts_with( arg, "--testfiledir=" ) )
+      testfiledir = arg.substr( 14 );
+  }
+  if( testfiledir.empty() )
+  {
+    for( const char * const d : { "test_data", "../test_data", "../../test_data",
+                                  "/projects/target/testing/test_data" } )
     {
-      const string arg = argv[i];
-      if( SpecUtils::istarts_with( arg, "--testfiledir=" ) )
-        testfiledir = arg.substr( 14 );
+      if( SpecUtils::is_directory( d ) ){ testfiledir = d; break; }
     }
-    if( testfiledir.empty() )
-    {
-      for( const char * const d : { "test_data", "../test_data", "../../test_data",
-                                    "/projects/target/testing/test_data" } )
-      {
-        if( SpecUtils::is_directory( d ) ){ testfiledir = d; break; }
-      }
-    }
-  }//get testfiledir
+  }
 
   const string path = SpecUtils::append_path( SpecUtils::append_path( testfiledir, "cascade_truth" ),
                                               "detective_x_grounded_response.xml" );
@@ -1632,8 +1625,18 @@ BOOST_AUTO_TEST_CASE( remove_anchor_gives_bare_monte_carlo )
   stringstream buffer;
   buffer << input.rdbuf();
 
-  const shared_ptr<const ceelo::DetectorResponse> grounded
-                                         = ceelo::DetectorResponse::from_xml_string( buffer.str() );
+  return ceelo::DetectorResponse::from_xml_string( buffer.str() );
+}//load_dx_grounded_response()
+
+
+/** "Remove anchor" in the Modify dialog: stripping the grounding from a Monte-Carlo response leaves
+ the bare MC efficiency (the grounded one divided by k(E)), and the legacy curve resampled from it
+ then agrees with the response.  A curve transfer has no MC under its anchor, so is never offered. */
+BOOST_AUTO_TEST_CASE( remove_anchor_gives_bare_monte_carlo )
+{
+  set_data_dir();
+
+  const shared_ptr<const ceelo::DetectorResponse> grounded = load_dx_grounded_response();
   BOOST_REQUIRE( grounded );
   BOOST_REQUIRE( !grounded->grounding.empty() );
   BOOST_CHECK( CeeLoUtils::responseHasMcBackbone( *grounded ) );
@@ -1689,3 +1692,105 @@ BOOST_AUTO_TEST_CASE( remove_anchor_gives_bare_monte_carlo )
     BOOST_CHECK( !CeeLoUtils::responseHasMcBackbone( *transfer->ceeloResponse() ) );
   }
 }//BOOST_AUTO_TEST_CASE( remove_anchor_gives_bare_monte_carlo )
+
+
+/** What the Modify dialog's General tab offers when a detector's Monte-Carlo characterization falls
+ short of the session's use (CeeLoUtils::assessMcForUse): a full characterization with the near-field
+ total covers a front source anywhere; one made before that table falls short only for total
+ efficiency within about a crystal radius; a source beside or behind needs side & back coverage; a
+ known geometry with no response falls short once the use needs one; and Flat Disk is offered nothing. */
+BOOST_AUTO_TEST_CASE( mc_shortfall_follows_the_use )
+{
+  set_data_dir();
+
+  using CeeLoUtils::McShortfall;
+  using CeeLoUtils::McUseNeeds;
+
+  const shared_ptr<const ceelo::DetectorResponse> full = load_dx_grounded_response();
+  BOOST_REQUIRE( full && !full->near_field.empty() && full->tot_eff.characterized() );
+  BOOST_REQUIRE( !full->tot_eff.near_field.empty() );
+  BOOST_CHECK( !CeeLoUtils::needsNearFieldTotal( *full ) );
+
+  // The same characterization as made before its total carried a near-field table.
+  const shared_ptr<ceelo::DetectorResponse> old_resp
+                                    = ceelo::DetectorResponse::from_xml_string( full->to_xml_string() );
+  BOOST_REQUIRE( old_resp );
+  old_resp->tot_eff.near_field = ceelo::NearFieldModel{};
+  old_resp->tot_eff.back_near_field = ceelo::NearFieldModel{};
+  old_resp->finalize();
+  BOOST_CHECK( CeeLoUtils::needsNearFieldTotal( *old_resp ) );
+
+  auto make_drf = []( const shared_ptr<const ceelo::DetectorResponse> &resp ){
+    auto drf = make_shared<DetectorPeakResponse>( "dx", "Detective-X" );
+    CeeLoUtils::setLegacyEfficiencyFromResponse( *drf, resp );
+    drf->setCeeloResponse( resp );
+    return drf;
+  };
+  const shared_ptr<DetectorPeakResponse> full_drf = make_drf( full );
+  const shared_ptr<DetectorPeakResponse> old_drf = make_drf( old_resp );
+  BOOST_REQUIRE( full_drf->isValid() && full_drf->geometry() && old_drf->geometry() );
+
+  const double a = full_drf->geometry()->transverse_half_extent() * PhysicalUnits::cm;
+  BOOST_REQUIRE( a > 0.0 );
+
+  auto use = []( const bool total, const double nearest, const bool beside ){
+    McUseNeeds u;
+    u.total_efficiency = total;
+    u.nearest_distance = nearest;
+    u.beside_or_behind = beside;
+    return u;
+  };
+
+  auto shortfall = []( const DetectorPeakResponse &drf, const McUseNeeds &u ){
+    return CeeLoUtils::assessMcForUse( drf, u ).shortfall;
+  };
+
+  // Nothing in use, or a far front source: both characterizations cover it.
+  for( const shared_ptr<DetectorPeakResponse> &drf : { full_drf, old_drf } )
+  {
+    BOOST_CHECK( shortfall( *drf, McUseNeeds() ) == McShortfall::None );
+    BOOST_CHECK( shortfall( *drf, use( true, 10.0*a, false ) ) == McShortfall::None );
+    BOOST_CHECK( shortfall( *drf, use( false, 0.1*a, false ) ) == McShortfall::None );
+  }
+
+  // Cascade summing within a crystal radius: only the old characterization falls short.
+  BOOST_CHECK( shortfall( *full_drf, use( true, 0.5*a, false ) ) == McShortfall::None );
+  BOOST_CHECK( shortfall( *old_drf, use( true, 0.5*a, false ) ) == McShortfall::NoNearFieldTotal );
+  BOOST_CHECK( shortfall( *old_drf, use( true, 1.5*a, false ) ) == McShortfall::None );
+
+  // The contact profile is asked for within about a quarter radius, and side & back coverage is kept.
+  BOOST_CHECK( CeeLoUtils::assessMcForUse( *old_drf, use( true, 0.1*a, false ) ).contact_profile );
+  BOOST_CHECK( !CeeLoUtils::assessMcForUse( *old_drf, use( true, 0.5*a, false ) ).contact_profile );
+
+  const bool has_back = !full->eta_fep.cos_thetas.empty() && (full->eta_fep.cos_thetas.front() < 0.0);
+  {
+    const CeeLoUtils::McAssessment beside = CeeLoUtils::assessMcForUse( *full_drf, use( false, 5.0*a, true ) );
+    BOOST_CHECK( beside.shortfall == (has_back ? McShortfall::None : McShortfall::NoBackCoverage) );
+    BOOST_CHECK( beside.back_coverage );
+  }
+
+  // A known geometry without a response: fine for a far front source's peaks, short otherwise.
+  {
+    auto geom_only = make_shared<DetectorPeakResponse>( *full_drf );
+    geom_only->setCeeloResponse( nullptr );
+    BOOST_REQUIRE( geom_only->isValid() && geom_only->geometry() );
+    BOOST_CHECK( shortfall( *geom_only, use( false, 10.0*a, false ) ) == McShortfall::None );
+    BOOST_CHECK( shortfall( *geom_only, use( false, 0.5*a, false ) ) == McShortfall::NoResponse );
+    BOOST_CHECK( shortfall( *geom_only, use( false, 10.0*a, true ) ) == McShortfall::NoResponse );
+  }
+
+  // Flat Disk (detaches the response, switches the geometry off): no run would be used, so nothing
+  //  is offered.
+  {
+    auto flat = make_shared<DetectorPeakResponse>( *old_drf );
+    flat->setCeeloResponse( nullptr );
+    flat->setGeometryDisabled( true );
+    BOOST_REQUIRE( flat->storedGeometry() && !flat->geometry() );
+    BOOST_CHECK( shortfall( *flat, use( true, 0.1*a, true ) ) == McShortfall::None );
+  }
+
+  for( const McShortfall s : { McShortfall::NoBackCoverage, McShortfall::NoTotal, McShortfall::NoNearField,
+                               McShortfall::NoResponse, McShortfall::NoNearFieldTotal } )
+    BOOST_CHECK( !CeeLoUtils::mcShortfallDescription( s ).empty() );
+  BOOST_CHECK( CeeLoUtils::mcShortfallDescription( McShortfall::None ).empty() );
+}//BOOST_AUTO_TEST_CASE( mc_shortfall_follows_the_use )

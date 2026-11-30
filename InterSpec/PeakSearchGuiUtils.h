@@ -363,6 +363,21 @@ enum class RefitPeakType : int
  */
 void refit_peaks_from_right_click( InterSpec * const interspec, const double rightClickEnergy, const RefitPeakType type );
 
+/** The same, for peaks in any PeakModel - e.g., of a chart other than the main one.
+
+ @param model The peaks to refit are in, and get set back to.
+ @param data The spectrum the peaks are of.
+ @param prefsMeas Where the detector response and peak-fit preferences come from; when those
+        preferences dont give the detector resolution type, it is guessed from `data` and this file.
+        Need not be the file `data` is of (e.g., the displayed foreground, for a related spectrum).
+ @param type Must not be #RefitPeakType::WithDrfFwhm (see #refit_peaks_with_drf_fwhm).
+ */
+void refit_peaks_from_right_click( const std::shared_ptr<PeakModel> &model,
+                                   const std::shared_ptr<const SpecUtils::Measurement> &data,
+                                   const std::shared_ptr<const SpecMeas> &prefsMeas,
+                                   const double rightClickEnergy,
+                                   const RefitPeakType type );
+
 /** Sets all peaks in the ROI pointed to by the passed in energy, to the FWHM specified by the DRF, then refits the peaks.
  
  Assumes you are in the Wt app primary thread.
@@ -438,6 +453,15 @@ void change_continuum_type_from_right_click( InterSpec * const interspec,
                                             const double rightClickEnergy,
                                             const int continuum_type );
 
+/** The same, for peaks in any PeakModel; see #refit_peaks_from_right_click for `data` and
+ `prefsMeas`.  Must be called from the Wt app primary thread.
+ */
+void change_continuum_type_from_right_click( const std::shared_ptr<PeakModel> &model,
+                                             const std::shared_ptr<const SpecUtils::Measurement> &data,
+                                             const std::shared_ptr<const SpecMeas> &prefsMeas,
+                                             const double rightClickEnergy,
+                                             const int continuum_type );
+
 /** Changes the continuum type of a ROI, and does a refit.
  @param interspec The InterSpec instance to work with - it is assumed this function is being called from that apps primary thread.
  @param rightClickEnergy Energy used to identify a peak, that will in turn identify the ROI.
@@ -446,6 +470,15 @@ void change_continuum_type_from_right_click( InterSpec * const interspec,
 void change_skew_type_from_right_click( InterSpec * const interspec,
                                        const double rightClickEnergy,
                                        const int skew_type );
+
+/** The same, for peaks in any PeakModel; see #refit_peaks_from_right_click for `data` and
+ `prefsMeas`.  Must be called from the Wt app primary thread.
+ */
+void change_skew_type_from_right_click( const std::shared_ptr<PeakModel> &model,
+                                        const std::shared_ptr<const SpecUtils::Measurement> &data,
+                                        const std::shared_ptr<const SpecMeas> &prefsMeas,
+                                        const double rightClickEnergy,
+                                        const int skew_type );
 
 /** Enum to tell #fit_template_peaks where the candidate peaks to fit are
    comming from.  This info will be propagated through to the GUI and influence

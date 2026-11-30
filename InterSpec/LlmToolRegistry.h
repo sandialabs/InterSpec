@@ -70,6 +70,9 @@ struct SharedTool {
     // Optional async executor for tools that are too slow for the GUI thread.
     // When set, the tool runs its expensive work in a background thread and calls
     // the AsyncCallback exactly once on the GUI thread with either a result JSON or error string.
+    // (A tool whose pending call outlives the session's state may answer it, with an error, from a
+    //  server thread as that state is destroyed - `drf_generate_mc_response` does - so a callback
+    //  must be safe to call from one.)
     // When asyncExecutor is set, `executor` is ignored.
     std::function<void(const nlohmann::json&, InterSpec*,
         std::shared_ptr<LlmInteraction>, LlmConversationHistory*,
@@ -93,6 +96,11 @@ struct SharedTool {
      drawn by the browser); such tools are not offered by a server with no browser (stdio MCP).
      */
     bool requiresBrowser = false;
+
+    /** True if the tool's result is an image (see the `_image` result convention); such tools are
+     not offered to an agent whose model can not take images.
+     */
+    bool returnsImage = false;
 
     bool isAsync() const { return static_cast<bool>( asyncExecutor ) || static_cast<bool>( asyncStreamingExecutor ); }
     bool isStreaming() const { return static_cast<bool>( asyncStreamingExecutor ); }
@@ -348,6 +356,7 @@ private:
       std::shared_ptr<LlmInteraction>, LlmConversationHistory*,
       SharedTool::AsyncCallback callback);
 
+public:
   /** Builds a JSON summary of a loaded DetectorPeakResponse, shared by load and info tools. */
   static nlohmann::json buildDrfInfoJson( const std::shared_ptr<DetectorPeakResponse> &drf );
 

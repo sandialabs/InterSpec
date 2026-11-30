@@ -197,7 +197,10 @@
   <message id="mmr-status-cancelled">Generation cancelled.</message>
   <message id="mmr-status-error">Generation failed: {1}</message>
   <message id="mmr-status-done">Response generated (not grounded to any measured efficiencies).</message>
+  <message id="mmr-status-nf-total-done">Near-field total efficiency added; the rest of the response, including its grounding, is unchanged.</message>
   <message id="mmr-status-done-grounded">Response generated and grounded to the measured efficiencies.</message>
+  <message id="mmr-status-done-grounded-scatter">Response generated and grounded to the measured efficiencies; the lines scatter about {1}% beyond their own uncertainties, which the grounding allowed for.</message>
+  <message id="mmr-status-done-grounded-scatter-aside">Response generated and grounded to the measured efficiencies; the lines scatter about {1}% beyond their own uncertainties, which the grounding allowed for ({2} of the {3} points were too far off to count toward that).</message>
   <message id="mmr-status-transfer-building">Building transfer response...</message>
   <message id="mmr-status-transfer-done">Transfer response built. Best accuracy on-axis at
     distances beyond {1}; closer or well off-axis queries are flagged and carry an

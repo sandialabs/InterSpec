@@ -24,8 +24,12 @@
 #ifndef CGPaintDevice_h
 #define CGPaintDevice_h
 
-#include <CoreGraphics/CoreGraphics.h>
+#include "InterSpec_config.h"
+
+#include <string>
+
 #include <CoreText/CoreText.h>
+#include <CoreGraphics/CoreGraphics.h>
 
 #include <Wt/WFont.h>
 #include <Wt/WLength.h>
@@ -33,12 +37,15 @@
 
 namespace Wt
 {
+  class WColor;
   class WAbstractDataInfo;
 }
 
-/** A Wt::WPaintDevice backed by a macOS CGBitmapContext and Core Text.
+/** A Wt::WPaintDevice backed by a CGBitmapContext and Core Text (macOS and iOS).
 
- Provides raster rendering of Wt painter output using native macOS graphics.
+ Provides raster rendering of Wt painter output using native Apple graphics: the macOS Quick Look
+ extension, and InterSpec's server-side chart images (see `SpectrumChartImage::setDefaultRasterRenderer`).
+ The bitmap starts out fully transparent; use `fill(...)` for an opaque background.
 
  Two construction modes:
  - Primary: creates and owns a CGBitmapContext of the given dimensions.
@@ -72,6 +79,17 @@ public:
 
   /** Returns the underlying CGContextRef. */
   CGContextRef cgContext() const;
+
+  /** Fills this device's area (the whole bitmap, or just the sub-region) with `color`.
+   Call before painting, not while a `WPainter` is active on the device.
+   */
+  void fill( const Wt::WColor &color );
+
+  /** Encodes the bitmap as a "png" or "jpeg" image (with ImageIO).
+   Only valid for the primary (owning) constructor.
+   @throws std::exception on an unsupported format or failure.
+   */
+  std::string encode( const std::string &format ) const;
 
   // -- WPaintDevice interface --
   Wt::WFlags<FeatureFlag> features() const override;

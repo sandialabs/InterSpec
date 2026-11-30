@@ -66,6 +66,7 @@ namespace Wt
 }//namespace Wt
 
 namespace ceelo{ class DetectorResponse; struct GeometryDescriptor; enum class ResponseProfile : uint8_t; }
+namespace CeeLoUtils{ struct McUseNeeds; struct McAssessment; }
 
 /** A single "Modify Detector" editor consolidating the actions that used to
  crowd the Detector Response Select footer: renaming, geometry + Monte-Carlo
@@ -190,6 +191,9 @@ public:
     std::string name, description;
     int tabIndex = 0;
 
+    /** The pile-up resolving time, as typed (microseconds). */
+    std::string pileupTau;
+
     /** The icon and exterior model the General tab holds; nullptr for none. */
     std::shared_ptr<const DrfAppearance> appearance;
 
@@ -258,6 +262,16 @@ public:
                                 const ceelo::ResponseProfile profile,
                                 const MakeMcResponseForDrf::Precision precision );
 
+  /** What the session currently asks of its detector's Monte-Carlo characterization: the
+   Activity/Shielding fit's geometry and cascade-summing option, and the reference lines' cascade
+   sums (with their distance), whichever are in use. */
+  static CeeLoUtils::McUseNeeds currentDetectorUse( InterSpec *viewer );
+
+  /** The General tab's "Monte Carlo falls short" offer's action (see #updateMcUpgradeOffer): adds
+   the near-field total-efficiency table, or starts the characterization that covers the use, with
+   the Geom & MC tab's progress and cancel.  Returns whether a run started. */
+  bool startMcUpgrade();
+
 protected:
   virtual void render( Wt::WFlags<Wt::RenderFlag> flags ) override;
 
@@ -295,6 +309,9 @@ protected:
    a separate detector property the Monte Carlo never sees).  Everything #markEdited does except
    marking the response stale - offering to regenerate over one of these is just confusing. */
   void markEditedNoRegen();
+
+  /** Sets #m_pileupTauNote for the pile-up time as it is now typed. */
+  void updatePileupTauNote();
 
   /** Opens a dialog to upload the icon (an SVG) or, with `is_model`, the exterior model (glTF). */
   void startAppearanceUpload( const bool is_model );
@@ -467,6 +484,12 @@ protected:
    support, uncertainty, FWHM, total efficiency, energy range, diameter. */
   void fillInfoTable( const std::shared_ptr<const DetectorPeakResponse> &drf );
 
+  /** Shows the General tab's offer when `drf` (the working DRF) has a geometry CeeLo models but its
+   Monte-Carlo characterization falls short of #currentDetectorUse (CeeLoUtils::assessMcForUse) -
+   or, whatever the use, is a response made before the near-field total-efficiency table.  Hidden
+   while a run is going, and while the response is stale (its regeneration covers both). */
+  void updateMcUpgradeOffer( const std::shared_ptr<const DetectorPeakResponse> &drf );
+
   /** Footer "Generate Response": re-seeds the MC tool with the live edits (through the seed
    provider) and starts a generation.  Geometry-Modeled only.  Returns whether a generation actually
    started - a caller that wants to apply the result afterwards must not arm itself for a run that
@@ -510,6 +533,17 @@ protected:
   Wt::WLineEdit *m_name;
   Wt::WTextArea *m_description;
 
+  /** General tab: the pile-up resolving time (DetectorPeakResponse::pileupResolvingTime), in
+   microseconds; empty for none.  Left as it was shown, the DRF's value is kept as it is (with its
+   uncertainty, and whether it was fit); a new value is "entered". */
+  Wt::WLineEdit *m_pileupTau;
+  Wt::WText *m_pileupTauNote;
+
+  /** What #m_pileupTauNote says: with the time as the DRF has it (#m_pileupTauOrigText), and once
+   it is edited (see #updatePileupTauNote). */
+  std::string m_pileupTauOrigText;
+  Wt::WString m_pileupTauOrigNote, m_pileupTauEditedNote;
+
   /** General tab: the instrument's icon and exterior model as currently set (see DrfAppearance);
    nullptr for none.  Seeded from the DRF; changed only by the upload and remove buttons. */
   std::shared_ptr<const DrfAppearance> m_appearance;
@@ -530,6 +564,14 @@ protected:
 
   /** An edit landed while another tab was showing; the General tab refreshes on its next visit. */
   bool m_generalStale;
+
+  /** General tab: the "Monte Carlo falls short of the current use" offer (see #updateMcUpgradeOffer);
+   the row is hidden when there is nothing to offer, which is #m_mcUpgrade being null. */
+  Wt::WContainerWidget *m_mcUpgradeRow;
+  Wt::WText *m_mcUpgradeText;
+  Wt::WPushButton *m_mcUpgradeBtn;
+  std::shared_ptr<const CeeLoUtils::McAssessment> m_mcUpgrade;
+  std::shared_ptr<const DetectorPeakResponse> m_mcUpgradeDrf;  //the working DRF last assessed
 
   MakeMcResponseForDrf *m_mcTool;   //null for a fixed-geometry DRF (no Geom & MC tab)
   MakeFwhmForDrf *m_fwhmTool;

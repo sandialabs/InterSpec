@@ -1193,7 +1193,7 @@ void MakeFwhmForDrf::setEquationToChart()
     point.source_count_rate_uncertainty = 0;
     point.distance = 1.0*PhysicalUnits::meter;
     point.source_information = "";
-    point.peak_color = peak->lineColor();
+    point.peak_color = peak->lineColor().isDefault() ? std::string() : peak->lineColor().cssText( true );
     point.background_peak_area = 0;
     point.background_peak_live_time = 0;
     

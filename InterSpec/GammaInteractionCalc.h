@@ -44,6 +44,7 @@
 
 #include "SandiaDecay/SandiaDecay.h"
 
+#include "cascade/AngularCorrelation.h"   //CeeLo
 #include "geometry/ConvexSeparation.h"   //CeeLo
 
 #include "InterSpec/DetectorPeakResponse.h"
@@ -52,6 +53,7 @@
 class PeakDef;
 struct Material;
 class DetectorPeakResponse;
+namespace CeeLoUtils{ struct McUseNeeds; }
 
 namespace rapidxml
 {
@@ -454,6 +456,17 @@ double detector_face_plane_clearance( const GeometryType geometry, const double 
                                       const double distance );
 
 
+/** What a source/shielding assembly asks of the detector's Monte-Carlo characterization
+ (CeeLoUtils::assessMcForUse): its nearest approach to the detector face (#detector_face_clearance,
+ not below zero), whether it reaches beside or behind the face plane
+ (#detector_face_plane_clearance < 0), and total efficiency when cascade summing is used.
+ `outer_dims` as for #detector_face_clearance - zeros for a bare point source.
+ */
+CeeLoUtils::McUseNeeds detector_use_needs( const GeometryType geometry, const double outer_dims[3],
+                                           const double distance, const double offset_x,
+                                           const double offset_y, const bool total_efficiency );
+
+
 /** The solid of a source/shielding assembly's outermost shell in the assembly frame, in cm: a
  sphere, a cylinder along z (both cylinder orientations - only the detector moves for side-on), or
  a box.  `outer_dims` as for #detector_face_clearance (PhysicalUnits). */
@@ -540,6 +553,13 @@ struct PeakResultPlotInfo
   /** The background counts subtracted from the observed peak area, and its uncertainty. */
   double backgroundCounts = 0.0;
   double backgroundUncert = 0.0;
+
+  /** Of #expectedCounts, the random-summing (pile-up) counts summed into this peak from other
+   peaks' photons; zero unless the fit corrects for random summing. */
+  double randomSumInCounts = 0.0;
+
+  /** If the peak is a sum peak (PeakDef::isSumPeak); then #energy is the sum of its two energies. */
+  bool isSumPeak = false;
 
   /** `peak.lineColor()` */
   Wt::WColor peakColor;
@@ -639,14 +659,39 @@ struct PeakDetail
 
   /** True-coincidence (cascade) summing correction applied to this peaks
    expected counts (`correct_for_cascade_summing` option).  cascadeNetMult is
-   the emission-weighted net multiplier over the peaks source nuclides
-   (= C_out + C_in); the out/in decomposition is per the analytic engine.
+   the multiplier the peaks expected counts carry from it: the mean of each
+   sources multiplier, weighted by that sources uncorrected detected
+   contribution to the peak (a source that was not corrected counting as 1),
+   so expected counts = cascadeNetMult x what they would be uncorrected.
+   It splits as cascadeSummingOut + cascadeSummingIn, per the analytic engine.
+   For a volumetric (trace or self-attenuating) source the correction varies
+   over the source, and its multiplier is the same weighted mean over the
+   source's points (see GammaInteractionCalc::VolumetricCascadeLog).
    All 1.0/0.0 when the correction was not applied.
    */
   bool cascadeCorrApplied = false;
   double cascadeNetMult = 1.0;
   double cascadeSummingOut = 1.0;
   double cascadeSummingIn = 0.0;
+
+  /** Random-summing (pile-up) correction (`ShieldingSourceFitOptions::random_sum`).
+   #randomSumLossMult is the fraction of this peak's events not lost to summing with another pulse,
+   exp(-2 tau n) (n the true pulse rate), which multiplies the expected counts of its lines;
+   #randomSumInCounts the counts summed into the peak from pairs of other peaks' photons, tau*K
+   times SumPeakUtils::pileup_sum_in_factor.  1.0/0.0 when off.
+   */
+  bool randomSumCorrApplied = false;
+  double randomSumLossMult = 1.0;
+  double randomSumInCounts = 0.0;
+
+  /** For a sum peak (PeakDef::isSumPeak): its two energies, and of #expectedCounts, the counts from
+   the real lines of the fit's nuclides in it, and from those nuclides' decay cascades (both after
+   the random-summing loss); the rest is #randomSumInCounts.
+   */
+  bool isSumPeak = false;
+  double sumEnergies[2] = { 0.0, 0.0 };
+  double sumLineCounts = 0.0;
+  double sumCascadeCounts = 0.0;
   
   float backgroundCounts, backgroundCountsUncert;
   
@@ -1645,9 +1690,24 @@ public:
   DetectorPeakResponse::EffEval pointSourceFepEff( const double energy ) const;
   DetectorPeakResponse::EffEval pointSourceTotEff( const double energy ) const;
 
+  /** The acceptance-weighted direction moments of photons of `energy` from the point sources -
+   `fep` for full-energy detection, else any deposit - through the same model and geometry as
+   #pointSourceFepEff: the resolved response's ray fan, else the flat-disk cone.  They set the
+   finite-solid-angle gamma-gamma angular correlation of the cascade-summing correction
+   (CascadeSummingCalc::DirectionMomentsFcn).  False for a fixed-geometry DRF, whose geometry is
+   unknown (the correlation then takes its collinear limit).  Thread-safe.
+   */
+  bool pointSourceDirectionMoments( const double energy, const bool fep,
+                                    ceelo::DirectionMoments &moments ) const;
+
   /** The query geometry the point-source evaluations use: polar angle from the detector axis and
    azimuth of the source offsets, and the straight-line source-to-detector-face distance. */
   void pointSourceEvalGeometry( double &theta, double &phi, double &true_dist ) const;
+
+  /** What this fit asks of the detector's Monte-Carlo characterization at `params` (the shells'
+   fitted extents): see #detector_use_needs; total efficiency whenever cascade summing is computed
+   (lines or sum peaks). */
+  CeeLoUtils::McUseNeeds detectorUseNeeds( const std::vector<double> &params ) const;
 
   /** The crystal the model #pointSourceEffModel names places behind the detector face (both
    PhysicalUnits): the resolved response's crystal disk at its endcap offset
@@ -1679,6 +1739,51 @@ public:
    Hand this to `ShieldSourceInput::reuse_cascade_calc` when re-creating for the same scene.
    */
   const std::shared_ptr<const CascadeSummingCalc> &cascadeCalc() const;
+
+  /** True if a peak has an entry in the fit's model: a nuclide's gamma or x-ray, an annihilation
+   gamma, or a sum peak.  The one inclusion rule the forward models, the residuals, and the
+   efficiency covariance share, so their per-peak quantities line up.
+   */
+  static bool peakHasModelEntry( const PeakDef &peak );
+
+  /** Whether the fit corrects for random (pile-up) summing; see
+   ShieldingSourceFitCalc::RandomSumSpec.  When it does, the last fit parameter is the resolving
+   time, in microseconds (#randomSumParIndex).
+   */
+  bool randomSumEnabled() const;
+
+  /** Index of the resolving-time parameter (in microseconds); throws if #randomSumEnabled is false. */
+  size_t randomSumParIndex() const;
+
+  /** The resolving time (PhysicalUnits) at `params`; zero when the correction is off. */
+  double randomSumTime( const std::vector<double> &params ) const;
+
+  /** Whether the resolving time is a fit parameter (rather than held at the entered value). */
+  bool randomSumTimeIsFit() const;
+
+  /** The recorded count rate of the foreground spectrum (counts per PhysicalUnits time). */
+  double randomSumTotalRate() const;
+
+  /** The upper limit the resolving time is fit within (PhysicalUnits). */
+  double randomSumTimeUpper() const;
+
+  /** For each of #peaks: K, such that tau*K is the number of random-sum counts summed into that
+   peak from pairs of the foreground's peaks (SumPeakUtils::random_sum_k).  Empty when off. */
+  const std::vector<double> &randomSumK() const;
+
+  /** Notes on the sum peaks marked for the fit: those that could not be used, and why, and cautions
+   about those used that may not be modelled well (e.g., a cascade part that is not computed). */
+  const std::vector<std::string> &randomSumNotes() const;
+
+  /** The number of sum peaks in #peaks. */
+  size_t numSumPeaks() const;
+
+  /** For each of `createInput().foreground_peaks`: whether it is one of #peaks. */
+  const std::vector<bool> &inputPeakUsed() const;
+
+  /** Whether `peak` is a sum peak of this fit whose two lines are a decay cascade of a fit nuclide,
+   so its expected counts include cascade sums. */
+  bool sumPeakHasCascadePart( const PeakDef &peak ) const;
 
   const std::shared_ptr<const DetectorPeakResponse> &detector() const;
 
@@ -1862,6 +1967,9 @@ public:
   //  order, so it is not a property of any one peak and cannot be read as a
   //  pull-vs-energy trend (see ShieldSourcePullTrend).  The full whitening
   //  matrix is still reported, on `ModelFitResults::efficiency_whitening`.
+  //  `random_sum_in_counts`, when non-null, holds for each of `peaks` (not just the included ones)
+  //  the random-sum counts summed into it (tau*K), added to its expected counts, but not
+  //  attributed to any source nuclide.
   static std::vector<PeakResultPlotInfo> expected_observed_chis(
                               const std::vector<PeakDef> &peaks,
                               const std::vector<PeakDef> &backgroundPeaks,
@@ -1869,7 +1977,8 @@ public:
                               std::vector<GammaInteractionCalc::PeakDetail> *log_info = nullptr,
                               const std::vector<double> *eff_frac_uncerts = nullptr,
                               const std::vector<std::pair<double,DetectorPeakResponse::EffFlag>> *eff_flags = nullptr,
-                              const std::vector<double> *eff_frac_uncerts_model = nullptr );
+                              const std::vector<double> *eff_frac_uncerts_model = nullptr,
+                              const std::vector<double> *random_sum_in_counts = nullptr );
 protected:
   
   void zombieCallback( const boost::system::error_code &ec );
@@ -1953,11 +2062,32 @@ protected:
    */
   std::vector<double> m_cascadePartnerAirMu;
 
+  /** The windows ({energy, tolerance} keV, as ceelo::PeakWindow) of the sum peaks whose two lines
+   are a decay cascade of a fit nuclide, for their
+   cascade-sum counts (CascadeSummingCalc::evaluateWindows with `report_pure_sums`); empty unless
+   correcting for random summing with such a sum peak.  #m_cascadeCalc is non-null when not empty.
+   */
+  std::vector<std::pair<double,double>> m_sumPeakWindows;  //{energy, tolerance}, keV
+
+  /** Random-summing state, set in #create; see the accessors of the same names. */
+  bool m_randomSum = false;
+  bool m_randomSumTimeFit = false;
+  double m_randomSumTotalRate = 0.0;
+  double m_randomSumTimeUpper = 0.0;
+  std::vector<double> m_randomSumK;
+  std::vector<std::string> m_randomSumNotes;
+  std::vector<bool> m_inputPeakUsed;
+
   /** One nuclide's point-source cascade correction, reduced to scalars.  See #m_cascadeCorrCache. */
   struct CascadeCorrEntry
   {
     double energy_keV = 0.0;
-    double c_net = 1.0, c_out = 1.0, c_in = 0.0;
+    double c_net = 1.0, c_in = 0.0;
+
+    /** For a sum-peak window (#m_sumPeakWindows): if it holds a line of the nuclide (then the c_
+     values apply to it), else its pure cascade-sum rate, per decay of the parent at the fit age. */
+    bool found = true;
+    double pure_sum_rate = 0.0;
   };
 
   /** Cross-evaluation memo of the point-source cascade corrections.
@@ -1989,6 +2119,13 @@ protected:
   mutable std::mutex m_cascadeCorrMutex;
   mutable std::map<std::pair<const SandiaDecay::Nuclide *,int>,
                    std::map<std::vector<double>,std::vector<CascadeCorrEntry>>> m_cascadeCorrCache;
+
+  /** Cross-evaluation memo of #m_sumPeakWindows' cascade results, on the same terms as
+   #m_cascadeCorrCache (whose mutex it shares); `CascadeCorrEntry::pure_sum_rate` is per decay of the
+   parent at the fit age.
+   */
+  mutable std::map<std::pair<const SandiaDecay::Nuclide *,int>,
+                   std::map<std::vector<double>,std::vector<CascadeCorrEntry>>> m_sumWindowCache;
 
   /** The volumetric-efficiency method actually used for this problem, after resolving
    `m_options.volumetric_eff_method` (Auto -> a concrete method) against the DRF.  Never
@@ -2053,6 +2190,9 @@ protected:
    #sm_point_eff_memo_max_entries bounds it regardless. */
   mutable std::mutex m_pointEffMutex;
   mutable std::map<double,DetectorPeakResponse::EffEval> m_pointFepEffMemo, m_pointTotEffMemo;
+  /** Per-(energy, fep) memo of #pointSourceDirectionMoments on the response's ray fan (the
+   flat-disk cone is closed-form and not memoised); guarded by #m_pointEffMutex. */
+  mutable std::map<std::pair<double,bool>,ceelo::DirectionMoments> m_pointDirMomentsMemo;
 
 public:
   /** Lines per source shell for the line path, as new chi2 functions pick it up: a cost/accuracy
@@ -2168,11 +2308,30 @@ public:
   template <typename T>
   PointSrcAttenContext<T> pointSourceAttenContext( const std::vector<T> &params ) const;
 
+  /** The parent's mean activity over a measurement of `real_time`, over its activity at the start:
+   (1 - exp(-lambda t)) / (lambda t).  Applied to the cascade sums when
+   `account_for_decay_during_meas` is set, as the lines get the equivalent correction.
+   */
+  static double decayDuringMeasurementFactor( const SandiaDecay::Nuclide *nuc, const double real_time );
+
+  /** What turns a pure cascade-sum rate of #m_cascadeCalc (per decay of a parent of unit activity at
+   age zero, aged to the cascades' enumeration age - CascadeSummingCalc::enumerationAge) into one per
+   unit activity of the parent at the fit age: 1/exp(-lambda * enumeration age).  Zero for a parent
+   that has fully decayed. */
+  double pureSumPerParent( const SandiaDecay::Nuclide *nuc, const double age ) const;
+
   /** Multiplies each entry of a single nuclides cluster map (keyed exactly by
    the #observedPeakEnergyWidths energies) by that nuclides cascade-summing
-   net correction at the fit geometry.  No-op when #m_cascadeCalc is null.
-   When `log_info` is provided (the logging double path), the per-peak
-   cascade fields are also filled.
+   net correction at the fit geometry - every entry when correcting for cascade
+   summing, else only the sum-peak windows' (#m_sumPeakWindows).  No-op when
+   #m_cascadeCalc is null.
+   When `corrected_lines` is provided (the logging double path), it receives each entry it
+   corrected, with the summing-in part of that entry's multiplier (the calculation log weights
+   them over every source of the line - see #energy_chi_contributions).
+
+   If `pure_sums` is non-null, it receives, for each sum-peak window holding no line of the
+   nuclide, the rate of the nuclide's cascade sums detected in it (shielding, air, and detector
+   included), per unit activity of the nuclide at `age` - so the caller multiplies by the activity.
    Defined in GammaInteractionCalc_imp.hpp.
    */
   template <typename T>
@@ -2180,7 +2339,8 @@ public:
                                  const SandiaDecay::Nuclide *nuclide,
                                  const T &age,
                                  const PointSrcAttenContext<T> &atten_ctx,
-                                 std::vector<GammaInteractionCalc::PeakDetail> *log_info ) const;
+                                 std::map<double,double> *corrected_lines,
+                                 std::map<double,T> *pure_sums = nullptr ) const;
 
 protected:
   

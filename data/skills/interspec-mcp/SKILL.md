@@ -69,7 +69,7 @@ If the server is `InterSpec-mcp-stdio` (launched by your MCP client, rather than
 
 ### Peak Validation
 - `escape_peak_check` - Check if a peak is a single/double escape peak of a higher-energy parent (parents below 1022 keV cannot pair-produce), or a detector K x-ray escape peak (Ge for HPGe, I for NaI, ...).
-- `sum_peak_check` - Check if a peak is a cascade-sum (gamma-gamma, or EC/IC x-ray + gamma), random-sum (pile-up), or both; gives the expected random-sum rate when the pile-up rate can be measured.
+- `sum_peak_check` - Check if a peak is a cascade-sum (gamma-gamma, or EC/IC x-ray + gamma), random-sum (pile-up), or both; gives the expected random-sum rate when the pile-up rate can be measured.  Its `userLabel`, given to `edit_analysis_peak` as `source`, marks the peak as a sum peak (used by the activity fit's random-summing correction).
 - `compton_scatter_peak_check` - Check if a peak, or a broad feature with no fitted peak, is a backscatter peak or Compton edge of a higher-energy peak.
 - `beta_continuum_check` - Deterministic check for a pure-beta-emitter (bremsstrahlung) continuum; background-subtracts the foreground and grades the net continuum shape (requires a background loaded). Returns candidate pure-beta nuclides consistent with the observed termination energy.
 - `peak_based_relative_efficiency` - Validate source ID by checking if peak areas are consistent with a smooth relative efficiency curve. Run on one nuclide at a time. See [interspec-nuclide-id](../interspec-nuclide-id/SKILL.md).
@@ -105,6 +105,10 @@ See the [interspec-activity-fit](../interspec-activity-fit/SKILL.md) sub-skill f
 - `get_isotopics_config_schema` - Full schema and valid values for all fields.
 See the [interspec-isotopics](../interspec-isotopics/SKILL.md) sub-skill for detailed workflow.
 
+### Detector Efficiency (DRF) Characterization
+- `drf_set_detector_geometry`, `drf_add_foreground`, `drf_list`, `drf_update_source`, `drf_remove`, `drf_fit_peak_shape`, `drf_fit`, `drf_chart_image`, `drf_geometry_image`, `drf_generate_mc_response`, `drf_save`, `drf_workspace_load` - Make a detector response function from spectra of calibration sources of known activity: describe the detector, add each source spectrum with its certificate values, fit the efficiency and FWHM, and save. Sources are given as on their certificate (the tools do the decay); detector internals are never guessed.
+See the [interspec-drf](../interspec-drf/SKILL.md) sub-skill for detailed workflow.
+
 ### Energy Calibration
 - `fit_energy_calibration` - Fit energy calibration using known peaks. Supports gain-only fit with propagation.
 - `save_energy_cal_checkpoint` / `restore_energy_cal_checkpoint` - Checkpoint and restore energy calibration state.
@@ -135,6 +139,12 @@ See the [interspec-energy-cal](../interspec-energy-cal/SKILL.md) sub-skill for d
 1. Load appropriate preset (`list_isotopics_presets`, `load_isotopics_preset`).
 2. Validate configuration and run `perform_isotopics_calculation`.
 3. See the [interspec-isotopics](../interspec-isotopics/SKILL.md) sub-skill.
+
+### Characterize a Detector's Efficiency (Make a DRF)
+1. `drf_set_detector_geometry` (ask for what is not known; or give only the diameter).
+2. For each calibration spectrum: `load_spectrum_file`, then `drf_add_foreground` with its sources as certified.
+3. `drf_fit_peak_shape` (one skew for all the peaks), `drf_fit`, `drf_chart_image`; mind coincidence summing for sources close to the detector.
+4. `drf_save`. See the [interspec-drf](../interspec-drf/SKILL.md) sub-skill.
 
 ### Adjust Energy Calibration
 1. Create checkpoints (peaks + energy cal).

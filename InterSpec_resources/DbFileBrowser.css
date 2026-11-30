@@ -39,7 +39,8 @@
   opacity: 0.4;
   margin-top: 1px;
   margin-left: 1px;
-  margin-right: 2px
+  margin-right: 2px;
+  filter: var(--interspec-icon-filter);  /* black glyphs, flipped by dark themes */
 }
 
 .DelSnapshotBtn:hover
@@ -121,4 +122,46 @@
 {
   margin-left: 5px;
   margin-top: 5px;
+}
+
+
+/* "Previous..." window: a checkbox on each state (and unsaved spectrum) row, shown in select mode,
+   where the per-row edit/delete/export icons are not. */
+.SnapshotBrowser .SnapshotSelectCb
+{
+  display: none;
+  margin-right: 3px;
+}
+
+.SnapshotBrowser.SelectMode .SnapshotSelectCb
+{
+  display: inline-block;
+}
+
+.SnapshotBrowser.SelectMode .DelSnapshotBtn
+{
+  display: none;
+}
+
+a.DelSnapshotBtn > img
+{
+  vertical-align: top;
+}
+
+.SnapshotSummary
+{
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  column-gap: 10px;
+  padding: 2px 4px;
+  border-top: solid 1px var(--interspec-border-color);
+  color: var(--interspec-label-color);
+}
+
+.SnapshotAllNone
+{
+  display: flex;
+  column-gap: 8px;
 }

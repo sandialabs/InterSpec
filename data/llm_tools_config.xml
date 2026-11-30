@@ -168,7 +168,7 @@ To fit several peaks in one ROI, give 'energy' as an array (a peak is fit at eac
               {"type": "string"},
               {"type": "array", "items": {"type": "string"}}
             ],
-            "description": "Optional: The parent nuclide (ex U235, I131, Ba133) or x-ray fluorescence element (ex Pb, U, W) or nuclear reaction (ex H(n,g)) assigned to the peak. For multiple energies, either one source for all peaks, or an array with one entry per energy (\"\" for none)."
+            "description": "Optional: The parent nuclide (ex U235, I131, Ba133) or x-ray fluorescence element (ex Pb, U, W) or nuclear reaction (ex H(n,g)) assigned to the peak; or, for a sum peak, its two energies joined by '+' (ex 'Co60 1173.23+1332.49 keV', 'Sum 661.66+1460.82 keV'). For multiple energies, either one source for all peaks, or an array with one entry per energy (\"\" for none)."
           },
           "roiLowerEnergy": {
             "type": "number",
@@ -253,7 +253,7 @@ A refit may adjust values you set; to lock a value, also set its fitFor flag to 
           },
           "source": {
             "type": "string",
-            "description": "Assign source (e.g., 'Ba133', 'Co60 1332.49 keV', 'Pb' for x-ray, 'H(n,g)' for reaction)."
+            "description": "Assign source (e.g., 'Ba133', 'Co60 1332.49 keV', 'Pb' for x-ray, 'H(n,g)' for reaction), or mark it as a sum peak of two energies (e.g., 'Ba133 80.998+356.013 keV', or 'Sum 661.66+1460.82 keV' for a random sum of two sources; sum_peak_check's 'userLabel' is in this form)."
           },
           "color": {
             "type": "string",
@@ -479,7 +479,7 @@ Continuum types (number of coefficients): NoOffset, Constant (1), Linear (2), Qu
   </Tool>
 
   <Tool name="sum_peak_check">
-    <Description>Check if a peak at the specified energy is a sum peak - two lower-energy photons detected together.  'sumType' is CascadeSum (true coincidence of photons from one decay - a gamma cascade, an electron-capture or conversion K x-ray with a gamma, two K x-rays, or annihilation with a gamma; needs the source close, typically &lt;15 cm), RandomSum (pile-up of photons from different decays; the only way a line sums with itself, except a K x-ray line, which one decay can emit twice), CascadeAndRandomSum (both contribute substantially), Unknown, or NotASumPeak; 'reason' says why.  Cascades are only found for a nuclide assigned to at least one of the two peaks.  The pile-up rate is measured from self-sum (2E) peaks of strong lines when possible, giving 'expectedRandomSumCps' to compare with 'observedSumCps'.  'otherSourcesWithLinesAtThisEnergy' lists sources whose own lines could explain the peak instead.  Give a 'distance' over 15 cm to rule out cascade sums.</Description>
+    <Description>Check if a peak at the specified energy is a sum peak - two lower-energy photons detected together.  'sumType' is CascadeSum (true coincidence of photons from one decay - a gamma cascade, an electron-capture or conversion K x-ray with a gamma, two K x-rays, or annihilation with a gamma; needs the source close, typically &lt;15 cm), RandomSum (pile-up of photons from different decays; the only way a line sums with itself, except a K x-ray line, which one decay can emit twice), CascadeAndRandomSum (both contribute substantially), Unknown, or NotASumPeak; 'reason' says why.  Cascades are only found for a nuclide assigned to at least one of the two peaks.  The pile-up rate is measured from self-sum (2E) peaks of strong lines when possible, giving 'expectedRandomSumCps' to compare with 'observedSumCps'.  'otherSourcesWithLinesAtThisEnergy' lists sources whose own lines could explain the peak instead.  Give a 'distance' over 15 cm to rule out cascade sums.  To mark the peak as a sum peak - e.g., so the activity fit can use it when correcting for random summing - pass 'userLabel' as the 'source' of edit_analysis_peak.</Description>
     <ParametersSchema>{
       "type": "object",
       "properties": {
@@ -1542,6 +1542,24 @@ Further investigation of top returned candidates is required to make sure they m
             "same_age_isotopes": {
               "type": "boolean",
               "description": "Isotopes of the same element share age (e.g., U235 and U238). Default: true"
+            },
+            "correct_for_cascade_summing": {
+              "type": "boolean",
+              "description": "Correct for true-coincidence (cascade) summing; needs a detector efficiency function with total-efficiency information. Default: false"
+            },
+            "correct_for_random_summing": {
+              "type": "boolean",
+              "description": "Correct for random (pile-up) summing; sum peaks (source like 'Cs137 661.66+661.66 keV') given in peak_energies determine the resolving time. Default: false"
+            },
+            "fit_random_sum_time": {
+              "type": "boolean",
+              "description": "Fit the random-summing resolving time from the sum peaks (else random_sum_time_us is used). Default: true"
+            },
+            "random_sum_time_us": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 50,
+              "description": "Random-summing resolving time in microseconds, used when not fit (and the starting value when fit). Default: 0 - the detector efficiency function's own resolving time, if it has one (detector_efficiency_function_info shows it), else none"
             }
           }
         }
@@ -1682,6 +1700,24 @@ Further investigation of top returned candidates is required to make sure they m
       "include_assumed_drf_uncert": {
         "type": "boolean",
         "description": "For `set_fit_options`: also use an efficiency uncertainty that is assumed for a detector response stating none of its own (e.g., GADRAS detectors). Default: false - then only the geometry-model part of such a detector's uncertainty is used. The fit result's `fit_configuration.fit_options.drf_uncert_used` says what was used ('None', 'Stated', 'GeometryModelOnly', or 'IncludesAssumed')."
+      },
+      "correct_for_cascade_summing": {
+        "type": "boolean",
+        "description": "For `set_fit_options`: correct predicted peak counts for true-coincidence (cascade) summing - matters for cascade emitters (Co60, Ba133, Eu152, Na22, ...) within ~15 cm. Needs a detector efficiency function with total-efficiency information (a Monte-Carlo characterization). Default: false."
+      },
+      "correct_for_random_summing": {
+        "type": "boolean",
+        "description": "For `set_fit_options`: correct predicted peak counts for random (pile-up) summing - every peak keeps exp(-2 tau n) of its counts (tau the resolving time, n the true pulse rate, a little above the recorded rate at high rates), and random sums of the peaks' photons are added to the peaks they fall on. Peaks marked as sum peaks (source like 'Cs137 661.66+661.66 keV') and used for the fit determine tau. Matters at high dead time. Default: false."
+      },
+      "fit_random_sum_time": {
+        "type": "boolean",
+        "description": "For `set_fit_options`: fit the random-summing resolving time from the sum peaks used in the fit (if there are any; else `random_sum_time_us` is used). Default: true."
+      },
+      "random_sum_time_us": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 50,
+        "description": "For `set_fit_options`: the random-summing resolving time, in microseconds - used when not fit, and the starting value when fit; 0 uses the detector efficiency function's own, if it has one (one made with a summing correction does). Digital electronics with pile-up rejection: typically 0.3-1 us; analog: a few us."
       }
     },
     "required": ["operation"],
@@ -1812,7 +1848,11 @@ Further investigation of top returned candidates is required to make sure they m
             { "required": ["background_peak_subtract"] },
             { "required": ["same_age_isotopes"] },
             { "required": ["drf_uncert_method"] },
-            { "required": ["include_assumed_drf_uncert"] }
+            { "required": ["include_assumed_drf_uncert"] },
+            { "required": ["correct_for_cascade_summing"] },
+            { "required": ["correct_for_random_summing"] },
+            { "required": ["fit_random_sum_time"] },
+            { "required": ["random_sum_time_us"] }
           ]
         }
       }
@@ -2879,6 +2919,668 @@ Output notes:
     }</ParametersSchema>
     <AvailableFor>
       <Agent>SpectrumTimeHistory</Agent>
+      <Agent>McpServer</Agent>
+    </AvailableFor>
+  </Tool>
+
+  <!-- Building a detector efficiency function (DRF) from calibration-source spectra: the DRF
+       workspace tools; see LlmDrfTool.h -->
+  <Tool name="drf_set_detector_geometry">
+    <Description>Describe the detector being characterized, for the DRF workspace: the detector efficiency function being built from calibration-source spectra with the drf_* tools. Each call replaces the description: it starts from seed_from (if given) and applies the fields given - so to change part of what the workspace has, give seed_from with source workspace and just that part. A field name that is not one of the tool's is an error, not ignored. Either give the full geometry (crystal_material, shape, dimensions, and what is known of dead layers and the endcap), which lets points taken at different or close distances fall on one curve; or give just detector_diameter (and setback), which treats the detector as a flat disk. All lengths are strings with units, like "63.5 mm". Do NOT guess dimensions, dead layers, endcap gaps, or materials that the user or the detector documentation has not given: leave them out and ask the user, or fall back to detector_diameter only. The result echoes every value with its origin (given, seeded, or assumed_default), gives derived values (active crystal volume, the diameter the DRF is quoted against - its active crystal face - and the face-to-crystal and face-to-active-crystal distances, the latter the DRF's setback), and, when the description is not a valid geometry, lists the problems with the field at fault - in which case nothing was changed. Source distances are always measured from the front face of the detector (its endcap).</Description>
+    <ParametersSchema>{
+      "type": "object",
+      "properties": {
+        "seed_from": {
+          "type": "object",
+          "description": "Optional: what to start from. Fields given in this call replace what the seed has.",
+          "properties": {
+            "source": {
+              "type": "string",
+              "enum": [
+                "current_drf",
+                "library_drf",
+                "file",
+                "workspace"
+              ],
+              "description": "current_drf: the detector efficiency function now loaded; library_drf: one named by identifier (see available_detector_efficiency_functions); file: a detector file with a geometry (ANGLE .outx/.detx, GADRAS Detector.dat, or an InterSpec DRF XML/N42) at path; workspace: the description the workspace already has, to change part of it."
+            },
+            "identifier": {
+              "type": "string",
+              "description": "For library_drf: the name of the detector efficiency function."
+            },
+            "path": {
+              "type": "string",
+              "description": "For file: the path of the detector file."
+            }
+          },
+          "required": [
+            "source"
+          ]
+        },
+        "crystal_material": {
+          "type": "string",
+          "description": "The crystal material, e.g. HPGe, NaI, LaBr3, CZT, CsI, BGO, CeBr3, SrI2."
+        },
+        "shape": {
+          "type": "string",
+          "enum": [
+            "cylinder",
+            "coaxial",
+            "box"
+          ],
+          "description": "cylinder; coaxial (a cylinder that may have a bore hole, as a coaxial HPGe); or box (rectangular, as most CZT)."
+        },
+        "diameter": {
+          "type": "string",
+          "description": "Cylinder or coaxial: the crystal diameter."
+        },
+        "length": {
+          "type": "string",
+          "description": "The crystal length, along the detector axis (front to back)."
+        },
+        "width": {
+          "type": "string",
+          "description": "Box only: the crystal width (across the face)."
+        },
+        "height": {
+          "type": "string",
+          "description": "Box only: the crystal height (across the face)."
+        },
+        "front_edge_radius": {
+          "type": "string",
+          "description": "Cylinder or coaxial, optional: the radius of the rounded front edge (bulletization) of the crystal."
+        },
+        "bore": {
+          "type": "object",
+          "description": "Coaxial only, optional: the bore (core) hole, from the back of the crystal; needs both diameter and depth. With seed_from, only the parts given are changed; an empty object says there is no bore.",
+          "properties": {
+            "diameter": {
+              "type": "string",
+              "description": "The bore diameter."
+            },
+            "depth": {
+              "type": "string",
+              "description": "The bore depth."
+            },
+            "rounded_tip": {
+              "type": "boolean",
+              "description": "Whether the end of the bore is rounded. Default false."
+            }
+          }
+        },
+        "dead_layer": {
+          "type": "object",
+          "description": "Cylinder or coaxial, optional: the inactive (dead) layer of the crystal. With seed_from, only the side given is changed; an empty object says there is none.",
+          "properties": {
+            "front": {
+              "type": "string",
+              "description": "Dead layer thickness on the front face."
+            },
+            "side": {
+              "type": "string",
+              "description": "Dead layer thickness on the side."
+            }
+          }
+        },
+        "layers": {
+          "type": "array",
+          "description": "Optional: what surrounds the crystal, innermost first - e.g. the vacuum gap between crystal and endcap, a crystal holder (cup), and the endcap or window. The front thicknesses add up to the distance from the detector face to the crystal. Given, it replaces all the layers of seed_from; an empty array says there are none.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "material": {
+                "type": "string",
+                "description": "A material name or chemical formula (see get_materials), e.g. \"Al\", \"Be\", \"Cu\"; \"vacuum\" for a gap; or a generic attenuator as \"AN=13, AD=0.27 g/cm2\" (atomic number and areal density)."
+              },
+              "front": {
+                "type": "string",
+                "description": "Thickness in front of the crystal."
+              },
+              "side": {
+                "type": "string",
+                "description": "Thickness around the side of the crystal."
+              },
+              "back": {
+                "type": "string",
+                "description": "Optional: thickness of a plate behind the crystal."
+              }
+            },
+            "required": [
+              "material"
+            ]
+          }
+        },
+        "collimator": {
+          "type": "object",
+          "description": "Optional: a side shield (collimator) around the detector; needs its material and thickness. With seed_from, only the parts given are changed; an empty object says there is none.",
+          "properties": {
+            "material": {
+              "type": "string",
+              "description": "The collimator material, e.g. \"Pb\" or \"W\"."
+            },
+            "thickness": {
+              "type": "string",
+              "description": "Its thickness (radially)."
+            },
+            "extension": {
+              "type": "string",
+              "description": "Optional: how far it extends past the front face."
+            }
+          }
+        },
+        "detector_diameter": {
+          "type": "string",
+          "description": "Diameter-only description: the crystal diameter. Not with the full-geometry fields."
+        },
+        "setback": {
+          "type": "string",
+          "description": "Diameter-only description, optional: how far the crystal is behind the detector face."
+        },
+        "efficiency_multiple": {
+          "type": "number",
+          "description": "Optional: the number of identical detector elements summed into one spectrum (or an empirical scale); default 1."
+        }
+      },
+      "required": []
+    }</ParametersSchema>
+    <AvailableFor>
+      <Agent>McpServer</Agent>
+    </AvailableFor>
+  </Tool>
+
+  <Tool name="drf_add_foreground">
+    <Description>Add the currently displayed foreground spectrum to the DRF workspace as a calibration measurement, with the calibration source(s) that were in front of the detector. For each spectrum file: load it as the Foreground with load_spectrum_file (and its Background, if there is one), then call this, then look at the peaks (get_spectrum_image, get_peaks) and fix any with the peak tools, calling this again if they changed. Only the displayed foreground and its displayed background can be added; the workspace keeps a copy, so the entry survives loading the next file. Adding the same spectrum again replaces its entry. By default, peaks are fit here for each declared source that has no analysis peaks on the foreground yet (as add_analysis_peaks_for_source does), and peaks already there are used as they are. If a background is displayed, a peak is fit in it at each source peak energy, with the mean and width of the source peak held, and it is subtracted when significant. Give each source activity and reference date exactly as on its certificate: the tool decays it to the start of the measurement. Never do decay arithmetic yourself, and never estimate an activity, date, or distance - ask the user. The result gives each source as given and at the measurement, and for each peak its status (used, no_source_gammas, no_net_area, needs_unusable_source) and absolute efficiency, so a wrong activity, date, or distance shows at once.</Description>
+    <ParametersSchema>{
+      "type": "object",
+      "properties": {
+        "sources": {
+          "type": "array",
+          "description": "The calibration source(s) in this measurement; one per nuclide.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "nuclide": {
+                "type": "string",
+                "description": "The source nuclide, e.g. \"Cs137\", \"Eu152\"."
+              },
+              "activity": {
+                "type": "string",
+                "description": "The activity with units, as stated on the certificate at reference_date, e.g. \"370.3 kBq\" or \"10.01 uCi\"."
+              },
+              "activity_uncertainty": {
+                "type": "string",
+                "description": "Optional: the stated uncertainty of the activity, as a percentage (\"0.6 %\") or an activity (\"2.2 kBq\"). Needs coverage_factor."
+              },
+              "coverage_factor": {
+                "type": "number",
+                "description": "The coverage factor (k) the uncertainty is stated at: 1 for one standard deviation, 2 for the usual ~95% expanded uncertainty. Read it from the certificate; if it does not say, ask the user."
+              },
+              "reference_date": {
+                "type": "string",
+                "description": "The date the activity is for, as on the certificate: ISO format YYYY-MM-DD, or with a time YYYY-MM-DDTHH:MM:SS (taken to be on the same clock as the spectrum start time). The activity is decayed from it to the start of the measurement. Give the word \"measurement\" instead only if the activity given already is as of this measurement. Do not guess a date: ask the user."
+              },
+              "age_at_reference": {
+                "type": "string",
+                "description": "Optional: how old the source material was at reference_date, e.g. \"2 y\"; only matters for nuclides whose spectrum changes as progeny grow in (e.g. Th228, Ra226, U232). If not given, a typical age is assumed and said so."
+              },
+              "distance": {
+                "type": "string",
+                "description": "Distance from the source to the front face of the detector, with units, e.g. \"20.5 cm\"."
+              },
+              "distance_uncertainty": {
+                "type": "string",
+                "description": "Optional: the 1-sigma uncertainty of the distance, e.g. \"1 mm\"."
+              },
+              "shielding": {
+                "type": "object",
+                "description": "Optional: material between the source and the detector that is not part of the detector (e.g. the source capsule window): either material and thickness, or atomic_number and areal_density_g_cm2. An empty object says there is none.",
+                "properties": {
+                  "material": {
+                    "type": "string",
+                    "description": "A material name or chemical formula (see get_materials), e.g. \"Al\", \"PMMA\"; with thickness."
+                  },
+                  "thickness": {
+                    "type": "string",
+                    "description": "The thickness of the material, with units, e.g. \"1 mm\"."
+                  },
+                  "atomic_number": {
+                    "type": "number",
+                    "description": "In place of a material: the atomic number of a generic shield, 1 to 98; with areal_density_g_cm2."
+                  },
+                  "areal_density_g_cm2": {
+                    "type": "number",
+                    "description": "The areal density of the generic shield, in g/cm2."
+                  }
+                }
+              },
+              "note": {
+                "type": "string",
+                "description": "Optional: where the values are from - certificate number, source serial number, supplier. Recorded with the result."
+              }
+            },
+            "required": [
+              "nuclide",
+              "activity",
+              "reference_date",
+              "distance"
+            ]
+          }
+        },
+        "fit_peaks_for_sources": {
+          "type": "boolean",
+          "description": "Optional. Not given: fit peaks only for declared sources that have no analysis peaks yet. true: fit the peaks of every declared source again (replacing existing peaks they overlap). false: fit nothing; use the peaks as they are."
+        },
+        "background": {
+          "type": "string",
+          "enum": [
+            "displayed",
+            "none"
+          ],
+          "description": "Optional: \"displayed\" (default) uses the displayed background spectrum, if there is one; \"none\" ignores it."
+        },
+        "background_min_significance": {
+          "type": "number",
+          "description": "Optional: how many sigma a fitted background peak must be for it to be subtracted; default 2. The area fit is reported either way."
+        },
+        "measurement_date": {
+          "type": "string",
+          "description": "Optional: the date (ISO, YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS) of the measurement, only for a spectrum file that has no start time; an error for a file that has one."
+        }
+      },
+      "required": [
+        "sources"
+      ]
+    }</ParametersSchema>
+    <AvailableFor>
+      <Agent>McpServer</Agent>
+    </AvailableFor>
+  </Tool>
+
+  <Tool name="drf_list">
+    <Description>List the DRF workspace: how the detector is described, each calibration spectrum added (its entry id, file, sources as given and as decayed to the measurement, and number of efficiency points), and the last fit.</Description>
+    <ParametersSchema>{
+      "type": "object",
+      "properties": {
+        "include_peaks": {
+          "type": "boolean",
+          "description": "Optional: also give the peaks of each entry (status and absolute efficiency) and the background peaks fit for it. Default false."
+        }
+      },
+      "required": []
+    }</ParametersSchema>
+    <AvailableFor>
+      <Agent>McpServer</Agent>
+    </AvailableFor>
+  </Tool>
+
+  <Tool name="drf_update_source">
+    <Description>Correct a calibration source of an entry in the DRF workspace - its activity, uncertainty, reference date, age, distance, shielding, or note - without loading the spectrum again. Only the fields given are changed; everything else of the source stays as it was described (a new activity keeps the uncertainty and coverage factor stated before, unless they are given too). An empty string for activity_uncertainty, age_at_reference, or distance_uncertainty takes it away, as does an empty object for shielding. Each field is as described for drf_add_foreground's sources. The efficiency points of the entry are recomputed and returned; call drf_fit afterwards.</Description>
+    <ParametersSchema>{
+      "type": "object",
+      "properties": {
+        "entry": {
+          "type": "integer",
+          "description": "The entry id (see drf_list); can be left out if the workspace has one entry."
+        },
+        "nuclide": {
+          "type": "string",
+          "description": "Which source of the entry to change; needed only if the entry has more than one source. The nuclide itself can not be changed."
+        },
+        "activity": { "type": "string" },
+        "activity_uncertainty": { "type": "string" },
+        "coverage_factor": { "type": "number" },
+        "reference_date": { "type": "string" },
+        "age_at_reference": { "type": "string" },
+        "distance": { "type": "string" },
+        "distance_uncertainty": { "type": "string" },
+        "shielding": {
+          "type": "object",
+          "properties": {
+            "material": { "type": "string" },
+            "thickness": { "type": "string" },
+            "atomic_number": { "type": "number" },
+            "areal_density_g_cm2": { "type": "number" }
+          }
+        },
+        "note": { "type": "string" }
+      },
+      "required": []
+    }</ParametersSchema>
+    <AvailableFor>
+      <Agent>McpServer</Agent>
+    </AvailableFor>
+  </Tool>
+
+  <Tool name="drf_remove">
+    <Description>Remove entries from the DRF workspace by id, or clear the whole workspace (its entries, detector description, and fit) with all: true.</Description>
+    <ParametersSchema>{
+      "type": "object",
+      "properties": {
+        "entries": {
+          "type": "array",
+          "items": {
+            "type": "integer"
+          },
+          "description": "The ids of the entries to remove (see drf_list)."
+        },
+        "all": {
+          "type": "boolean",
+          "description": "true to clear the whole workspace."
+        }
+      },
+      "required": []
+    }</ParametersSchema>
+    <AvailableFor>
+      <Agent>McpServer</Agent>
+    </AvailableFor>
+  </Tool>
+
+  <Tool name="drf_fit">
+    <Description>Fit the intrinsic full-energy-peak efficiency curve of the detector, and its FWHM, to the efficiency points of the DRF workspace. Needs the detector described (drf_set_detector_geometry) and at least one spectrum added (drf_add_foreground). Entries or single points can be left out of the fit; they are still compared with the curve, so fitting the spectra of some distances (fit_entries) and seeing how well the others are predicted is one call. Returns the coefficients, chi2, the calibrated energy range, the FWHM, and for every point whether the curve was fit to it (and why not), its residual and pull against the curve, and the ratio of its measured efficiency to what the resulting DRF gives at its energy and distance, with a summary per source. With a Monte Carlo response, monte_carlo_correction gives how far the lines scatter beyond their own uncertainties (line_scatter_percent, estimated from the points), which correcting the response to the points allows for. Fast; no Monte Carlo is run. Options not given keep their current values (the last fit's, or a loaded file's; fit_options in the result); a list given replaces the current one, and an empty array clears it. Coincidence summing in the calibration spectra goes into the efficiency unless summing_correction is set: then each point is divided by its summing factor (cascade summing from the decay scheme and the detector's total efficiency, which needs a Monte Carlo response - drf_generate_mc_response, quick is enough; random summing from one pile-up resolving time for the detector, fit to the sum peaks the spectra have or entered), the factors are in the points table, and the saved DRF carries the resolving time for the Activity/Shielding fit. Summing matters most for cascade nuclides (Co60, Eu152, Ba133, Na22, ...) close to the detector, and at high count rates; it is computed from the DRF the uncorrected points give, with the Monte Carlo response's total efficiency, so call drf_fit again after generating a response.</Description>
+    <ParametersSchema>{
+      "type": "object",
+      "properties": {
+        "efficiency_terms": {
+          "type": "integer",
+          "description": "Optional: the number of terms of the efficiency equation, 1 to 8; 0 for the default, two fewer than the number of points fit to, at most 7."
+        },
+        "energy_units": {
+          "type": "string",
+          "enum": [
+            "MeV",
+            "keV"
+          ],
+          "description": "Optional: the energy units of the efficiency equation; initially MeV."
+        },
+        "fwhm_form": {
+          "type": "string",
+          "enum": [
+            "gadras",
+            "sqrt_polynomial",
+            "sqrt_energy_plus_inverse",
+            "constant_plus_sqrt_energy"
+          ],
+          "description": "Optional: the FWHM functional form; initially gadras."
+        },
+        "fwhm_terms": {
+          "type": "integer",
+          "description": "Optional, for sqrt_polynomial: the number of terms; 0 for the default."
+        },
+        "air_attenuation": {
+          "type": "boolean",
+          "description": "Optional: correct for the air between each source and the detector (true unless set false)."
+        },
+        "fit_entries": {
+          "type": "array",
+          "items": {
+            "type": "integer"
+          },
+          "description": "Optional: fit the curve only to these entries (ids); the others - and any added later - are compared with it. Not with exclude_entries; empty to fit every entry."
+        },
+        "exclude_entries": {
+          "type": "array",
+          "items": {
+            "type": "integer"
+          },
+          "description": "Optional: leave these entries (ids) out of the fit; they are still compared with the curve."
+        },
+        "exclude_points": {
+          "type": "array",
+          "description": "Optional: single points to leave out of the fit; they are still compared with the curve. One that matches no point is warned of.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "entry": {
+                "type": "integer"
+              },
+              "energy_keV": {
+                "type": "number",
+                "description": "The energy of the point, within 0.5 keV."
+              }
+            },
+            "required": [
+              "entry",
+              "energy_keV"
+            ]
+          }
+        },
+        "summing_correction": {
+          "type": "boolean",
+          "description": "Optional: correct each point for true-coincidence (cascade) and random (pile-up) summing in its spectrum (false unless set). Needs the detector's total efficiency: its full geometry and a Monte Carlo response (drf_generate_mc_response; quick is enough)."
+        },
+        "fit_resolving_time": {
+          "type": "boolean",
+          "description": "Optional, with summing_correction: fit the pile-up resolving time to the sum peaks marked in the spectra (true unless set false); one time for the detector. With no sum peaks, or false, resolving_time_us is used."
+        },
+        "resolving_time_us": {
+          "type": "number",
+          "description": "Optional, with summing_correction: the pile-up resolving time, in microseconds (typically 0.5 to 2 for HPGe electronics with pile-up rejection); used when it is not fit. 0 for none: random summing is then corrected for only if the time is fit."
+        }
+      },
+      "required": []
+    }</ParametersSchema>
+    <AvailableFor>
+      <Agent>McpServer</Agent>
+    </AvailableFor>
+  </Tool>
+
+  <Tool name="drf_fit_peak_shape">
+    <Description>Fit one peak shape - a skew - to the peaks of the spectra in the DRF workspace together, then refit every peak with it held: the strong peaks set the tails (about a percent of a peak's area, more at low energy) that the weak ones could not. Do it once the spectra are added and their ROIs are right (about 3.5 FWHM below a strong peak and 3 above), and before drf_fit; it is the counterpart of the skew fit in InterSpec's Make Detector Response tool. The shape is recorded in the peak fit preferences the DRF is saved with, so peaks fit later with that DRF, and for spectra added afterwards, get it (peaks an entry already had keep theirs: drf_list marks it own_peak_shape). The displayed foreground, if it is an entry, shows its refit peaks. Try two or three skew_types (GaussExp first for HPGe; NoSkew puts the peaks back to Gaussians) and keep the lowest mean_roi_chi2_per_dof - the simpler when close. For the GADRAS types the tail amplitudes are fit, and the powers too when the peaks span 100 keV or more; parameters_held lists what was held. A shape of the same type already there is refined. Fit to the strongest ROIs (max_rois); it can take a minute or more, and other calls wait for it. The shape depends on count rate: fit the detector's to the low-dead-time spectra (fit_entries), and give a high-dead-time spectrum its own (fit_entries and apply_to_entries both that entry).</Description>
+    <ParametersSchema>{
+      "type": "object",
+      "properties": {
+        "skew_type": {
+          "type": "string",
+          "enum": ["NoSkew", "ExGauss", "GaussExp", "CrystalBall", "ExpGaussExp", "DoubleSidedCrystalBall", "GaussPlusExGauss", "DoubleExGauss", "VoigtPlusExGauss", "GadrasGeneric", "GadrasCZT"],
+          "description": "The peak shape to fit."
+        },
+        "fit_to": {
+          "type": "string",
+          "enum": ["source_peaks", "all_peaks"],
+          "description": "Optional: which peaks the shape is fit to - the ROIs of the declared sources' peaks (source_peaks, default), or every fit peak of the spectra. Every peak is refit with the shape either way."
+        },
+        "fit_entries": {
+          "type": "array",
+          "items": { "type": "integer" },
+          "description": "Optional: the entry ids (see drf_list) whose peaks the shape is fit to; default all. Leave a spectrum out when its count rate was so high that its peaks are distorted. The peaks of every entry are refit with the shape."
+        },
+        "apply_to_entries": {
+          "type": "array",
+          "items": { "type": "integer" },
+          "description": "Optional: the entry ids whose peaks are given the shape and refit; default all, and the shape is then the detector's, which the DRF records. Not all: the shape is those entries' own (e.g. one at high dead time), and the DRF does not record it."
+        },
+        "max_rois": {
+          "type": "integer",
+          "description": "Optional: the most ROIs the shape is fit to - the most significant, from across the energy range. Default 40, at most 80; the time goes about as its square."
+        },
+        "fit_all_skew_parameters": {
+          "type": "boolean",
+          "description": "Optional: fit every value of the shape, default false. Matters only for GadrasGeneric and GadrasCZT, whose tail extents are otherwise held at the detector's (or default) values; fitting them needs strong peaks across the energy range."
+        },
+        "fit_for_each_roi": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Optional: skew values (Skew0, Skew1, ...) that each ROI with a strong peak (area 100 times its uncertainty) fits again for itself once the shared shape is fit, the rest held - e.g. [\"Skew0\", \"Skew1\"], the GADRAS tail amplitudes, which follow count rate. A ROI keeps them only if the fit improves and no area moves more than 3 % (or 3 sigma); the DRF records the shared values."
+        }
+      },
+      "required": ["skew_type"]
+    }</ParametersSchema>
+    <AvailableFor>
+      <Agent>McpServer</Agent>
+    </AvailableFor>
+  </Tool>
+
+  <Tool name="drf_chart_image">
+    <Description>An image of the efficiency fit of the DRF workspace: the fitted curve, the measured points (filled if the curve was fit to them, hollow if not), the residuals beneath, and the FWHM. Look at it after drf_fit to judge the fit. If the workspace changed since the last fit, it is fit again with the same options first.</Description>
+    <ParametersSchema>{
+      "type": "object",
+      "properties": {
+        "format": {
+          "type": "string",
+          "enum": [
+            "png",
+            "jpeg",
+            "svg"
+          ],
+          "description": "Optional: image format; default png."
+        },
+        "max_size": {
+          "type": "integer",
+          "description": "Optional: the longest side of the image in pixels, 200 to 4000."
+        },
+        "show_fwhm": {
+          "type": "boolean",
+          "description": "Optional: also draw the FWHM points and curve; default true."
+        }
+      },
+      "required": []
+    }</ParametersSchema>
+    <AvailableFor>
+      <Agent>McpServer</Agent>
+    </AvailableFor>
+  </Tool>
+
+  <Tool name="drf_geometry_image">
+    <Description>An image of the detector geometry the DRF workspace has - a cross-section showing the crystal, dead layers, bore, endcap layers, and collimator - to check that drf_set_detector_geometry described what was intended. Needs a full geometry, not just a diameter.</Description>
+    <ParametersSchema>{
+      "type": "object",
+      "properties": {
+        "format": {
+          "type": "string",
+          "enum": [
+            "png",
+            "jpeg",
+            "svg"
+          ],
+          "description": "Optional: image format; default png."
+        },
+        "max_size": {
+          "type": "integer",
+          "description": "Optional: the longest side of the image in pixels, 200 to 4000."
+        },
+        "dimensions": {
+          "type": "boolean",
+          "description": "Optional: mark the crystal diameter and length; default true."
+        },
+        "legend": {
+          "type": "boolean",
+          "description": "Optional: list each region with its material and dimensions; default true."
+        }
+      },
+      "required": []
+    }</ParametersSchema>
+    <AvailableFor>
+      <Agent>McpServer</Agent>
+    </AvailableFor>
+  </Tool>
+
+  <Tool name="drf_generate_mc_response">
+    <Description>Generate a Monte Carlo response of the detector from its full geometry (drf_set_detector_geometry; not with only a diameter), so the DRF gives the efficiency at other distances and angles from a simulation of the crystal, dead layers and endcap. Optional: for a DRF used close to the detector or off its axis, or to check the geometry against the measurements; drf_fit never starts it. By default the response is corrected to the points of the current fit (so fit first), and the result says by how much: within a few percent of 1 the geometry is a good description; 5-10 percent or more, it is not the detector's, or an activity or distance is off. method quick simulates the on-axis energies - seconds to about a minute; full also angles and the near field - minutes to hours. The call waits wait_seconds; if the run is not done the result has status running, the run goes on, and calling again with no arguments keeps waiting (cancel: true stops it). One run at a time; the other DRF tools work meanwhile; changing the geometry or clearing the workspace stops it. Once done, drf_fit and drf_save use the response until the geometry changes. With no arguments and no run going, it says what response the workspace has, and how the last run ended.</Description>
+    <ParametersSchema>{
+      "type": "object",
+      "properties": {
+        "method": {
+          "type": "string",
+          "enum": ["quick", "full"],
+          "description": "Give it to start a run. quick: Monte Carlo of the on-axis energies, the geometry carrying them to other positions. full: Monte Carlo over angles and the near field too - much slower, for use close in or off axis."
+        },
+        "precision": {
+          "type": "string",
+          "enum": ["fast", "normal", "balanced", "thorough"],
+          "description": "Optional, when starting: the statistical precision of each simulated node - fast 1 percent, normal 0.3 percent (default), balanced 0.3 percent relaxed at high energy, thorough 0.1 percent. Time goes roughly as one over its square."
+        },
+        "off_axis_angles": {
+          "type": "boolean",
+          "description": "Optional, method quick: also simulate three off-axis angles (default true), so the angular dependence is measured rather than only ray-traced."
+        },
+        "coverage": {
+          "type": "string",
+          "enum": ["general", "far_field", "contact"],
+          "description": "Optional, method full: the positions covered - general (default), far_field (no near-field scan), or contact (sources against the detector)."
+        },
+        "back_coverage": {
+          "type": "string",
+          "enum": ["none", "coarse", "fine"],
+          "description": "Optional, method full: how finely positions beside and behind the detector are covered. Default coarse."
+        },
+        "correct_to_measured": {
+          "type": "boolean",
+          "description": "Optional, when starting: correct the response to the measured points of the current fit (default true). false leaves it as the geometry alone gives it."
+        },
+        "wait_seconds": {
+          "type": "number",
+          "description": "Optional: how long this call waits for the run, 0 to 240 seconds; keep it under the time your client gives a tool call. Default 45."
+        },
+        "cancel": {
+          "type": "boolean",
+          "description": "true, alone, stops the run in progress."
+        }
+      },
+      "required": []
+    }</ParametersSchema>
+    <AvailableFor>
+      <Agent>McpServer</Agent>
+    </AvailableFor>
+  </Tool>
+
+  <Tool name="drf_save">
+    <Description>Save the detector efficiency function (DRF) of the DRF workspace, from its current fit (made again first, with the last fit's options, if something changed since). Writes any of: n42_path, an N42 file that is the complete record of the characterization - every calibration spectrum with its peaks, each source as it was given (as standard N42 RadItemInformation and RadItemState elements), the backgrounds, and the DRF - which drf_workspace_load, and InterSpec's Make Detector Response tool, open to carry on or check the work; drf_xml_path, the DRF as InterSpec's XML, which load_detector_efficiency_function and the Detector Response Select tool read; csv_path, a CSV summary of the fit and its data points. An existing file is not replaced unless overwrite is true. add_to_library keeps the DRF with the user's stored ones, and make_active makes it the session's DRF. Give the DRF a name that identifies the detector, and a description that says how it was made (sources, distances, who or what supplied the geometry). A part that cannot be made writes nothing; one that fails to write is reported, and those already written stay.</Description>
+    <ParametersSchema>{
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Name of the DRF, e.g. the detector model and serial number."
+        },
+        "description": {
+          "type": "string",
+          "description": "Optional: what the DRF is of, and how it was made."
+        },
+        "n42_path": {
+          "type": "string",
+          "description": "Optional: the N42 file to write, recording the whole characterization.{% if mcp_server == \"multi_session\" %} A path in the session's output directory, like \"output/detector.n42\".{% else %} An absolute path.{% endif %}"
+        },
+        "drf_xml_path": {
+          "type": "string",
+          "description": "Optional: the DRF XML file to write.{% if mcp_server == \"multi_session\" %} A path in the session's output directory, like \"output/detector.drf.xml\".{% else %} An absolute path.{% endif %}"
+        },
+        "csv_path": {
+          "type": "string",
+          "description": "Optional: the CSV summary to write.{% if mcp_server == \"multi_session\" %} A path in the session's output directory, like \"output/detector.csv\".{% else %} An absolute path.{% endif %}"
+        },
+        "overwrite": {
+          "type": "boolean",
+          "description": "Optional: true to replace files that already exist. Default false."
+        },
+        "add_to_library": {
+          "type": "boolean",
+          "description": "Optional: true to add the DRF to the user's stored detector efficiency functions. Default false."
+        },
+        "make_active": {
+          "type": "boolean",
+          "description": "Optional: true to make it the DRF the session uses. Default false."
+        }
+      },
+      "required": ["name"]
+    }</ParametersSchema>
+    <AvailableFor>
+      <Agent>McpServer</Agent>
+    </AvailableFor>
+  </Tool>
+
+  <Tool name="drf_workspace_load">
+    <Description>Replace the DRF workspace with the detector characterization recorded in an N42 file that drf_save, or InterSpec's Make Detector Response tool, wrote: its calibration spectra with their peaks and sources, the backgrounds, the detector description, and the fit options - to carry on with the work, or check it. It does not change what is displayed. Returns what drf_list does, plus fit_options (what the file was fit with, which drf_fit then keeps unless told otherwise) and how the curve fit to the loaded data compares with the one in the file. A file from before sources were recorded in full gives only what its remarks say (see sources_from in the result). Fails, leaving the workspace as it was, for a file that is not a characterization.</Description>
+    <ParametersSchema>{
+      "type": "object",
+      "properties": {
+        "n42_path": {
+          "type": "string",
+          "description": "The characterization N42 file.{% if mcp_server == \"multi_session\" %} A path relative to the session directory, like \"input/detector.n42\" or \"output/detector.n42\".{% else %} An absolute path.{% endif %}"
+        }
+      },
+      "required": ["n42_path"]
+    }</ParametersSchema>
+    <AvailableFor>
       <Agent>McpServer</Agent>
     </AvailableFor>
   </Tool>

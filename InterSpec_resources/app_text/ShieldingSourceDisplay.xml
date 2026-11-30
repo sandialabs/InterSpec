@@ -195,6 +195,29 @@
     fixed-geometry response that supports them can be made with the "Create MC Eff" link next to "Shielding",
     starting from a detector response with a Monte-Carlo detector model.</message>
   <message id="ssd-cascade-open-drf-editor">Open detector editor</message>
+  <message id="ssd-cb-random-sum">Random summing corr.</message>
+  <message id="ssd-tt-random-sum">Correct expected peak counts for random (pile-up) summing: at high count
+    rates two unrelated photons can be recorded as one pulse, which takes counts from every peak, and adds
+    them to sum peaks.  With a resolving time tau and a true count rate n (a little above the recorded
+    rate when rates are high), each peak keeps exp(-2 tau n) of its counts.  Since this is nearly the same for every peak, tau can only be determined
+    from sum peaks: mark them in the Peak Manager (e.g., enter "Cs137 661.66+661.66 keV" as the nuclide),
+    and check "Fit"; otherwise enter tau, in microseconds.  With none entered, the detector response's
+    own resolving time is used, if it has one (Make Detector Response records it, and it can be entered
+    in the detector editor).  Random sums of the peaks' photons that fall on other peaks are added to
+    them too.</message>
+  <message id="ssd-random-sum-time-placeholder">tau</message>
+  <message id="ssd-random-sum-time-units">us</message>
+  <message id="ssd-cb-random-sum-fit">Fit</message>
+  <message id="ssd-random-sum-invalid-time">Invalid random-summing resolving time '{1}': enter a number of microseconds, optionally followed by a unit (ns, us, ms).</message>
+  <message id="ssd-random-sum-time-too-long">A random-summing resolving time of '{1}' is longer than the {2} us the dead time and count rate allow, which is impossible; check the unit (a number alone is taken as microseconds).</message>
+  <message id="ssd-random-sum-n-marked">{1} sum peak(s) marked for the fit, to set the resolving time.</message>
+  <message id="ssd-random-sum-n-marked-cascade-off">{1} sum peak(s) marked for the fit, to set the resolving time; {2} of them may be partly cascade summing, which is only modelled with "Cascade summing corr." checked.</message>
+  <message id="ssd-random-sum-none-marked">No sum peaks marked for the fit; the entered time is used.</message>
+  <message id="ssd-random-sum-need-time">Mark sum peaks for the fit, or enter a resolving time.</message>
+  <message id="ssd-random-sum-detector-time">No sum peaks marked for the fit; the detector response's {1} us is used.</message>
+  <message id="ssd-random-sum-result-fit">Fit {1} us; {2}% of each peak lost to summing.</message>
+  <message id="ssd-random-sum-result-fixed">{1} us; {2}% of each peak lost to summing.</message>
+  <message id="ssd-random-sum-assign">Mark {1} likely sum peak(s)</message>
   <message id="ssd-cb-back-decay">Back decay</message>
   <message id="ssd-tt-back-decay">Also quote the activities at another time - e.g., the end of an irradiation, a release,
     or another measurement - entered as a duration before the measurement start, or as a date/time (in the spectrum

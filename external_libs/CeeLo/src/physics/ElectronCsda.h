@@ -99,6 +99,17 @@ struct BremsEmission {
     std::uint8_t charged_generation = 0;
 };
 
+/// The region a charged particle starts in, when the caller already knows it
+/// (a photon's interaction site: the material and scoring flag of the segment
+/// the photon was in).  With it the walks skip the ray traces that would only
+/// re-derive that region; without it (material == nullptr) they locate the
+/// particle by ray trace.  Purely an accelerator: the walk's result is the same
+/// either way.  Ignored unless Geometry::regions_disjoint().
+struct ElectronStartRegion {
+    const Material* material = nullptr;
+    bool is_scoring = false;
+};
+
 /// Result of CSDA electron tracking through detector geometry.
 struct ElectronDepositResult {
     double deposited_scoring_keV = 0.0;
@@ -273,7 +284,8 @@ public:
                                 std::mt19937_64& rng,
                                 bool disable_moliere = false,
                                 bool disable_brems = false,
-                                bool is_positron = false) const;
+                                bool is_positron = false,
+                                const ElectronStartRegion& start_region = {}) const;
 
     /// Spectrum-fidelity sibling of deposited_in_scoring() (same arguments
     /// and result, minus the Molière switch): a mixed condensed-history walk
@@ -292,7 +304,8 @@ public:
                                 std::mt19937_64& rng,
                                 bool disable_brems = false,
                                 bool is_positron = false,
-                                double impact_max_keV = 0.0) const;
+                                double impact_max_keV = 0.0,
+                                const ElectronStartRegion& start_region = {}) const;
 
     /// Electron-impact K-shell ionization (EPICS2023 EEDL MT=534 x omega_K):
     /// the expected number of K x-rays per g/cm² of path at kinetic energy
@@ -540,6 +553,43 @@ private:
     const std::array<double, kNGrid>& compound_radcorr_table(const Material& mat) const;
 
 public:
+    /// Where a kinetic energy falls on the uniform log-energy grid every
+    /// electron table shares: the node below it and the fraction of the way to
+    /// the next.  One per energy (one std::log) serves every table read at that
+    /// energy; interpolate() then gives exactly what the single-table lookups
+    /// give.
+    struct GridPoint {
+        int lo = 0;
+        double t = 0.0;
+    };
+    GridPoint grid_point(double KE_keV) const;
+    static double interpolate(const std::array<double, kNGrid>& tbl, const GridPoint& g) {
+        return (g.t == 0.0) ? tbl[static_cast<std::size_t>(g.lo)]
+                            : tbl[static_cast<std::size_t>(g.lo)]
+                                  + g.t * (tbl[static_cast<std::size_t>(g.lo) + 1]
+                                           - tbl[static_cast<std::size_t>(g.lo)]);
+    }
+
+    /// brems_emission_rate_per_gcm2() at an energy whose grid point is already
+    /// in hand (`at` must be grid_point(KE_keV)).
+    double brems_emission_rate_per_gcm2(const Material& mat, double KE_keV,
+                                        bool is_positron, const GridPoint& at) const;
+
+    /// The compound CSDA range table of a material (g/cm², on the shared grid):
+    /// range_gcm2_material(mat, KE) is interpolate(range_table(mat), grid_point(KE)).
+    /// The reference stays valid for the calling thread's lifetime.
+    const std::array<double, kNGrid>& range_table(const Material& mat,
+                                                  bool is_positron = false) const {
+        return compound_range_table(mat, is_positron);
+    }
+
+    /// residual_energy_keV() for a caller that already holds the material's
+    /// range table and the range `range_gcm2` at KE_keV (so neither is looked
+    /// up again).
+    double residual_energy_keV(const std::array<double, kNGrid>& range_tbl,
+                               double KE_keV, double range_gcm2,
+                               double path_gcm2) const;
+
     /// Bremsstrahlung emission-rate correction factor <k>_1/k / <k>_SB for a
     /// compound material at electron energy KE_keV, using the precomputed
     /// Seltzer-Berger integral tables.  Equivalent to the per-substep 64-point

@@ -210,6 +210,18 @@ CoarseResolutionType effective_det_type(
   const std::shared_ptr<const SpecMeas> &spec );
 
 
+/** Returns `prefs` when it has a known det_type; otherwise a copy of it (or default prefs, if null)
+ with `m_det_type` set from `effective_det_type(...)`.
+
+ For handing prefs to fitters that read `m_det_type` themselves (e.g.,
+ `FitPeaksForNuclides::fit_peaks_for_nuclides`), so they and the caller agree on the type.
+ */
+std::shared_ptr<const PeakFitDetPrefs> prefs_with_effective_det_type(
+  const std::shared_ptr<const PeakFitDetPrefs> &prefs,
+  const std::shared_ptr<const SpecUtils::Measurement> &meas,
+  const std::shared_ptr<const SpecMeas> &spec );
+
+
 /** Finds the channel range over which the spectrum holds actual spectroscopic data.
 
  Below the lower extent is electronic-noise / low-energy junk; above the upper extent the

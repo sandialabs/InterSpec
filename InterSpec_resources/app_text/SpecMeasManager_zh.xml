@@ -358,5 +358,16 @@
   <message id="sfm-col-n-dets">探测器数</message>
   <message id="sfm-col-loaded">已加载</message>
   <message id="sfm-col-file-rid">文件RID</message>
+  <message id="sfm-col-title">标题</message>
+  <message id="sfm-col-gam-cps">伽马计数率</message>
+  <message id="sfm-col-neut-cps">中子计数率</message>
+  <message id="sfm-col-src-type">谱类型</message>
+  <message id="sfm-col-n-channels">道数</message>
+  <message id="sfm-col-instrument">仪器</message>
+  <message id="sfm-col-serial-num">序列号</message>
+  <message id="sfm-col-location">位置</message>
+  <message id="smm-tt-columns-menu">选择表格中显示的列。</message>
+  <message id="smm-undo-rename-file">重命名谱文件</message>
+  <message id="smm-undo-set-title">设置谱标题</message>
 </messages>
 

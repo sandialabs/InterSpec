@@ -90,7 +90,8 @@ Poisson draw from identical starting values (paired), straight through `PeakFitL
 
 - `--mode=synthetic`: spectra from InterSpec's own peak + continuum model (exact truth, no model
   mismatch): a primary grid of detector class x FWHM-in-channels x area x continuum level, plus
-  continuum-type, skew and doublet suites (`--suites=`).
+  continuum-type, skew and doublet suites (`--suites=`); `skewall` and `contall` add the skew and
+  continuum types the `skew` and `cont` suites do not have, so every type is fit.
 - `--mode=inject`: `peak_fit_accuracy_inject_compact` spectra; PCF record 3 is the noise-free
   spectrum, so `--replicas` draws are made from it.  Bias is reported against the GADRAS truth and
   against each objective's own pseudo-truth (its fit to the noise-free spectrum x1000), which removes
@@ -111,8 +112,12 @@ Poisson draw from identical starting values (paired), straight through `PeakFitL
   ROIs the default fit refit by likelihood (`sparse_rois`).
 - `tools/objective_report.py RUN --by area,cont_level --filter det=HPGe` tabulates (median over
   problems); `--paired` counts the tail; `--compare RUN_B` puts two runs side by side.
+- `per_fit.tsv` ends with the solver's work for each fit (`PeakFitLM::FitObjectiveDiagnostics`):
+  `solves`, accepted and rejected steps, `double` and Jet model evaluations, line-search steps,
+  iteration-limit retries, numeric-differentiation fallbacks and parameters left on a bound.
 - Bit-identity of the default fit across a code change: diff the `chi2` rows of `per_fit.tsv`
-  excluding the `cpu_s` column (`cut -f1-19,21`).
+  excluding the `cpu_s` column and the solver-work columns (`cut -f1-19,21-30`), which a change in
+  how the solver gets there (not where) alters.
 
 ## Peak-search evaluation (`fit_peaks_corpus_eval --search-only`)
 

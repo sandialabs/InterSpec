@@ -471,8 +471,9 @@ BOOST_AUTO_TEST_CASE( DiscoveryAndParse )
       GammaInteractionCalc::CascadeSummingCalc::estimateMaxSummingMagnitude(
                                           drf, 25.0*PhysicalUnits::cm ), 0.0 );
 
-    // The crystal face sits D7 behind the endcap's outer face (front stack included), and the DRF's
-    //  setback says the same - see geometryFromDetectorDef.
+    // The crystal face sits D7 behind the endcap's outer face (front stack included) - see
+    //  geometryFromDetectorDef - and the DRF's setback is its active face: that, plus the crystal's
+    //  front dead layer (CeeLoUtils::activeFaceSetback).
     {
       ifstream txt( c.detectorTxtPath.c_str(), ios::in | ios::binary );
       const DetEffG2kPar::DetectorDef def = DetEffG2kPar::selectDetectorDef(
@@ -480,7 +481,9 @@ BOOST_AUTO_TEST_CASE( DiscoveryAndParse )
       const double front_stack_mm = def.layers[1].thickness_mm + def.layers[2].thickness_mm;
       const double offset_cm = drf->ceeloResponse()->descriptor.endcap_front_offset_cm();
       BOOST_CHECK_CLOSE( offset_cm, 0.1 * std::max( def.d7_mm, front_stack_mm ), 1.0e-9 );
-      BOOST_CHECK_CLOSE( drf->detectorSetback(), offset_cm * PhysicalUnits::cm, 1.0e-9 );
+      const double active_cm = CeeLoUtils::activeFaceSetback( drf->ceeloResponse()->descriptor );
+      BOOST_CHECK_GE( active_cm, offset_cm );
+      BOOST_CHECK_CLOSE( drf->detectorSetback(), active_cm * PhysicalUnits::cm, 1.0e-9 );
     }
   }//for( each case )
 }//BOOST_AUTO_TEST_CASE( DiscoveryAndParse )
@@ -692,7 +695,8 @@ BOOST_AUTO_TEST_CASE( LayerMaterialsResolveAnyElement )
 
 /** Pins where the importer puts the crystal: its front face D7 behind the endcap's OUTER face, the
  front window and endcap (slots 1, 2) included, so the front vacuum is D7 less that stack - and the
- endcap-front offset, which is also the DRF's setback, is D7.  That is what the grids' near field
+ endcap-front offset is D7 (the DRF's setback, its active face, is that plus the front dead layer).
+ That is what the grids' near field
  says (see the DetectorEffG2kPar.h header); the importer once read D6 as a vacuum gap in front of
  the stack instead, putting a standard coax ~2 mm too deep.
 
@@ -765,7 +769,8 @@ BOOST_AUTO_TEST_CASE( CrystalFaceSitsD7BehindTheEndcap )
   unknown.layers[1].density = 1.0;
   BOOST_CHECK_CLOSE( offset_cm( unknown ), 0.37, 1.0e-9 );
 
-  // The DRF's setback is the same offset (a smooth synthetic grid drives makeDrf).
+  // The DRF's setback is that offset plus the crystal's front dead layer (slot 0) - its active face
+  //  (a smooth synthetic grid drives makeDrf).
   DetEffG2kPar::ParFile par;
   par.emin_keV = 60.0;
   par.emax_keV = 1332.0;
@@ -784,7 +789,9 @@ BOOST_AUTO_TEST_CASE( CrystalFaceSitsD7BehindTheEndcap )
   }
   shared_ptr<DetectorPeakResponse> drf;
   BOOST_REQUIRE_NO_THROW( drf = DetEffG2kPar::makeDrf( par, coax ) );
-  BOOST_CHECK_CLOSE( drf->detectorSetback(), 0.37 * PhysicalUnits::cm, 1.0e-9 );
+  BOOST_CHECK_CLOSE( drf->ceeloResponse()->descriptor.endcap_front_offset_cm(), 0.37, 1.0e-9 );
+  BOOST_CHECK_GT( coax.layers[0].thickness_mm, 0.0 );
+  BOOST_CHECK_CLOSE( drf->detectorSetback(), (0.37 + 0.1*coax.layers[0].thickness_mm) * PhysicalUnits::cm, 1.0e-9 );
 }//BOOST_AUTO_TEST_CASE( CrystalFaceSitsD7BehindTheEndcap )
 
 

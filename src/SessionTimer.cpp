@@ -32,17 +32,17 @@
 #include <Wt/WIOService.h>
 #include <Wt/WApplication.h>
 
-#include "InterSpec/LlmSessionTimer.h"
+#include "InterSpec/SessionTimer.h"
 
 using namespace std;
 
 
-/** The timer's state; owned by the `LlmSessionTimer`, and reached from its pending waits through weak
+/** The timer's state; owned by the `SessionTimer`, and reached from its pending waits through weak
  pointers, so a wait that outlives the timer does nothing.
 
  Only used in the session (with its lock held), except `session_id`, which is constant.
  */
-struct LlmSessionTimer::State
+struct SessionTimer::State
 {
   std::string session_id;
   std::function<void()> callback;
@@ -54,18 +54,18 @@ struct LlmSessionTimer::State
   uint64_t generation = 0;
 
   std::unique_ptr<boost::asio::steady_timer> timer;
-};//struct LlmSessionTimer::State
+};//struct SessionTimer::State
 
 
 namespace
 {
-  void arm( const std::shared_ptr<LlmSessionTimer::State> &state );
+  void arm( const std::shared_ptr<SessionTimer::State> &state );
 
   /** Runs in the session, when a wait of `generation` has expired. */
-  void fire( const std::weak_ptr<LlmSessionTimer::State> &weak_state, const uint64_t generation )
+  void fire( const std::weak_ptr<SessionTimer::State> &weak_state, const uint64_t generation )
   {
-    // Kept alive while the callback runs, in case it destroys the LlmSessionTimer.
-    const std::shared_ptr<LlmSessionTimer::State> state = weak_state.lock();
+    // Kept alive while the callback runs, in case it destroys the SessionTimer.
+    const std::shared_ptr<SessionTimer::State> state = weak_state.lock();
     if( !state || !state->active || (state->generation != generation) )
       return;
 
@@ -81,7 +81,7 @@ namespace
 
 
   /** Starts a wait of `state->interval`; at its end, `fire` is scheduled into the session. */
-  void arm( const std::shared_ptr<LlmSessionTimer::State> &state )
+  void arm( const std::shared_ptr<SessionTimer::State> &state )
   {
     Wt::WServer * const server = Wt::WServer::instance();
     if( !server )
@@ -91,7 +91,7 @@ namespace
       state->timer = std::make_unique<boost::asio::steady_timer>( server->ioService() );
 
     const uint64_t generation = ++state->generation;
-    const std::weak_ptr<LlmSessionTimer::State> weak_state = state;
+    const std::weak_ptr<SessionTimer::State> weak_state = state;
     const std::string session_id = state->session_id;
 
     // (Setting the expiry cancels an earlier wait, whose handler then sees operation_aborted.)
@@ -110,7 +110,7 @@ namespace
 }//namespace
 
 
-LlmSessionTimer::LlmSessionTimer( std::function<void()> callback )
+SessionTimer::SessionTimer( std::function<void()> callback )
   : m_state( std::make_shared<State>() )
 {
   Wt::WApplication * const app = Wt::WApplication::instance();
@@ -120,32 +120,32 @@ LlmSessionTimer::LlmSessionTimer( std::function<void()> callback )
 }
 
 
-LlmSessionTimer::~LlmSessionTimer()
+SessionTimer::~SessionTimer()
 {
   stop();
 }
 
 
-void LlmSessionTimer::setInterval( const std::chrono::milliseconds interval )
+void SessionTimer::setInterval( const std::chrono::milliseconds interval )
 {
   m_state->interval = interval;
 }
 
 
-void LlmSessionTimer::setSingleShot( const bool single_shot )
+void SessionTimer::setSingleShot( const bool single_shot )
 {
   m_state->single_shot = single_shot;
 }
 
 
-void LlmSessionTimer::start()
+void SessionTimer::start()
 {
   m_state->active = true;
   arm( m_state );
 }
 
 
-void LlmSessionTimer::stop()
+void SessionTimer::stop()
 {
   m_state->active = false;
   ++m_state->generation;
@@ -154,7 +154,7 @@ void LlmSessionTimer::stop()
 }
 
 
-bool LlmSessionTimer::isActive() const
+bool SessionTimer::isActive() const
 {
   return m_state->active;
 }

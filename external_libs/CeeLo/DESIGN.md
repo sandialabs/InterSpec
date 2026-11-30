@@ -32,6 +32,13 @@ escape peaks and x-ray lines have to be right too, not just the two efficiencies
 Build commands, dependencies and the CMake options are in [README.md](README.md#build).
 Use `-DCMAKE_BUILD_TYPE=Debug` only for assert checking: it is several times slower,
 and the MC test suite (~15–30 min in the default `RelWithDebInfo`) grows with it.
+`RelWithDebInfo` adds `-DNDEBUG`; for optimized code WITH asserts, configure with
+`-DCMAKE_CXX_FLAGS_RELWITHDEBINFO="-O2 -g"`.  A host's Debug build (InterSpec's, say) can
+keep CeeLo optimized - asserts still on - with `-DCEELO_OPTIMIZE_IN_DEBUG=ON` (GCC/Clang;
+MSVC's `/O2` conflicts with its Debug `/RTC1`).  The library compiles with
+`-fno-math-errno` on GCC/Clang (Apple clang's default anyway): nothing reads `errno`, and
+without it GCC branches to libm on every `sqrt` that could set it and must treat calls such
+as `log`/`exp` as side effects; results are unchanged.
 
 **Portability** (both learned getting the vendored copy to build with GCC 12 on Linux —
 neither shows up on macOS/libc++, so do not "clean them up" without a Linux build):
@@ -222,7 +229,20 @@ percent, so FEP/total runs leave it off (the default) and full-spectrum work tur
     step is sampled beyond it. An electron whose CSDA range is below
     `Geometry::safety_distance` (a lower bound on the distance to every surface of the
     crystal, active volume, bore and attenuators) deposits in place without walking, and a
-    flight shorter than the safety distance skips the ray trace.
+    flight shorter than the safety distance skips the ray trace; see "Ray traces the
+    transport skips".
+  - *Rounding must not decide a random draw.* Two places once let the last bit of a
+    computed quantity decide whether the walk drew random numbers, so any floating-point
+    change anywhere re-rolled every slow electron's stream: with every elastic collision
+    hard (`P_hard == 1`) the soft part `G1 - G1_hard` is zero but computed as noise of either
+    sign (up to 1.7e-14 of G1 in Ge and NaI, 4.4e-10 in CZT), and a positive speck drew a
+    hinge deflection of ~1e-7 rad; and a flight through InterSpec's 1e-25 g/cm³ vacuum layer
+    lost rounding noise (≤ 3e-12 keV) that sent it through the loss sampler. Now `G1_soft`
+    is exactly 0 when `P_hard == 1`, and a flight losing less than 1e-12 of its energy loses
+    nothing (it fires only in that vacuum layer). Neither moves any result: the stream is
+    unchanged under perturbations of 10⁴× those residues, 31 benchmark cases A/B (4–12M
+    events) differ by −0.004 ± 0.009% in FEP and −0.003 ± 0.007% in total (max |z| 1.7), and
+    15 GEANT4-referenced electron beams keep their backscatter and full-energy fractions.
   - Env knobs for A/B: `CEELO_EWALK_C1`, `CEELO_EWALK_C2`, `CEELO_EWALK_WCC` (0 = CSDA loss
     with Bohr straggling above 500 keV and no delta rays), `CEELO_EWALK_EABS` (absorption
     energy, 1 keV), `CEELO_EWALK_NO_FASTPATH`.
@@ -288,10 +308,13 @@ K-escape peak E₀ − Kα against option4 (no PIXE): NaI 0.98–1.01 → 1.07�
 part option4 does not emit; behind 0.2 cm Pb at 2614.5 keV the Pb K lines read 1.2× option4
 (shield electrons' impact ionization).
 
-Cost (CPU time, single thread, same binary, fidelity on/off): HPGe 1.3× at 59.5–662 keV
-and 2.6× at 2614.5 keV; NaI 3×3 0.7× at 662 keV (the fast path skips the Fast walk's ray
-traces in a large crystal) and 3.2× at 2614.5 keV; 1 cm CZT 2.0× at 662 keV and 6.3× at
-2614.5 keV. The default (Fast) path is unchanged.
+Cost (CPU time, single thread, same binary, fidelity on/off, point source 25 cm on axis):
+coaxial HPGe 2.2–2.9× at 662 keV and 5.1–5.7× at 2614.5 keV (sharp and bulletized, two
+crystal sizes); NaI 3×3 1.1× at 662 keV and 5.0× at 2614.5 keV; 1×1×0.5 cm CZT at 5 cm 3.8×
+at 662 keV. The ray-trace shortcuts ("Ray traces the transport skips") cut the Fast walk's
+cost per event 1.7–2.3× on these cases and the Detailed walk's only 1.13–1.21×, whose cost
+is mostly its collision sampling; the ratios were 1.0–1.7×, 0.8× and 2.0–3.8× before.
+The default (Fast) path is unchanged.
 
 ### Distances, frames and reference points
 
@@ -344,12 +367,21 @@ not change; one used only at query time is an interpretation and can be correcte
   Removed volume (Pappus): `V = 2 pi rho_c r_b^2 (1 - pi/4) + pi r_b^3 / 3`. The solid is
   convex and a subset of the sharp cylinder, so `Cylinder.cpp` computes the sharp interval
   and moves only an endpoint that lands inside the removed corner onto the fillet:
-  safeguarded Newton on `G(t) = (rho - rho_c)^2 + (z - z_c)^2 - r_b^2`, convex on every
-  corner-zone sub-segment; grazing chords that stay in the corner zone minimise the same
-  `G`. The closed-form ray–torus quartic is deliberately not used (catastrophic
+  Newton on `G(t) = (rho - rho_c)^2 + (z - z_c)^2 - r_b^2`, convex on every corner-zone
+  sub-segment, started from the endpoint (G > 0) so that it moves monotonically toward the
+  root, and stopped when a step (or the bracket kept for a bisection fallback) is below
+  1e-14 (1 + |t|) — 4–5 iterations, where a midpoint-resetting variant took 15 on average
+  and 20–50 on a quarter of solves, the whole of the bulletized slowdown. The other bracket
+  end is where the ray leaves the corner zone: G <= 0 there exactly, so it is taken whatever
+  sign rounding gives G (a ray through the circle where the fillet meets the side wall or the
+  front face has G = 0 there). Only a chord that stays in the corner zone from end to end
+  minimises `G` (Newton on dG, bisection fallback, to 1e-10) to find the bracket or a miss.
+  Roots match a 50-digit reference to ~1e-15 cm on ordinary chords and ~2e-10 cm on
+  grazing chords shorter than a micron. The tracer skips correcting an entry point behind a
+  ray's origin (it clamps it to 0). The closed-form ray–torus quartic is deliberately not used (catastrophic
   cancellation at near-double roots — exactly the grazing case); it survives as a comment
   and a test oracle. Every consumer (photon transport, the electron walk, `ResponseKernel`,
-  the stochastic-Rayleigh re-trace) goes through `Geometry::trace_ray`, so this covers all
+  FEP-only's entry walk) goes through `Geometry::trace_ray`, so this covers all
   of them; cone biasing uses the bounding cylinder, which bulletization only shrinks
   inside. Attenuator shells stay sharp (the endcap does not follow the fillet). With a dead
   layer the active volume gets the inward-offset fillet, radius
@@ -405,8 +437,10 @@ not change; one used only at query time is an interpretation and can be correcte
   source shape — `add_source_shield(material, thickness)`, `(material, t_radial, t_end)`
   (cylinders), `(material, t_x, t_y, t_z)` (boxes). Per-dimension thicknesses apply to both
   ± faces; components may be zero (not all). Call `set_*_source()` first. Full mode
-  transports in the shields (Compton/PE/Rayleigh with re-tracing); FEP-only mode uses
-  stochastic Rayleigh.
+  transports in the shields (Compton/PE/Rayleigh with re-tracing); FEP-only mode counts the
+  photons that leave in the full-energy window, those that cross untouched by their
+  transmission probability and those that scatter along their new path, absorption carried
+  as a weight (Simulation Modes).
 
   Full-mode source transport also generates **secondaries** for every source shape
   (`SourceFullTransportResult::secondaries`): K x-rays from photoelectric absorption in
@@ -451,6 +485,50 @@ not change; one used only at query time is an interpretation and can be correcte
   when exporting with `vacuum_world=true`. GDML resolves `volumeref` only against volumes
   already read, so a daughter must be defined before the volume that places it.
 
+### Ray traces the transport skips
+
+`Geometry::trace_ray` keeps no state: each call intersects every solid (once each — the
+active solid doubles as the dead layer's inner surface, each shell's outer hit as the next
+shell's inner) and sorts the result. The transport avoids the calls whose answer it already
+holds, without changing a single random draw:
+
+- **Photons** trace once per straight flight and walk the sorted segments as they advance.
+  After a scatter, a sampled step shorter than `Geometry::safety_distance` (a lower bound on
+  the distance to every surface; the surface list is rebuilt by every setter) is taken
+  without tracing, and the caller's trace of the entry ray is handed in (`TracedRay`)
+  rather than repeated.
+- **Electrons** are told the region they start in (`ElectronStartRegion`) and trust it only
+  farther than `kRegionShortcutMargin_cm` (1e-7 cm) from every surface, where every trace
+  agrees on it. The Fast walk deposits an electron below 200 keV in place when its range is
+  inside the safety distance, and above that carries the safety distance across sub-steps
+  as a budget (a step of length d spends d); the Detailed walk carries it across flights the
+  same way. `safety_distance` is 1-Lipschitz, so the carried bound never exceeds a fresh
+  evaluation; builds with assertions check that it does not.
+- **None of this applies where regions overlap** — a negative dead layer, whose active
+  volume reaches into the housing (`Geometry::regions_disjoint()`): there every step
+  re-traces, as it always did.
+
+`test_transport_shortcuts` holds the same random stream to the same history with and without
+them. On the benchmark set (single thread, fixed seed) the electron shortcuts are
+bit-identical and the photon ones agree to 1e-9 relative (a position walked along the
+segments rounds differently from one re-traced). A ray trace through a bulletized HPGe with a dead layer and endcap fell
+from ~1 µs to ~0.2 µs (most of it the fillet solver), and instructions per event fell
+1.7–2.3× for the Fast path and 1.13–1.21× for the Detailed one.
+
+**Cross-section lookups** follow the same rule (the same numbers, fewer lookups). Every
+Compton vertex is a new energy, so the work is in the miss: `Material` keeps a per-thread
+cache of its macroscopic cross sections that also holds each element's partials
+(`select_element` and the K-shell fraction read them; a miss computes the elements
+directly, one `log10` per material, rather than through `all_cross_sections`' own cache);
+both caches reorder an index array rather than their entries; the photon loop remembers
+its last lookup; and S(x,Z) node values are decoded once at start-up. CPU time fell
+1.02–1.06× for HPGe and NaI and ~1.19× for multi-element materials at low energy (1 cm
+CZT at 60 keV, a cellulose box at 122 keV), bit-identical. A contiguous copy of the energy
+grids (one load per bisection step instead of two) cut instructions 0.4% but ran 3–7%
+slower, so it, and bucketing the search, were not kept. The source-side electron walks
+reuse their range table the same way (the contained-electron brems sampler per scatter
+interval, the source walk per substep): 1.03–1.05× on box sources and source-escape cells.
+
 ### The full-energy window
 
 `src/physics/FepWindow.h` holds the single definition of "in the peak":
@@ -490,9 +568,64 @@ normal depth, per layer; the flat in-window Compton credit carries no deflection
 
 - **Full mode** (default): tracks all photon interactions through attenuators and crystal,
   electron CSDA with bremsstrahlung; gives FEP, total efficiency and the spectrum.
-- **FEP-only mode**: full MC inside the scoring crystal, but importance-weighted stochastic
-  Rayleigh through non-scoring segments (attenuators, source shielding), treating
-  Compton/PE there as absorption; photons leaving the crystal are killed. Faster; FEP only.
+- **FEP-only mode** (`enable_fep_only_mode`): the same transport, following only histories
+  that can still be full-energy. A history ends the moment that is no longer possible
+  (`fep_killed`, tested after every interaction); nothing else ends it early. In particular
+  a photon is **not** killed for leaving the crystal: it may cross a void (the bore of a
+  coaxial crystal) straight back in, or scatter in a dead layer or the housing and return.
+  - **On the way in** (`fep_only_entry`, source to crystal): photoabsorption and pair
+    production are carried as a weight; Rayleigh and Compton scatters are sampled, and the
+    photon re-traced from the scatter point. A Compton scatter is sampled exactly as full
+    transport samples it and ends the history only if the energy lost outside the crystal has
+    reached the window: a small-angle scatter in the endcap still lands in the peak, and full
+    transport counts it. What is lost on the way in is deducted from the window the crystal
+    transport is given, so its early kill and the tally stay in step.
+  - **In the source** (source material, shields, cores): the photons that leave it still in
+    the window are counted in two strata, half the events each (each weighted by 2).
+    *Direct*: emitted into the detector cone like any FEP-only photon and weighted by the
+    probability of crossing the source untouched (`no_interaction_probability`).
+    *Scattered*: those that Rayleigh-scatter, or Compton-scatter for less than the window,
+    and leave in a new direction (`SourceGeometry::fep_only_scattered_walk`): the first
+    scatter is forced on the emission ray (weight 1 - exp(-tau_scatter)), absorption is
+    carried as a weight over every path travelled, each scatter turns the photon and it is
+    re-traced, and a Compton scatter that brings the loss to the window ends it. A scattered
+    photon can reach the detector from any emission direction, so this stratum emits from
+    the mixture alpha/4pi + (1 - alpha) 1[cone]/Omega_c, alpha = 0.75 (weight (1/4pi)/q).
+    The loss in the source is deducted from the window handed on.
+  - **Forced first interaction** runs over the whole remaining ray, as in full mode, not just
+    the crystal: a photon that crosses the crystal untouched can still scatter beyond it and
+    come back, so only "no interaction anywhere along the ray" scores nothing.
+  - **Overlapping regions** (a negative dead layer): the detector side of the history gets
+    full transport, scored for the peak only. There a photon steps through the overlap as one
+    material while an electron walk finds itself in another, so a Compton scatter "in the
+    housing" can still deposit its recoil in the crystal; the entry walk's shortcuts read
+    -0.5% there.
+
+  Against full transport (20M events a case, 0.75 keV window), 54 cases - bare and housed
+  coaxial HPGe sharp and bulletized, NaI, CZT, shielded sources, 60 keV to 2.6 MeV, far and
+  near - give z rms 0.79 and 0.89 against two independent full-transport runs, max |z| 2.2,
+  the same as a full-vs-full control; at 60 keV 200M events put four detector cases at
+  |diff| <= 0.018 +- 0.016%, and windows of 0.05 and 3 keV agree as well. Sources: NaI 3x3
+  at 10 cm behind 2 and 3 mm of iron at 59.5 keV reads +0.05 +- 0.14% and +0.11 +- 0.06%,
+  behind 5 mm at 122 keV +0.02 +- 0.09%; water and soil volume sources, an annular cylinder,
+  a hollow box, a cored sphere and a Marinelli beaker agree within 1.4 sigma at 0.14-0.28%
+  (the beaker's photons that miss the crystal and re-enter the water, which full transport
+  follows, make no measurable difference). FEP precision per unit work against full
+  transport: a median 1.4x for detector cases - 1.5x for a housed HPGe at 662 keV and above,
+  3.7x at 60 keV (the entry weight removes the variance of absorption in the housing), 1.0x
+  for a bare crystal - and 1.8-190x, median ~4x, for shielded sources.
+
+  Four things this replaced, each of which misread against full transport: ending the history
+  at ANY exit from the crystal (-7 to -11% on bore-hole detectors, the photon crossing the
+  bore); charging the whole of a housing layer to a photon that Rayleigh-scatters part-way
+  through it and then the rest again after the re-trace (-1.3 to -1.6% at 60 keV behind a
+  0.7 mm germanium dead layer); counting every Compton scatter outside the crystal as a loss
+  (-0.2 to -0.5% at 60-122 keV with the 0.75 keV window, -2% at 3 keV; -4 to -5% at 122 keV
+  behind 5 mm of iron, where the source-side Rayleigh scatters also turned photons out of
+  the cone); and, in between, letting a source-side scatter that stays in the window carry
+  the photon straight on, on the ground that around a source the in- and out-scatter
+  balance - it ignores the longer path out (+1.4% at 59.5 keV behind 2 mm of iron, +2.5%
+  behind 3 mm, +0.3% at 122 keV behind 5 mm).
 
 ### Analytic cascade summing (`compute_cascade_analytic`)
 
@@ -504,6 +637,56 @@ once in an `AnalyticCascadeModel`; callers evaluating the same cascades repeated
 build it once. Each primary's summing-out factor and each summing-in pair key's coincident
 survival are memoized, so a U-235/U-238 evaluation over ~300 windows takes tens of ms.
 Providers must be deterministic and side-effect free.
+
+A window's lines are its gamma and 511 members, and also its vacancy x-ray lines (EC capture,
+internal or residual conversion), which are not members: each such source of the line is a
+primary whose summing-out is the coincident survival a summing-in pair gets, for the single
+occurrence (its transition, EC shell or residual is the constraint).  A rejected branch's
+vacancy lines (`PreparedBranch::fallback_vac`) are primaries too, summed out pairwise against
+the branch's other emissions as its gammas are, so a window is always normalized by all of its
+line emission: dividing summing-in by a sliver of it gave Am-243's Pu Kα1 a factor of 2.6e5.  A
+window whose lines are emitted less than `min_line_emission` (1e-9 per decay) holds no line.
+FullRealization reports summing factors for gamma members only, so the x-ray factors were checked
+against its summed spectrum's full-energy peaks, as a near/far distance ratio (Ba-133, Eu-152,
+I-125; HPGe and NaI at 1-2 cm): they agree to about ±2-3 % absolute, the comparison's statistics.
+
+`cascade/CascadeSummingProgram.h` packages the same physics for a caller that evaluates it
+inside an optimizer (InterSpec's relative-efficiency fit): thousands of evaluations of one
+nuclide at changing efficiencies, in a differentiable scalar type.
+- `SummingOutProgram` is built once from an `AnalyticCascadeModel` and a list of line
+  energies. `energies()` lists the photon energies whose total efficiency it needs;
+  `evaluate<T>( tot_eff, out, workspace )` then returns each line's summing-out factor with
+  no hashing or provider calls, and no allocation once the caller's workspace has grown to
+  size - the per-branch work (off-scheme primaries, the product of residual survivals, one
+  up-pass with an outcome-weighted start vector) is shared by the branch's lines. It equals
+  `compute_cascade_analytic`'s summing-out to ~1e-15 (`tests/test_cascade_summing_program.cpp`,
+  16 nuclides; a CeeLo test, so not built in InterSpec's tree, which sets
+  `CEELO_BUILD_TESTS OFF` - InterSpec's `test_RelActCalcCascade` repeats the comparison
+  through its kernel). Given transition pairs it also returns each pair's exact coincident
+  survival, factored as one transfer pass per distinct pair target and a per-pair tail (the
+  engine's `constrained_survival_table`), the quantity a sum peak's rate needs.
+  `first_order_coefficients()` gives d(factor)/d(eff) at zero efficiency, for a caller to
+  drop partners that cannot matter. A line at a vacancy x-ray gets the engine's x-ray factor
+  (above) from the same passes: a conversion x-ray is constrained to its transition as the
+  transition's gamma is, a residual one is off-scheme, and a capture x-ray reads the survival
+  below the levels the capture fed (with no positron); without a weak-outcome law, a conversion
+  x-ray with a capture vacancy above it takes that vacancy as a mean factor, as the engine's
+  pair survival does; a rejected branch's capture and conversion vacancies (`fallback_vac`) sum
+  out pairwise, as the engine's `fallback_vacancy_cout`. Each line is its own window, so lines
+  closer than their tolerances share the emissions between them, and one emitted less than
+  `min_line_emission` is no line. A gamma primary's correlated partners (a2/a4 linked) remove it
+  with probability eps_tot x g, as the engine's `compute_cout` has it: such a primary gets its own
+  copy of the transition survivals and of the passes over them. `g` comes from the caller's
+  `AxialMoments` - the Legendre moments of the detected directions about the detector axis, per
+  energy - or is the collinear W(0) without them (the engine without direction moments);
+  `coincidence_sum_pairs` gives each pair's a2/a4 for the same purpose.
+- `coincidence_sum_pairs( model, lo, hi )` lists the photon pairs whose energies sum into a
+  range, each with its joint emission probability times the angular factor
+  (`detail::occurrence_pair_joint`, the function the engine's summing-in uses, lifted out of
+  its lambda) - the engine's pure-sum rate is the sum of `weight x fep_a x fep_b x survival`.
+Sums of three or more photons are not listed (the engine's `sum_three` has them), nor are
+the pairs of a branch without an accepted level scheme (the engine flags a peak such a
+branch can feed with `summing_model_complete = false`; this list carries no such flag).
 
 The MC estimators (`compute_cascade`) can also deposit **internal-conversion electrons**
 and the coincident K-Auger (`CascadeConfig::enable_ic_electrons`, default OFF, off path
@@ -550,9 +733,10 @@ factor ~0.44 → 0.31 at contact) and matches GEANT4 per-decay peak areas to <1%
   separate quadratures are joined with `append_rays`. Against per-ray vectors this made tracing
   1.3-1.7x and the per-energy kernel ~1.2x faster, bit-identical (Release, 2026-11).
 - **`content_hash()`** identifies a response by exactly what `to_xml_string()` stores - the
-  certificate and the version stamp excluded - but is hashed from the members (FNV-1a over raw
-  values, length-prefixed, presence-flagged) rather than from the formatted XML, which cost ~1 ms a
-  call. It mirrors `serialize_xml` field by field and condition by condition, so a new stored field
+  certificate and the version stamp excluded - but is hashed from the members (`ContentHasher`,
+  `src/io/ContentHasher.h`: FNV-1a over fixed-width little-endian values, -0 as +0 and one NaN,
+  length-prefixed, presence-flagged - the same value on every platform) rather than from the
+  formatted XML, which cost ~1 ms a call. It mirrors `serialize_xml` field by field and condition by condition, so a new stored field
   must be added to both - and an optional one (written only when present or non-default) must
   contribute nothing to the hash when absent and a uniquely named `tag()` plus its content when
   present, so existing responses keep their hash, as they keep their bytes.
@@ -745,9 +929,13 @@ probability while its scatter stream stays isotropic. **Mixture angular biasing*
 (`BiasingConfig::mixture_cone_alpha`) is also unbiased with source scatter but is only a
 manual knob.
 
-In FEP-only mode cone biasing is safe even with source material: the stochastic Rayleigh
-weighting handles source effects without changing direction. Extended sources size the
-cone per event from the sampled position.
+In FEP-only mode with source material or shields, the direct stratum (photons that cross
+the source untouched) uses the cone; the scattered stratum emits from an isotropic/cone
+mixture, because a photon that scatters in the source can reach the detector from any
+emission direction (Simulation Modes). Pure cone emission there reads high or low by
+whatever the cone misses: turning cone photons away without the ones turned in is a pure
+loss, and not turning them ignores their longer path out. Extended sources size the cone per
+event from the sampled position.
 
 A point source whose z lies within the detector's z range (beside it) gets no cone by default
 - the cone is aimed along the detector axis, and from there it would be the whole sphere - so it
@@ -829,8 +1017,9 @@ Weight-composition rules (apply to any new technique):
 
 The photon's journey: emission point → source material → source shields → air gap →
 detector attenuators → crystal. Full mode uses analog transport in the source geometry
-(`transport_source_photon()`); FEP-only mode uses stochastic Rayleigh weighting
-(`compute_transmission_fep_only()`).
+(`transport_source_photon()`); FEP-only mode weights the untouched photons by
+`no_interaction_probability()` and follows the in-window scatterers with
+`fep_only_scattered_walk()` (Simulation Modes).
 
 **Air between the source geometry and the detector is not transported.** An opt-in
 analytic correction, `set_air_attenuation(AirAttenuation::AnalyticNoScatter)`, multiplies
@@ -2063,7 +2252,14 @@ Standing explanations that are easy to trip over. Open work on any of them is in
 - **Eigen `.cross()`** needs `#include <Eigen/Geometry>`, not just `<Eigen/Core>`.
 - **Batch size**: the convenience `compute(double, …)` uses `max(10000, num_events/10)` so
   threads check termination often; `compute(SimulationConfig)` uses `config.batch_size`
-  (default 10000, floor 100) for the first wave and doubles later waves.
+  (default 10000, floor 100) for the first wave and doubles later waves (cap 10000). With a
+  precision target, each merge also projects the events still needed, N((rel/target)^2 - 1),
+  and no worker takes more than its share of what is not already handed out (+10%, floor
+  1000): otherwise, once one merge met the target, the others ran their in-flight batches
+  to the end - DRF generation ran 24% (quick profile; short nodes 2.4x) and 10% (general)
+  past its targets.  Now 3% and 1%, for 1.5x and 1.25-1.3x less CPU.  A run therefore
+  ends at about the precision asked for rather than better; the stopping rule itself, and
+  fixed-event runs, are unchanged.
 - **Importance-sampling denominator**: `(1/N) * sum(w_i * I_i)`. Using `sum(w_i)` gives
   intrinsic efficiency (it cancels the cone weight), not absolute efficiency.
 - **Code placement moves timings by ~10%**: the same library code linked at different

@@ -687,6 +687,29 @@ Found by review on 2026-11-03 and measured there with direct Monte Carlo; not ye
   x-ray spectrum in both codes; regenerate the config-21 reference at 64M to halve its σ.
 - **Shows up:** totals behind tungsten collimators and boxes.
 
+### A negative dead layer overlaps two regions, and the transport resolves them differently
+`[low — modelling]`
+- **Effect:** a negative dead layer grows the active volume past the crystal, into whatever
+  surrounds it (the vacuum layer, or the housing when there is none). The trace then reports
+  two overlapping segments there. A photon step takes the overlap as whichever segment it is
+  walking (entering from outside: the housing; leaving: germanium), while an electron walk
+  locates itself by ray trace and usually finds the active volume. So the same point counts
+  as housing for a photon and as crystal for its recoil electron, depending on direction.
+  FEP-only and forced first interaction now defer to analog full transport there, so the
+  modes agree, but the physics of the overlap is not defined.
+- **Implementation:** decide what a negative dead layer means (the active volume replaces
+  what it overlaps, probably) and have the tracer report one material per point.
+- **Shows up:** responses fitted with a negative dead layer and no vacuum gap.
+
+### Null-material attenuator shells are outside for some code and void for other
+`[low — consistency]`
+- **Effect:** `add_attenuator` accepts a null material. The photon step and FEP-only's entry
+  walk treat a null segment as the outside (the photon escapes), while forced first
+  interaction gives it zero optical depth and carries on past it.
+- **Implementation:** reject null attenuators (InterSpec writes vacuum as a 1e-25 g/cm³
+  material), or treat a null segment as void everywhere.
+- **Shows up:** only for a caller that passes a null attenuator material.
+
 ### Air between source and detector
 `[medium — coverage]`
 - **Effect:** air between the outermost source layer and the detector is not transported.
@@ -857,6 +880,26 @@ Found by review on 2026-11-03 and measured there with direct Monte Carlo; not ye
 - **Shows up:** U/Pu-chain nuclides with strongly converted low-energy transitions; the
   calibration set is unaffected.
 
+### `SummingOutProgram`: pair survivals are still most of a sum-heavy evaluation
+`[low]`
+- **Effect:** with a few hundred sum pairs (U-235 + U-238 + U-232 + U-234 near a dozen ROIs:
+  ~320 pairs, ~90 lines, ~600 partner energies) the pair survivals remain the larger part of
+  an `evaluate` call, after the transfer passes were shared between pairs with one target
+  (which took the whole call from ~65 us to ~25 us in double).
+- **Fix:** skip the exact survival for pairs below a caller-given rate (the member-line
+  estimate is within a few percent).
+- **Shows up:** InterSpec's RelActCalcAuto cascade correction, where it sets the solve time.
+
+### `coincidence_sum_pairs` omits sums of three photons, and rejected branches
+`[low]`
+- **Effect:** a sum peak fed by three-photon sums is under-predicted: order eps^3, so
+  nothing by a few cm, and at contact 0.4% of a two-photon peak for U-235 but up to 21% for
+  Eu-152 (`test_RelActCalcCascade`'s `sum_peaks_match_engine` prints it). The pairs of a
+  branch without an accepted level scheme are not listed at all, and nothing says so (the
+  engine has `cascade_invalid_branch_can_feed_peak` -> `summing_model_complete`).
+- **Fix:** export the engine's `sum_three` occurrences the same way; return, per range, a
+  flag that a rejected branch can feed it.
+
 ### Analytic cascade summing: remaining approximations
 `[low]`
 - **Effect:** `compute_cascade_analytic` matches FullRealization to ≲1% at all geometries
@@ -864,17 +907,33 @@ Found by review on 2026-11-03 and measured there with direct Monte Carlo; not ye
   Am-241, Eu-152, Co-60; |z| ≤ 0.97 at 2 cm). Known residuals:
   - **Escape-peak recovery** (`Π(1−p·ε_tot)` treats the peak as a delta): misses events where
     the primary's escape peak plus a coincident x-ray sum back into the window — I-125 35.49
-    @2 cm −4%, Ba-133 81 @2 cm −6%, Eu-152 121.78 −1.5%; ~0 by 20 cm. Not fixable from
-    ε_FEP/ε_tot alone; these rows are report-only in the gate.
-  - **W(θ)** uses the collinear limit `g = W(0)` for correlated summing-in pairs (recovers
-    Co-57 122+14 → 136 to ~0.2%); slight over-correction possible at very close geometry.
+    in NaI @2 cm −7% (z 2.1); ~0 by 20 cm. Not fixable from ε_FEP/ε_tot alone; report-only in
+    the gate. (Until 2026-11-20 FullRealization's per-peak tally also counted the continuum other
+    lines leave in the window, which made weak lines look summed-in; with it excluded - only
+    line-like events, escape recoveries kept - Ba-133 81 keV in NaI @2 cm is −1.4% (z 1.0, was
+    −2.4%), and on HPGe the engine matches FullRealization to ≤0.1% given the MC's own ε.)
+  - **W(θ)** is averaged over the detector's finite solid angle when the provider states
+    direction moments (`EfficiencyProviderT::direction_moments`, `cascade/AngularCorrelation.h`):
+    `g = 1 + Σ a_k <P_k(u·v)>`, i.e. `1 + Σ a_k Q_k Q_k` on axis, for summing-in (FEP×FEP),
+    summing-out (FEP primary × any-deposit partner) and triples (pair terms added). A provider
+    without geometry (e.g. `CachedEfficiencyProvider`) still gets the collinear limit
+    `W(0)`, which over-states the correlation close in. Only adjacent-transition pairs carry
+    a2/a4 in the data; non-adjacent pairs (deorientation coefficients U_k) are isotropic.
   - **Triple-fed summing-in** is enumerated only for gamma lines on distinct transitions;
     x-ray / EC / annihilation triples, 4+-member sums and topology-free residual gammas are
     omitted (ε³-small, and a perf necessity).
-  - **Non-gamma primaries**: a 511 primary uses a marginal-product fallback; a peak at a
-    pure vacancy x-ray energy returns `found=false`.
+  - **Non-gamma primaries**: a 511 primary uses a marginal-product fallback.  A vacancy x-ray
+    primary (since 2026-11-23) sums out against everything its source's decay emits; checked
+    against FullRealization's summed-spectrum peaks (Ba-133, Eu-152, I-125 on HPGe and NaI at
+    1-2 cm) to about ±2-3 % absolute on the factor - the comparison's own statistics.  A rejected
+    branch's (no level scheme) vacancy lines sum out pairwise against its other emissions, as its
+    gammas do (`summing_model_complete = false`).  Those gamma primaries do not yet count the
+    branch's vacancy x-rays as partners (Ho-166m's gammas against its Er K x-rays).
   - IC-electron deposition is whatever the ε provider models; Kα→L secondary vacancies are
-    dropped (summing-out is idempotent, summing-in ε²-small).
+    dropped (summing-out of another primary is idempotent, summing-in ε²-small).  For a K x-ray
+    primary they are a summing-out channel of its own - the L x-ray following a Kα.  For Cs that
+    is ω_L ~0.1 at ~5 keV, which any endcap absorbs; for Bi-Pu daughters it is ω_L ~0.3-0.5 at
+    10-20 keV, about 0.3·ε_tot(L) of missing summing-out on a thin-window or BEGe detector.
 - **Implementation:** a deposit-spectrum-aware provider (escape energy + fraction); a real
   angular joint acceptance; EC/annihilation triples if a case needs them.
 - **Shows up:** very low-energy lines just above the detector K edge at contact;
@@ -979,6 +1038,23 @@ Found by review on 2026-11-03 and measured there with direct Monte Carlo; not ye
 ---
 
 ## Source geometry
+
+### The source-electron walk traces at every substep
+`[low — performance]`
+- **Effect:** `ElectronCsda::walk_in_source_geometry` re-traces the source stack
+  (`trace_source_segments(..., max_segments = 1)`) at each of its 20-60 substeps to learn the
+  material and the distance to the next interface.  On a cellulose box source with source
+  electrons (cfg 12, 356 keV) that geometry is ~20% of the run; in a bake source-escape cell
+  ~10%.
+- **Implementation:** first, for a particle in the SOURCE material:
+  `SourceGeometry::min_distance_within_material` already returns a conservative clearance to
+  the source material's boundary there (bores and cores included; the delta-ray bulk shortcut
+  relies on it), so a substep shorter than it - carried across substeps as the detector walks
+  carry `Geometry::safety_distance` - can skip the trace with the same arithmetic and draws.
+  It returns 0 for a particle in a shield layer; covering those needs a proven lower bound on
+  the distance to every surface of every shape (rotations included).
+- **Shows up:** full-mode volume/box sources with source-electron transport; the bake's
+  source-escape stage.
 
 ### Extended-source totals: a small coherent offset
 `[low — fidelity]`
@@ -1089,6 +1165,17 @@ Found by review on 2026-11-03 and measured there with direct Monte Carlo; not ye
 ---
 
 ## Electron / CSDA physics
+
+### The Detailed walk is most of a spectrum-fidelity bake cell
+`[low — performance]`
+- **Effect:** in a `micro_detective` detector cell with `--detector-spectrum-fidelity`,
+  `deposited_in_scoring_detailed` itself is 35-45% of the run, plus its `log`/`exp`/`expm1`
+  and Poisson draws (~20%).  The ray-trace shortcuts cut the Fast walk 1.7-2.3x but the
+  Detailed walk only 1.13-1.21x, so spectrum fidelity now costs 2.2-5.7x the default path.
+- **Implementation:** profile the walk by line (elastic step set-up, soft-loss and Moller
+  sampling, the per-flight `std::poisson_distribution` construction) before changing it; most
+  savings there change the random sequence (class C) and need the GEANT4 electron-beam gate.
+- **Shows up:** bake detector cells; `enable_spectrum_fidelity` runs.
 
 ### Impact ionization is K-shell only, and low against option4 at 100 keV in CdZnTe / NaI
 `[low — spectrum fidelity]`

@@ -602,6 +602,9 @@ struct GroundingPoint {
     double distance_cm = 0.0;         ///< point's own geometry
     double cos_theta = 1.0;
     double phi_deg = 0.0;
+    /// Set by ground_to_points when it estimates the points' extra scatter (GroundingOptions):
+    /// the point lay too far from the fit to count toward that estimate.  It is still fit to.
+    bool scatter_outlier = false;
 };
 
 /// Empirical grounding-transfer inflation sigma_transfer(d, theta, E):
@@ -644,6 +647,10 @@ struct GroundingBlock {
     std::vector<double> ln_k;              ///< coefficients at knots
     std::vector<double> cov;               ///< row-major NxN covariance
     SigmaTransferModel transfer;
+    /// Fractional scatter added to every point's variance, uncorrelated between points, beyond
+    /// its own statistical and certificate uncertainties (see GroundingOptions); ln_k and cov
+    /// were fit with it.  0 when none was added.
+    double line_frac_sigma = 0.0;
 
     bool empty() const { return knot_ln_energies.empty(); }
     /// ln k at E (clamped to the knot range; sets `clamped` outside it).
@@ -652,6 +659,25 @@ struct GroundingBlock {
     double var_ln_k(double energy_keV) const;
     /// Cov[ln k(E1), ln k(E2)].
     double cov_ln_k(double e1_keV, double e2_keV) const;
+};
+
+/// How ResponseGenerator::ground_to_points weights raw (not curve-derived) measured points.
+///
+/// Measured lines scatter about any smooth k(E) by more than their counting and certificate
+/// uncertainties say: emission probabilities, peak-area systematics (shape, ROI, continuum),
+/// residual summing, and structure k(E) cannot follow.  Left out, the most precise lines take the
+/// fit (and a source's correlated certificate term lets the curve sit off all of a many-line
+/// source's lines).  So a fractional scatter tau, common to every point and uncorrelated between
+/// them, is added to each point's variance.  Estimated, tau is what the points themselves show:
+/// the restricted-maximum-likelihood (REML) variance component of the fit, taken over the points
+/// within `outlier_z` of it (iterated, so a few gross outliers do not set it) and kept within
+/// [min_line_frac_sigma, max_line_frac_sigma] - the minimum for point sets too small to show it,
+/// the maximum so a set still holding outliers is not weighted flat.
+struct GroundingOptions {
+    bool estimate_line_scatter = false;  ///< else tau = min_line_frac_sigma
+    double min_line_frac_sigma = 0.0;
+    double max_line_frac_sigma = 1.0;
+    double outlier_z = 3.0;              ///< in each point's total sigma, tau included
 };
 
 // ---------------------------------------------------------------------------

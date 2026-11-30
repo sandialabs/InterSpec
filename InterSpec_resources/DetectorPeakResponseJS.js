@@ -284,7 +284,11 @@ class DetectorPeakResponseJS {
     if (eff === null)
       return null;
 
-    return eff * this.absToIntrinsic(energy);
+    // The stored curve is one element's; the detector is `efficiencyMultiple` of them (absent = 1;
+    // a formula curve is sampled with it already applied).
+    const multiple = (typeof this.data.efficiencyMultiple === 'number') ? this.data.efficiencyMultiple : 1.0;
+
+    return eff * multiple * this.absToIntrinsic(energy);
   }
   
   // Whether a fractional efficiency uncertainty envelope was provided.

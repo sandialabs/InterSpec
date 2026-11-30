@@ -7,6 +7,7 @@
   <message id="sb-tt-edit-state">Edit state name or description</message>
   <message id="sb-state-HEAD-label">Saved-State</message>
   <message id="sb-state-auto-saved-label">Auto-Saved</message>
+  <message id="sb-other-file-label">not displayed</message>
   <message id="sb-unsaved-spectra-parent-node-label">Spectra opened, but not explicitly stored</message>
   <message id="sb-tt-unsaved-spectra-node">Spectra you have opened in InterSpec, but did not explicitly save.</message>
   <message id="sb-unsaved-spectrum-node">{1} (opened {2})</message>
@@ -35,6 +36,7 @@ Total Real Time: {5}</message>
   <message id="sb-couldnt-load-snapshot">Sorry, couldnt load requested snapshot</message>
   <message id="sb-no-state-selected">No state selected to delete</message>
   <message id="sb-snapshot-removed">Snapshot '{1}' removed from database.</message>
+  <message id="sb-state-loaded">Loaded saved state '{1}'.</message>
   <message id="sb-err-removing-snapshot">Error removing snapshot from database.</message>
   <message id="sb-err-loading-from-db">Error loading from the database</message>
   <message id="sb-failed-to-load-state">Failed to load state</message>
@@ -48,6 +50,29 @@ Total Real Time: {5}</message>
   <message id="sb-err-creating-browser"><b>Error creating SnapshotBrowser</b> - sorry :(<br />Error: {1}</message>
   <message id="sb-unexpected-issue"><b>Unexpected issue creating SnapshotBrowser</b> - sorry :(</message>
   
+  <!-- Sizes, exporting, and select mode ("File" > "Previous..." window) -->
+  <message id="sb-tt-export-state">Export this state, with its tags, as a file to open in another InterSpec</message>
+  <message id="sb-unsaved-spectra-parent-node-label-size">Spectra opened, but not explicitly stored · {1}</message>
+  <message id="sb-summary">Saved states: {1} · {2}</message>
+  <message id="sb-summary-checked">Selected: {1} state(s), {2} spectra · {3}</message>
+  <message id="sb-export-too-large">Too large to export at once (at most {1}): select fewer.</message>
+  <message id="sb-export-too-many">Too many spectra to export at once (at most {1}): select fewer.</message>
+  <message id="sb-select-mode">Select</message>
+  <message id="sb-tt-select-mode">Select several states (or unsaved spectra) to export or delete together</message>
+  <message id="sb-select-all">All</message>
+  <message id="sb-select-none">None</message>
+  <message id="sb-tt-select-all-unsaved">Select all of these spectra</message>
+  <message id="sb-tt-file-open">Open in InterSpec now, so can not be exported or deleted here</message>
+  <message id="sb-export-checked">Export ({1})</message>
+  <message id="sb-tt-export-checked">Save the selected states (with their tags) and spectra as one file to open in another InterSpec (drop it onto InterSpec there)</message>
+  <message id="sb-delete-checked">Delete ({1})</message>
+  <message id="sb-delete">Delete</message>
+  <message id="sb-confirm-delete-checked-title">Delete Selected</message>
+  <message id="sb-confirm-delete-checked-msg">Delete {1} saved state(s), with their tags, and {2} spectrum file(s) ({3} in all)?  This can not be undone.</message>
+  <message id="sb-deleted-checked">Deleted {1} saved state(s) and {2} spectrum file(s).</message>
+  <message id="sb-not-deleted-in-use">{1} spectrum file(s) are in use, and were not deleted.</message>
+  <message id="sb-export-failed">Could not export: {1}</message>
+
   <!-- Edit dialog -->
   <message id="sb-edit-name-label">Name</message>
   <message id="sb-edit-name-placeholder">(Name to store under)</message>

@@ -1145,7 +1145,11 @@ nlohmann::json executePeakBasedRelativeEfficiency(
       if( gui && doc->first_node() )
         gui->deSerialize( doc->first_node() );
       
-      spec->setRelActManualGuiState( std::move(doc) );
+      // Saved for the displayed foreground samples; the GUI then matches what is saved.
+      spec->setToolState( SpecMeas::ToolState::RelActManual,
+                          interspec->displayedSamples( SpecUtils::SpectrumType::Foreground ), std::move(doc) );
+      if( gui )
+        gui->markStateSaved();
       
       result["saved_to_state"] = true;
     }
@@ -1241,7 +1245,10 @@ nlohmann::json executeGetRelActManualState(
   shared_ptr<SpecMeas> spec = interspec->measurment( SpecUtils::SpectrumType::Foreground );
   if( spec )
   {
-    rapidxml::xml_document<char> *xml_state = spec->relActManualGuiState();
+    // The state saved for the displayed samples, or else the one they inherit.
+    const std::shared_ptr<const rapidxml::xml_document<char>> xml_state
+          = spec->toolState( SpecMeas::ToolState::RelActManual,
+                             interspec->displayedSamples( SpecUtils::SpectrumType::Foreground ) );
     if( xml_state && xml_state->first_node() )
     {
       try

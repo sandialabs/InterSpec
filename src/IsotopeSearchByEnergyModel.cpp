@@ -749,6 +749,9 @@ void IsotopeSearchByEnergyModel::nuclidesWithAllEnergies(
               if( match.m_particle )
                 match.m_distance = fabs(energies[i] - (match.m_particle->energy - 2.0*510.99891) );
               break;
+
+            case PeakDef::SumPeak:   //findNearestPhotopeak(...) does not return this
+              break;
           }//switch( sourceGammaType )
           
           match.m_age = no_progeny ? 0.0 : PeakDef::defaultDecayTime( nm.first );

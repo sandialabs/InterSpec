@@ -83,6 +83,7 @@
   <message id="x-ray">рентген</message>
   <message id="Live Time">Живое время</message>
   <message id="Real Time">Реальное время</message>
+  <message id="Speed">Скорость</message>
   <message id="Geometry">Геометрия</message>
   <message id="Load">Загрузить</message>
   <message id="Mass">Масса</message>
@@ -157,7 +158,7 @@
   <message id="window-title-select-det-eff-fcn">Выбор функции отклика детектора</message>
   <message id="window-title-add-fwhm">Добавить FWHM к функции отклика детектора</message>
   <message id="window-title-create-drf">Создать функцию отклика детектора</message>
-  <message id="window-title-file-parameters">Параметры файла</message>
+  <message id="window-title-file-meta-info">Метаинформация файла</message>
   <message id="window-title-energy-range-sum">Сумма по диапазону энергий</message>
   <message id="window-title-external-rid">Внешний RID</message>
   <message id="window-title-license-credit">Отказы от ответственности, лицензии, авторы и контакты</message>
@@ -278,6 +279,8 @@
   <message id="app-mi-tt-view-rid">Показывает результаты ID-анализа детектора, включённые в файл спектра.</message>
   <message id="app-mi-view-img">Показать изображения</message>
   <message id="app-mi-tt-view-img">Показывает изображения, включённые в файл спектра.</message>
+  <message id="app-mi-view-file-meta">Метаинформация файла</message>
+  <message id="app-mi-tt-view-file-meta">Просмотр метаинформации файла спектра (прибор, время измерения, координаты, примечания, предупреждения при чтении и результаты идентификации прибора) с возможностью её редактирования.</message>
   <message id="app-mi-view-feature-markers">Маркеры особенностей...</message>
   <message id="app-mi-view-hide-feature-markers">Скрыть маркеры особенностей</message>
   <message id="app-mi-view-enable-dynamic-ref-lines">Показать динамические референсные линии</message>
@@ -341,8 +344,6 @@
   <message id="app-mi-tt-tools-select-drf">Позволяет пользователю изменить функцию отклика детектора.</message>
   <message id="app-mi-tools-make-drf">Создать отклик детектора</message>
   <message id="app-mi-tt-tools-make-drf">Создать функцию отклика детектора из данных характеризации.</message>
-  <message id="app-mi-tools-file-par">Параметры файла</message>
-  <message id="app-mi-tt-tools-file-par">Позволяет пользователю просматривать/редактировать параметры файла. Если приложение не может выполнить расчёт активности, используйте этот инструмент для предоставления параметров, которые исходный файл не предоставил; <code>InterSpec</code> нуждается во всех параметрах для расчёта активности.</message>
   <message id="app-mi-tools-en-sum">Сумма по диапазону энергий</message>
   <message id="app-mi-tt-tools-en-sum">Суммирует количество гамма-лучей в области интереса (ROI). Также доступно щелчком левой кнопкой и перетаскиванием по ROI, удерживая клавиши <kbd><b>ALT</b></kbd> и <kbd><b>SHIFT</b></kbd>.</message>
   <message id="app-mi-tools-query">Инструмент поиска файлов</message>

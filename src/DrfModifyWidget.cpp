@@ -81,6 +81,8 @@
 #include "InterSpec/NativeFloatSpinBox.h"
 #include "InterSpec/MakeMcResponseForDrf.h"
 #include "InterSpec/DetectorPeakResponse.h"
+#include "InterSpec/ShieldingSourceDisplay.h"
+#include "InterSpec/ReferencePhotopeakDisplay.h"
 
 using namespace Wt;
 using namespace std;
@@ -194,6 +196,8 @@ DrfModifyWidget::DrfModifyWidget( InterSpec *viewer,
     m_tabStack( nullptr ),
     m_name( nullptr ),
     m_description( nullptr ),
+    m_pileupTau( nullptr ),
+    m_pileupTauNote( nullptr ),
     m_appearance( drf ? drf->appearance() : nullptr ),
     m_appearanceIcon( nullptr ),
     m_appearanceSummary( nullptr ),
@@ -205,6 +209,11 @@ DrfModifyWidget::DrfModifyWidget( InterSpec *viewer,
     m_infoValues{},
     m_generalTabItem( nullptr ),
     m_generalStale( true ),
+    m_mcUpgradeRow( nullptr ),
+    m_mcUpgradeText( nullptr ),
+    m_mcUpgradeBtn( nullptr ),
+    m_mcUpgrade( nullptr ),
+    m_mcUpgradeDrf( nullptr ),
     m_mcTool( nullptr ),
     m_fwhmTool( nullptr ),
     m_fwhmTabItem( nullptr ),
@@ -375,6 +384,57 @@ DrfModifyWidget::DrfModifyWidget( InterSpec *viewer,
     m_description->changed().connect( this, &DrfModifyWidget::markEditedNoRegen );
     descLabel->setBuddy( m_description );
 
+    // The pile-up resolving time: like the name, it never makes a Monte-Carlo response stale
+    WLabel *tauLabel = idGrid->addNew<WLabel>( WString::tr("dmw-pileup-tau") );
+    WContainerWidget *tauRow = idGrid->addNew<WContainerWidget>();
+    tauRow->addStyleClass( "DrfModifyPileupTau" );
+    m_pileupTau = tauRow->addNew<WLineEdit>();
+    m_pileupTau->setTextSize( 8 );
+    m_pileupTau->setAutoComplete( false );
+    m_pileupTau->setPlaceholderText( WString::tr("dmw-pileup-tau-none") );
+    tauRow->addNew<WText>( WString::tr("dmw-pileup-tau-units") );
+    m_pileupTauNote = tauRow->addNew<WText>( "", TextFormat::Plain );
+    m_pileupTauNote->addStyleClass( "FainterTxt" );
+    // How the time was found, and its uncertainty, are of the value as it was: an edited value is
+    //  entered, with none (see buildWorkingDrf).  What the sum peaks gave is kept, and said.  An edit
+    //  redoes the summing correction of characterization points corrected with the old time, and
+    //  changes nothing else (see DrfModifyCalc::applyResolvingTimeChange) - say which.
+    const optional<DetectorPeakResponse::PileupResolvingTime> &orig_tau
+                                       = m_orig ? m_orig->pileupResolvingTime() : optional<DetectorPeakResponse::PileupResolvingTime>();
+    const shared_ptr<const MeasuredDrfPoints> orig_points = m_orig ? m_orig->measuredPoints() : nullptr;
+    const bool points_corrected = orig_points
+              && std::any_of( begin(orig_points->points()), end(orig_points->points()),
+                              []( const MeasuredEffPoint &p ){ return p.summingCorrected(); } );
+    const double us = 1.0E-6 * PhysicalUnits::second;
+    const bool kept_fit = orig_tau && (orig_tau->fitValue > 0.0);
+    const string fit_value = kept_fit ? SpecUtils::printCompact( orig_tau->fitValue / us, 4 ) : string();
+    const string fit_uncert = kept_fit ? SpecUtils::printCompact( orig_tau->fitUncert / us, 2 ) : string();
+
+    if( orig_tau )
+    {
+      m_pileupTauOrigText = SpecUtils::printCompact( orig_tau->value / us, 4 );
+      m_pileupTau->setText( WString::fromUTF8( m_pileupTauOrigText ) );
+      if( orig_tau->fromSumPeaks || (orig_tau->uncert > 0.0) )
+        m_pileupTauOrigNote = WString::tr( orig_tau->fromSumPeaks ? "dmw-pileup-tau-fit-note" : "dmw-pileup-tau-uncert-note" )
+                                         .arg( SpecUtils::printCompact( orig_tau->uncert / us, 2 ) );
+      else if( kept_fit )
+        m_pileupTauOrigNote = WString::tr( "dmw-pileup-tau-kept-fit-note" ).arg( fit_value ).arg( fit_uncert );
+    }//if( orig_tau )
+
+    if( !points_corrected )
+      m_pileupTauEditedNote = WString::tr( "dmw-pileup-tau-no-correct-note" );
+    else if( kept_fit )
+      m_pileupTauEditedNote = WString::tr( "dmw-pileup-tau-recorrect-fit-note" ).arg( fit_value ).arg( fit_uncert );
+    else
+      m_pileupTauEditedNote = WString::tr( "dmw-pileup-tau-recorrect-note" );
+
+    updatePileupTauNote();
+    m_pileupTau->textInput().connect( this, &DrfModifyWidget::updatePileupTauNote );
+    m_pileupTau->changed().connect( this, &DrfModifyWidget::updatePileupTauNote );
+    m_pileupTau->changed().connect( this, &DrfModifyWidget::markEditedNoRegen );
+    tauLabel->setBuddy( m_pileupTau );
+    HelpSystem::attachToolTipOn( tauRow, WString::tr("dmw-tt-pileup-tau"), true );
+
     // The instrument's icon and exterior 3D model (see DrfAppearance): cosmetic, so like the name
     //  they never make a Monte-Carlo response stale.
     idGrid->addNew<WLabel>( WString::tr("dmw-appearance") );
@@ -414,6 +474,15 @@ DrfModifyWidget::DrfModifyWidget( InterSpec *viewer,
     m_generalChart->setShowFwhm( true );
 
     buildInfoTable( panel );
+
+    // Offered only when the detector's Monte-Carlo characterization falls short of what the session
+    //  is using it for - see updateMcUpgradeOffer().
+    m_mcUpgradeRow = panel->addNew<WContainerWidget>();
+    m_mcUpgradeRow->addStyleClass( "DrfModifyMcUpgrade" );
+    m_mcUpgradeText = m_mcUpgradeRow->addNew<WText>( "", TextFormat::XHTML );
+    m_mcUpgradeBtn = m_mcUpgradeRow->addNew<WPushButton>();
+    m_mcUpgradeBtn->clicked().connect( this, [this](){ startMcUpgrade(); } );
+    m_mcUpgradeRow->hide();
 
     m_generalTabItem = m_tabMenu->addItem( WString::tr("dmw-tab-name"), std::move(panelOwned) );
     make_item_selectable( m_tabMenu, m_generalTabItem );
@@ -909,8 +978,13 @@ void DrfModifyWidget::handleTabSelected( Wt::WMenuItem *item )
   if( item && (item == m_fwhmTabItem) && m_fwhmTool )
     m_fwhmTool->startAutomatedPeakSearch();
 
-  if( item && (item == m_generalTabItem) && m_generalStale )
-    refreshGeneralTab();
+  if( item && (item == m_generalTabItem) )
+  {
+    if( m_generalStale )
+      refreshGeneralTab();
+    else  //the offer also follows other tools' state, and runs ending, which mark nothing stale here
+      updateMcUpgradeOffer( std::shared_ptr<const DetectorPeakResponse>( m_mcUpgradeDrf ) );
+  }
 
   // The run-time estimate is timed on a short test Monte Carlo the first time the tab is looked at
   //  (and after the geometry changes); a tab never opened costs nothing.
@@ -1285,6 +1359,7 @@ bool DrfModifyWidget::ToolState::operator==( const ToolState &rhs ) const
 {
   if( (drfHash != rhs.drfHash)
      || (name != rhs.name) || (description != rhs.description) || (tabIndex != rhs.tabIndex)
+     || (pileupTau != rhs.pileupTau)
      || ((!appearance) != (!rhs.appearance)) || (appearance && !(*appearance == *rhs.appearance))
      || (geometryModeled != rhs.geometryModeled)
      || (anchorRemoved != rhs.anchorRemoved)
@@ -1317,6 +1392,7 @@ std::shared_ptr<DrfModifyWidget::ToolState> DrfModifyWidget::currentState() cons
   state->generatedFromFingerprint = m_generatedFromFingerprint;
   state->name = m_name->text().toUTF8();
   state->description = m_description->text().toUTF8();
+  state->pileupTau = m_pileupTau ? m_pileupTau->text().toUTF8() : string();
   state->appearance = m_appearance;
   state->tabIndex = m_tabMenu->currentIndex();
   state->geometryModeled = m_geometryModeled;
@@ -1376,6 +1452,11 @@ void DrfModifyWidget::setState( const std::shared_ptr<const ToolState> &state )
 
   m_name->setText( WString::fromUTF8(state->name) );
   m_description->setText( WString::fromUTF8(state->description) );
+  if( m_pileupTau )
+  {
+    m_pileupTau->setText( WString::fromUTF8(state->pileupTau) );
+    updatePileupTauNote();
+  }
   m_appearance = state->appearance;
   updateAppearanceDisplay();
 
@@ -1485,6 +1566,19 @@ void DrfModifyWidget::markEdited()
   markGeneralStale();
   scheduleUndoRedoStep();
 }//void markEdited()
+
+
+void DrfModifyWidget::updatePileupTauNote()
+{
+  if( !m_pileupTau || !m_pileupTauNote )
+    return;
+
+  const string txt = SpecUtils::trim_copy( m_pileupTau->text().toUTF8() );
+  if( txt == m_pileupTauOrigText )
+    m_pileupTauNote->setText( m_pileupTauOrigNote );
+  else
+    m_pileupTauNote->setText( txt.empty() ? WString() : m_pileupTauEditedNote );
+}//void updatePileupTauNote()
 
 
 void DrfModifyWidget::markEditedNoRegen()
@@ -1963,7 +2057,166 @@ void DrfModifyWidget::fillInfoTable( const std::shared_ptr<const DetectorPeakRes
                            ? WString::tr("dmw-info-multiple-value")
                                .arg( WString::fromUTF8( SpecUtils::printCompact( multiple, 4 ) ) )
                            : WString() );
+
+  updateMcUpgradeOffer( drf );
 }//void fillInfoTable(...)
+
+
+CeeLoUtils::McUseNeeds DrfModifyWidget::currentDetectorUse( InterSpec *viewer )
+{
+  CeeLoUtils::McUseNeeds use;
+  if( !viewer )
+    return use;
+
+  // The Activity/Shielding fit, if its tool is open: its geometry, and cascade summing if selected.
+  ShieldingSourceDisplay * const fit = viewer->shieldingSourceFit( false );
+  if( fit )
+    use.merge( fit->detectorUseNeeds() );
+
+  // The reference lines showing cascade sums: total efficiency, on axis at their distance.
+  ReferencePhotopeakDisplay * const ref_lines = viewer->referenceLinesWidget();
+  if( ref_lines )
+  {
+    for( const ReferenceLineInfo &lines : ref_lines->showingNuclides() )
+    {
+      const RefLineInput &input = lines.m_input;
+      if( !input.m_showCascades || SpecUtils::trim_copy( input.m_input_txt ).empty() )
+        continue;
+
+      CeeLoUtils::McUseNeeds cascades;
+      cascades.total_efficiency = true;
+      try
+      {
+        cascades.nearest_distance = std::max( 0.0, PhysicalUnits::stringToDistance( input.m_cascade_distance ) );
+      }catch( std::exception & )
+      {
+        cascades.nearest_distance = -1.0;
+      }
+      use.merge( cascades );
+    }//for( each nuclide showing )
+  }//if( ref_lines )
+
+  return use;
+}//currentDetectorUse(...)
+
+
+void DrfModifyWidget::updateMcUpgradeOffer( const std::shared_ptr<const DetectorPeakResponse> &drf )
+{
+  if( !m_mcUpgradeRow )
+    return;
+
+  m_mcUpgradeDrf = drf;
+  m_mcUpgrade.reset();
+  m_mcUpgradeRow->hide();
+
+  // Only a geometry CeeLo models (Geometry Modeled is what leaves one on `drf`), and nothing to offer
+  //  while a run is going, or a stale response's regeneration is due anyway (it covers any use).
+  if( !drf || !m_mcTool || !m_geometryModeled || isGenerating() || responseStale() )
+    return;
+
+  CeeLoUtils::McAssessment offer;
+  try
+  {
+    offer = CeeLoUtils::assessMcForUse( *drf, currentDetectorUse( m_interspec ) );
+
+    // A response from before the near-field total table is worth completing whatever the use: it
+    //  takes minutes, changes nothing else, and keeps cascade summing right for a source put close.
+    const shared_ptr<const ceelo::DetectorResponse> resp = drf->ceeloResponse();
+    if( (offer.shortfall == CeeLoUtils::McShortfall::None) && resp && !drf->hasImportedGrid()
+        && CeeLoUtils::needsNearFieldTotal( *resp ) )
+      offer.shortfall = CeeLoUtils::McShortfall::NoNearFieldTotal;
+  }catch( std::exception & )
+  {
+    return;
+  }
+
+  const char *txt_key = nullptr, *btn_key = "dmw-mc-upgrade-btn-full";
+  switch( offer.shortfall )
+  {
+    case CeeLoUtils::McShortfall::None:
+      return;
+    case CeeLoUtils::McShortfall::NoBackCoverage:
+      txt_key = "dmw-mc-upgrade-back";
+      break;
+    case CeeLoUtils::McShortfall::NoTotal:
+      txt_key = "dmw-mc-upgrade-total";
+      btn_key = drf->hasImportedGrid() ? "dmw-mc-upgrade-btn-total" : "dmw-mc-upgrade-btn-full";
+      break;
+    case CeeLoUtils::McShortfall::NoNearField:
+      txt_key = "dmw-mc-upgrade-near-field";
+      break;
+    case CeeLoUtils::McShortfall::NoResponse:
+      txt_key = "dmw-mc-upgrade-none";
+      btn_key = "dmw-mc-upgrade-btn-generate";
+      break;
+    case CeeLoUtils::McShortfall::NoNearFieldTotal:
+      txt_key = "dmw-mc-upgrade-nf-total";
+      btn_key = "dmw-mc-upgrade-btn-nf-total";
+      break;
+  }//switch( offer.shortfall )
+
+  m_mcUpgrade = make_shared<const CeeLoUtils::McAssessment>( offer );
+  m_mcUpgradeText->setText( WString::tr( txt_key ) );
+  m_mcUpgradeBtn->setText( WString::tr( btn_key ) );
+  m_mcUpgradeRow->show();
+}//updateMcUpgradeOffer(...)
+
+
+bool DrfModifyWidget::startMcUpgrade()
+{
+  const shared_ptr<const CeeLoUtils::McAssessment> offer = m_mcUpgrade;
+  if( !offer || !m_mcTool || !m_geomTabItem || isGenerating() )
+    return false;
+
+  bool started = false;
+  if( offer->shortfall == CeeLoUtils::McShortfall::NoNearFieldTotal )
+  {
+    // Only the total's near-field table is added; what the response was built from is unchanged, so
+    //  it stays exactly as fresh as it was (handleResponseGenerated records this fingerprint).
+    const std::size_t prev_pending = m_pendingSeedFingerprint;
+    m_pendingSeedFingerprint = m_generatedFromFingerprint;
+    started = m_mcTool->startNearFieldTotal( attachableResponse() );
+    if( started )
+      showGeometryTab();
+    else
+      m_pendingSeedFingerprint = prev_pending;
+  }else
+  {
+    // A new characterization (or, for an imported grid, its total).  As startMcCharacterization, but
+    //  the precision stays whatever the user has picked.
+    if( !m_geometryModeled )
+    {
+      m_modeToggle->setChecked( true );
+      handleModeToggle();
+    }
+    showGeometryTab();
+
+    const bool grid = (m_mcTool->selectedMethod() == MakeMcResponseForDrf::Method::ImportedGrid);
+    if( !grid )
+    {
+      m_mcTool->setMethod( MakeMcResponseForDrf::Method::FullMc );
+      m_mcTool->setProfile( offer->contact_profile ? ceelo::ResponseProfile::Contact
+                                                   : ceelo::ResponseProfile::General );
+      if( offer->back_coverage )
+        m_mcTool->requireSideBackCoverage();
+    }//if( !grid )
+
+    started = m_mcTool->startGeneration();
+  }//if( near-field total ) / else
+
+  // The footer button keys off a result that is null for the whole run (see startMcCharacterization).
+  updateGenerateButton();
+
+  // Gone until the run lands (handleResponseGenerated marks the General tab stale) or the tab is
+  //  next refreshed.
+  if( started )
+  {
+    m_mcUpgrade.reset();
+    m_mcUpgradeRow->hide();
+  }
+
+  return started;
+}//startMcUpgrade()
 
 
 void DrfModifyWidget::render( Wt::WFlags<Wt::RenderFlag> flags )
@@ -2041,6 +2294,38 @@ std::shared_ptr<DetectorPeakResponse> DrfModifyWidget::buildWorkingDrf( const bo
     working->setName( name );
   working->setDescription( m_description->text().toUTF8() );
   working->setAppearance( m_appearance );
+
+  // The pile-up resolving time: kept as it was (uncertainty and all) if its text is unchanged
+  if( m_pileupTau )
+  {
+    const double us = 1.0E-6 * PhysicalUnits::second;
+    const optional<DetectorPeakResponse::PileupResolvingTime> &orig_tau
+                                       = m_orig ? m_orig->pileupResolvingTime() : optional<DetectorPeakResponse::PileupResolvingTime>();
+    const string orig_txt = orig_tau ? SpecUtils::printCompact( orig_tau->value / us, 4 ) : string();
+    const string txt = SpecUtils::trim_copy( m_pileupTau->text().toUTF8() );
+    double value_us = 0.0;
+    if( txt == orig_txt )
+    {
+      working->setPileupResolvingTime( orig_tau );
+    }else if( txt.empty() )
+    {
+      working->setPileupResolvingTime( std::nullopt );
+    }else if( SpecUtils::parse_double( txt.c_str(), txt.size(), value_us ) && (value_us > 0.0) && (value_us <= 50.0) )
+    {
+      // An entered value, with no uncertainty; what the sum peaks gave, if they did, is kept as the record
+      DetectorPeakResponse::PileupResolvingTime tau;
+      tau.value = value_us * us;
+      if( orig_tau )
+      {
+        tau.fitValue = orig_tau->fitValue;
+        tau.fitUncert = orig_tau->fitUncert;
+      }
+      working->setPileupResolvingTime( tau );
+    }else
+    {
+      problems.push_back( DrfModifyCalc::Problem( "dmw-err-pileup-tau", txt ) );
+    }
+  }//if( m_pileupTau )
 
   // Anchor tab: apply whichever editor this DRF gets - which follows how it represents its
   //  efficiency, not the mode toggle, so there is no longer an editor the user could have typed
@@ -2163,6 +2448,11 @@ std::shared_ptr<DetectorPeakResponse> DrfModifyWidget::buildWorkingDrf( const bo
     }//if( !working->isValid() || anchor_removed )
 
     working->setCeeloResponse( resp );
+
+    // A curve quoted against some other diameter (a diameter-only characterization the response
+    //  was just generated for) is put on the active crystal face the response quotes its intrinsic
+    //  against; a no-op for a curve sampled from the response just above.
+    CeeLoUtils::restateOnActiveFace( *working );
   }else if( includeMcResponse && !m_geometryModeled )
   {
     working->setCeeloResponse( nullptr );  //Flat Disk: detach any geometry-modeled response
@@ -2191,6 +2481,20 @@ std::shared_ptr<DetectorPeakResponse> DrfModifyWidget::buildWorkingDrf( const bo
       //generationReady() implies the form converts; nothing sensible to do if it somehow does not.
     }
   }//if( Geometry Modeled with no response )
+
+  // A changed pile-up time redoes the summing correction of points corrected with the old one: the
+  //  points, the equation re-fit to them, and the response re-grounded to them.  Only on the DRF
+  //  itself, not a regeneration seed - so the edit does not make the response stale (it is
+  //  re-grounded here, whichever response is attached), and a regeneration grounds on the points as
+  //  they were, which this then re-grounds.  The curve of a removed anchor is the bare Monte Carlo,
+  //  so there only the points are redone.
+  if( includeMcResponse && m_pileupTau )
+  {
+    const optional<DetectorPeakResponse::PileupResolvingTime> &orig_tau
+                                = m_orig ? m_orig->pileupResolvingTime() : optional<DetectorPeakResponse::PileupResolvingTime>();
+    DrfModifyCalc::applyResolvingTimeChange( *working, orig_tau ? orig_tau->value : 0.0,
+                                             !anchor_removed, problems );
+  }
 
   return working;
 }//buildWorkingDrf(...)

@@ -73,6 +73,7 @@
 #include "InterSpec/DetectorPeakResponse.h"
 #include "InterSpec/GammaInteractionCalc.h"
 #include "InterSpec/CeeLoUtils.h"
+#include "InterSpec/SumPeakUtils.h"
 #include "InterSpec/CascadeSummingCalc.h"
 #include "InterSpec/MassAttenuationTool_imp.hpp"
 
@@ -99,6 +100,29 @@ inline double scalar_of( const T &val )
     return val;
   else
     return val.a;
+}
+
+
+/** x = tau*n, the resolving time times the true pulse rate, from `tau_r` = tau*R (R the recorded
+ rate) - see SumPeakUtils::pileup_tau_true_rate.  For a ceres::Jet the value is that solution, and
+ the derivative the exact implicit one, dx/dy = exp(x)/(1-x) (a first-order expansion about it).
+ */
+template<typename T>
+inline T pileup_tau_true_rate( const T &tau_r )
+{
+  const double y = scalar_of( tau_r );
+  const double x = SumPeakUtils::pileup_tau_true_rate( y );
+  return x + (tau_r - y) * (std::exp( x ) / (1.0 - x));
+}
+
+
+/** SumPeakUtils::pileup_sum_in_factor, exp(2x) (1 - exp(-x)) / x, for a double or ceres::Jet. */
+template<typename T>
+inline T pileup_sum_in_factor( const T &tau_n )
+{
+  if( scalar_of( tau_n ) < 1.0E-4 )
+    return 1.0 + 1.5*tau_n;
+  return exp( 2.0*tau_n ) * (1.0 - exp( -tau_n )) / tau_n;
 }
 
 
@@ -1322,6 +1346,17 @@ struct DistributedSrcCalcT
   mutable T m_ray_cascade_an_ad{ 0.0 };
   mutable T m_ray_air_dist{ 0.0 };
 
+  /** What the most recent #cascade_correction_factor call returned, split into its parts (scalars;
+   written on every call, read only by the calculation-log pass - see #VolumetricCascadeLog).
+   Same one-thread-per-calculator rule as the scratch above. */
+  struct CascadeEval
+  {
+    double net = 1.0;
+    double in = 0.0;      //the summing-in part of `net` (exactly 0 for a line with no summing-in)
+    bool found = false;   //the engine found this calculator's line in the nuclide's cascades
+  };
+  mutable CascadeEval m_cascade_last;
+
   T eval_spherical( const double xx[], const int ndim ) const;
   T eval_cylinder( const double xx[], const int ndim ) const;
   T eval_rect( const double xx[], const int ndim ) const;
@@ -1423,6 +1458,9 @@ struct DistributedSrcCalcT
   {
     std::vector<double> fep, tot;
     T carrier = T(1.0);
+    /** The point's direction moments for the angular correlation: the aperture rays reaching the
+     active crystal, weighted by solid angle only (energy-independent - one ray loop per point). */
+    ceelo::DirectionMoments moments = ceelo::DirectionMoments::collinear();
   };
 
   T cascade_correction_factor( const T &det_factor, double near_field_ratio,
@@ -1451,6 +1489,8 @@ T DistributedSrcCalcT<T>::cascade_correction_factor( const T &det_factor,
                                                      const double near_field_ratio,
                                                      const CascadeLegs *legs ) const
 {
+  m_cascade_last = CascadeEval{};
+
   if( !m_cascade || !m_cascade->calc || !m_nuclide )
     return T(1.0);
 
@@ -1502,16 +1542,20 @@ T DistributedSrcCalcT<T>::cascade_correction_factor( const T &det_factor,
   //
   //  Making these legs genuinely consistent with the per-ray primary means replacing
   //  `det_factor * partner_fep_int[j]` with the response's ABSOLUTE efficiency at the partner
-  //  energy - not scaling it - which costs a response query per partner per element and needs the
-  //  aperture shared across partners plus a contribution-based partner cap first.  Until then these
-  //  legs stay on the flat-disk geometry they were written for, which is at least self-consistent.
+  //  energy - not scaling it.  That is what `legs` carries: the line path builds it per field node
+  //  on one shared aperture (build_cascade_fields) wherever a response is resolved, in front of the
+  //  detector as well as beside or behind it (since 2026-11-20; see sm_cascade_response_legs_front
+  //  for the truth-scene numbers) - a response without a total of its own giving its full-energy
+  //  legs times the DRF curves' peak-to-total.  The flat-disk legs below remain for the flat-disk
+  //  model and the element path (the line path's validation reference), where they are at least
+  //  self-consistent.
   //
   //  That geometry is the DRF's STATED diameter and setback, even on a response-modeled fit whose
   //  response puts the crystal elsewhere - deliberately.  Moving the legs onto the response's own
   //  crystal at its endcap offset (tried 2026-11-01) made EVERY extended truth scene in
   //  test_CascadeSummingFit worse - the Co-60 disk at 1 cm went from 2.8% to 5.5% off the Monte-Carlo
   //  summing factor - because a flat disk at the true crystal face ignores how deep in the crystal
-  //  photons interact, which a stated setback partly stands in for.  The real fix is the absolute
+  //  photons interact, which a stated setback partly stands in for.  The real fix was the absolute
   //  efficiency above, not a different disk.
   (void)near_field_ratio;
   const T nf = T(1.0);
@@ -1548,12 +1592,27 @@ T DistributedSrcCalcT<T>::cascade_correction_factor( const T &det_factor,
     return v;
   };
 
+  // The angular correlation sees this element's detector as the uniform cone of the flat-disk
+  //  solid angle `det_factor` (as the flat-disk legs do); response-based legs carry their own.
+  const ceelo::DirectionMoments element_cone = legs ? legs->moments
+                            : ceelo::DirectionMoments::cone( 1.0 - 2.0*scalar_of(det_factor) );
+  const CascadeSummingCalc::DirectionMomentsFcn eps_moments
+                = [&element_cone]( double, bool, ceelo::DirectionMoments &moments ) -> bool {
+    moments = element_cone;
+    return true;
+  };
+
   const std::vector<ceelo::AnalyticPeakResultT<T>> results
-        = cb.calc->template evaluateWindows<T>( m_nuclide, m_cascade_age, window, eps_fep, eps_tot );
+        = cb.calc->template evaluateWindows<T>( m_nuclide, m_cascade_age, window, eps_fep, eps_tot, false,
+                                                eps_moments );
 
 
   if( results.empty() || !results[0].found )
     return T(1.0);
+
+  m_cascade_last.net = scalar_of( results[0].c_net );
+  m_cascade_last.in = scalar_of( results[0].c_in );
+  m_cascade_last.found = true;
 
   return results[0].c_net;
 }//cascade_correction_factor(...)
@@ -1752,7 +1811,21 @@ T DistributedSrcCalcT<T>::eval_spherical( const double xx[], const int ndim ) co
 
     // The source shell: out to its own surface, less whatever the core took.
     const T r_src = m_shells[m_materialIndex].dims[0];
-    T t_prev = -pw + sqrt( pw*pw + r_src*r_src - p2 );
+    T t_prev;
+    if( m_materialIndex == 0 )
+    {
+      // A single source shell from the origin has p = r_src*q, with the radius-free q = x_r*dir, so
+      //  factor r_src out of the radical as sphere_exit_distance_scaled does for the centre ray:
+      //  the direct form below is sqrt(0) as the radius vanishes, whose Jet lane is 0/0.
+      const double st = std::sin( theta );
+      const double q[3] = { x_r*st*std::cos(phi), x_r*st*std::sin(phi), x_r*std::cos(theta) };
+      const T qw = q[0]*w[0] + q[1]*w[1] + q[2]*w[2];
+      const T G = qw*qw + T(1.0 - x_r*x_r);
+      t_prev = (scalar_of(G) > 0.0) ? (r_src * (sqrt( G ) - qw)) : T(0.0);
+    }else
+    {
+      t_prev = -pw + sqrt( pw*pw + r_src*r_src - p2 );
+    }
     tau += m_shells[m_materialIndex].fep_trans_len_coef * (t_prev - chord_inner);
 
     // Outer shells: each contributes the segment between its surface and the one below it.
@@ -1835,7 +1908,10 @@ T DistributedSrcCalcT<T>::eval_spherical( const double xx[], const int ndim ) co
         const T diff = exit_point[i] - original_point[i];
         srcDist2 += diff*diff;
       }//for( int i = 0; i < 3; ++i )
-      const T src_shell_dist = sqrt(srcDist2);
+      // A source point ON the inner shell's surface (every point of a zero-thickness source shell)
+      //  enters the core where it starts: a zero path, whose sqrt(0) Jet lane would be 0/0 - so take
+      //  it directly, as for the air path below.
+      const T src_shell_dist = (scalar_of(srcDist2) > 0.0) ? sqrt(srcDist2) : T(0.0);
       trans += (srcTransCoef * src_shell_dist);
       record_path( m_shells[m_materialIndex], src_shell_dist );
 
@@ -3280,17 +3356,107 @@ std::vector<DistributedSrcCalcT<T>> split_source_subdomains( const DistributedSr
 }//split_source_subdomains(...)
 
 
-/** Integrates one volumetric (trace / self-attenuating) source calculator:
- integrates `calculator` over its source volume, filling
- `calculator.integral` (plus m_num_evals / m_est_rel_error).
+/** `N` quantities integrated together by #adaptive_unit_cube_integrate, whose refinement follows
+ c[0] (#scalar_of).  See #CascadeLogComponents and #EffShieldComponents for what each holds. */
+template<size_t N>
+struct IntegrandComponents
+{
+  std::array<double,N> c;
+
+  IntegrandComponents() { c.fill( 0.0 ); }
+  explicit IntegrandComponents( const double val ) { c.fill( val ); }
+
+  IntegrandComponents &operator+=( const IntegrandComponents &rhs )
+  {
+    for( size_t i = 0; i < N; ++i )
+      c[i] += rhs.c[i];
+    return *this;
+  }
+
+  IntegrandComponents &operator-=( const IntegrandComponents &rhs )
+  {
+    for( size_t i = 0; i < N; ++i )
+      c[i] -= rhs.c[i];
+    return *this;
+  }
+
+  friend IntegrandComponents operator*( const double lhs, const IntegrandComponents &rhs )
+  {
+    IntegrandComponents result( rhs );
+    for( size_t i = 0; i < N; ++i )
+      result.c[i] *= lhs;
+    return result;
+  }
+
+  friend IntegrandComponents operator*( const IntegrandComponents &lhs, const double rhs )
+  {
+    return rhs * lhs;
+  }
+};//struct IntegrandComponents
+
+template<size_t N>
+inline double scalar_of( const IntegrandComponents<N> &val )
+{
+  return val.c[0];
+}
+
+
+/** A volumetric source's cascade-summing correction, integrated for the calculation log.  The
+ correction multiplies each emission point's detected contribution t by that point's net summing
+ factor C_net = C_out + C_in, so over the source
+   c[0] = Int t C_net dV   (the corrected integral - the calculator's `integral`)
+   c[1] = Int t dV         (the uncorrected one)
+   c[2] = Int t C_in dV    (its summing-in part)
+ and the applied multiplier is the contribution-weighted mean c[0]/c[1], of which c[2]/c[1] is
+ summing in and the rest summing out (#VolumetricCascadeLog).  The summing-in part is the one carried
+ because it is exactly zero for a line nothing sums into, so the log shows exactly 0 there rather
+ than the rounding residue of a difference.
+ */
+using CascadeLogComponents = IntegrandComponents<3>;
+
+
+/** The cascade-summing correction a volumetric source calculator applied, for the calculation log
+ (PeakDetail::cascadeNetMult, cascadeSummingOut, cascadeSummingIn): the contribution-weighted means of
+ #CascadeLogComponents over the source.  As for a point source, net = out + in.  Not applied (and
+ 1/1/0) when the calculator carries no correction, or the engine has no line of the nuclide's cascades
+ in its window.
+ */
+struct VolumetricCascadeLog
+{
+  bool applied = false;
+  double net_mult = 1.0;
+  double summing_out = 1.0;
+  double summing_in = 0.0;
+
+  static VolumetricCascadeLog from( const CascadeLogComponents &comps, const bool found )
+  {
+    VolumetricCascadeLog answer;
+    if( !found || !(comps.c[1] > 0.0) )
+      return answer;
+
+    answer.applied = true;
+    answer.net_mult = comps.c[0] / comps.c[1];
+    answer.summing_in = comps.c[2] / comps.c[1];
+    answer.summing_out = answer.net_mult - answer.summing_in;
+    return answer;
+  }//from(...)
+};//struct VolumetricCascadeLog
+
+
+/** The element path's integral of `calculator` over its source volume, generic in what each element
+ contributes: `element_value( sub, eval )` maps the element integrand - `eval()`, evaluated on the
+ source sub-domain `sub` - to the integrated quantity R: the integrand itself for
+ #self_shielding_integration_imp, #CascadeLogComponents for #self_shielding_cascade_log_integration.
+ Refinement follows #scalar_of(R).  `est_error` and `num_evals` receive the absolute error estimate
+ and the integrand evaluation count.
 
  Exceptions from the integrand (e.g., inconsistent
  geometry) propagate to the caller, which decides the failure policy.
  */
-template<typename T>
-void self_shielding_integration_imp( DistributedSrcCalcT<T> &calculator,
-                                     const double epsrel = 1.0E-4,
-                                     const size_t max_evals = 5000000 )
+template<typename R, typename T, typename ElementValue>
+R integrate_source_elements( DistributedSrcCalcT<T> &calculator, const ElementValue &element_value,
+                             const double epsrel, const size_t max_evals,
+                             double &est_error, size_t &num_evals )
 {
   calculator.finalize_shell_coefficients();
 
@@ -3319,7 +3485,7 @@ void self_shielding_integration_imp( DistributedSrcCalcT<T> &calculator,
 
     case GeometryType::NumGeometryType:
       assert( 0 );
-      throw std::runtime_error( "self_shielding_integration_imp: invalid geometry" );
+      throw std::runtime_error( "integrate_source_elements: invalid geometry" );
   }//switch( calculator.m_geometry )
 
   // Hollow source shells get tiled into smooth sub-domains - see #split_source_subdomains
@@ -3353,47 +3519,49 @@ void self_shielding_integration_imp( DistributedSrcCalcT<T> &calculator,
                             && (scalar_of(calculator.m_detector.position[1]) == 0.0);
 
   // Integrates one sub-domain, dispatching to the right evaluator
-  const auto integrate_sub = [ndim,rect_quarter]( const DistributedSrcCalcT<T> &sub,
+  const auto integrate_sub = [ndim,rect_quarter,&element_value]( const DistributedSrcCalcT<T> &sub,
                                      const double sub_epsrel, const double sub_epsabs,
                                      const size_t sub_max_evals,
-                                     double &sub_error, size_t &sub_evals ) -> T {
+                                     double &sub_error, size_t &sub_evals ) -> R {
     switch( sub.m_geometry )
     {
       case GeometryType::Spherical:
       {
-        const auto f = [&sub,ndim]( const double xx[3] ) -> T {
-          return sub.eval_spherical( xx, ndim );
+        const auto f = [&sub,ndim,&element_value]( const double xx[3] ) -> R {
+          return element_value( sub, [&sub,ndim,xx]() -> T { return sub.eval_spherical( xx, ndim ); } );
         };
-        return adaptive_unit_cube_integrate<T>( f, ndim, sub_epsrel, sub_max_evals, &sub_error, &sub_evals, sub_epsabs );
+        return adaptive_unit_cube_integrate<R>( f, ndim, sub_epsrel, sub_max_evals, &sub_error, &sub_evals, sub_epsabs );
       }//case GeometryType::Spherical:
 
       case GeometryType::CylinderEndOn:
       {
-        const auto f = [&sub,ndim]( const double xx[3] ) -> T {
-          return sub.eval_cylinder( xx, ndim );
+        const auto f = [&sub,ndim,&element_value]( const double xx[3] ) -> R {
+          return element_value( sub, [&sub,ndim,xx]() -> T { return sub.eval_cylinder( xx, ndim ); } );
         };
-        return adaptive_unit_cube_integrate<T>( f, ndim, sub_epsrel, sub_max_evals, &sub_error, &sub_evals, sub_epsabs );
+        return adaptive_unit_cube_integrate<R>( f, ndim, sub_epsrel, sub_max_evals, &sub_error, &sub_evals, sub_epsabs );
       }//case GeometryType::CylinderEndOn:
 
       case GeometryType::CylinderSideOn:
       {
-        const auto f = [&sub,ndim]( const double xx[3] ) -> T {
-          return sub.eval_cylinder( xx, ndim );
+        const auto f = [&sub,ndim,&element_value]( const double xx[3] ) -> R {
+          return element_value( sub, [&sub,ndim,xx]() -> T { return sub.eval_cylinder( xx, ndim ); } );
         };
-        return adaptive_unit_cube_integrate<T>( f, ndim, sub_epsrel, sub_max_evals, &sub_error, &sub_evals, sub_epsabs );
+        return adaptive_unit_cube_integrate<R>( f, ndim, sub_epsrel, sub_max_evals, &sub_error, &sub_evals, sub_epsabs );
       }//case GeometryType::CylinderSideOn:
 
       case GeometryType::Rectangular:
       {
-        const auto f = [&sub,ndim,rect_quarter]( const double xx[3] ) -> T {
-          if( !rect_quarter )
-            return sub.eval_rect( xx, ndim );
+        const auto f = [&sub,ndim,rect_quarter,&element_value]( const double xx[3] ) -> R {
+          return element_value( sub, [&sub,ndim,rect_quarter,xx]() -> T {
+            if( !rect_quarter )
+              return sub.eval_rect( xx, ndim );
 
-          // Fold onto the +x,+y quarter; see rect_quarter above for why no factor is needed.
-          const double folded[3] = { 0.5 + 0.5*xx[0], 0.5 + 0.5*xx[1], xx[2] };
-          return sub.eval_rect( folded, ndim );
+            // Fold onto the +x,+y quarter; see rect_quarter above for why no factor is needed.
+            const double folded[3] = { 0.5 + 0.5*xx[0], 0.5 + 0.5*xx[1], xx[2] };
+            return sub.eval_rect( folded, ndim );
+          } );
         };
-        return adaptive_unit_cube_integrate<T>( f, ndim, sub_epsrel, sub_max_evals, &sub_error, &sub_evals, sub_epsabs );
+        return adaptive_unit_cube_integrate<R>( f, ndim, sub_epsrel, sub_max_evals, &sub_error, &sub_evals, sub_epsabs );
       }//case GeometryType::Rectangular:
 
       case GeometryType::NumGeometryType:
@@ -3401,12 +3569,12 @@ void self_shielding_integration_imp( DistributedSrcCalcT<T> &calculator,
         break;
     }//switch( sub.m_geometry )
 
-    return T(0.0);
+    return R(0.0);
   };//integrate_sub lambda
 
-  T total(0.0);
-  double est_error = 0.0;
-  size_t num_evals = 0;
+  R total(0.0);
+  est_error = 0.0;
+  num_evals = 0;
 
   if( subdomains.size() == 1 )
   {
@@ -3420,7 +3588,7 @@ void self_shielding_integration_imp( DistributedSrcCalcT<T> &calculator,
     //  near-discontinuity) inherits all the budget the easy ones didnt need.
     const size_t num_subs = subdomains.size();
 
-    std::vector<T> rough_vals( num_subs, T(0.0) );
+    std::vector<R> rough_vals( num_subs, R(0.0) );
     std::vector<double> rough_errs( num_subs, 0.0 );
     double total_rough = 0.0;
 
@@ -3468,11 +3636,81 @@ void self_shielding_integration_imp( DistributedSrcCalcT<T> &calculator,
     }//for( final pass over sub-domains, easiest first )
   }//if( single domain ) / else
 
-  calculator.integral = total;
+  return total;
+}//integrate_source_elements(...)
+
+
+/** Integrates one volumetric (trace / self-attenuating) source calculator:
+ integrates `calculator` over its source volume, filling
+ `calculator.integral` (plus m_num_evals / m_est_rel_error).
+
+ Exceptions from the integrand (e.g., inconsistent
+ geometry) propagate to the caller, which decides the failure policy.
+ */
+template<typename T>
+void self_shielding_integration_imp( DistributedSrcCalcT<T> &calculator,
+                                     const double epsrel = 1.0E-4,
+                                     const size_t max_evals = 5000000 )
+{
+  double est_error = 0.0;
+  size_t num_evals = 0;
+  calculator.integral = integrate_source_elements<T>( calculator,
+                            []( const DistributedSrcCalcT<T> &, const auto &eval ) -> T { return eval(); },
+                            epsrel, max_evals, est_error, num_evals );
   calculator.m_num_evals = num_evals;
   const double integral_scalar = std::fabs( scalar_of(calculator.integral) );
   calculator.m_est_rel_error = (integral_scalar > 0.0) ? (est_error / integral_scalar) : est_error;
 }//self_shielding_integration_imp(...)
+
+
+/** #self_shielding_integration_imp for the calculation log of a cascade-corrected calculator: the
+ same integration (same tolerances, refinement following c[0], the integrand itself), filling
+ `integral` etc. from c[0] of the #CascadeLogComponents it accumulates alongside, and returning the
+ correction it applied - no second integration.
+
+ Equal to #self_shielding_integration_imp's integral to rounding, NOT bit for bit: `sum += w*val`
+ contracts to an FMA for a double but not through the components' operators, so the cells' error
+ estimates differ in the last bits and a rare near-tie in the refinement order or stopping test can
+ move the result by up to the integration tolerance.  Only the log pass uses this, and only for a
+ cascade-corrected calculator on the element path.
+ */
+inline VolumetricCascadeLog self_shielding_cascade_log_integration( DistributedSrcCalcT<double> &calculator,
+                                                                   const double epsrel = 1.0E-4,
+                                                                   const size_t max_evals = 5000000 )
+{
+  using CascadeEval = DistributedSrcCalcT<double>::CascadeEval;
+
+  bool found = false;
+  const auto element_value = [&found]( const DistributedSrcCalcT<double> &sub,
+                                       const auto &eval ) -> CascadeLogComponents {
+    // Cleared first: an element can return before applying the correction (a point in an inner core).
+    sub.m_cascade_last = CascadeEval{};
+    const double t = eval();
+    const CascadeEval &applied = sub.m_cascade_last;
+    found = (found || applied.found);
+
+    CascadeLogComponents value;
+    value.c[0] = t;
+    assert( applied.net > 0.0 );   //the summing-out survival fraction plus summing-in
+    if( applied.net > 0.0 )
+    {
+      value.c[1] = t / applied.net;
+      value.c[2] = value.c[1] * applied.in;
+    }
+    return value;
+  };//element_value
+
+  double est_error = 0.0;
+  size_t num_evals = 0;
+  const CascadeLogComponents comps = integrate_source_elements<CascadeLogComponents>( calculator,
+                                                    element_value, epsrel, max_evals, est_error, num_evals );
+  calculator.integral = comps.c[0];
+  calculator.m_num_evals = num_evals;
+  const double integral_scalar = std::fabs( calculator.integral );
+  calculator.m_est_rel_error = (integral_scalar > 0.0) ? (est_error / integral_scalar) : est_error;
+
+  return VolumetricCascadeLog::from( comps, found );
+}//self_shielding_cascade_log_integration(...)
 
 
 /** Mass-fraction-weighted average atomic number of a material (a simple Zbar; a
@@ -3544,43 +3782,10 @@ inline double material_hydrogen_mass_fraction( const Material &material )
    c[4] = t*dV * sum_l(mu_l * d_l)      (cross-section weighting normalization)
    c[5] = t*dV * sum_l(AN_l * mu_l * d_l) (cross-section-weighted AN numerator)
  */
-struct EffShieldComponents
-{
-  std::array<double,6> c;
+using EffShieldComponents = IntegrandComponents<6>;
 
-  EffShieldComponents() : c{ 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 } {}
-  explicit EffShieldComponents( const double val ) : c{ val, val, val, val, val, val } {}
-
-  EffShieldComponents &operator+=( const EffShieldComponents &rhs )
-  {
-    for( size_t i = 0; i < c.size(); ++i )
-      c[i] += rhs.c[i];
-    return *this;
-  }
-
-  EffShieldComponents &operator-=( const EffShieldComponents &rhs )
-  {
-    for( size_t i = 0; i < c.size(); ++i )
-      c[i] -= rhs.c[i];
-    return *this;
-  }
-
-  friend EffShieldComponents operator*( const double lhs, const EffShieldComponents &rhs )
-  {
-    EffShieldComponents result( rhs );
-    for( size_t i = 0; i < result.c.size(); ++i )
-      result.c[i] *= lhs;
-    return result;
-  }
-
-  friend EffShieldComponents operator*( const EffShieldComponents &lhs, const double rhs )
-  {
-    return rhs * lhs;
-  }
-};//struct EffShieldComponents
-
-/** Refinement of the adaptive integration of #EffShieldComponents is driven by the
- plain detection-probability component.
+/* Refinement of the adaptive integration of #EffShieldComponents is driven by the
+ plain detection-probability component (#scalar_of of #IntegrandComponents).
 
  TODO: refinement/convergence is driven solely by c[0] (the detection probability).
  The reported effective-AD/AN/H ratios are formed from c[1]..c[5], which ride along but
@@ -3590,10 +3795,6 @@ struct EffShieldComponents
  convergence test by the max relative error across the components actually consumed.
  This is a post-fit diagnostic only, so it does not affect fit results.
  */
-inline double scalar_of( const EffShieldComponents &val )
-{
-  return val.c[0];
-}
 
 
 /** How the effective atomic number is weighted across the materials a ray traverses;
@@ -4310,11 +4511,13 @@ void ShieldingSourceChi2Fcn::cluster_peak_activities_imp( std::map<double,T> &en
 
 
 
-/** Integrates every calculator on the line path where it applies, else the element path.
+/** Integrates every calculator on the line path where it applies, else the element path;
+ `cascade_log` (double only) also receives the cascade-summing correction each applied.
  Defined in VolumetricLineIntegration_imp.hpp (included at the end of this header). */
 template<typename T>
 void integrate_volumetric_calculators( const std::vector<std::unique_ptr<DistributedSrcCalcT<T>>> &calculators,
-                                       const bool multithread );
+                                       const bool multithread,
+                                       std::vector<VolumetricCascadeLog> *cascade_log = nullptr );
 
 /** The effective-shielding components of every calculator (line path where it applies, else
  #integrate_effective_shielding).  Defined in VolumetricLineIntegration_imp.hpp. */
@@ -4408,7 +4611,9 @@ std::vector<std::unique_ptr<DistributedSrcCalcT<T>>> ShieldingSourceChi2Fcn::bui
   std::shared_ptr<typename DistributedSrcCalcT<T>::CascadeBlock> cascade_block;
   std::map<const Material *, std::vector<double>> cascade_mat_mu;
   std::map<const SandiaDecay::Nuclide *, bool> cascade_nuc_active;
-  if( m_cascadeCalc && m_detector && m_detector->isValid() )
+  // The calculator also exists, without the option, for the cascade part of sum peaks; that is
+  //  point sources only, so volumetric sources are corrected only with the option on.
+  if( m_cascadeCalc && m_options.correct_for_cascade_summing && m_detector && m_detector->isValid() )
   {
     cascade_block = std::make_shared<typename DistributedSrcCalcT<T>::CascadeBlock>();
     cascade_block->calc = m_cascadeCalc.get();
@@ -5273,6 +5478,11 @@ std::vector<T> ShieldingSourceChi2Fcn::expected_peak_counts_imp( const std::vect
   const PointSrcAttenContext<T> cascade_atten_ctx = m_cascadeCalc
                           ? pointSourceAttenContext( params ) : PointSrcAttenContext<T>{};
 
+  // The detected rates of the point sources' cascade sums into the sum peaks (#m_sumPeakWindows),
+  //  keyed by sum-peak energy; already through shielding, air, and the detector.
+  EnergyCountMapT cascade_sum_rates;
+  std::set<const SandiaDecay::Nuclide *> cascade_sums_done;
+
   auto cluster_one_nuclide = [&]( const SandiaDecay::Nuclide *nuclide, const T &act,
                                   const T &thisage, const double energyToCluster ){
     if( !m_cascadeCalc )
@@ -5283,13 +5493,21 @@ std::vector<T> ShieldingSourceChi2Fcn::expected_peak_counts_imp( const std::vect
       return;
     }
 
-    EnergyCountMapT nuc_map;
+    // Once per nuclide (without multiple_nucs_contribute_to_peaks this is called once per peak)
+    const bool want_sums = !m_sumPeakWindows.empty() && cascade_sums_done.insert( nuclide ).second;
+
+    EnergyCountMapT nuc_map, nuc_sums;
     cluster_peak_activities_imp( nuc_map, energie_widths, mixturecache[nuclide],
                                  act, thisage, m_options.photopeak_cluster_sigma, energyToCluster,
                                  m_options.account_for_decay_during_meas, m_realTime );
-    applyCascadeToClusterMap( nuc_map, nuclide, thisage, cascade_atten_ctx, nullptr );
+    applyCascadeToClusterMap( nuc_map, nuclide, thisage, cascade_atten_ctx, nullptr,
+                              want_sums ? &nuc_sums : nullptr );
     for( const typename EnergyCountMapT::value_type &ec : nuc_map )
       energy_count_map[ec.first] += ec.second;
+    const double meas_avg = m_options.account_for_decay_during_meas
+                              ? decayDuringMeasurementFactor( nuclide, m_realTime ) : 1.0;
+    for( const typename EnergyCountMapT::value_type &ec : nuc_sums )
+      cascade_sum_rates[ec.first] += act * ec.second * meas_avg;
   };//cluster_one_nuclide
 
   // 1) Un-attenuated contributions of the point sources
@@ -5503,18 +5721,37 @@ std::vector<T> ShieldingSourceChi2Fcn::expected_peak_counts_imp( const std::vect
     }//for( loop over calculators )
   }//if( !calculators.empty() )
 
-  // 6) Account for live time
+  // 6) Account for live time; then the cascade sums into the sum peaks are added, and every peak's
+  //    events lose the fraction that random summing takes, 1 - exp(-2 tau R).
   for( typename EnergyCountMapT::value_type &energy_count : energy_count_map )
     energy_count.second *= m_liveTime;
 
+  for( const typename EnergyCountMapT::value_type &ec : cascade_sum_rates )
+    energy_count_map[ec.first] += ec.second * m_liveTime;
+
+  // With Poisson pulses, a pulse is recorded alone with probability exp(-2 tau n), n the true rate,
+  //  which the recorded rate gives - see SumPeakUtils::max_pileup_tau_rate.  The random sums into a
+  //  peak are tau*K (from the observed peak areas) times the factor that makes that exact.
+  const T tau = m_randomSum ? (params[randomSumParIndex()] * (1.0E-6 * PhysicalUnits::second)) : T(0.0);
+  T sum_in_factor( 1.0 );
+  if( m_randomSum )
+  {
+    const T tau_n = pileup_tau_true_rate( T(tau * m_randomSumTotalRate) );
+    const T loss_mult = exp( -2.0 * tau_n );
+    for( typename EnergyCountMapT::value_type &energy_count : energy_count_map )
+      energy_count.second *= loss_mult;
+    sum_in_factor = pileup_sum_in_factor( tau_n );
+  }//if( m_randomSum )
+
   // 7) Map clustered energies to per-peak expected counts - same peak inclusion and
-  //    matching as expected_observed_chis(...)
+  //    matching as expected_observed_chis(...) - plus the random sums into each peak, tau*K.
   std::vector<T> answer;
   answer.reserve( m_peaks.size() );
 
-  for( const PeakDef &peak : m_peaks )
+  for( size_t peak_index = 0; peak_index < m_peaks.size(); ++peak_index )
   {
-    if( !peak.decayParticle() && (peak.sourceGammaType() != PeakDef::AnnihilationGamma) )
+    const PeakDef &peak = m_peaks[peak_index];
+    if( !peakHasModelEntry( peak ) )
       continue;
 
     const double energy = peak.gammaParticleEnergy();
@@ -5529,6 +5766,9 @@ std::vector<T> ShieldingSourceChi2Fcn::expected_peak_counts_imp( const std::vect
       if( std::fabs(energy_count.first - energy) < (0.1*sigma) )
         expected_counts += energy_count.second;
     }
+
+    if( m_randomSum )
+      expected_counts += tau * sum_in_factor * m_randomSumK[peak_index];
 
     answer.push_back( expected_counts );
   }//for( const PeakDef &peak : m_peaks )
@@ -5913,8 +6153,14 @@ ShieldingSourceChi2Fcn::PointSrcAttenContext<T>
     ctx.fan_fep_abs = [this, params, widths]( const double energy ) -> T {
       return pointFanEfficiencies<T>( params, std::vector<double>{ energy }, widths, false ).front();
     };
-    ctx.fan_tot_abs = [this, params, widths]( const double energy ) -> T {
-      return pointFanEfficiencies<T>( params, std::vector<double>{ energy }, widths, true ).front();
+    // A response with no total of its own: its full-energy fan times the DRF curves' peak-to-total
+    //  (see pointSourceTotEff) - the total fan would be zero, and summing-out with it.
+    const bool have_total = m_volEffResponse && m_volEffResponse->tot_eff.characterized();
+    ctx.fan_tot_abs = [this, params, widths, have_total]( const double energy ) -> T {
+      if( have_total )
+        return pointFanEfficiencies<T>( params, std::vector<double>{ energy }, widths, true ).front();
+      return pointFanEfficiencies<T>( params, std::vector<double>{ energy }, widths, false ).front()
+             * m_detector->curveTotalToPeak( static_cast<float>(energy) );
     };
   }
 
@@ -5927,9 +6173,18 @@ void ShieldingSourceChi2Fcn::applyCascadeToClusterMap( std::map<double,T> &clust
                                  const SandiaDecay::Nuclide *nuclide,
                                  const T &age,
                                  const PointSrcAttenContext<T> &atten_ctx,
-                                 std::vector<GammaInteractionCalc::PeakDetail> *log_info ) const
+                                 std::map<double,double> *corrected_lines,
+                                 std::map<double,T> *pure_sums ) const
 {
-  if( !m_cascadeCalc || !nuclide || cluster_map.empty() )
+  // Lines are corrected only when correcting for cascade summing; the sum-peak windows (their lines,
+  //  and the pure cascade sums into them) whenever there are any - see #m_sumPeakWindows.
+  const bool correct_lines = m_options.correct_for_cascade_summing;
+  const bool do_sum_windows = !m_sumPeakWindows.empty();
+
+  if( !m_cascadeCalc || !nuclide || (!correct_lines && !do_sum_windows) )
+    return;
+
+  if( cluster_map.empty() && !pure_sums )
     return;
 
   if( !m_detector || !m_detector->isValid() )
@@ -6017,11 +6272,18 @@ void ShieldingSourceChi2Fcn::applyCascadeToClusterMap( std::map<double,T> &clust
     return tot_memo.emplace( energy, tot_raw(energy) ).first->second;
   } );
 
-  // Applies one correction to the cluster map (and the calc log).  `c_net` is `T` on the
-  //  freshly-computed path, which is what carries the derivative when a shield IS being fitted, and
-  //  `T(scalar)` on the cached path, where the guard below guarantees that derivative is zero.
-  const auto apply_one = [&cluster_map,log_info]( const double energy_keV, const T &c_net,
-                                                 const double c_out, const double c_in )
+  // The photons' acceptance-weighted direction moments, for the gamma-gamma angular correlation
+  //  over the detector's finite solid angle - the same model and geometry as the efficiencies.
+  const CascadeSummingCalc::DirectionMomentsFcn eps_moments
+                = [this]( const double energy, const bool fep, ceelo::DirectionMoments &moments ) -> bool {
+    return pointSourceDirectionMoments( energy, fep, moments );
+  };
+
+  // Applies one correction to the cluster map (and notes it for the calc log).  `c_net` is `T` on
+  //  the freshly-computed path, which is what carries the derivative when a shield IS being fitted,
+  //  and `T(scalar)` on the cached path, where the guard below guarantees that derivative is zero.
+  const auto apply_one = [&cluster_map,corrected_lines]( const double energy_keV, const T &c_net,
+                                                         const double c_in )
   {
     const auto pos = cluster_map.find( energy_keV );
     if( pos == std::end(cluster_map) )
@@ -6029,21 +6291,11 @@ void ShieldingSourceChi2Fcn::applyCascadeToClusterMap( std::map<double,T> &clust
 
     pos->second *= c_net;
 
-    if( log_info )
+    if( corrected_lines )
     {
-      for( GammaInteractionCalc::PeakDetail &log_peak : *log_info )
-      {
-        if( std::fabs(log_peak.decayParticleEnergy - energy_keV) > 0.01 )
-          continue;
-        // Emission-weighted merge if several source nuclides feed this peak
-        //  (each nuclide's factor applies to its own contribution; for the
-        //  log, report the product of applied multipliers).
-        log_peak.cascadeCorrApplied = true;
-        log_peak.cascadeNetMult *= scalar_of( c_net );
-        log_peak.cascadeSummingOut *= c_out;
-        log_peak.cascadeSummingIn += c_in;
-      }
-    }//if( log_info )
+      assert( !corrected_lines->count( energy_keV ) );  //one correction per line
+      (*corrected_lines)[energy_keV] = c_in;
+    }
   };//apply_one
 
   // The correction never depends on activity, so when nothing it DOES depend on carries a derivative
@@ -6051,18 +6303,7 @@ void ShieldingSourceChi2Fcn::applyCascadeToClusterMap( std::map<double,T> &clust
   //  #m_cascadeCorrCache for the key, the guard, and why the guard is what makes storing scalars
   //  sound.  Without the guard we run the engine and apply the Jet the engine returned, exactly as
   //  before: those lanes are the correction's real derivative and must not be dropped.
-  if( !sm_use_cascade_corr_memo || !atten_ctx.constant_in_params )
-  {
-    const std::vector<ceelo::AnalyticPeakResultT<T>> corrections
-          = m_cascadeCalc->evaluate<T>( nuclide, scalar_of(age), eps_fep_abs, eps_tot_abs );
-
-    for( const ceelo::AnalyticPeakResultT<T> &corr : corrections )
-    {
-      if( corr.found )
-        apply_one( corr.energy_keV, corr.c_net, scalar_of(corr.c_out), scalar_of(corr.c_in) );
-    }
-    return;
-  }//if( the correction moves with a fitted parameter )
+  const bool use_memo = (sm_use_cascade_corr_memo && atten_ctx.constant_in_params);
 
   // Keyed on the age BUCKET `CascadeSummingCalc::cascades` itself uses, not the raw age: two ages
   //  in one bucket enumerate the same cascades and so give the same correction, whereas a raw-age
@@ -6070,60 +6311,137 @@ void ShieldingSourceChi2Fcn::applyCascadeToClusterMap( std::map<double,T> &clust
   const std::pair<const SandiaDecay::Nuclide *,int> nuc_key( nuclide,
                                             CascadeSummingCalc::ageCacheBucket( scalar_of(age) ) );
 
-  std::vector<CascadeCorrEntry> entries;
-  bool have_entries = false;
-
-  {
-    std::lock_guard<std::mutex> lock( m_cascadeCorrMutex );
-    const auto nuc_pos = m_cascadeCorrCache.find( nuc_key );
-    if( nuc_pos != std::end(m_cascadeCorrCache) )
+  // Looks up, or computes and stores, the cached entries of one of the two memos.
+  const auto memoised = [&]( std::map<std::pair<const SandiaDecay::Nuclide *,int>,
+                                      std::map<std::vector<double>,std::vector<CascadeCorrEntry>>> &cache,
+                             const std::function<std::vector<CascadeCorrEntry>()> &compute )
+                                  -> std::vector<CascadeCorrEntry> {
     {
-      const auto sig_pos = nuc_pos->second.find( atten_ctx.signature );
-      if( sig_pos != std::end(nuc_pos->second) )
+      std::lock_guard<std::mutex> lock( m_cascadeCorrMutex );
+      const auto nuc_pos = cache.find( nuc_key );
+      if( nuc_pos != std::end(cache) )
       {
-        entries = sig_pos->second;
-        have_entries = true;
+        const auto sig_pos = nuc_pos->second.find( atten_ctx.signature );
+        if( sig_pos != std::end(nuc_pos->second) )
+          return sig_pos->second;
       }
     }
-  }
 
-  if( !have_entries )
-  {
-    const std::vector<ceelo::AnalyticPeakResultT<T>> corrections
-          = m_cascadeCalc->evaluate<T>( nuclide, scalar_of(age), eps_fep_abs, eps_tot_abs );
-
-    entries.reserve( corrections.size() );
-    for( const ceelo::AnalyticPeakResultT<T> &corr : corrections )
-    {
-      if( !corr.found )
-        continue;
-
-      // The guard held, so every one of these is lane-free; assert it rather than trust it, since a
-      //  new path from the parameters into the correction that skipped `note_input` would show up
-      //  here as a silently dropped Jacobian.
-      assert( !has_active_lanes( corr.c_net ) );
-
-      CascadeCorrEntry entry;
-      entry.energy_keV = corr.energy_keV;
-      entry.c_net = scalar_of( corr.c_net );
-      entry.c_out = scalar_of( corr.c_out );
-      entry.c_in = scalar_of( corr.c_in );
-      entries.push_back( entry );
-    }
+    const std::vector<CascadeCorrEntry> entries = compute();
 
     std::lock_guard<std::mutex> lock( m_cascadeCorrMutex );
     // A concurrent evaluation may have inserted this key meanwhile; the values are identical, so
     //  either one winning is fine.  Bounded: a fit with a free shielding dimension produces a new
     //  signature on every plain-double evaluation, so the per-nuclide map is cleared when it fills
     //  rather than growing with the iteration count (see sm_cascade_corr_cache_max_signatures).
-    std::map<std::vector<double>,std::vector<CascadeCorrEntry>> &by_signature = m_cascadeCorrCache[nuc_key];
+    std::map<std::vector<double>,std::vector<CascadeCorrEntry>> &by_signature = cache[nuc_key];
     if( by_signature.size() >= sm_cascade_corr_cache_max_signatures )
       by_signature.clear();
     by_signature[atten_ctx.signature] = entries;
-  }//if( the correction had to be computed )
+    return entries;
+  };//memoised
 
-  for( const CascadeCorrEntry &corr : entries )
-    apply_one( corr.energy_keV, T(corr.c_net), corr.c_out, corr.c_in );
+  // Reduces engine results to scalar entries (the memo guard held, so they are lane-free; assert it
+  //  rather than trust it, since a new path from the parameters into the correction that skipped
+  //  `note_input` would show up here as a silently dropped Jacobian).
+  const auto to_entries = [this,&nuclide,&age]( const std::vector<ceelo::AnalyticPeakResultT<T>> &corrections,
+                                                const bool keep_pure ) -> std::vector<CascadeCorrEntry> {
+    std::vector<CascadeCorrEntry> entries;
+    entries.reserve( corrections.size() );
+    const double per_parent = keep_pure ? pureSumPerParent( nuclide, scalar_of(age) ) : 0.0;
+    for( const ceelo::AnalyticPeakResultT<T> &corr : corrections )
+    {
+      if( !corr.found && !(keep_pure && (scalar_of(corr.pure_sum_rate) > 0.0)) )
+        continue;
+
+      assert( !has_active_lanes( corr.c_net ) );
+      assert( !has_active_lanes( corr.pure_sum_rate ) );
+
+      CascadeCorrEntry entry;
+      entry.energy_keV = corr.energy_keV;
+      entry.found = corr.found;
+      entry.c_net = scalar_of( corr.c_net );
+      entry.c_in = scalar_of( corr.c_in );
+      entry.pure_sum_rate = corr.found ? 0.0 : (scalar_of( corr.pure_sum_rate ) * per_parent);
+      entries.push_back( entry );
+    }
+    return entries;
+  };//to_entries
+
+  // 1) The lines, when correcting them for cascade summing.
+  if( correct_lines && !cluster_map.empty() )
+  {
+    if( !use_memo )
+    {
+      const std::vector<ceelo::AnalyticPeakResultT<T>> corrections
+            = m_cascadeCalc->evaluate<T>( nuclide, scalar_of(age), eps_fep_abs, eps_tot_abs, eps_moments );
+
+      for( const ceelo::AnalyticPeakResultT<T> &corr : corrections )
+      {
+        if( corr.found )
+          apply_one( corr.energy_keV, corr.c_net, scalar_of(corr.c_in) );
+      }
+    }else
+    {
+      const std::vector<CascadeCorrEntry> entries = memoised( m_cascadeCorrCache, [&](){
+        return to_entries( m_cascadeCalc->evaluate<T>( nuclide, scalar_of(age), eps_fep_abs, eps_tot_abs,
+                                                      eps_moments ), false );
+      } );
+
+      for( const CascadeCorrEntry &corr : entries )
+        apply_one( corr.energy_keV, T(corr.c_net), corr.c_in );
+    }//if( the correction moves with a fitted parameter ) / else
+  }//if( correct_lines )
+
+  // 2) The sum-peak windows: the line of this nuclide one may hold (when not already corrected
+  //  above), and the pure cascade sums into it.
+  if( do_sum_windows )
+  {
+    std::vector<ceelo::PeakWindow> windows;
+    for( const std::pair<double,double> &ew : m_sumPeakWindows )
+    {
+      ceelo::PeakWindow win;
+      win.energy_keV = ew.first;
+      win.tolerance_keV = ew.second;
+      windows.push_back( win );
+    }
+
+    const auto use_result = [&]( const double energy_keV, const bool found, const T &c_net,
+                                 const double c_in, const T &pure_rate ){
+      if( found )
+      {
+        if( !correct_lines )
+          apply_one( energy_keV, c_net, c_in );
+      }else if( pure_sums )
+      {
+        (*pure_sums)[energy_keV] += pure_rate;
+      }
+    };//use_result
+
+    if( !use_memo )
+    {
+      const double per_parent = pureSumPerParent( nuclide, scalar_of(age) );
+      const std::vector<ceelo::AnalyticPeakResultT<T>> results
+            = m_cascadeCalc->evaluateWindows<T>( nuclide, scalar_of(age), windows, eps_fep_abs, eps_tot_abs, true,
+                                                eps_moments );
+      for( const ceelo::AnalyticPeakResultT<T> &res : results )
+      {
+        if( res.found || (scalar_of(res.pure_sum_rate) > 0.0) )
+          use_result( res.energy_keV, res.found, res.c_net, scalar_of(res.c_in),
+                      res.pure_sum_rate * per_parent );
+      }
+    }else
+    {
+      const std::vector<CascadeCorrEntry> entries = memoised( m_sumWindowCache, [&](){
+        return to_entries( m_cascadeCalc->evaluateWindows<T>( nuclide, scalar_of(age), windows,
+                                                              eps_fep_abs, eps_tot_abs, true, eps_moments ), true );
+      } );
+
+      for( const CascadeCorrEntry &entry : entries )
+        use_result( entry.energy_keV, entry.found, T(entry.c_net), entry.c_in,
+                    T(entry.pure_sum_rate) );
+    }//if( !use_memo ) / else
+  }//if( do_sum_windows )
 }//applyCascadeToClusterMap(...)
 
 }//namespace GammaInteractionCalc

@@ -610,11 +610,13 @@ Source makeSource( shared_ptr<const ParsedFile> a, shared_ptr<const ParsedFile> 
           {
             const shared_ptr<DetectorPeakResponse> generic = CeeLoUtils::buildAngleSeedDrf( contents );
             generic->setGeometry( geometry );
-            // The crystal sits the endcap layers behind the face; record that as the setback, so a
-            //  flat-disk evaluation (the response not attached, or turned off) agrees with the
-            //  geometry, and the transfer anchor below is formed at the right crystal distance.
-            if( (generic->detectorSetback() <= 0.0) && (geometry->endcap_front_offset_cm() > 0.0) )
-              generic->setDetectorSetback( geometry->endcap_front_offset_cm() * PhysicalUnits::cm );
+            // The active crystal sits the endcap layers (and front dead layer) behind the face;
+            //  record that as the setback, so a flat-disk evaluation agrees with the geometry even
+            //  if the transfer below cannot be made (when it is, attaching it restates the DRF onto
+            //  the active face - diameter and setback - anyway).
+            const double active_setback_cm = CeeLoUtils::activeFaceSetback( *geometry );
+            if( (generic->detectorSetback() <= 0.0) && (active_setback_cm > 0.0) )
+              generic->setDetectorSetback( active_setback_cm * PhysicalUnits::cm );
             CeeLoUtils::attachCurveTransferResponse( *generic );
             src.generic = generic;
           }catch( std::exception &e )
@@ -1068,5 +1070,47 @@ vector<FoundDetector> groupFiles( const vector<InputFile> &files, vector<string>
 
   return answer;
 }//groupFiles(...)
+
+std::shared_ptr<const ceelo::GeometryDescriptor> geometryFromFile( const std::string &path,
+                                                                   const std::string &displayName,
+                                                                   std::string &fromName,
+                                                                   std::vector<std::string> &notes )
+{
+  fromName.clear();
+  notes.clear();
+
+  const shared_ptr<const string> data = readFile( path );
+  const shared_ptr<const ParsedFile> parsed = parseFile( displayName, data, false );
+  notes = parsed->notes;
+
+  // A DRF that states its shape (a saved geometry, or an attached response's own descriptor).
+  for( const shared_ptr<const DetectorPeakResponse> &drf : parsed->drfs )
+  {
+    const shared_ptr<const ceelo::GeometryDescriptor> geom = drf ? drf->monteCarloGeometry() : nullptr;
+    if( geom )
+    {
+      fromName = drf->name();
+      return geom;
+    }
+  }//for( loop over the DRFs in the file )
+
+  // A geometry-only file (ANGLE .detx/.outx, GADRAS Detector.dat) has its shape on the seed the
+  //  import would characterize.
+  //  No companion file is passed, so this can never take the slow .par-grid build (which needs
+  //  its DETECTOR.txt) - hence no isSlow() check, and it is fine to call on the session thread.
+  const Source src = makeSource( parsed, nullptr, 0 );
+  for( const shared_ptr<const DetectorPeakResponse> &drf : { src.base, src.generic } )
+  {
+    const shared_ptr<const ceelo::GeometryDescriptor> geom = drf ? drf->monteCarloGeometry() : nullptr;
+    if( geom )
+    {
+      fromName = drf->name();
+      return geom;
+    }
+  }//for( base, generic )
+
+  return nullptr;
+}//geometryFromFile(...)
+
 
 }//namespace DrfImport

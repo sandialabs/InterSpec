@@ -169,13 +169,20 @@ int intersect_bored_cylinder(
 /// (electron walks, re-traced scatters) work unchanged: the test is on the hit
 /// *point*, not on the sign of t.
 ///
+/// @param forward_only  The caller uses only the part of the interval at
+///         t >= 0 (it clamps t_enter to 0), as every ray trace does.  An entry
+///         point behind an origin that is inside the bulletized solid is then
+///         left at its sharp-cylinder value instead of being moved onto the
+///         fillet -- its exact value cannot matter once clamped.  The default
+///         (false) returns the true entry point, behind the origin or not.
 /// @return false if the ray misses the bulletized solid entirely (it clipped
 ///         only removed corner material), in which case `hit` is unspecified.
 bool correct_hit_for_front_fillet(
     const Eigen::Vector3d& origin,
     const Eigen::Vector3d& direction,
     const FrontFillet& fillet,
-    RayHit& hit);
+    RayHit& hit,
+    bool forward_only = false);
 
 /// Ray intersection with a cylinder whose outer front edge is bulletized.
 /// Equivalent to intersect_cylinder() followed by correct_hit_for_front_fillet().
@@ -185,7 +192,8 @@ std::optional<RayHit> intersect_bulletized_cylinder(
     double radius,
     double z_min,
     double z_max,
-    const FrontFillet& fillet);
+    const FrontFillet& fillet,
+    bool forward_only = false);
 
 /// intersect_bored_cylinder() with optional rounded features.
 ///
@@ -208,6 +216,7 @@ int intersect_shaped_bored_cylinder(
     double bore_z_end,
     const FrontFillet& fillet,
     bool rounded_bore_tip,
-    RayHit segments_out[2]);
+    RayHit segments_out[2],
+    bool forward_only = false);
 
 } // namespace ceelo

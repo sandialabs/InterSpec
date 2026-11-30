@@ -357,4 +357,15 @@
   <message id="sfm-col-n-dets">N-Dets.</message>
   <message id="sfm-col-loaded">Carregado</message>
   <message id="sfm-col-file-rid">RID do Arquivo</message>
+  <message id="sfm-col-title">Título</message>
+  <message id="sfm-col-gam-cps">CPS gam.</message>
+  <message id="sfm-col-neut-cps">CPS neut.</message>
+  <message id="sfm-col-src-type">Tipo espec.</message>
+  <message id="sfm-col-n-channels">Canais</message>
+  <message id="sfm-col-instrument">Instrumento</message>
+  <message id="sfm-col-serial-num">N.º de série</message>
+  <message id="sfm-col-location">Local</message>
+  <message id="smm-tt-columns-menu">Escolha quais colunas a tabela mostra.</message>
+  <message id="smm-undo-rename-file">Renomear arquivo de espectro</message>
+  <message id="smm-undo-set-title">Definir título do espectro</message>
 </messages>

@@ -218,6 +218,10 @@ public:
    */
   void setOffAxisAnchors( const bool use_off_axis );
 
+  /** Makes a full Monte-Carlo characterization cover sources beside and behind the detector: side &
+   back coverage of at least Coarse (as if the user picked it in the combo; Fine is left as is). */
+  void requireSideBackCoverage();
+
   /** Hides (or shows) the response-preview chart section - for an owner that has its own chart. */
   void setChartHidden( const bool hidden );
 
@@ -284,6 +288,15 @@ public:
    means to act on the result does not arm itself for a run that never happens (see also
    #generationRunning). */
   bool startGeneration();
+
+  /** Adds the near-field total-efficiency table to @p base - a Monte-Carlo characterization made
+   before it was recorded (CeeLoUtils::needsNearFieldTotal) - in the background, with the run row's
+   progress, estimate and cancel as for a generation (a few minutes, at the tool's precision
+   setting).  The rest of the characterization, grounding included, is kept, and the result becomes
+   #generatedResponse.  Returns whether a run was started: not while one is going, in imported-grid
+   mode, or with nothing to add.
+   */
+  bool startNearFieldTotal( std::shared_ptr<const ceelo::DetectorResponse> base );
 
   /** Whether a generation posted by #startGeneration is still in flight.
 
@@ -653,6 +666,9 @@ protected:
 
   /** Whether the current run's stage-2 nodes are transfer-mode angle anchors (for the phrase). */
   bool m_transferAnchors;
+
+  /** Whether the current (or last) run is a #startNearFieldTotal, for its "done" message. */
+  bool m_nearFieldTotalRun;
 };//class MakeMcResponseForDrf
 
 

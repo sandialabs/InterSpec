@@ -356,4 +356,15 @@
   <message id="sfm-col-n-dets">N-डिटेक्टर</message>
   <message id="sfm-col-loaded">लोड किया गया</message>
   <message id="sfm-col-file-rid">फ़ाइल RID</message>
+  <message id="sfm-col-title">शीर्षक</message>
+  <message id="sfm-col-gam-cps">गामा CPS</message>
+  <message id="sfm-col-neut-cps">न्यूट्रॉन CPS</message>
+  <message id="sfm-col-src-type">स्पेक्ट्रम प्रकार</message>
+  <message id="sfm-col-n-channels">चैनल</message>
+  <message id="sfm-col-instrument">उपकरण</message>
+  <message id="sfm-col-serial-num">सीरियल नंबर</message>
+  <message id="sfm-col-location">स्थान</message>
+  <message id="smm-tt-columns-menu">चुनें कि तालिका कौन से कॉलम दिखाए।</message>
+  <message id="smm-undo-rename-file">स्पेक्ट्रम फ़ाइल का नाम बदलें</message>
+  <message id="smm-undo-set-title">स्पेक्ट्रम शीर्षक सेट करें</message>
 </messages>

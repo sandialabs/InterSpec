@@ -446,7 +446,11 @@ protected:
                                 || (oldpeak->xrayElement() != newpeak->xrayElement())
                                 || (oldpeak->xrayElement() && (oldpeak->xrayEnergy() != newpeak->xrayEnergy()))
                                 || (oldpeak->reaction() != newpeak->reaction())
-                                || (oldpeak->reaction() && (oldpeak->reactionEnergy() != newpeak->reactionEnergy())) );
+                                || (oldpeak->reaction() && (oldpeak->reactionEnergy() != newpeak->reactionEnergy()))
+                                || (oldpeak->isSumPeak() != newpeak->isSumPeak())
+                                || (newpeak->isSumPeak()
+                                    && ((oldpeak->sumPeakEnergies() != newpeak->sumPeakEnergies())
+                                        || (oldpeak->sourceName() != newpeak->sourceName()))) );
       return has_changed;
     };//nucs_changed();
     
@@ -1255,6 +1259,7 @@ public:
       case PeakDef::AnnihilationGamma: gamtype = " Annih."; break;
       case PeakDef::DoubleEscapeGamma: gamtype = " D.E.";   break;
       case PeakDef::SingleEscapeGamma: gamtype = " S.E.";   break;
+      case PeakDef::SumPeak:           gamtype = " sum";    break;
     }//switch( type )
 
     // Annihilation photons may come from several decays in the chain, so we wont name an emitter
@@ -1411,6 +1416,7 @@ public:
       case PeakDef::AnnihilationGamma: gamtype = " Annih."; break;
       case PeakDef::DoubleEscapeGamma: gamtype = " D.E.";   break;
       case PeakDef::SingleEscapeGamma: gamtype = " S.E.";   break;
+      case PeakDef::SumPeak:           gamtype = " sum";    break;
     }//switch( displayPeak->sourceGammaType() )
     
     
@@ -1432,6 +1438,16 @@ public:
     
     if( !p )
       return "---";
+
+    // As the sum-peak grammar reads it back (PeakDef::sumPeakFromUserInput)
+    if( p->isSumPeak() )
+    {
+      const std::array<float,2> e = p->sumPeakEnergies();
+      char buffer[128];
+      snprintf( buffer, sizeof(buffer), "%s%s %.2f+%.2f keV", p->sourceName().c_str(),
+                p->sourceName().empty() ? "Sum" : " sum", e[0], e[1] );
+      return buffer;
+    }//if( p->isSumPeak() )
     
     if( p->parentNuclide()
        && (p->decayParticle() || (p->sourceGammaType() == PeakDef::AnnihilationGamma)) )
@@ -1935,6 +1951,21 @@ public:
       //  actual assignment first.
       const bool is_escape = ((p->sourceGammaType() == PeakDef::SingleEscapeGamma)
                               || (p->sourceGammaType() == PeakDef::DoubleEscapeGamma));
+      // Likewise a sum peak: there is no sum choice among the lines, so list its assignment (which
+      //  `assignSource` sets back through the sum-peak grammar), else accepting would clear it.
+      if( p->isSumPeak() )
+      {
+        SourceChoice assigned;
+        assigned.type = PeakDef::SumPeak;
+        assigned.energy = p->gammaParticleEnergy();
+        assigned.label = makeSourceDesciption( p );
+
+        m_nuc_select_combos[i]->addItem( assigned.label );
+        choices.push_back( assigned );
+        currentitem = m_nuc_select_combos[i]->count() - 1;
+        currentstr.clear();
+      }//if( p->isSumPeak() )
+
       if( is_escape && (current_rank < 4)
          && ((p->parentNuclide() && p->decayParticle()) || p->reaction()) )
       {
@@ -2827,7 +2858,7 @@ namespace
     if( !fitPrefs && back_meas->detector() )
       fitPrefs = back_meas->detector()->peakFitDetPrefs();
     const PeakFitUtils::CoarseResolutionType det_type
-      = fitPrefs ? fitPrefs->m_det_type : PeakFitUtils::coarse_det_type( back_hist, nullptr );
+      = PeakFitUtils::effective_det_type( fitPrefs, back_hist, back_meas );  //classifies if prefs say Unknown
 
     // Shows `msg_key` as a simple acknowledgement, then reports that nothing was added.
     const auto nothing_added = [tracker, on_done]( const char *msg_key ){
@@ -3304,6 +3335,7 @@ std::unique_ptr<std::pair<PeakModel::PeakShrdPtr,std::string>>
     const SandiaDecay::Nuclide *nuclide = NULL;
     const SandiaDecay::Element *element = NULL;
     const ReactionGamma::Reaction *reaction = NULL;
+    float sumEnergies[2] = { 0.0f, 0.0f };   //when the closest line is a sum line
 
     const double mean = peak.mean();
     const double sigma = peak.gausPeak() ? peak.sigma() : peak.roiWidth();
@@ -3353,15 +3385,40 @@ std::unique_ptr<std::pair<PeakModel::PeakShrdPtr,std::string>>
             break;
 
           case ReferenceLineInfo::RefLine::RefGammaType::Normal:
-          case ReferenceLineInfo::RefLine::RefGammaType::SumGammaPeak:
-          case ReferenceLineInfo::RefLine::RefGammaType::CoincidenceSumPeak:
             gammaType = PeakDef::SourceGammaType::NormalGamma;
             break;
+
+          // A peak at a sum line of two photons is marked as their sum peak (a sum of three can not
+          //  be), unless a peak already is.
+          case ReferenceLineInfo::RefLine::RefGammaType::SumGammaPeak:
+          case ReferenceLineInfo::RefLine::RefGammaType::CoincidenceSumPeak:
+          {
+            if( !(line.m_sum_energies[0] > 0.0f) || !(line.m_sum_energies[1] > 0.0f) )
+              continue;
+
+            bool already_assigned = false;
+            for( const PeakModel::PeakShrdPtr &pp : *previouspeaks )
+            {
+              const std::array<float,2> pe = pp ? pp->sumPeakEnergies() : std::array<float,2>{0.0f,0.0f};
+              already_assigned = already_assigned || ((fabs(pe[0] - line.m_sum_energies[0]) < 0.01f)
+                                                      && (fabs(pe[1] - line.m_sum_energies[1]) < 0.01f));
+            }
+            if( already_assigned )
+              continue;
+
+            gammaType = PeakDef::SourceGammaType::SumPeak;
+            break;
+          }//case a sum line
         }//switch( line.m_source_type )
 
 
         double expectedPhotoPeakEnergy = energy;
         double intensity = line.m_normalized_intensity;
+
+        // A "Random Sums" line's height is only relative to the other random sums (its real size
+        //  depends on the count rate), so it should not out-rank a real line nearby.
+        if( line.m_source_type == ReferenceLineInfo::RefLine::RefGammaType::SumGammaPeak )
+          intensity *= xray_suppression_factor;
 
         switch( line.m_particle_type )
         {
@@ -3458,13 +3515,25 @@ std::unique_ptr<std::pair<PeakModel::PeakShrdPtr,std::string>>
             nearestEnergy = energy;
             thisIntensity = intensity;
             thisGammaType = gammaType;
+            sumEnergies[0] = line.m_sum_energies[0];
+            sumEnergies[1] = line.m_sum_energies[1];
           }//if( !currentlyused )
         }//if( we should possible associate this peak with this line )
       }//for( const double energy : nuc.energies )
     }//if( nuc.nuclide )
 
 
-    if( nuclide || reaction || element )
+    if( thisGammaType == PeakDef::SumPeak )
+    {
+      // The sum of two photons; a random sum line of two different sources has no source
+      char sum_label[128];
+      snprintf( sum_label, sizeof(sum_label), "%s %.4f+%.4f keV",
+                (nuclide ? nuclide->symbol.c_str() : "Sum"), sumEnergies[0], sumEnergies[1] );
+      PeakModel::setNuclideXrayReaction( peak, sum_label, -1.0 );
+
+      if( colorPeaksBasedOnReferenceLines )
+        peak.setLineColor( color );
+    }else if( nuclide || reaction || element )
     {
       assert( mindist >= 0.0 );
 
@@ -3479,6 +3548,7 @@ std::unique_ptr<std::pair<PeakModel::PeakShrdPtr,std::string>>
         case PeakDef::SingleEscapeGamma: prefix  = "S.E. "; break;
         case PeakDef::DoubleEscapeGamma: prefix  = "D.E. "; break;
         case PeakDef::XrayGamma:         postfix = " xray"; break;
+        case PeakDef::SumPeak:           break;
       }//switch( thisGammaType )
 
 
@@ -3904,20 +3974,30 @@ void refit_peaks_from_right_click( InterSpec * const interspec, const double rig
     PeakSearchGuiUtils::refit_peaks_with_drf_fwhm( interspec, rightClickEnergy );
     return;
   }
-  
+
+  refit_peaks_from_right_click( interspec->peakModel(),
+                                interspec->displayedHistogram( SpecUtils::SpectrumType::Foreground ),
+                                interspec->measurment( SpecUtils::SpectrumType::Foreground ),
+                                rightClickEnergy, type );
+}//void refit_peaks_from_right_click( InterSpec *, ... )
+
+
+void refit_peaks_from_right_click( const std::shared_ptr<PeakModel> &model,
+                                   const std::shared_ptr<const SpecUtils::Measurement> &data,
+                                   const std::shared_ptr<const SpecMeas> &prefsMeas,
+                                   const double rightClickEnergy,
+                                   const RefitPeakType type )
+{
+  assert( type != RefitPeakType::WithDrfFwhm );
+
   try
   {
-    const std::shared_ptr<PeakModel> model = interspec->peakModel();
-    const shared_ptr<const SpecUtils::Measurement> data = interspec->displayedHistogram(SpecUtils::SpectrumType::Foreground);
-    const shared_ptr<const SpecMeas> foreground = interspec->measurment( SpecUtils::SpectrumType::Foreground);
-    
-    
-    if( !model || !data || !foreground ) //shouldnt ever happen
+    if( !model || !data || !prefsMeas ) //shouldnt ever happen
     {
       passMessage( "No data loaded to refit", WarningWidget::WarningMsgInfo );
       return;
     }
-    
+
     //shared_ptr<const PeakDef> peak = interspec->nearestPeak( rightClickEnergy );
     shared_ptr<const PeakDef> peak = model->nearestPeak( rightClickEnergy );
     if( !peak )
@@ -3939,7 +4019,7 @@ void refit_peaks_from_right_click( InterSpec * const interspec, const double rig
 
     if( inputPeak.size() > 1 )
     {
-      const shared_ptr<const DetectorPeakResponse> &detector = foreground->detector();
+      const shared_ptr<const DetectorPeakResponse> &detector = prefsMeas->detector();
       
       vector<shared_ptr<const PeakDef>> result;
       WFlags<PeakFitLM::PeakFitLMOptions> fit_options;
@@ -3947,12 +4027,12 @@ void refit_peaks_from_right_click( InterSpec * const interspec, const double rig
       if( type == RefitPeakType::RoiAgressive )
         fit_options |= PeakFitLM::PeakFitLMOptions::AllPeakFwhmIndependent;
 
-      shared_ptr<const PeakFitDetPrefs> fitPrefs = foreground->peakFitDetPrefs();
+      shared_ptr<const PeakFitDetPrefs> fitPrefs = prefsMeas->peakFitDetPrefs();
       if( !fitPrefs && detector )
         fitPrefs = detector->peakFitDetPrefs();
       assert( fitPrefs );
       const PeakFitUtils::CoarseResolutionType det_type
-        = PeakFitUtils::effective_det_type( fitPrefs, data, foreground );
+        = PeakFitUtils::effective_det_type( fitPrefs, data, prefsMeas );
 
       result = refitPeaksThatShareROI( data, detector, peaksInRoi, det_type, fit_options );
       
@@ -3981,17 +4061,17 @@ void refit_peaks_from_right_click( InterSpec * const interspec, const double rig
     const double hypothesis_threshold = 0.0;
     
     const bool isRefit = true;
-    shared_ptr<const PeakFitDetPrefs> refitPrefs = foreground->peakFitDetPrefs();
+    shared_ptr<const PeakFitDetPrefs> refitPrefs = prefsMeas->peakFitDetPrefs();
     if( !refitPrefs )
     {
-      const shared_ptr<const DetectorPeakResponse> &det = foreground->detector();
+      const shared_ptr<const DetectorPeakResponse> &det = prefsMeas->detector();
       if( det )
         refitPrefs = det->peakFitDetPrefs();
     }
 
     assert( refitPrefs );
     const PeakFitUtils::CoarseResolutionType refitDetType
-      = PeakFitUtils::effective_det_type( refitPrefs, data, foreground );
+      = PeakFitUtils::effective_det_type( refitPrefs, data, prefsMeas );
 
     WFlags<PeakFitLM::PeakFitLMOptions> fit_options;
     
@@ -4674,12 +4754,28 @@ void change_continuum_type_from_right_click( InterSpec * const interspec,
                                             const double rightClickEnergy,
                                             const int continuum_type )
 {
+  assert( interspec );
+  if( !interspec )
+    return;
+
+  change_continuum_type_from_right_click( interspec->peakModel(),
+                                          interspec->displayedHistogram( SpecUtils::SpectrumType::Foreground ),
+                                          interspec->measurment( SpecUtils::SpectrumType::Foreground ),
+                                          rightClickEnergy, continuum_type );
+}//void change_continuum_type_from_right_click( InterSpec *, ... )
+
+
+void change_continuum_type_from_right_click( const std::shared_ptr<PeakModel> &model,
+                                             const std::shared_ptr<const SpecUtils::Measurement> &data,
+                                             const std::shared_ptr<const SpecMeas> &prefsMeas,
+                                             const double rightClickEnergy,
+                                             const int continuum_type )
+{
   try
   {
-    assert( interspec );
-    if( interspec )
+    if( InterSpec * const interspec = InterSpec::instance() )
       interspec->useMessageResourceBundle( "PeakSearchGuiUtils" );
-    
+
     const PeakContinuum::OffsetType type = static_cast<PeakContinuum::OffsetType>( continuum_type );
     
     // Make sure a valid continuum type is passed in, although this check should never fail anyway
@@ -4705,12 +4801,8 @@ void change_continuum_type_from_right_click( InterSpec * const interspec,
                    " - invalid continuum type - not proceeding", WarningWidget::WarningMsgHigh );
       return;
     }//if( !valid_offset )
-    
-    const std::shared_ptr<PeakModel> model = interspec->peakModel();
-    const shared_ptr<const SpecUtils::Measurement> data = interspec->displayedHistogram(SpecUtils::SpectrumType::Foreground);
-    const shared_ptr<const SpecMeas> foreground = interspec->measurment( SpecUtils::SpectrumType::Foreground);
-    
-    if( !model || !data || !foreground ) //shouldnt ever happen
+
+    if( !model || !data || !prefsMeas ) //shouldnt ever happen
     {
       passMessage( "No data loaded to refit", WarningWidget::WarningMsgInfo );
       return;
@@ -4785,14 +4877,14 @@ void change_continuum_type_from_right_click( InterSpec * const interspec,
     
     if( newCandidatePeaks.size() > 1 )
     {
-      const shared_ptr<const DetectorPeakResponse> &detector = foreground->detector();
+      const shared_ptr<const DetectorPeakResponse> &detector = prefsMeas->detector();
 
-      shared_ptr<const PeakFitDetPrefs> contFitPrefs = foreground->peakFitDetPrefs();
+      shared_ptr<const PeakFitDetPrefs> contFitPrefs = prefsMeas->peakFitDetPrefs();
       if( !contFitPrefs && detector )
         contFitPrefs = detector->peakFitDetPrefs();
       assert( contFitPrefs );
       const PeakFitUtils::CoarseResolutionType contDetType
-        = PeakFitUtils::effective_det_type( contFitPrefs, data, foreground );
+        = PeakFitUtils::effective_det_type( contFitPrefs, data, prefsMeas );
 
       const vector<shared_ptr<const PeakDef>> result
                                 = refitPeaksThatShareROI( data, detector, newCandidatePeaks, contDetType, Wt::WFlags<PeakFitLM::PeakFitLMOptions>{} );
@@ -4834,11 +4926,11 @@ void change_continuum_type_from_right_click( InterSpec * const interspec,
       Wt::WFlags<PeakFitLM::PeakFitLMOptions> fit_options;
       //fit_options |= PeakFitLM::PeakFitLMOptions::SmallRefinementOnly; Not sure what makes sense here, so we'll just go with default options
       
-      shared_ptr<const PeakFitDetPrefs> contFitPrefs = foreground->peakFitDetPrefs();
-      if( !contFitPrefs && foreground->detector() )
-        contFitPrefs = foreground->detector()->peakFitDetPrefs();
+      shared_ptr<const PeakFitDetPrefs> contFitPrefs = prefsMeas->peakFitDetPrefs();
+      if( !contFitPrefs && prefsMeas->detector() )
+        contFitPrefs = prefsMeas->detector()->peakFitDetPrefs();
       const PeakFitUtils::CoarseResolutionType contDetType2
-        = PeakFitUtils::effective_det_type( contFitPrefs, data, foreground );
+        = PeakFitUtils::effective_det_type( contFitPrefs, data, prefsMeas );
       outputPeak = fitPeaksInRange( lowE, upE, ncausalitysigma, stat_threshold,
                                    hypothesis_threshold, inputPeak, data, fit_options, contDetType2 );
 
@@ -4875,12 +4967,28 @@ void change_skew_type_from_right_click( InterSpec * const interspec,
                                          const double rightClickEnergy,
                                          const int skew_type )
 {
+  assert( interspec );
+  if( !interspec )
+    return;
+
+  change_skew_type_from_right_click( interspec->peakModel(),
+                                     interspec->displayedHistogram( SpecUtils::SpectrumType::Foreground ),
+                                     interspec->measurment( SpecUtils::SpectrumType::Foreground ),
+                                     rightClickEnergy, skew_type );
+}//void change_skew_type_from_right_click( InterSpec *, ... )
+
+
+void change_skew_type_from_right_click( const std::shared_ptr<PeakModel> &model,
+                                        const std::shared_ptr<const SpecUtils::Measurement> &data,
+                                        const std::shared_ptr<const SpecMeas> &prefsMeas,
+                                        const double rightClickEnergy,
+                                        const int skew_type )
+{
   try
   {
-    assert( interspec );
-    if( interspec )
+    if( InterSpec * const interspec = InterSpec::instance() )
       interspec->useMessageResourceBundle( "PeakSearchGuiUtils" );
-    
+
     const PeakDef::SkewType type = static_cast<PeakDef::SkewType>( skew_type );
     
     // Make sure a valid continuum type is passed in, although this check should never fail anyway
@@ -4909,12 +5017,8 @@ void change_skew_type_from_right_click( InterSpec * const interspec,
                    " - invalid skew type - not proceeding", WarningWidget::WarningMsgHigh );
       return;
     }//if( !valid_offset )
-    
-    const std::shared_ptr<PeakModel> model = interspec->peakModel();
-    const shared_ptr<const SpecUtils::Measurement> data = interspec->displayedHistogram(SpecUtils::SpectrumType::Foreground);
-    const shared_ptr<const SpecMeas> foreground = interspec->measurment( SpecUtils::SpectrumType::Foreground);
-    
-    if( !model || !data || !foreground ) //shouldnt ever happen
+
+    if( !model || !data || !prefsMeas ) //shouldnt ever happen
     {
       passMessage( "No data loaded to refit", WarningWidget::WarningMsgInfo );
       return;
@@ -4981,8 +5085,8 @@ void change_skew_type_from_right_click( InterSpec * const interspec,
     
     // Grab the suggested skew starting parameters (from the peak-fit prefs, if for this skew type),
     //  but use values from `near_skew_peak`, if valid
-    const shared_ptr<const PeakFitDetPrefs> meas_prefs = foreground->peakFitDetPrefs();
-    const shared_ptr<const DetectorPeakResponse> drf = foreground->detector();
+    const shared_ptr<const PeakFitDetPrefs> meas_prefs = prefsMeas->peakFitDetPrefs();
+    const shared_ptr<const DetectorPeakResponse> drf = prefsMeas->detector();
     const shared_ptr<const PeakFitDetPrefs> drf_prefs = drf ? drf->peakFitDetPrefs() : nullptr;
 
     const size_t num_skew_pars = PeakDef::num_skew_parameters( type );
@@ -5038,14 +5142,14 @@ void change_skew_type_from_right_click( InterSpec * const interspec,
     
     if( newCandidatePeaks.size() > 1 )
     {
-      const shared_ptr<const DetectorPeakResponse> &detector = foreground->detector();
+      const shared_ptr<const DetectorPeakResponse> &detector = prefsMeas->detector();
 
-      shared_ptr<const PeakFitDetPrefs> skewFitPrefs = foreground->peakFitDetPrefs();
+      shared_ptr<const PeakFitDetPrefs> skewFitPrefs = prefsMeas->peakFitDetPrefs();
       if( !skewFitPrefs && detector )
         skewFitPrefs = detector->peakFitDetPrefs();
       assert( skewFitPrefs );
       const PeakFitUtils::CoarseResolutionType skewDetType
-        = PeakFitUtils::effective_det_type( skewFitPrefs, data, foreground );
+        = PeakFitUtils::effective_det_type( skewFitPrefs, data, prefsMeas );
 
       const vector<shared_ptr<const PeakDef>> result
                                 = refitPeaksThatShareROI( data, detector, newCandidatePeaks, skewDetType, Wt::WFlags<PeakFitLM::PeakFitLMOptions>{} );
@@ -5084,11 +5188,11 @@ void change_skew_type_from_right_click( InterSpec * const interspec,
       
       // We'll let the means and widths change significantly
       Wt::WFlags<PeakFitLM::PeakFitLMOptions> fit_options;
-      shared_ptr<const PeakFitDetPrefs> skewFitPrefs = foreground->peakFitDetPrefs();
-      if( !skewFitPrefs && foreground->detector() )
-        skewFitPrefs = foreground->detector()->peakFitDetPrefs();
+      shared_ptr<const PeakFitDetPrefs> skewFitPrefs = prefsMeas->peakFitDetPrefs();
+      if( !skewFitPrefs && prefsMeas->detector() )
+        skewFitPrefs = prefsMeas->detector()->peakFitDetPrefs();
       const PeakFitUtils::CoarseResolutionType skewDetType2
-        = PeakFitUtils::effective_det_type( skewFitPrefs, data, foreground );
+        = PeakFitUtils::effective_det_type( skewFitPrefs, data, prefsMeas );
       outputPeak = fitPeaksInRange( lowE, upE, ncausalitysigma, stat_threshold,
                                    hypothesis_threshold, inputPeak, data, fit_options, skewDetType2 );
 

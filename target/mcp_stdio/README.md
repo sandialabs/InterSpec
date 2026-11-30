@@ -14,14 +14,14 @@ What is here:
 - `CMakeLists.txt` - the build: sets `BUILD_AS_MCP_STDIO_SERVER` (and the options it implies), adds the
   InterSpec library, and builds the executable.
 - `mcp_stdio_main.cpp` - its `main()`.
-- `PlutoPaintDevice.{h,cpp}` - draws charts to PNG/JPEG with plutovg.
 - `QuickJsSandbox.{h,cpp}` - runs the assistant's `run_javascript` code with QuickJS.
-- `embed_file.cmake` - compiles the font into the executable.
 - `tests/stdio_test.py` - a test client (standard-library Python).
-- `tests/test_quickjs_sandbox.cpp` - tests of the QuickJS sandbox (`ctest` in the build directory).
+- `tests/test_quickjs_sandbox.cpp` - tests of the QuickJS sandbox (`ctest` in the build directory);
+  `ctest` also runs `target/testing/test_ChartImageRender.cpp` with this build's raster backend.
 
-The build fetches plutovg (v1.3.3, MIT), quickjs-ng (v0.17.0, MIT), and the DejaVu fonts (2.37,
-Bitstream Vera license), so none is added to the main InterSpec build; the font's license is installed to
+The build fetches quickjs-ng (v0.17.0, MIT), and - with the default `INTERSPEC_RASTER_BACKEND=Plutovg`
+(see below) - plutovg (v1.3.3, MIT) and the DejaVu fonts (2.37, Bitstream Vera license); the desktop
+builds use none of them.  With plutovg, the font's license is installed to
 `share/interspec/licenses/DejaVuFonts-LICENSE.txt`, and must accompany the executable.
 
 The MCP message handling (`InterSpec/LlmMcpDispatcher.h`) is shared with the HTTP MCP endpoint of the
@@ -34,10 +34,13 @@ Wt's HTTP connector, and builds its own copy of the InterSpec library rather tha
 app's.  Tools run in the session on Wt's IO threads, as they do for the HTTP server.
 
 The spectrum and time-chart images (`get_spectrum_image`, `get_time_chart_image`) are drawn by the
-server: SVG with Wt's `WSvgImage`, and PNG/JPEG with [plutovg](https://github.com/sammycage/plutovg)
-(`PlutoPaintDevice`), using the DejaVu Sans font compiled into the executable - so labels are in
-English, whatever the user's language.  The chart drawing itself (`InterSpec/SpectrumChartImage.h`) is
-shared with the macOS Quick Look extension.
+server: SVG with Wt's `WSvgImage`, and PNG/JPEG with the raster backend CMake's `INTERSPEC_RASTER_BACKEND`
+selects - by default [plutovg](https://github.com/sammycage/plutovg) (`InterSpec/PlutoPaintDevice.h`,
+fetched by `cmake/Plutovg.cmake`) on every platform, so the images are the same wherever this server
+runs, using the DejaVu Sans font compiled into the executable - so labels are in English, whatever the
+user's language.  `-DINTERSPEC_RASTER_BACKEND=Native` uses CoreGraphics (macOS) or Direct2D (Windows)
+instead.  The chart drawing itself (`InterSpec/SpectrumChartImage.h`) is shared with the macOS Quick
+Look extension and the other builds.
 
 InterSpec's built-in LLM assistant is offered (`assistant_submit_prompt`, `assistant_get_result`,
 `assistant_cancel`, and `invoke_agent`) when `llm_config.xml` enables the LLM and sets

@@ -36,10 +36,11 @@
 // spec Eq. 10'): summing-OUT via a per-transition survival-factor DP over the
 // daughter level scheme (exact joints -> mutually-exclusive transitions are not
 // summed), including EC-feed and internal-conversion K/L vacancy x-rays as
-// coincident members; and summing-IN over gamma-gamma, gamma+x-ray and
-// x-ray+x-ray pairs (plus optional triples) with the exact joint emission
-// probabilities. The FullRealization MC (EfficiencyCalculator::compute_cascade,
-// CascadeMethod::FullRealization) is the ground-truth reference this matches.
+// coincident members (and as primaries: a window on an x-ray line); and
+// summing-IN over gamma-gamma, gamma+x-ray and x-ray+x-ray pairs (plus optional
+// triples) with the exact joint emission probabilities. The FullRealization MC
+// (EfficiencyCalculator::compute_cascade, CascadeMethod::FullRealization) is the
+// ground-truth reference this matches.
 //
 // The math (survival DP, no-triple-subtraction summing-in weight, same-vacancy
 // exclusivity, W(theta) g-factor) is documented at the call sites in
@@ -60,6 +61,7 @@
 
 #include "cascade/LevelDag.h"
 #include "cascade/CascadeTypes.h"
+#include "cascade/AngularCorrelation.h"
 #include "efficiency/EfficiencyCalculator.h"   // EfficiencyResult (for the cache provider)
 
 #include <map>
@@ -93,6 +95,16 @@ struct EfficiencyProviderT {
     /// tolerance. A false return is reported through AnalyticPeakResult::
     /// unmatched_energies rather than silently treated as zero efficiency.
     virtual bool has(double /*energy_keV*/) const { return true; }
+    /// The acceptance-weighted direction moments of photons of energy E from the
+    /// source (see AngularCorrelation.h): `fep` selects full-energy detection,
+    /// else any deposit.  They set the finite-solid-angle gamma-gamma angular-
+    /// correlation factor.  Return false when the geometry is unknown; that
+    /// photon is then taken as collinear with the detector axis (Q_k = 1), which
+    /// for both photons of a pair is the W(0) = 1 + a2 + a4 limit - exact only
+    /// for a distant detector, and an over-statement of the correlation close
+    /// in.  Plain doubles: the moments carry no fit-parameter derivatives.
+    virtual bool direction_moments(double /*energy_keV*/, bool /*fep*/,
+                                   DirectionMoments& /*out*/) const { return false; }
 };
 
 /// The plain-double provider interface (the pre-templating API).
@@ -133,19 +145,27 @@ struct AnalyticCascadeOptions {
     // modeled here: for summing-OUT it is idempotent (the K x-ray already removed
     // the event, so the extra L deposit changes nothing) and for summing-IN it is
     // eps^2-small. It affects only the sum CONTINUUM, not the peak efficiencies —
-    // Ba-133 (Cs Kalpha->L) already agrees to <1% without it.
+    // Ba-133 (Cs Kalpha->L) already agrees to <1% without it.  The exception is a
+    // window on a K x-ray itself, whose own L x-ray sums it out: at ~5 keV for Cs
+    // only a detector with no endcap sees it, but for Bi-Pu daughters (10-20 keV,
+    // omega_L 0.3-0.5) a thin-window or BEGe detector misses ~0.3*eps_tot(L) of it.
     /// +/- half-width of the summing energy window (keV).
     double window_tol_keV = 1.5;
-    /// Apply the gamma-gamma angular correlation W(theta) to correlated SUMMING-IN
-    /// pairs, using the collinear limit g = W(0) = 1 + a2 + a4 (a2/a4 from the
-    /// cascade links). This is geometry-independent and correct for coincidence
-    /// FEP detection: both photons must point into the detector to both full-
-    /// deposit, so their mutual angle is small and W(theta_ab) ~ W(0) (the FEP
-    /// acceptance is on-axis-peaked; a uniform-cap average under-weights the small
-    /// angles). Measured to recover Co-57 122+14->136 to ~0.2% (vs ~1.9% with
-    /// g=1). Summing-OUT partners get g=1 (they need only ANY deposit, so the
-    /// mutual angle is loosely constrained and the effect is negligible — Co-60
-    /// summing-out agrees to <0.5% with g=1). No detector geometry is required.
+    /// Apply the gamma-gamma angular correlation W(theta) (a2/a4 of the cascade
+    /// links) over the detector's finite solid angle: a coincident pair is both
+    /// recorded with probability proportional to
+    ///     g = 1 + a2 <P2(u.v)> + a4 <P4(u.v)>
+    /// averaged over each photon's acceptance-weighted direction - for an on-axis
+    /// source and an axially symmetric detector g = 1 + sum_k a_k Q_k(E1) Q_k(E2)
+    /// (AngularCorrelation.h).  Summing-in pairs use both photons' FEP moments;
+    /// summing-out uses the primary's FEP and the partner's any-deposit moments
+    /// (the partner removes the event by depositing anything); a triple gets
+    /// 1 + sum over its three pairs of (g_pair - 1), first order in the a_k.
+    /// A provider that knows no geometry (EfficiencyProviderT::direction_moments)
+    /// gets the collinear limit W(0) = 1 + a2 + a4, which is right far away but
+    /// over-states the correlation close in (Co-60 at contact: ~1.11 vs ~1.03).
+    /// Pairs whose link carries no a2/a4 (non-adjacent transitions, x-rays,
+    /// annihilation photons) are isotropic, g = 1.
     bool apply_angular_correlation = true;
     /// Also report pure coincidence-sum peaks. A window containing no emitted
     /// line normally comes back found == false with nothing computed; with this
@@ -155,6 +175,25 @@ struct AnalyticCascadeOptions {
     /// weighted mean energy of those sums. Off by default; windows with a line
     /// are unaffected either way.
     bool report_pure_sums = false;
+    /// Put each pure coincidence sum (`pure_sum_rate`) on the scale of the decay data's
+    /// tabulated line intensities: every pair or triple is scaled by
+    ///     kappa = I_tab / P_scheme
+    /// of its first-emitted (upper) gamma - the member's tabulated intensity over the rate
+    /// the level scheme gives it - so the joint is I_tab(upper) x P(rest | upper).  Data whose
+    /// feedings and line intensities disagree make the scheme's absolute rates differ from the
+    /// tabulated ones (SandiaDecay's Ba-133: EC feedings sum to 1.033 while the line balance
+    /// into the ground state is 1.020, so its 356 keV line is emitted at 0.6018 against the
+    /// tabulated 0.6205 and kappa = 1.031); a host normalizing its lines - and so its fitted
+    /// activity - by the tabulated intensities wants the sums on that same footing.  Line
+    /// windows (c_out, c_in) are unaffected: their summing-in is already relative to the
+    /// line's own rate.  kappa outside [0.5, 2] is taken as 1 (data too inconsistent to pick).
+    /// Off by default: the level scheme alone is the FullRealization MC's normalization.
+    bool anchor_pure_sums_to_line_intensities = false;
+    /// A window whose lines together are emitted less often than this, per decay of the cascades'
+    /// parent, holds no line (found == false; with report_pure_sums, a pure-sum window).  A line that
+    /// rare cannot be a peak, and dividing a window's summing-in by its emission would otherwise turn
+    /// e.g. a 1e-17 progeny branch's line under a sum peak into a factor of ~1e15.
+    double min_line_emission = 1e-9;
 };
 
 /// Per-peak analytic summing result. Mirrors PeakCascadeResult where they
@@ -163,7 +202,8 @@ struct AnalyticCascadeOptions {
 template <class T>
 struct AnalyticPeakResultT {
     double energy_keV = 0.0;
-    bool   found = false;                  ///< a matching gamma member was located
+    bool   found = false;                  ///< an emitted line (gamma, 511, or vacancy x-ray) is in the window
+                                           ///< (at least AnalyticCascadeOptions::min_line_emission)
     T c_out = T(1.0);                      ///< summing-out factor Pi(1 - ...)
     T c_in = T(0.0);                       ///< summing-in term (absolute gain / eps_FEP(peak))
     T c_net = T(1.0);                      ///< c_out + c_in
@@ -250,6 +290,18 @@ struct PreparedBranch {
     std::vector<Occ> occ;                ///< summing-in emission occurrences
     std::vector<int> ord;                ///< `occ` indices sorted by energy
     std::vector<double> es;              ///< `occ` energies, in `ord` order
+
+    /// A rejected branch's (no valid level scheme) atomic-vacancy sources, whose x-ray lines are not
+    /// in `occ`: the capture, each conversion group, and any host-built k_vacancies.  Per firing of
+    /// the branch: the K and L1-L3 vacancy probabilities, and the gamma member whose transition
+    /// converts (-1 for a capture or an E0).  Empty for a valid branch.
+    struct FallbackVacancy {
+        double pK = 0.0;
+        double pL[3] = {0.0, 0.0, 0.0};
+        int gamma_member = -1;
+        bool is_ec = false;
+    };
+    std::vector<FallbackVacancy> fallback_vac;
 
     explicit PreparedBranch(const DecayCascade& c);
 };

@@ -26,6 +26,8 @@
   <message id="ul-type-source-lib">Check-source libraries</message>
   <message id="ul-type-nuc-search-category">Nuclide Search categories</message>
   <message id="ul-type-ref-spectra">Reference spectra</message>
+  <message id="ul-type-app-state">Saved app states</message>
+  <message id="ul-type-app-spectrum">Spectra opened, but not explicitly stored</message>
   <message id="ul-type-llm-skill">LLM assistant knowledge</message>
   <message id="ul-type-llm-agent">LLM assistant agents</message>
 
@@ -113,6 +115,9 @@
   <message id="ul-create-moved">“{1}” was in the last version, but is no longer found.</message>
   <message id="ul-create-changed">changed since the last version</message>
   <message id="ul-create-num-selected">{1} item(s) selected</message>
+  <message id="ul-create-group-count">{1} ({2})</message>
+  <message id="ul-create-group-collapsed">Click the heading to list them all; selected ones, and ones matching the search, are always shown.</message>
+  <message id="ul-create-state-size">Spectra: {1}</message>
   <message id="ul-create-btn">Check and create</message>
   <message id="ul-create-checking">Checking the items…</message>
   <message id="ul-create-issues">Fix these before creating the package:</message>
@@ -123,6 +128,9 @@
 
   <!-- Import dialog -->
   <message id="ul-import-title">Install package</message>
+  <message id="ul-import-title-states">Import saved states</message>
+  <message id="ul-import-title-spectra">Import spectra</message>
+  <message id="ul-import-title-db">Import saved states and spectra</message>
   <message id="ul-import-checking">Checking “{1}”…</message>
   <message id="ul-import-error">“{1}” can not be installed: {2}</message>
   <message id="ul-import-unknown-error">it could not be read.</message>
@@ -138,6 +146,7 @@
   <message id="ul-import-author-changed">The author or organization differs from the installed version (was “{1}”, now “{2}”).  Make sure this comes from whom you expect.</message>
   <message id="ul-import-changes-since">Changes since your version</message>
   <message id="ul-import-summary">{1} new · {2} already installed · {3} need a choice</message>
+  <message id="ul-import-db-summary">{1} new · {2} you already have</message>
   <message id="ul-import-keep-all">Keep all existing</message>
   <message id="ul-import-use-all">Use all incoming</message>
   <message id="ul-import-state-new">New</message>
@@ -160,6 +169,28 @@
   <message id="ul-import-refused">never accepted from a package</message>
   <message id="ul-import-ignored">not a kind of file InterSpec uses</message>
   <message id="ul-install">Install</message>
+  <message id="ul-import-btn">Import</message>
+  <message id="ul-import-db-items">Checked states are added to your saved states (File &gt; Previous...), along with their tags.</message>
+  <message id="ul-import-state-have-db">Already in your saved states</message>
+  <message id="ul-import-db-spectra">Checked spectra are added to the spectra InterSpec keeps for you (File &gt; Previous..., under "Spectra opened, but not explicitly stored"), with their peaks and other work.</message>
+  <message id="ul-import-spectrum-have-db">Already in your spectra</message>
+  <message id="ul-import-copy-local">You have it - yours has changed since</message>
+  <message id="ul-import-copy-incoming">You have it - this copy has changed since</message>
+  <message id="ul-import-copy-both">You have it - both copies have changed</message>
+  <message id="ul-import-copy-yours-later">You have it - yours was saved later</message>
+  <message id="ul-import-copy-this-later">You have it - this copy was saved later</message>
+  <message id="ul-import-copy-yours">Your copy was saved {1}.</message>
+  <message id="ul-import-copy-yours-named">Your copy, named "{1}", was saved {2}.</message>
+  <message id="ul-import-copy-tags-incoming">This copy has {1} tag(s) yours does not.</message>
+  <message id="ul-import-copy-tags-local">Yours has {1} tag(s) this copy does not.</message>
+  <message id="ul-import-skip-copies">Skip the states you already have ({1})</message>
+  <message id="ul-import-copy-note">Importing a state you already have adds it as another saved state; your copy is not changed.</message>
+  <message id="ul-import-skip-spectra-copies">Skip the spectra you already have ({1})</message>
+  <message id="ul-import-spectrum-copy-note">Importing a spectrum you already have adds it as another entry; your copy is not changed.</message>
+  <message id="ul-import-db-meta">Saved {1} · {2} tag(s) · {3}</message>
+  <message id="ul-import-spectrum-meta">Saved {1} · {2}</message>
+  <message id="ul-import-db-added">Added {1} saved state(s).</message>
+  <message id="ul-import-spectra-added">Added {1} spectrum file(s).</message>
   <message id="ul-import-installed">Installed “{1}”.</message>
   <message id="ul-import-install-error">Could not install the package: {1}</message>
   <message id="ul-import-where">Where to find what it added:</message>
@@ -173,6 +204,7 @@
   <message id="ul-show-color-theme">Color Themes</message>
   <message id="ul-show-make-drf">Make Detector Response (check sources)</message>
   <message id="ul-show-nuc-search">Nuclide Search (category menu)</message>
+  <message id="ul-show-app-state">Previously stored states (File &gt; Previous...)</message>
   <message id="ul-show-llm">AI assistant</message>
   <message id="ul-show-isotopics-template">Used in batch isotopics reports (by file name)</message>
 

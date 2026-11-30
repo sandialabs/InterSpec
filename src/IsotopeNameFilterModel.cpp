@@ -355,6 +355,10 @@ void IsotopeNameFilterModel::filter( const Wt::WString &text )
     case PeakDef::XrayGamma:
       m_typePrefix = (m_includeXray ? "xray " : "");
     break;
+
+    case PeakDef::SumPeak:   //gammaTypeFromUserInput(...) does not return this
+      m_typePrefix = "";
+    break;
   }//switch( srctype )
   
   

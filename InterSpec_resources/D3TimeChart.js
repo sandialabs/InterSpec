@@ -220,6 +220,7 @@ D3TimeChart = function (elem, options) {
        || (this.options.yAxisGammaNeutronRelMaxSf > 25) )
     this.options.yAxisGammaNeutronRelMaxSf = 1;
     if (typeof this.options.gammaLogY !== "boolean") this.options.gammaLogY = false;
+  if (typeof this.options.speedTxt !== "string") this.options.speedTxt = "Speed";
     
   /* The dontRebin option makes it so when there are more time samples than pixels, instead of
    averaging multiple time samples together, instead the min and max counts from that interval are
@@ -1123,6 +1124,8 @@ D3TimeChart.prototype.updateChart = function( scales, compressionIndex, options 
       var sampleNumber = formatted.sampleNumbers[idx];
 
       var gps = formatted.gpsCoordinates ? formatted.gpsCoordinates[idx] : null;
+      
+      var speed = formatted.speeds ? formatted.speeds[idx] : null;
         
       var tooltipData = [];
       var detectors = this.state.data.formatted[compressionIndex].detectors;
@@ -1159,7 +1162,7 @@ D3TimeChart.prototype.updateChart = function( scales, compressionIndex, options 
         
         tooltipData.push( d );
       }
-      var optargs = { sourceType: sourceType, startTimeStamp: startTimeStamp };
+      var optargs = { sourceType: sourceType, startTimeStamp: startTimeStamp, speed: speed };
       this.updateToolTip(x, tooltipData, optargs);
     })
     .on("mouseout", () => {
@@ -2319,6 +2322,7 @@ D3TimeChart.prototype.formatDataFromRaw = function (rawData) {
     sourceTypes: rawData.sourceTypes,
     startTimeStamps: startTimeStamps,
     gpsCoordinates: rawData.gpsCoordinates,
+    speeds: rawData.speeds,
 
     detectors: detectors,
     domains: domains,
@@ -3218,11 +3222,17 @@ D3TimeChart.prototype.hideToolTip = function () {
   this.mouseInfoG.style("visibility", "hidden");
 };
 
+/** Formats a speed in m/s for display, e.g., "36 km/h (22 mph)". */
+D3TimeChart.formatSpeed = function (mps) {
+  const fmt = function (v) { return (v < 0.05) ? "0" : v.toFixed(v < 9.95 ? 1 : 0); };
+  return fmt(3.6 * mps) + " km/h (" + fmt(2.2369363 * mps) + " mph)";
+};
+
 /**
  * Handler to create mouse-hover tooltip string from data.
  * @param {Number} time : real time of measurement (x-axis)
  * @param {Object[]} data : Array of data objects, where each object at minimum has fields: {detName, gammaCPS}. Optional fields: neutronCPS
- * @param {Object} optargs : Object of optional keyword arguments. Accepted properties include: startTimeStamp, sourceType
+ * @param {Object} optargs : Object of optional keyword arguments. Accepted properties include: startTimeStamp, sourceType, speed
  * @returns the tooltip string
  */
 D3TimeChart.prototype.setMouseInfoText = function (time, data, optargs) {
@@ -3314,6 +3324,9 @@ D3TimeChart.prototype.setMouseInfoText = function (time, data, optargs) {
       s += "GPS: " + data[i].gps[0].toPrecision(7) + ", " + data[i].gps[1].toPrecision(7) + "<\n>";
     }
   }
+  
+  if (optargs && (typeof optargs.speed === "number"))
+    s += this.options.speedTxt + ": " + D3TimeChart.formatSpeed(optargs.speed) + "<\n>";
 
   var data = s.split("<\n>").filter(Boolean); // filter to remove empty strings
 
@@ -3436,6 +3449,7 @@ D3TimeChart.prototype.compress = function (data, n) {
   var HAS_SOURCE_TYPE_DATA = false;
   var HAS_START_TIME_DATA = false;
   var HAS_GPS_COORD_DATA = false;
+  var HAS_SPEED_DATA = false;
 
   // Add optional fields:
   if (data.hasOwnProperty("neutronCounts")) {
@@ -3464,6 +3478,12 @@ D3TimeChart.prototype.compress = function (data, n) {
   if (data.hasOwnProperty("gpsCoordinates")) {
     out.gpsCoordinates = [];
     HAS_GPS_COORD_DATA = true;
+  }
+
+  // Speeds of a compressed interval are the real-time weighted mean of the samples that have one
+  var speedSums = [], speedWeights = [];
+  if (data.hasOwnProperty("speeds")) {
+    HAS_SPEED_DATA = true;
   }
 
   // iterate over array with window of size n
@@ -3727,6 +3747,12 @@ D3TimeChart.prototype.compress = function (data, n) {
         }
         out.sampleNumbers[outIdx][data.sampleNumbers[i + j]] = true;
 
+        if (HAS_SPEED_DATA && (typeof data.speeds[i + j] === "number")) {
+          var speedWeight = (data.realTimes[i + j] > 0) ? data.realTimes[i + j] : 1;
+          speedSums[outIdx] = (speedSums[outIdx] || 0) + speedWeight * data.speeds[i + j];
+          speedWeights[outIdx] = (speedWeights[outIdx] || 0) + speedWeight;
+        }
+
         // increment j
         j += 1;
 
@@ -3791,6 +3817,12 @@ D3TimeChart.prototype.compress = function (data, n) {
       out.neutronCounts.push(neutronCount);
     } // if (detectorsAccumulator[detName].hasOwnProperty("neutronCounts"))
   } // for (var detName in detectorsAccumulator)
+
+  if (HAS_SPEED_DATA) {
+    out.speeds = [];
+    for (var k = 0; k < out.realTimes.length; k++)
+      out.speeds[k] = speedWeights[k] ? (speedSums[k] / speedWeights[k]) : null;
+  }
 
   return out;
 };

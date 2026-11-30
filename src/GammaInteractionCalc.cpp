@@ -63,6 +63,7 @@
 #include "InterSpec/MaterialDB.h"
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/InterSpecApp.h"
+#include "InterSpec/SumPeakUtils.h"
 #include "InterSpec/CascadeSummingCalc.h"
 #include "InterSpec/DetectorEffG2kPar.h"
 #include "InterSpec/MakeFixedGeomResponse.h"
@@ -885,6 +886,19 @@ double detector_face_plane_clearance( const GeometryType geometry, const double 
 }//detector_face_plane_clearance(...)
 
 
+CeeLoUtils::McUseNeeds detector_use_needs( const GeometryType geometry, const double outer_dims[3],
+                                           const double distance, const double offset_x,
+                                           const double offset_y, const bool total_efficiency )
+{
+  CeeLoUtils::McUseNeeds needs;
+  needs.total_efficiency = total_efficiency;
+  needs.nearest_distance = std::max( 0.0, detector_face_clearance( geometry, outer_dims, distance,
+                                                                   offset_x, offset_y ) );
+  needs.beside_or_behind = (detector_face_plane_clearance( geometry, outer_dims, distance ) < 0.0);
+  return needs;
+}//detector_use_needs(...)
+
+
 ceelo::ConvexSolid assembly_outer_solid( const GeometryType geometry, const double outer_dims[3] )
 {
   const double cm = PhysicalUnits::cm;
@@ -1144,6 +1158,16 @@ void ShieldingSourceChi2Fcn::resolveVolumetricEffMethod()
       return nullptr;
     }
 
+    // A detector with no response of its own gets the transfer every other tool models it with
+    //  (the same anchor and geometry as below), so the fit and e.g. the isotopics agree - and it is
+    //  then built once per detector, rather than on every create().
+    if( !m_detector->ceeloResponse() )
+    {
+      const std::shared_ptr<const DetectorPeakResponse> modeled = CeeLoUtils::geometryModeledDrf( m_detector );
+      if( modeled && modeled->ceeloResponse() )
+        return modeled->ceeloResponse();
+    }//if( no response of its own )
+
     try
     {
       const CeeLoUtils::TransferAnchor anchor = CeeLoUtils::transferAnchorForDrf( m_detector, *geom, 0.0 );
@@ -1175,8 +1199,8 @@ void ShieldingSourceChi2Fcn::resolveVolumetricEffMethod()
 
     case VolumetricEffMethod::EffTran:
     {
-      // A curve-transfer response may already be attached to the DRF - InterSpec builds one at load
-      //  for any geometry-bearing DRF (CeeLoUtils::attachCurveTransferResponse).  Rebuilding an
+      // A curve-transfer response may already be attached to the DRF - InterSpec builds one when a
+      //  geometry-bearing DRF is imported (CeeLoUtils::attachCurveTransferResponse).  Rebuilding an
       //  equivalent one here would repeat that work on every create(), i.e. on every interactive
       //  chart update.  Reuse it - unless it is an imported .par grid, which is not a transfer of
       //  the DRF's curve (asking for EFFTRAN on such a DRF means wanting a real one).
@@ -1286,21 +1310,6 @@ std::pair<std::shared_ptr<ShieldingSourceChi2Fcn>, ShieldingSourceFitCalc::FitPa
     
   ShieldingSourceFitCalc::FitParameters inputPrams;
   
-  //Get the peaks we'll be using in the fit
-  vector<PeakDef> peaks;
-  std::set<const SandiaDecay::Nuclide *> nuclides;
-  for( const shared_ptr<const PeakDef> &peak : foreground_peaks )
-  {
-    if( peak && peak->useForShieldingSourceFit() )
-    {
-      peaks.push_back( *peak );
-      nuclides.insert( peak->parentNuclide() );
-    }
-  }//for(...)
-  
-  if( peaks.empty() )
-    throw runtime_error( "There are no peaks selected for the fit" );
-  
   double liveTime = foreground ? foreground->live_time() : 1.0f;
   double realTime = foreground ? foreground->real_time() : 0.0f;
   
@@ -1310,11 +1319,229 @@ std::pair<std::shared_ptr<ShieldingSourceChi2Fcn>, ShieldingSourceFitCalc::FitPa
                 WarningWidget::WarningMsgHigh );
     realTime = liveTime = 300.0 * PhysicalUnits::second;
   }//if( liveTime <= 0.0 )
-    
+
+  //Get the peaks we'll be using in the fit: the peaks of the source nuclides, and - when correcting
+  //  for random summing - the sum peaks marked for the fit (see `random_sum_peak_status` below).
+  std::set<const SandiaDecay::Nuclide *> nuclides;
+  for( const shared_ptr<const PeakDef> &peak : foreground_peaks )
+  {
+    if( peak && peak->useForShieldingSourceFit() )
+      nuclides.insert( peak->parentNuclide() );
+  }//for(...)
+
+  // The peaks a sum peak can be made of: every real foreground peak (synthetic ones are not real).
+  vector<shared_ptr<const PeakDef>> real_foreground_peaks;
+  for( const shared_ptr<const PeakDef> &peak : foreground_peaks )
+  {
+    if( peak && (std::find( begin(input.synthetic_peaks), end(input.synthetic_peaks), peak ) == end(input.synthetic_peaks)) )
+      real_foreground_peaks.push_back( peak );
+  }
+
+  const bool random_sum = options.random_sum.enabled;
+  const double tau_upper_bound = [&]() -> double {
+    const double max_tau = 50.0E-6 * PhysicalUnits::second;
+    const std::optional<double> ub = foreground
+            ? SumPeakUtils::tau_upper_bound( liveTime, realTime, foreground->gamma_count_sum() ) : std::nullopt;
+    return ub ? std::min( *ub, max_tau ) : max_tau;
+  }();
+
+  // Whether a sum peak marked for the fit can be used, and if not, why: it can, unless its expected
+  //  counts can not be computed (it is not a fitted peak, or the peaks it sums from are not there).
+  //  `cautions` gets why one that is used may not be modelled well: it is not smaller than the peaks
+  //  it sums from, its two lines are a decay cascade whose cascade summing is not computed, or random
+  //  summing would need too long a resolving time.  The cascade part of a sum peak is computed
+  //  only when correcting for cascade summing, for a point source, with a detector response that
+  //  has total efficiency and is not fixed-geometry - as for the lines.
+  const double recorded_rate = (foreground && (liveTime > 0.0)) ? (foreground->gamma_count_sum() / liveTime) : 0.0;
+  map<const SandiaDecay::Nuclide *,SumPeakUtils::NuclideCascades> fit_nuc_cascades;
+  bool any_cascade_sum_peak = false;
+  set<double> cascade_sum_energies;   //gammaParticleEnergy() of the sum peaks with a cascade part
+  const auto random_sum_peak_status = [&]( const shared_ptr<const PeakDef> &peak_ptr, string &why,
+                                           vector<string> &cautions ) -> bool {
+    const PeakDef &peak = *peak_ptr;
+    if( std::find( begin(input.synthetic_peaks), end(input.synthetic_peaks), peak_ptr ) != end(input.synthetic_peaks) )
+    {
+      why = "it is not a fitted peak";
+      return false;
+    }
+
+    const std::optional<SumPeakUtils::Constituents> cons
+                    = SumPeakUtils::resolve_constituents( peak, real_foreground_peaks, liveTime, &why );
+    if( !cons )
+      return false;
+
+    const std::array<float,2> energies = peak.sumPeakEnergies();
+    char desc[128];
+    snprintf( desc, sizeof(desc), "The sum peak at %.2f keV (%.2f + %.2f keV)",
+              peak.mean(), energies[0], energies[1] );
+
+    if( (peak.peakArea() >= cons->first->peakArea()) || (peak.peakArea() >= cons->second->peakArea()) )
+      cautions.push_back( string(desc) + " is not smaller than both peaks it would be the sum of, so it"
+                          " may be a real line rather than a sum peak." );
+
+    // Is the pair a cascade of a fit nuclide, or of the nuclide the peak is labelled with?
+    const double tol_a = std::max( 1.0, 0.5*(cons->first->gausPeak() ? cons->first->fwhm() : 0.0) );
+    const double tol_b = std::max( 1.0, 0.5*(cons->second->gausPeak() ? cons->second->fwhm() : 0.0) );
+    vector<const SandiaDecay::Nuclide *> cascade_candidates( begin(nuclides), end(nuclides) );
+    const SandiaDecay::Nuclide * const label_nuc = peak.sumPeakNuclide();
+    if( label_nuc && !nuclides.count( label_nuc ) )
+      cascade_candidates.push_back( label_nuc );
+
+    for( const SandiaDecay::Nuclide *nuc : cascade_candidates )
+    {
+      if( !nuc )
+        continue;
+      if( !fit_nuc_cascades.count( nuc ) )
+        fit_nuc_cascades[nuc] = SumPeakUtils::nuclide_cascades( nuc );
+      const double pair_prob = SumPeakUtils::cascade_pair_probability( fit_nuc_cascades[nuc], energies[0],
+                                                                       tol_a, energies[1], tol_b );
+      if( !(pair_prob > 0.0) )
+        continue;
+
+      // A rough estimate of the cascade counts, to tell if they matter (e.g., Co-60 far from the
+      //  detector at a high count rate, where 2505 keV is nearly all random summing): the decays
+      //  line a implies (its counts over its yield), times the pair's probability per decay, times
+      //  the partner's full-energy efficiency at the source distance; the larger of the two ways round.
+      std::optional<double> est_counts;
+      if( detector && detector->isValid() && !detector->isFixedGeometry() && (distance > 0.0) )
+      {
+        double yield_a = 0.0, yield_b = 0.0;
+        const auto src_age = std::find_if( begin(src_definitions), end(src_definitions),
+                [nuc]( const ShieldingSourceFitCalc::SourceFitDef &src ){ return src.nuclide == nuc; } );
+        const double age = (src_age != end(src_definitions)) ? src_age->age : PeakDef::defaultDecayTime( nuc );
+        SandiaDecay::NuclideMixture mix;
+        mix.addAgedNuclideByActivity( nuc, 1.0*SandiaDecay::Bq, std::max( 0.0, age ) / PhysicalUnits::second );
+        for( const SandiaDecay::EnergyRatePair &erp : mix.photons( 0.0 ) )
+        {
+          const double y = erp.numPerSecond / (1.0*SandiaDecay::Bq);
+          yield_a += (fabs( erp.energy - energies[0] ) <= tol_a) ? y : 0.0;
+          yield_b += (fabs( erp.energy - energies[1] ) <= tol_b) ? y : 0.0;
+        }
+
+        const double eff_a = detector->efficiency( energies[0], distance );
+        const double eff_b = detector->efficiency( energies[1], distance );
+        est_counts = pair_prob * std::max(
+                         (yield_a > 0.0) ? (cons->first->peakArea() / yield_a * eff_b) : 0.0,
+                         (yield_b > 0.0) ? (cons->second->peakArea() / yield_b * eff_a) : 0.0 );
+        if( *est_counts < 0.02*peak.peakArea() )
+          continue;  //negligible: the peak counts as a random sum
+      }//if( we can estimate the cascade counts )
+
+      const auto src_pos = std::find_if( begin(src_definitions), end(src_definitions),
+              [nuc]( const ShieldingSourceFitCalc::SourceFitDef &src ){ return src.nuclide == nuc; } );
+      const bool point_src = (src_pos == end(src_definitions))
+                             || (src_pos->sourceType == ShieldingSourceFitCalc::ModelSourceType::Point);
+      string not_modelled;
+      if( !nuclides.count( nuc ) )
+        not_modelled = nuc->symbol + " is not a source in the fit";
+      else if( !options.correct_for_cascade_summing )
+        not_modelled = "cascade summing correction is off";
+      else if( !point_src )
+        not_modelled = "it is only computed for a point source";
+      else if( !CascadeSummingCalc::drfHasNeededInfo( detector ) )
+        not_modelled = "the detector response has no total-efficiency information";
+      else if( detector && detector->isFixedGeometry() )
+        not_modelled = "it is not computed for a fixed-geometry detector response";
+
+      if( not_modelled.empty() )
+      {
+        any_cascade_sum_peak = true;
+        cascade_sum_energies.insert( peak.gammaParticleEnergy() );
+        return true;
+      }
+
+      char share[96];
+      if( est_counts )
+        snprintf( share, sizeof(share), "roughly %.3g counts (%.0f%% of it)", *est_counts,
+                  100.0 * (*est_counts) / std::max( peak.peakArea(), 1.0 ) );
+      else
+        snprintf( share, sizeof(share), "some of it" );
+      cautions.push_back( string(desc) + " is also a decay cascade of " + nuc->symbol + ", which gives "
+                          + share + " by cascade summing; that is not modelled, as " + not_modelled
+                          + ", so random summing will be fit to more counts than it gave." );
+      return true;
+    }//for( const SandiaDecay::Nuclide *nuc : cascade_candidates )
+
+    // A random sum only: a resolving time past the limit means it is likely something else
+    const double implied_tau = SumPeakUtils::pileup_tau_from_first_order( peak.peakArea() / cons->k,
+                                                                          recorded_rate );
+    if( implied_tau > tau_upper_bound )
+    {
+      char buffer[256];
+      snprintf( buffer, sizeof(buffer), ": random summing would need a resolving time of %.3g us to give"
+                " it, more than the %.3g us upper limit, so it may not be a sum peak.",
+                implied_tau / (1.0E-6*PhysicalUnits::second), tau_upper_bound / (1.0E-6*PhysicalUnits::second) );
+      cautions.push_back( string(desc) + buffer );
+    }
+
+    return true;
+  };//random_sum_peak_status
+
+  vector<PeakDef> peaks;
+  vector<bool> input_peak_used( foreground_peaks.size(), false );
+  vector<string> random_sum_notes;
+  for( size_t i = 0; i < foreground_peaks.size(); ++i )
+  {
+    const shared_ptr<const PeakDef> &peak = foreground_peaks[i];
+    if( !peak )
+      continue;
+
+    bool use = peak->useForShieldingSourceFit();
+    if( random_sum && peak->useForShieldingSourceFitAsSumPeak() )
+    {
+      string why;
+      use = random_sum_peak_status( peak, why, random_sum_notes );
+      if( !use )
+      {
+        char buffer[64];
+        snprintf( buffer, sizeof(buffer), "%.2f keV", peak->mean() );
+        random_sum_notes.push_back( string("Sum peak at ") + buffer + " not used: " + why + "." );
+      }
+    }//if( a sum peak )
+
+    if( use )
+    {
+      peaks.push_back( *peak );
+      input_peak_used[i] = true;
+    }
+  }//for( size_t i = 0; i < foreground_peaks.size(); ++i )
+  
+  if( peaks.empty() )
+    throw runtime_error( "There are no peaks selected for the fit" );
   
   shared_ptr<GammaInteractionCalc::ShieldingSourceChi2Fcn> answer;
   answer.reset( new GammaInteractionCalc::ShieldingSourceChi2Fcn( distance, liveTime, realTime,
                                                     peaks, detector, shieldings, geom, options ) );
+
+  answer->m_inputPeakUsed = input_peak_used;
+  answer->m_randomSum = random_sum;
+  if( random_sum )
+  {
+    answer->m_randomSumNotes = random_sum_notes;
+    answer->m_randomSumTimeUpper = tau_upper_bound;
+    answer->m_randomSumTotalRate = recorded_rate;
+
+    // The random sums of every pair of foreground peaks that land in each fit peak; for a sum peak
+    //  this includes its own pair, which is added if its energies happen to sum just outside the
+    //  matching tolerance.
+    for( const PeakDef &peak : answer->m_peaks )
+    {
+      const double fwhm = peak.gausPeak() ? peak.fwhm() : 0.5*peak.roiWidth();
+      const double tol = SumPeakUtils::sum_match_tolerance( fwhm );
+      double k = SumPeakUtils::random_sum_k( peak.mean(), tol, real_foreground_peaks, liveTime );
+
+      if( peak.isSumPeak() )
+      {
+        const std::optional<SumPeakUtils::Constituents> cons
+                    = SumPeakUtils::resolve_constituents( peak, real_foreground_peaks, liveTime );
+        assert( cons );
+        if( cons && (fabs( cons->first->mean() + cons->second->mean() - peak.mean() ) > tol) )
+          k += cons->k;
+      }//if( peak.isSumPeak() )
+
+      answer->m_randomSumK.push_back( k );
+    }//for( const PeakDef &peak : answer->m_peaks )
+  }//if( random_sum )
 
   answer->m_sourceOffsets[0] = config.source_offsets[0];
   answer->m_sourceOffsets[1] = config.source_offsets[1];
@@ -1333,6 +1560,9 @@ std::pair<std::shared_ptr<ShieldingSourceChi2Fcn>, ShieldingSourceFitCalc::FitPa
                          " setup, which it already includes; shieldings can not be added on top"
                          " of it." );
 
+  // The cascade calculator corrects the lines for cascade summing, and gives the cascade part of
+  //  sum peaks whose two lines are a cascade of a fit nuclide (see `random_sum_peak_status`).
+  assert( !any_cascade_sum_peak || options.correct_for_cascade_summing );
   if( options.correct_for_cascade_summing )
   {
     // The API contract: requesting the correction without the needed DRF info
@@ -1383,6 +1613,16 @@ std::pair<std::shared_ptr<ShieldingSourceChi2Fcn>, ShieldingSourceFitCalc::FitPa
       {
         cascade_window_peaks = peaks;
       }
+
+      // Sum peaks have no nuclide, so the loop above skipped them.
+      if( input.supplemental_options.compute )
+      {
+        for( const PeakDef &peak : peaks )
+        {
+          if( peak.isSumPeak() )
+            cascade_window_peaks.push_back( peak );
+        }
+      }//if( input.supplemental_options.compute )
 
       cascade_windows = observedPeakEnergyWidths( cascade_window_peaks );
 
@@ -1458,6 +1698,27 @@ std::pair<std::shared_ptr<ShieldingSourceChi2Fcn>, ShieldingSourceFitCalc::FitPa
     //  tabulated by the calculator itself - see CascadeSummingCalc::partnerFepIntrinsic).
     for( const double energy : answer->m_cascadeCalc->allPartnerEnergies() )
       answer->m_cascadePartnerAirMu.push_back( transmission_length_coefficient_air( energy ) );
+
+    // The windows of the sum peaks, with the calculator's own tolerance rule (CascadeSummingCalc's
+    //  constructor), for their cascade-sum counts - see #applyCascadeToClusterMap.
+    if( any_cascade_sum_peak )
+    {
+      for( const pair<double,double> &ew : observedPeakEnergyWidths( peaks ) )
+      {
+        if( !cascade_sum_energies.count( ew.first ) )
+          continue;
+
+        // One window per energy (keeping the widest), as for the line windows above: two sum peaks
+        //  of the same two lines would otherwise each get the cascade sums.
+        const double tol = std::max( 0.25, options.photopeak_cluster_sigma * ew.second );
+        if( !answer->m_sumPeakWindows.empty() && (answer->m_sumPeakWindows.back().first == ew.first) )
+          answer->m_sumPeakWindows.back().second = std::max( answer->m_sumPeakWindows.back().second, tol );
+        else
+          answer->m_sumPeakWindows.emplace_back( ew.first, tol );
+      }//for( sum peak energies )
+
+      assert( answer->m_cascadeFepScale == 1.0 );  //fixed-geometry DRFs are excluded above
+    }//if( any_cascade_sum_peak )
   }//if( options.correct_for_cascade_summing )
 
   // Hold onto the input verbatim, so the per-peak supplemental information can be computed after
@@ -1834,6 +2095,55 @@ std::pair<std::shared_ptr<ShieldingSourceChi2Fcn>, ShieldingSourceFitCalc::FitPa
   }//for( size_t shielding_index = 0; shielding_index < shieldings.size(); ++shielding_index )
   
   
+  // The random-summing resolving time is the last parameter, in microseconds; fit only when there
+  //  are sum peaks to determine it.
+  if( random_sum )
+  {
+    const double us = 1.0E-6 * PhysicalUnits::second;
+    const double upper_us = answer->m_randomSumTimeUpper / us;
+    double value_us = options.random_sum.resolving_time / us;
+    if( !(value_us >= 0.0) || IsInf(value_us) )
+      value_us = 0.0;
+
+    // None entered: the detector's own, if it carries one (e.g., from Make Detector Response)
+    if( !(value_us > 0.0) && detector && detector->pileupResolvingTime() )
+    {
+      value_us = detector->pileupResolvingTime()->value / us;
+      char buffer[160];
+      snprintf( buffer, sizeof(buffer), "No resolving time was entered, so the detector response's,"
+                " %.4g us, was used%s.", value_us,
+                (options.random_sum.fit_time && answer->numSumPeaks()) ? " to start the fit from" : "" );
+      answer->m_randomSumNotes.push_back( buffer );
+    }
+
+    // A resolving time longer than the dead time per count, or than the recorded rate allows, is
+    //  impossible (most likely a unit mix-up), and would wipe out every peak; use the limit, and say so.
+    if( value_us > upper_us )
+    {
+      char buffer[256];
+      snprintf( buffer, sizeof(buffer), "The resolving time entered, %.4g us, is longer than the %.3g us"
+               " the dead time and count rate allow, which is impossible; %.3g us was used instead.",
+               value_us, upper_us, upper_us );
+      answer->m_randomSumNotes.push_back( buffer );
+      value_us = upper_us;
+    }
+
+    // Every sum peak used sets the resolving time; see the post-fit notes on how much of each is a
+    //  cascade sum, and on peaks that disagree with the rest.
+    answer->m_randomSumTimeFit = (options.random_sum.fit_time && (answer->numSumPeaks() > 0));
+    if( answer->m_randomSumTimeFit )
+    {
+      if( !(value_us > 0.0) )
+        value_us = 1.0;
+      value_us = std::min( value_us, 0.5*upper_us );
+      inputPrams.add( "RandomSumTime", value_us, std::max( 0.01, 0.1*value_us ), 0.0, upper_us );
+      ++num_fit_params;
+    }else
+    {
+      inputPrams.add( "RandomSumTime", value_us );
+    }
+  }//if( random_sum )
+
   if( num_fit_params != inputPrams.numVariable() )
     throw runtime_error( "ShieldingSourceDisplay::shieldingFitnessFcn(...): "
                         "there is a serious logic error in this function, "
@@ -2988,6 +3298,10 @@ size_t ShieldingSourceChi2Fcn::numExpectedFitParameters() const
         npar += (num_nucs_this_el - 1);
     }//for( const auto &el_nucs : info.m_nuclideFractions_ )
   }//for( const ShieldingSourceFitCalc::ShieldingInfo &info : m_initial_shieldings )
+
+  // The random-summing resolving time is always last
+  if( m_randomSum )
+    npar += 1;
   
   return npar;
 }//int numExpectedFitParameters() const
@@ -3883,7 +4197,7 @@ std::vector<double> ShieldingSourceChi2Fcn::includedPeakEnergies() const
   std::vector<double> energies;
   for( const PeakDef &peak : m_peaks )
   {
-    if( !peak.decayParticle() && (peak.sourceGammaType() != PeakDef::AnnihilationGamma) )
+    if( !peakHasModelEntry( peak ) )
       continue;
     energies.push_back( peak.gammaParticleEnergy() );
   }
@@ -3960,6 +4274,34 @@ std::vector<double> ShieldingSourceChi2Fcn::peakEffFracCovariance( std::vector<d
   if( drop_assumed )
     cov = *model_part;
 
+  // Sum peaks are mostly random sums (tau*K, from the observed areas of other peaks), so they carry
+  //  no efficiency uncertainty: zero their rows and columns.  This also leaves them out of the
+  //  ErrorPropagation re-solves, which perturb the efficiencies.
+  std::vector<bool> is_sum;
+  for( const PeakDef &peak : m_peaks )
+  {
+    if( peakHasModelEntry( peak ) )
+      is_sum.push_back( peak.isSumPeak() );
+  }
+  assert( is_sum.size() == energies.size() );
+  if( std::any_of( begin(is_sum), end(is_sum), []( const bool b ){ return b; } ) )
+  {
+    const size_t n = energies.size();
+    for( std::vector<double> *mat : { &cov, model_part } )
+    {
+      if( mat->size() != n*n )
+        continue;
+      for( size_t i = 0; i < n; ++i )
+      {
+        for( size_t j = 0; j < n; ++j )
+        {
+          if( is_sum[i] || is_sum[j] )
+            (*mat)[i*n + j] = 0.0;
+        }
+      }
+    }//for( loop over cov and model_part )
+  }//if( any sum peaks )
+
 #if( PERFORM_DEVELOPER_CHECKS && !defined(NDEBUG) )
   // The invariant this function rests on: diagonal == per-query sigma (its model part, when the
   //  assumed part is dropped).  The non-Response models evaluate at float energy, which the
@@ -3969,6 +4311,8 @@ std::vector<double> ShieldingSourceChi2Fcn::peakEffFracCovariance( std::vector<d
     const double tol = 1.0e-9;
     for( size_t i = 0; (i < n) && (cov.size() == n*n); ++i )
     {
+      if( is_sum[i] )
+        continue;
       const DetectorPeakResponse::EffEval ev = pointSourceFepEff( energies[i] );
       if( ev.value <= 0.0 )
         continue;
@@ -4032,8 +4376,18 @@ std::vector<std::pair<double,DetectorPeakResponse::EffFlag>>
     return {};
 
   std::vector<std::pair<double,DetectorPeakResponse::EffFlag>> answer;
-  for( const double energy : includedPeakEnergies() )
+  for( const PeakDef &peak : m_peaks )
   {
+    if( !peakHasModelEntry( peak ) )
+      continue;
+
+    const double energy = peak.gammaParticleEnergy();
+    if( peak.isSumPeak() )   //See peakEffFracCovariance()
+    {
+      answer.emplace_back( energy, DetectorPeakResponse::EffFlag::Ok );
+      continue;
+    }
+
     // The same query, model and geometry the forward model evaluates each peak at.
     DetectorPeakResponse::EffFlag flag = pointSourceFepEff( energy ).flag;
 
@@ -4093,6 +4447,112 @@ const ShieldingSourceChi2Fcn::ShieldSourceInput &ShieldingSourceChi2Fcn::createI
 const std::shared_ptr<const CascadeSummingCalc> &ShieldingSourceChi2Fcn::cascadeCalc() const
 {
   return m_cascadeCalc;
+}
+
+
+double ShieldingSourceChi2Fcn::decayDuringMeasurementFactor( const SandiaDecay::Nuclide *nuc,
+                                                            const double real_time )
+{
+  if( !nuc || !(real_time > 0.0) )
+    return 1.0;
+  const double x = nuc->decayConstant() * (real_time / PhysicalUnits::second);
+  return (x > 1.0E-9) ? (-std::expm1( -x ) / x) : 1.0;
+}//decayDuringMeasurementFactor(...)
+
+
+double ShieldingSourceChi2Fcn::pureSumPerParent( const SandiaDecay::Nuclide *nuc, const double age ) const
+{
+  if( !m_cascadeCalc || !nuc )
+    return 0.0;
+
+  const double enum_age = m_cascadeCalc->enumerationAge( nuc, age );
+  const double parent_frac = std::exp( -nuc->decayConstant() * enum_age / PhysicalUnits::second );
+  return ((parent_frac > 0.0) && !IsInf(parent_frac)) ? (1.0 / parent_frac) : 0.0;
+}//pureSumPerParent(...)
+
+
+bool ShieldingSourceChi2Fcn::peakHasModelEntry( const PeakDef &peak )
+{
+  return peak.decayParticle() || (peak.sourceGammaType() == PeakDef::AnnihilationGamma) || peak.isSumPeak();
+}
+
+
+bool ShieldingSourceChi2Fcn::randomSumEnabled() const
+{
+  return m_randomSum;
+}
+
+
+size_t ShieldingSourceChi2Fcn::randomSumParIndex() const
+{
+  if( !m_randomSum )
+    throw logic_error( "randomSumParIndex: random summing is not being corrected for" );
+  return numExpectedFitParameters() - 1;
+}
+
+
+double ShieldingSourceChi2Fcn::randomSumTime( const std::vector<double> &params ) const
+{
+  if( !m_randomSum )
+    return 0.0;
+  const size_t index = randomSumParIndex();
+  if( index >= params.size() )
+    throw runtime_error( "randomSumTime: too few parameters" );
+  return params[index] * 1.0E-6 * PhysicalUnits::second;
+}
+
+
+bool ShieldingSourceChi2Fcn::randomSumTimeIsFit() const
+{
+  return m_randomSumTimeFit;
+}
+
+
+double ShieldingSourceChi2Fcn::randomSumTotalRate() const
+{
+  return m_randomSumTotalRate;
+}
+
+
+double ShieldingSourceChi2Fcn::randomSumTimeUpper() const
+{
+  return m_randomSumTimeUpper;
+}
+
+
+const std::vector<double> &ShieldingSourceChi2Fcn::randomSumK() const
+{
+  return m_randomSumK;
+}
+
+
+const std::vector<std::string> &ShieldingSourceChi2Fcn::randomSumNotes() const
+{
+  return m_randomSumNotes;
+}
+
+
+size_t ShieldingSourceChi2Fcn::numSumPeaks() const
+{
+  return static_cast<size_t>( std::count_if( begin(m_peaks), end(m_peaks),
+                                             []( const PeakDef &p ){ return p.isSumPeak(); } ) );
+}
+
+
+const std::vector<bool> &ShieldingSourceChi2Fcn::inputPeakUsed() const
+{
+  return m_inputPeakUsed;
+}
+
+
+bool ShieldingSourceChi2Fcn::sumPeakHasCascadePart( const PeakDef &peak ) const
+{
+  if( !peak.isSumPeak() || m_sumPeakWindows.empty() )
+    return false;
+
+  const double energy = peak.gammaParticleEnergy();
+  return std::any_of( begin(m_sumPeakWindows), end(m_sumPeakWindows),
+                      [energy]( const std::pair<double,double> &w ){ return w.first == energy; } );
 }
 
 
@@ -4241,8 +4701,8 @@ void ShieldingSourceChi2Fcn::modelCrystalPlacement( double &diameter, double &se
 
   if( (pointSourceEffModel() == ShieldingSourceFitCalc::PointEffModel::Response) && m_volEffResponse )
   {
-    diameter = 2.0 * CeeLoUtils::crystalHalfExtent( m_volEffResponse->descriptor ) * PhysicalUnits::cm;
-    setback = m_volEffResponse->descriptor.endcap_front_offset_cm() * PhysicalUnits::cm;
+    diameter = 2.0 * CeeLoUtils::activeFaceRadius( m_volEffResponse->descriptor ) * PhysicalUnits::cm;
+    setback = CeeLoUtils::activeFaceSetback( m_volEffResponse->descriptor ) * PhysicalUnits::cm;
     return;
   }
 
@@ -4536,6 +4996,7 @@ void ShieldingSourceChi2Fcn::clearDetectorSideRays()
     std::lock_guard<std::mutex> lock( m_pointEffMutex );
     m_pointFepEffMemo.clear();
     m_pointTotEffMemo.clear();
+    m_pointDirMomentsMemo.clear();
   }
 }//clearDetectorSideRays()
 
@@ -4674,6 +5135,16 @@ void ShieldingSourceChi2Fcn::buildDetectorSideRays( const std::vector<double> *p
   assert( (m_resolvedVolEffMethod == ShieldingSourceFitCalc::VolumetricEffMethod::FlatDisk) == !m_volEffResponse );
   assert( !m_volEffResponse || m_pointRays );
 }//buildDetectorSideRays()
+
+
+CeeLoUtils::McUseNeeds ShieldingSourceChi2Fcn::detectorUseNeeds( const std::vector<double> &params ) const
+{
+  double outer[3] = { 0.0, 0.0, 0.0 };
+  if( !outerShellDims( params, outer ) )
+    outer[0] = outer[1] = outer[2] = 0.0;   //a bare point source
+  return detector_use_needs( m_geometry, outer, m_distance, m_sourceOffsets[0], m_sourceOffsets[1],
+                             static_cast<bool>( m_cascadeCalc ) );
+}//detectorUseNeeds(...)
 
 
 void ShieldingSourceChi2Fcn::pointSourceEvalGeometry( double &theta, double &phi, double &true_dist ) const
@@ -4868,11 +5339,18 @@ DetectorPeakResponse::EffEval ShieldingSourceChi2Fcn::pointSourceTotEff( const d
       //  Cascade summing is gated upstream on DetectorPeakResponse::hasAnyTotalEfficiencyInfo(),
       //  which is false for exactly those responses, so a fit does not reach this refusal.
       //  The exception is a response that characterizes no total while the DRF still has one (an
-      //  imported grid on a DRF that also carries a legacy total curve): a coarser model then, not
-      //  a silent zero that would turn the requested cascade correction into a no-op.
+      //  imported grid on a DRF that also carries a legacy total curve): the response's own
+      //  full-energy efficiency here times the curves' peak-to-total (as
+      //  DetectorPeakResponse::totalEfficiencyEval does), not a silent zero that would turn the
+      //  requested cascade correction into a no-op.
       if( !m_volEffResponse->tot_eff.characterized() )
       {
-        answer = m_detector->totalEfficiencyEval( energy_f, theta, phi, true_dist );
+        const double ratio = m_detector->curveTotalToPeak( energy_f );
+        const EffEval fep = pointSourceFepEff( energy );
+        answer.value = ratio * fep.value;
+        answer.sigma = ratio * fep.sigma;
+        answer.sigmaModel = ratio * fep.sigmaModel;
+        answer.flag = (ratio > 0.0) ? fep.flag : DetectorPeakResponse::EffFlag::NeedsMc;
         break;
       }
 
@@ -4918,6 +5396,57 @@ DetectorPeakResponse::EffEval ShieldingSourceChi2Fcn::pointSourceTotEff( const d
 
   return answer;
 }//pointSourceTotEff(...)
+
+
+bool ShieldingSourceChi2Fcn::pointSourceDirectionMoments( const double energy, const bool fep,
+                                                          ceelo::DirectionMoments &moments ) const
+{
+  using ShieldingSourceFitCalc::PointEffModel;
+
+  switch( pointSourceEffModel() )
+  {
+    case PointEffModel::NoDetector:
+    case PointEffModel::FixedGeomIntrinsic:
+      return false;
+
+    case PointEffModel::FlatDisk:
+    {
+      // The cone the flat-disk solid angle is (pointSourceFepEff's theta-blind model).
+      double theta = 0.0, phi = 0.0, true_dist = 0.0;
+      pointSourceEvalGeometry( theta, phi, true_dist );
+      moments = ceelo::DirectionMoments::flat_disk( 0.5*m_detector->detectorDiameter(),
+                                                    true_dist + m_detector->detectorSetback() );
+      return true;
+    }
+
+    case PointEffModel::Response:
+      break;
+  }//switch( pointSourceEffModel() )
+
+  const std::pair<double,bool> key( energy, fep );
+  {
+    std::lock_guard<std::mutex> lock( m_pointEffMutex );
+    const auto pos = m_pointDirMomentsMemo.find( key );
+    if( pos != std::end(m_pointDirMomentsMemo) )
+    {
+      moments = pos->second;
+      return true;
+    }
+  }
+
+  // The ray fan pointSourceFepEff/pointSourceTotEff evaluate with.
+  assert( m_pointRays && (m_pointRays->response == m_volEffResponse) );
+  if( !m_pointRays || !m_pointRays->response
+      || !CascadeSummingCalc::responseDirectionMoments( *m_pointRays->response, m_pointRays->quadrature,
+                                                        energy, fep, moments ) )
+    return false;
+
+  std::lock_guard<std::mutex> lock( m_pointEffMutex );
+  if( m_pointDirMomentsMemo.size() >= sm_point_eff_memo_max_entries )
+    m_pointDirMomentsMemo.clear();
+  m_pointDirMomentsMemo.emplace( key, moments );
+  return true;
+}//pointSourceDirectionMoments(...)
 
 
 void ShieldingSourceChi2Fcn::reportCompletedEval( const double chi2, const std::vector<double> &params ) const
@@ -5230,9 +5759,11 @@ vector<PeakResultPlotInfo> ShieldingSourceChi2Fcn::expected_observed_chis(
                                            vector<GammaInteractionCalc::PeakDetail> *log_info,
                                            const std::vector<double> *eff_frac_uncerts,
                                            const std::vector<std::pair<double,DetectorPeakResponse::EffFlag>> *eff_flags,
-                                           const std::vector<double> *eff_frac_uncerts_model )
+                                           const std::vector<double> *eff_frac_uncerts_model,
+                                           const std::vector<double> *random_sum_in_counts )
 {
   size_t included_peak_index = 0;  //parallels #includedPeakEnergies ordering
+  assert( !random_sum_in_counts || (random_sum_in_counts->size() == peaks.size()) );
 
   typedef map<double,double> EnergyCountMap;
 
@@ -5242,9 +5773,10 @@ vector<PeakResultPlotInfo> ShieldingSourceChi2Fcn::expected_observed_chis(
   //  which make me a bit queasy for some reason
   vector<PeakResultPlotInfo> answer;
 
-  for( const PeakDef &peak : peaks )
+  for( size_t peak_index = 0; peak_index < peaks.size(); ++peak_index )
   {
-    if( !peak.decayParticle() && (peak.sourceGammaType()!=PeakDef::AnnihilationGamma) )
+    const PeakDef &peak = peaks[peak_index];
+    if( !peakHasModelEntry( peak ) )
       continue;
     
     const double energy = peak.gammaParticleEnergy();
@@ -5276,6 +5808,13 @@ vector<PeakResultPlotInfo> ShieldingSourceChi2Fcn::expected_observed_chis(
         expected_counts += energy_count.second;
     }
 
+    // The counts the source nuclides give (what is apportioned among them below), and the random
+    //  sums from other peaks' photons.
+    const double source_counts = expected_counts;
+    const double sum_in_counts = (random_sum_in_counts && (peak_index < random_sum_in_counts->size()))
+                                 ? (*random_sum_in_counts)[peak_index] : 0.0;
+    expected_counts += sum_in_counts;
+
 
     if( backCounts > 0.0 )
     {
@@ -5284,7 +5823,7 @@ vector<PeakResultPlotInfo> ShieldingSourceChi2Fcn::expected_observed_chis(
       observed_counts -= backCounts;
       observed_uncertainty = sqrt( observed_uncertainty*observed_uncertainty + backUncert2 );
     }
-    
+
     // Detector-efficiency uncertainty (see the header comment): inflate the
     //  denominator so the displayed chi matches the GLS-whitened fit.
     double eff_frac_uncert = 0.0, eff_frac_uncert_model = 0.0;
@@ -5331,6 +5870,8 @@ vector<PeakResultPlotInfo> ShieldingSourceChi2Fcn::expected_observed_chis(
     peak_info.expectedCounts = expected_counts;
     peak_info.backgroundCounts = backCounts;
     peak_info.backgroundUncert = sqrt( backUncert2 );
+    peak_info.randomSumInCounts = sum_in_counts;
+    peak_info.isSumPeak = peak.isSumPeak();
     answer.push_back( peak_info );
 
     if( log_info )
@@ -5368,6 +5909,9 @@ vector<PeakResultPlotInfo> ShieldingSourceChi2Fcn::expected_observed_chis(
           log_peak.numSigmaOff = chi;
           log_peak.observedOverExpected = scale;
           log_peak.observedOverExpectedUncert = scale_uncert;
+          log_peak.randomSumInCounts = sum_in_counts;
+          if( log_peak.isSumPeak )
+            log_peak.sumLineCounts = std::max( 0.0, source_counts - log_peak.sumCascadeCounts );
           
           //log_peak.modelInto4Pi = ;
           //log_peak.modelInto4PiCps = ;
@@ -5384,7 +5928,7 @@ vector<PeakResultPlotInfo> ShieldingSourceChi2Fcn::expected_observed_chis(
           
           for( PeakDetailSrc &psrc : log_peak.m_sources )
           {
-            const double src_counts = expected_counts * psrc.countsAtSource / totalAtSourceCounts;
+            const double src_counts = source_counts * psrc.countsAtSource / totalAtSourceCounts;
             psrc.modelContribToPeak = src_counts;
           }
         }//if( pos != end(*log_info) )
@@ -5502,7 +6046,15 @@ vector<PeakResultPlotInfo>
           log_peak.assignedNuclide = peak.xrayElement()->name;
         else if( peak.reaction() )
           log_peak.assignedNuclide = peak.reaction()->name();
-        else
+        else if( peak.isSumPeak() )
+        {
+          const std::array<float,2> energies = peak.sumPeakEnergies();
+          log_peak.isSumPeak = true;
+          log_peak.sumEnergies[0] = energies[0];
+          log_peak.sumEnergies[1] = energies[1];
+          log_peak.assignedNuclide = peak.sourceName().empty() ? string("Sum")
+                                                                : (peak.sourceName() + " sum");
+        }else
         {
           assert( 0 );
           log_peak.assignedNuclide = "null";
@@ -5533,6 +6085,24 @@ vector<PeakResultPlotInfo>
   //  (see the templated path in expected_peak_counts_imp for the details).
   const PointSrcAttenContext<double> cascade_atten_ctx = m_cascadeCalc
                   ? pointSourceAttenContext<double>( x ) : PointSrcAttenContext<double>{};
+
+  // Detected rates of the cascade sums into the sum peaks; see expected_peak_counts_imp.
+  EnergyCountMap cascade_sum_rates;
+  std::set<const SandiaDecay::Nuclide *> cascade_sums_done;
+
+  // For the log: per line (energy_count_map key), its sources' contributions with and without the
+  //  cascade-summing correction, so the log reports the multiplier the line's counts carry - each
+  //  source's multiplier weighted by its uncorrected contribution, an uncorrected source counting as
+  //  1.  Point sources accumulate as source rates and are converted to detected rates (one factor per
+  //  line) once their efficiency is applied; volumetric sources then add detected rates.
+  struct CascadeLogSums
+  {
+    double corrected = 0.0;
+    double uncorrected = 0.0;
+    double summing_in = 0.0;   //the summing-in part of `corrected`
+    bool applied = false;      //some source of the line was corrected
+  };
+  map<double,CascadeLogSums> cascade_log_sums;
   
   auto cluster_one_nuclide = [&]( const SandiaDecay::Nuclide *nuclide, const double act,
                                   const double thisage, const double energyToCluster,
@@ -5547,15 +6117,37 @@ vector<PeakResultPlotInfo>
       return;
     }
 
-    EnergyCountMap nuc_map;
+    const bool want_sums = !m_sumPeakWindows.empty() && cascade_sums_done.insert( nuclide ).second;
+
+    EnergyCountMap nuc_map, nuc_sums;
     cluster_peak_activities( nuc_map, energie_widths,
                              mixcache[nuclide], act, thisage,
                              m_options.photopeak_cluster_sigma, energyToCluster,
                              m_options.account_for_decay_during_meas, m_realTime,
                              log_info );
-    applyCascadeToClusterMap( nuc_map, nuclide, thisage, cascade_atten_ctx, log_info );
+    const EnergyCountMap nuc_uncorrected = log_info ? nuc_map : EnergyCountMap{};
+    map<double,double> corrected_lines;  //line -> the summing-in part of its multiplier
+    applyCascadeToClusterMap( nuc_map, nuclide, thisage, cascade_atten_ctx,
+                              log_info ? &corrected_lines : nullptr, want_sums ? &nuc_sums : nullptr );
     for( const EnergyCountMap::value_type &ec : nuc_map )
       energy_count_map[ec.first] += ec.second;
+
+    for( const EnergyCountMap::value_type &ec : nuc_uncorrected )
+    {
+      CascadeLogSums &sums = cascade_log_sums[ec.first];
+      sums.uncorrected += ec.second;
+      sums.corrected += nuc_map[ec.first];
+      const map<double,double>::const_iterator line_pos = corrected_lines.find( ec.first );
+      if( line_pos != end(corrected_lines) )
+      {
+        sums.applied = true;
+        sums.summing_in += ec.second * line_pos->second;
+      }
+    }//for( const EnergyCountMap::value_type &ec : nuc_uncorrected )
+    const double meas_avg = m_options.account_for_decay_during_meas
+                              ? decayDuringMeasurementFactor( nuclide, m_realTime ) : 1.0;
+    for( const EnergyCountMap::value_type &ec : nuc_sums )
+      cascade_sum_rates[ec.first] += act * ec.second * meas_avg;
   };//cluster_one_nuclide
   
   if( m_options.multiple_nucs_contribute_to_peaks )
@@ -5893,13 +6485,31 @@ vector<PeakResultPlotInfo>
   std::vector<std::unique_ptr<DistributedSrcCalcT<double>>> calculators
                      = build_volumetric_calculators<double>( x, mixturecache, energie_widths, log_info );
 
+  // energy_count_map holds just the point sources' detected rates so far: bring their cascade-log
+  //  sums from source rates to those.
+  for( pair<const double,CascadeLogSums> &line : cascade_log_sums )
+  {
+    CascadeLogSums &sums = line.second;
+    const EnergyCountMap::const_iterator pos = energy_count_map.find( line.first );
+    const double detected = (pos != end(energy_count_map)) ? pos->second : 0.0;
+    const double to_detected = (sums.corrected > 0.0) ? (detected / sums.corrected) : 0.0;
+    sums.corrected *= to_detected;
+    sums.uncorrected *= to_detected;
+    sums.summing_in *= to_detected;
+  }//for( pair<const double,CascadeLogSums> &line : cascade_log_sums )
+
 
   if( calculators.size() )
   {
-    integrate_volumetric_calculators<double>( calculators, m_options.multithread_self_atten );
+    // For the log, also the cascade-summing correction each calculator applied - accumulated in the
+    //  same integration.
+    vector<VolumetricCascadeLog> cascade_logs;
+    integrate_volumetric_calculators<double>( calculators, m_options.multithread_self_atten,
+                                              log_info ? &cascade_logs : nullptr );
 
-    for( const unique_ptr<DistributedSrcCalcT<double>> &calculator : calculators )
+    for( size_t calc_index = 0; calc_index < calculators.size(); ++calc_index )
     {
+      const unique_ptr<DistributedSrcCalcT<double>> &calculator = calculators[calc_index];
       double contrib = calculator->integral * calculator->m_srcVolumetricActivity;
 
       // FlatDisk folds intrinsic efficiency in here; MCTransfer/EffTran already applied the
@@ -5924,6 +6534,22 @@ vector<PeakResultPlotInfo>
 //             << " cm" << endl;
         energy_count_map[calculator->m_energy] = contrib;
       }
+
+      if( log_info )
+      {
+        // This source's share of its line's cascade-log sums (its multiplier is the mean over its volume).
+        CascadeLogSums &sums = cascade_log_sums[calculator->m_energy];
+        const VolumetricCascadeLog &cascade = cascade_logs[calc_index];
+        double uncorrected = contrib;
+        if( cascade.applied && (cascade.net_mult > 0.0) )
+        {
+          uncorrected = contrib / cascade.net_mult;
+          sums.applied = true;
+          sums.summing_in += uncorrected * cascade.summing_in;
+        }
+        sums.corrected += contrib;
+        sums.uncorrected += uncorrected;
+      }//if( log_info )
       
       if( log_info )
       {
@@ -6093,9 +6719,66 @@ vector<PeakResultPlotInfo>
   }//if( calculators.size() )
 
   
+  // The log's cascade-summing fields: the multiplier each line's counts carry, over all its sources.
+  if( log_info )
+  {
+    for( const pair<const double,CascadeLogSums> &line : cascade_log_sums )
+    {
+      const CascadeLogSums &sums = line.second;
+      if( !sums.applied || !(sums.uncorrected > 0.0) )
+        continue;
+
+      for( GammaInteractionCalc::PeakDetail &log_peak : *log_info )
+      {
+        if( log_peak.decayParticleEnergy != line.first )
+          continue;
+        log_peak.cascadeCorrApplied = true;
+        log_peak.cascadeNetMult = sums.corrected / sums.uncorrected;
+        log_peak.cascadeSummingIn = sums.summing_in / sums.uncorrected;
+        log_peak.cascadeSummingOut = log_peak.cascadeNetMult - log_peak.cascadeSummingIn;
+      }//for( GammaInteractionCalc::PeakDetail &log_peak : *log_info )
+    }//for( const pair<const double,CascadeLogSums> &line : cascade_log_sums )
+  }//if( log_info )
+
   //Account for live time
   for( EnergyCountMap::value_type &energy_count : energy_count_map )
     energy_count.second *= m_liveTime;
+
+  // The cascade sums into the sum peaks, and the random-summing loss of every peak - exactly as in
+  //  #expected_peak_counts_imp.
+  for( const EnergyCountMap::value_type &ec : cascade_sum_rates )
+    energy_count_map[ec.first] += ec.second * m_liveTime;
+
+  const double tau = randomSumTime( x );
+  const double tau_n = m_randomSum ? SumPeakUtils::pileup_tau_true_rate( tau * m_randomSumTotalRate ) : 0.0;
+  const double loss_mult = std::exp( -2.0 * tau_n );
+  for( EnergyCountMap::value_type &energy_count : energy_count_map )
+    energy_count.second *= loss_mult;
+
+  vector<double> random_sum_in_counts;
+  if( m_randomSum )
+  {
+    const double sum_in_factor = SumPeakUtils::pileup_sum_in_factor( tau_n );
+    for( const double k : m_randomSumK )
+      random_sum_in_counts.push_back( tau * sum_in_factor * k );
+  }
+
+  if( log_info )
+  {
+    for( size_t i = 0; i < m_peaks.size(); ++i )
+    {
+      GammaInteractionCalc::PeakDetail &log_peak = (*log_info)[i];
+      if( m_randomSum )
+      {
+        log_peak.randomSumCorrApplied = true;
+        log_peak.randomSumLossMult = loss_mult;
+      }
+
+      const auto pos = cascade_sum_rates.find( m_peaks[i].gammaParticleEnergy() );
+      if( log_peak.isSumPeak && (pos != end(cascade_sum_rates)) )
+        log_peak.sumCascadeCounts = pos->second * m_liveTime * loss_mult;
+    }//for( size_t i = 0; i < m_peaks.size(); ++i )
+  }//if( log_info )
 
   if( log_info )
   {
@@ -6196,7 +6879,8 @@ vector<PeakResultPlotInfo>
                           log_info,
                           eff_frac_uncerts.empty() ? nullptr : &eff_frac_uncerts,
                           eff_flags.empty() ? nullptr : &eff_flags,
-                          eff_frac_uncerts_model.empty() ? nullptr : &eff_frac_uncerts_model );
+                          eff_frac_uncerts_model.empty() ? nullptr : &eff_frac_uncerts_model,
+                          random_sum_in_counts.empty() ? nullptr : &random_sum_in_counts );
 }//vector<PeakResultPlotInfo> energy_chi_contributions(...) const
 
   

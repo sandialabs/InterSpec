@@ -905,7 +905,7 @@ BOOST_AUTO_TEST_CASE( FitResultsToXmlRoundTrip )
 
     unique_ptr<rapidxml::xml_document<char>> model_xml( new rapidxml::xml_document<char>() );
     BOOST_REQUIRE_NO_THROW( state.serialize( model_xml.get() ) );
-    specmeas.setShieldingSourceModel( std::move(model_xml) );
+    specmeas.setToolState( SpecMeas::ToolState::ShieldingSourceFit, specmeas.sample_numbers(), std::move(model_xml) );
   }
 
   std::stringstream n42_strm;
@@ -914,7 +914,7 @@ BOOST_AUTO_TEST_CASE( FitResultsToXmlRoundTrip )
   SpecMeas reloaded;
   BOOST_REQUIRE_MESSAGE( reloaded.load_from_N42( n42_strm ), "Failed to read back written N42" );
 
-  const rapidxml::xml_document<char> * const model_xml = reloaded.shieldingSourceModel();
+  const std::shared_ptr<const rapidxml::xml_document<char>> model_xml = reloaded.shieldingSourceModel();
   BOOST_REQUIRE_MESSAGE( model_xml && model_xml->first_node(),
                         "N42 written from fit results has no ShieldingSourceFit model in it" );
 
@@ -2152,9 +2152,9 @@ BOOST_AUTO_TEST_CASE( FitAnalystTraceSource )
   shared_ptr<const DetectorPeakResponse> detector = specfile.detector();
   BOOST_REQUIRE( detector && detector->isValid() );
   
-  rapidxml::xml_document<char> *model_xml = specfile.shieldingSourceModel();
+  const std::shared_ptr<const rapidxml::xml_document<char>> model_xml = specfile.shieldingSourceModel();
   BOOST_REQUIRE( model_xml );
-  rapidxml::xml_node<char> *base_node = model_xml->first_node();
+  const rapidxml::xml_node<char> *base_node = model_xml->first_node();
   BOOST_REQUIRE( base_node );
   
   //string xml;
@@ -2343,7 +2343,7 @@ bool load_simple_analyst_n42( const string &n42_path,
   if( !detector || !detector->isValid() )
     return false;
 
-  rapidxml::xml_document<char> *model_xml = specfile->shieldingSourceModel();
+  const std::shared_ptr<const rapidxml::xml_document<char>> model_xml = specfile->shieldingSourceModel();
   if( !model_xml || !model_xml->first_node() )
     return false;
 
@@ -4852,7 +4852,7 @@ BOOST_AUTO_TEST_CASE( SelfAttenUraniumFarStartStuck )
   shared_ptr<const DetectorPeakResponse> det = specfile.detector();
   BOOST_REQUIRE( det && det->isValid() );
 
-  rapidxml::xml_document<char> *model_xml = specfile.shieldingSourceModel();
+  const std::shared_ptr<const rapidxml::xml_document<char>> model_xml = specfile.shieldingSourceModel();
   BOOST_REQUIRE( model_xml && model_xml->first_node() );
   GammaInteractionCalc::ShieldSourceConfig config;
   BOOST_REQUIRE_NO_THROW( config.deSerialize( model_xml->first_node() ) );
@@ -4959,12 +4959,12 @@ BOOST_AUTO_TEST_CASE( FitAnalystShieldingSourcecases )
     if( !loaded )
       continue;
     
-    rapidxml::xml_document<char> *model_xml = specfile.shieldingSourceModel();
+    const std::shared_ptr<const rapidxml::xml_document<char>> model_xml = specfile.shieldingSourceModel();
     BOOST_CHECK_MESSAGE( model_xml, "Analyst file '" << n42_filename << "' doesnt have a ShieldingSourceModel - skipping test." );
     if( !model_xml )
       continue;
     
-    rapidxml::xml_node<char> *base_node = model_xml->first_node();
+    const rapidxml::xml_node<char> *base_node = model_xml->first_node();
     BOOST_CHECK_MESSAGE( base_node, "Analyst file '" << n42_filename << "' has invalid ShieldingSourceModel - skipping test." );
     if( !base_node )
       continue;
@@ -5427,12 +5427,12 @@ BOOST_AUTO_TEST_CASE( ShieldingSourceDisplayGuiRoundTrip )
     if( !loaded )
       continue;
     
-    rapidxml::xml_document<char> *model_xml = specfile.shieldingSourceModel();
+    const std::shared_ptr<const rapidxml::xml_document<char>> model_xml = specfile.shieldingSourceModel();
     BOOST_CHECK_MESSAGE( model_xml, "Analyst file '" << n42_filename << "' doesnt have a ShieldingSourceModel - skipping test." );
     if( !model_xml )
       continue;
     
-    rapidxml::xml_node<char> *base_node = model_xml->first_node();
+    const rapidxml::xml_node<char> *base_node = model_xml->first_node();
     BOOST_CHECK_MESSAGE( base_node, "Analyst file '" << n42_filename << "' has invalid ShieldingSourceModel - skipping test." );
     if( !base_node )
       continue;
@@ -5460,7 +5460,7 @@ BOOST_AUTO_TEST_CASE( ShieldingSourceDisplayGuiRoundTrip )
       continue;
     
     // Verify the measurement has the shielding source model
-    rapidxml::xml_document<char> *loaded_model_xml = meas->shieldingSourceModel();
+    const std::shared_ptr<const rapidxml::xml_document<char>> loaded_model_xml = meas->shieldingSourceModel();
     BOOST_CHECK_MESSAGE( loaded_model_xml && loaded_model_xml->first_node(),
                         "Analyst file '" << n42_filename << "' measurement doesn't have shielding source model after loading - skipping test." );
     if( !loaded_model_xml || !loaded_model_xml->first_node() )
@@ -6391,8 +6391,10 @@ BOOST_AUTO_TEST_CASE( CascadeSummingRequiresTotalEff )
 
 /** Hand-checkable cascade-correction arithmetic through CascadeSummingCalc:
  Co-60 with flat absolute efficiencies (eps_fep = 0.02, eps_tot = 0.10):
-   C_out(1173) = 1 - p(1332 emitted | 1173 emitted) * eps_tot ~= 1 - 0.9998*0.10
- (and symmetrically for 1332), to well within the x-ray/annihilation noise.
+   C_out(1173) = 1 - p(1332 emitted | 1173 emitted) * eps_tot * g ~= 1 - 0.9998*0.10*g
+ (and symmetrically for 1332), to well within the x-ray/annihilation noise.  g is the 1173-1332
+ angular correlation averaged over the detector: 1 when every direction is equally likely
+ (<P_k> = 0), and its collinear limit W(0) = 1 + a2 + a4 (~1.11) when no geometry is given.
  */
 BOOST_AUTO_TEST_CASE( CascadeCorrectionHandCheck )
 {
@@ -6428,20 +6430,50 @@ BOOST_AUTO_TEST_CASE( CascadeCorrectionHandCheck )
   const std::function<double(double)> fep_f = [flat_fep]( double ){ return flat_fep; };
   const std::function<double(double)> tot_f = [flat_tot]( double ){ return flat_tot; };
 
-  const vector<ceelo::AnalyticPeakResult> results
-              = calc.evaluate<double>( co60, 1.0*PhysicalUnits::year, fep_f, tot_f );
-  BOOST_REQUIRE_EQUAL( results.size(), 2 );
-
-  for( const ceelo::AnalyticPeakResult &r : results )
+  // The 1173-1332 keV correlation coefficients the cascades carry.
+  double a2 = 0.0, a4 = 0.0;
+  for( const ceelo::DecayCascade &dc : *calc.cascades( co60, 1.0*PhysicalUnits::year ) )
   {
-    BOOST_REQUIRE( r.found );
-    // Expected: 1 - ~0.9998*0.10, with sub-percent room for the (small)
-    //  x-ray / annihilation channels of the real decay data.
-    BOOST_CHECK_MESSAGE( fabs( r.c_out - (1.0 - 0.9998*flat_tot) ) < 0.005,
-        "Co-60 " << r.energy_keV << " keV C_out = " << r.c_out
-        << " (expected ~" << (1.0 - 0.9998*flat_tot) << ")" );
-    BOOST_CHECK_LT( r.c_in, 0.005 );  //no pairs sum into 1173/1332
-  }//for( results )
+    for( const ceelo::CascadeMember &m : dc.members )
+    {
+      for( const ceelo::CoincidenceLink &lk : m.coincident )
+      {
+        const double e_partner = dc.members[lk.partner].energy_keV;
+        if( lk.has_correlation && (std::fabs(m.energy_keV + e_partner - 2505.72) < 0.1) )
+        {
+          a2 = lk.a2;
+          a4 = lk.a4;
+        }
+      }
+    }
+  }//for( cascades )
+  BOOST_REQUIRE_MESSAGE( a2 > 0.05, "No 1173-1332 keV angular correlation in the cascades" );
+
+  const GammaInteractionCalc::CascadeSummingCalc::DirectionMomentsFcn isotropic
+                         = []( double, bool, ceelo::DirectionMoments &moments ) -> bool {
+    moments = ceelo::DirectionMoments::cone( -1.0 );   //the whole sphere: <P2> = <P4> = 0
+    return true;
+  };
+
+  for( const bool isotropic_geom : { true, false } )
+  {
+    const vector<ceelo::AnalyticPeakResult> results
+              = calc.evaluate<double>( co60, 1.0*PhysicalUnits::year, fep_f, tot_f,
+                    isotropic_geom ? isotropic : GammaInteractionCalc::CascadeSummingCalc::DirectionMomentsFcn() );
+    BOOST_REQUIRE_EQUAL( results.size(), 2 );
+
+    const double g = isotropic_geom ? 1.0 : (1.0 + a2 + a4);
+    for( const ceelo::AnalyticPeakResult &r : results )
+    {
+      BOOST_REQUIRE( r.found );
+      // Expected: 1 - ~0.9998*0.10*g, with sub-percent room for the (small)
+      //  x-ray / annihilation channels of the real decay data.
+      BOOST_CHECK_MESSAGE( fabs( r.c_out - (1.0 - 0.9998*flat_tot*g) ) < 0.005,
+          "Co-60 " << r.energy_keV << " keV C_out = " << r.c_out
+          << " (expected ~" << (1.0 - 0.9998*flat_tot*g) << ", g = " << g << ")" );
+      BOOST_CHECK_LT( r.c_in, 0.005 );  //no pairs sum into 1173/1332
+    }//for( results )
+  }//for( isotropic / no geometry )
 }//BOOST_AUTO_TEST_CASE( CascadeCorrectionHandCheck )
 
 

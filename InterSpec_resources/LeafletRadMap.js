@@ -95,6 +95,8 @@ LeafletRadMap = function (elem,options) {
     this.options.realTimeTxt = "Real Time";
   if( typeof this.options.liveTimeTxt !== "string" )
     this.options.liveTimeTxt = "Live Time";
+  if( typeof this.options.speedTxt !== "string" )
+    this.options.speedTxt = "Speed";
     
   this.map = L.map(this.mapDiv, {
     minZoom: 2,
@@ -277,6 +279,13 @@ LeafletRadMap = function (elem,options) {
     console.log(`clicked at lat/lng: (${e.latlng.lat}, ${e.latlng.lng})` );
   });
 }//LeafletRadMap constructor
+
+
+/** Formats a speed in m/s for display, e.g., "36 km/h (22 mph)". */
+LeafletRadMap.formatSpeed = function( mps ){
+  const fmt = function(v){ return (v < 0.05) ? "0" : v.toFixed( v < 9.95 ? 1 : 0 ); };
+  return fmt(3.6*mps) + " km/h (" + fmt(2.2369363*mps) + " mph)";
+};
 
 
 LeafletRadMap.prototype.handleResize = function() {
@@ -716,6 +725,9 @@ LeafletRadMap.prototype.refresh = function( dont_update_zoom ){
         html += `<tr><td>Time</td><td>${time}</td></tr>`;
       }
       
+      if( typeof m.speed === "number" )
+        html += `<tr><td>${self.options.speedTxt}</td><td>${LeafletRadMap.formatSpeed(m.speed)}</td></tr>`;
+      
       if( m.displayType >= 0 && m.displayType < 3 ){
         html += '<tr><td>' + self.options.displayedAsTxt + '</td><td>';
         if( m.displayType == 0 ) html += self.options.foregroundTxt;
@@ -766,6 +778,9 @@ LeafletRadMap.prototype.refresh = function( dont_update_zoom ){
 
     if( typeof sample.timeOffset === "number" )
       marker.startTime = new Date(sample.timeOffset + this.data.startTime);
+    
+    if( typeof sample.spd === "number" )
+      marker.speed = sample.spd;
     
     self.markers.push( marker );
   }//for( sample of data.samples )

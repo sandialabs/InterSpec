@@ -358,4 +358,15 @@
   <message id="sfm-col-n-dets">К-во дет.</message>
   <message id="sfm-col-loaded">Загружен</message>
   <message id="sfm-col-file-rid">RID файла</message>
+  <message id="sfm-col-title">Название</message>
+  <message id="sfm-col-gam-cps">CPS гамма</message>
+  <message id="sfm-col-neut-cps">CPS нейтр.</message>
+  <message id="sfm-col-src-type">Тип спектра</message>
+  <message id="sfm-col-n-channels">Каналы</message>
+  <message id="sfm-col-instrument">Прибор</message>
+  <message id="sfm-col-serial-num">Серийный №</message>
+  <message id="sfm-col-location">Местоположение</message>
+  <message id="smm-tt-columns-menu">Выберите, какие столбцы показывать в таблице.</message>
+  <message id="smm-undo-rename-file">Переименовать файл спектра</message>
+  <message id="smm-undo-set-title">Задать название спектра</message>
 </messages>

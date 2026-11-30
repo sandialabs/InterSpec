@@ -35,10 +35,9 @@
 #include <sstream>
 #include <iostream>
 
-#include "CGPaintDevice.h"
-
-#include "InterSpec/SpecMeas.h"
 #include "InterSpec/PeakDef.h"
+#include "InterSpec/SpecMeas.h"
+#include "InterSpec/CGPaintDevice.h"
 #include "InterSpec/SpectrumChartImage.h"
 
 #include "SpecUtils/SpecFile.h"

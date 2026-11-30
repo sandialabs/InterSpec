@@ -36,6 +36,7 @@
 #include <cmath>
 #include <cassert>
 #include <algorithm>
+#include <deque>
 #include <random>
 #include <limits>
 
@@ -44,6 +45,34 @@ namespace ceelo {
 namespace {
 constexpr double kPi    = 3.14159265358979323846;
 constexpr double kTwoPi = 2.0 * kPi;
+
+/// A segment buffer for one transport_photon frame.  transport_photon recurses
+/// (fluorescence x-rays, bremsstrahlung, annihilation photons), so each live
+/// frame needs its own; they come from a per-thread stack that keeps its
+/// vectors' capacity, so a frame costs no allocation once the stack has grown
+/// to the recursion depth in use.
+class SegmentScratch {
+public:
+    SegmentScratch() : segments(acquire()) {}
+    ~SegmentScratch() { --depth(); }
+    SegmentScratch(const SegmentScratch&) = delete;
+    SegmentScratch& operator=(const SegmentScratch&) = delete;
+
+    std::vector<PathSegment>& segments;
+
+private:
+    static size_t& depth() {
+        thread_local size_t d = 0;
+        return d;
+    }
+    static std::vector<PathSegment>& acquire() {
+        // std::deque: growing it must not move the buffers live frames hold.
+        thread_local std::deque<std::vector<PathSegment>> pool;
+        size_t& d = depth();
+        if (d >= pool.size()) pool.emplace_back();
+        return pool[d++];
+    }
+};
 
 // Polar angle (returns cosθ) of a pair-production lepton relative to the parent
 // photon direction, sampled from the G4ModifiedTsai distribution: θ = u·mₑc²/E
@@ -101,14 +130,28 @@ ElectronDepositResult walk_electron(const Eigen::Vector3d& position,
                                     std::mt19937_64& rng,
                                     bool is_positron)
 {
+    return walk_electron(position, direction, KE_keV, geometry, config, rng, is_positron,
+                         ElectronStartRegion{});
+}
+
+ElectronDepositResult walk_electron(const Eigen::Vector3d& position,
+                                    const Eigen::Vector3d& direction,
+                                    double KE_keV,
+                                    const Geometry& geometry,
+                                    const TransportConfig& config,
+                                    std::mt19937_64& rng,
+                                    bool is_positron,
+                                    const ElectronStartRegion& start_region)
+{
     const auto& csda = ElectronCsda::instance();
     if (config.electron_transport == ElectronTransport::Detailed && !config.disable_moliere)
         return csda.deposited_in_scoring_detailed(
             position, direction, KE_keV, geometry, rng, config.disable_brems, is_positron,
-            config.enable_impact_ionization ? ElectronCsda::impact_ionization_max_keV() : 0.0);
+            config.enable_impact_ionization ? ElectronCsda::impact_ionization_max_keV() : 0.0,
+            start_region);
     return csda.deposited_in_scoring(position, direction, KE_keV, geometry, rng,
                                      config.disable_moliere, config.disable_brems,
-                                     is_positron);
+                                     is_positron, start_region);
 }
 
 
@@ -133,6 +176,104 @@ AnnihilationPair sample_annihilation_pair(bool in_flight, double residual_KE_keV
 }
 
 
+FepOnlyEntry fep_only_entry(const Eigen::Vector3d& start_position,
+                            const Eigen::Vector3d& start_direction,
+                            double start_energy_keV,
+                            const Geometry& geometry,
+                            const TransportConfig& config,
+                            std::mt19937_64& rng,
+                            std::vector<PathSegment>* ray)
+{
+    std::uniform_real_distribution<double> uniform(0.0, 1.0);
+
+    assert(geometry.regions_disjoint());   // see the declaration
+    FepOnlyEntry lost;   // weight 0, reached_scoring false
+    Eigen::Vector3d position = start_position;
+    Eigen::Vector3d direction = start_direction;
+    double energy_keV = start_energy_keV;
+    double weight = 1.0;
+
+    SegmentScratch scratch;
+    std::vector<PathSegment>& segments = ray ? *ray : scratch.segments;
+    bool traced = (ray != nullptr);   // the caller's trace of the first flight
+
+    // Each pass follows the photon along one straight flight, to the scoring
+    // volume or to its next scatter.
+    constexpr int kMaxScatters = 64;
+    for (int n_scatter = 0; n_scatter <= kMaxScatters; ++n_scatter) {
+        if (!traced) geometry.trace_ray(position, direction, segments);
+        traced = false;
+        const double energy_MeV = energy_keV * 1e-3;
+
+        double t_pos = 0.0;   // how far along this flight the photon has got
+        bool scattered = false;
+        for (const PathSegment& seg : segments) {
+            if (seg.t_end - t_pos <= 0.0) continue;   // overlapping regions: already passed
+            if (!seg.material) return lost;           // the outside, as in transport_photon
+            const double t_enter = std::max(seg.t_start, t_pos);
+
+            if (seg.is_scoring) {
+                FepOnlyEntry entry;
+                entry.weight = weight;
+                entry.position = position + direction * t_enter;
+                entry.direction = direction;
+                entry.energy_keV = energy_keV;
+                entry.reached_scoring = true;
+                entry.ray_t = t_enter;
+                return entry;
+            }
+
+            const double length = seg.t_end - t_enter;
+            MacroscopicXS xs = seg.material->macroscopic_xs(energy_MeV);
+            if (!config.enable_rayleigh) xs.mu_rs = 0.0;
+            if (!config.enable_pair_production || energy_keV < 1022.0) xs.mu_pp = 0.0;
+            const double mu_absorb  = xs.mu_pe + xs.mu_pp;   // carried as weight
+            const double mu_scatter = xs.mu_cs + xs.mu_rs;   // sampled
+
+            double s = std::numeric_limits<double>::infinity();
+            if (mu_scatter > 0.0) {
+                double xi = uniform(rng);
+                if (xi < 1e-30) xi = 1e-30;   // avoid log(0)
+                s = -std::log(xi) / mu_scatter;
+            }
+
+            if (s >= length) {
+                // Through this layer without scattering.
+                weight *= std::exp(-mu_absorb * length);
+                if (weight < 1e-30) return lost;
+                t_pos = seg.t_end;
+                continue;
+            }
+
+            // Scatters after s in this layer: absorbed, on the way, only over s.
+            weight *= std::exp(-mu_absorb * s);
+            if (weight < 1e-30) return lost;
+            position += direction * (t_enter + s);
+
+            if (uniform(rng) * mu_scatter < xs.mu_rs) {
+                const int Z = seg.material->select_element(energy_MeV, 2 /*RS*/, uniform(rng));
+                const double cos_theta = sample_rayleigh_cos_theta(Z, energy_keV, rng);
+                direction = rotate_direction(direction, cos_theta, kTwoPi * uniform(rng));
+            } else {
+                const int Z = seg.material->select_element(energy_MeV, 1 /*CS*/, uniform(rng));
+                const ComptonScatterResult scatter = sample_compton_scatter(
+                    energy_keV, direction, rng, Z, config.enable_doppler_broadening);
+                // The recoil electron (and the vacancy's binding energy) stay
+                // out here, so what the photon has lost is lost to the peak.
+                if (start_energy_keV - scatter.scattered_energy_keV >= config.fep_window_keV)
+                    return lost;
+                energy_keV = scatter.scattered_energy_keV;
+                direction = scatter.new_direction;
+            }
+            scattered = true;
+            break;
+        }
+
+        if (!scattered) return lost;   // left the geometry without reaching the scoring volume
+    }
+    return lost;   // scattered kMaxScatters times and still not there
+}
+
 TransportResult transport_photon(
     Eigen::Vector3d position,
     Eigen::Vector3d direction,
@@ -141,16 +282,34 @@ TransportResult transport_photon(
     const TransportConfig& config_in,
     std::mt19937_64& rng)
 {
+    return transport_photon(position, direction, energy_keV, geometry, config_in, rng,
+                            TracedRay{});
+}
+
+TransportResult transport_photon(
+    Eigen::Vector3d position,
+    Eigen::Vector3d direction,
+    double energy_keV,
+    const Geometry& geometry,
+    const TransportConfig& config_in,
+    std::mt19937_64& rng,
+    const TracedRay& traced_ray)
+{
     // Forced first interaction applies to this history only: clear the flag
     // in the config used for the rest of transport so recursive calls
     // (fluorescence, brems, annihilation gammas) are never re-forced.
-    const bool do_force = config_in.force_first_interaction;
+    // Where regions overlap (a negative dead layer) the trace has two segments
+    // over the overlap, and the forced optical depth -- a sum over segments --
+    // would count it twice, while the step below sees one material there; such
+    // a history is left analog (weight 1).
+    const bool clear_force = config_in.force_first_interaction;
+    const bool do_force = clear_force && geometry.regions_disjoint();
     TransportConfig forced_cfg;
-    if (do_force) {
+    if (clear_force) {
         forced_cfg = config_in;
         forced_cfg.force_first_interaction = false;
     }
-    const TransportConfig& config = do_force ? forced_cfg : config_in;
+    const TransportConfig& config = clear_force ? forced_cfg : config_in;
 
     TransportResult result{};
     result.energy_deposited_scoring = 0.0;
@@ -214,10 +373,75 @@ TransportResult transport_photon(
 
     double energy_MeV = energy_keV * 1e-3;
 
+    // The last material cross-section lookup.  A photon that crosses a region
+    // without interacting, or whose trace-free step falls through to a traced
+    // one, asks for the same material at the same energy again; this answers
+    // without the thread-local cache.
+    const Material* memo_mat = nullptr;
+    double memo_E_MeV = -1.0;
+    MacroscopicXS memo_xs{0.0, 0.0, 0.0, 0.0};
+    auto material_xs = [&](const Material* mat) {
+        if (mat != memo_mat || energy_MeV != memo_E_MeV) {
+            memo_xs = mat->macroscopic_xs(energy_MeV);
+            memo_mat = mat;
+            memo_E_MeV = energy_MeV;
+        }
+        return memo_xs;
+    };
+
     // Maximum number of transport steps to prevent infinite loops
     const int max_steps = 500;
-    std::vector<PathSegment> segments;
-    std::vector<PathSegment> next_segs;
+
+    // This frame's segment buffer (transport_photon recurses for every secondary).
+    SegmentScratch scratch;
+    std::vector<PathSegment>& segments = scratch.segments;
+
+    // ------------------------------------------------------------------
+    // The ray the photon is on.
+    //
+    // One ray trace serves a whole straight flight.  `segments` is the trace
+    // from the point `t_pos` behind `position` along `direction`, and the photon
+    // walks it segment by segment instead of re-tracing after every boundary.
+    // A fresh trace from `position` would report each segment still ahead
+    // shifted by t_pos, its start clamped to 0, and none of those behind; the
+    // i_seg cursor and the *_rel values below are exactly that view, so the
+    // loop makes the decisions it would make on a fresh trace (to rounding).
+    //
+    // Overlapping regions (a negative dead layer) do not keep their order under
+    // that shift, so there the ladder is dropped after every move and each
+    // step re-traces, as it always did.
+    // ------------------------------------------------------------------
+    const bool disjoint = geometry.regions_disjoint();
+    const bool keep_ladder = disjoint;
+    bool ladder_valid = false;
+    double t_pos = 0.0;
+    size_t i_seg = 0;
+    auto retrace = [&]() {
+        geometry.trace_ray(position, direction, segments);
+        t_pos = 0.0;
+        i_seg = 0;
+        ladder_valid = true;
+    };
+    // The region of the last interaction site (null: not known).  Straight
+    // after a scatter the photon is still in it, which the trace-free step
+    // below uses; any other move forgets it.
+    const Material* region_mat = nullptr;
+    bool region_scoring = false;
+
+    auto advance = [&](double d) {
+        position += direction * d;
+        t_pos += d;
+        region_mat = nullptr;
+        if (!keep_ladder) ladder_valid = false;
+    };
+
+    // Start on the caller's trace of this ray, if it has one.
+    if (traced_ray.segments != nullptr && keep_ladder) {
+        segments = *traced_ray.segments;
+        t_pos = traced_ray.t_position;
+        i_seg = 0;
+        ladder_valid = true;
+    }
 
     // ------------------------------------------------------------------
     // Forced first interaction (variance reduction).
@@ -229,17 +453,18 @@ TransportResult transport_photon(
     // ------------------------------------------------------------------
     bool forced_pending = false;
     if (do_force) {
-        geometry.trace_ray(position, direction, segments);
+        if (!ladder_valid) retrace();
 
         // Per-segment optical depth with the same Rayleigh/PP masking as
-        // the main loop. In FEP-only mode, stop at the first non-scoring
-        // material segment after a scoring one: the analog photon would be
-        // killed at that boundary, so those segments cannot contribute.
+        // the main loop, over the WHOLE ray: a photon that crosses the scoring
+        // volume without interacting can still scatter in what lies beyond and
+        // come back, so only "no interaction anywhere along the ray" is the
+        // branch that scores nothing.
         auto segment_tau = [&](const PathSegment& seg, double& mu, double& len) -> double {
             mu = 0.0;
-            len = seg.t_end - std::max(seg.t_start, 0.0);
+            len = seg.t_end - std::max(seg.t_start, t_pos);   // the part ahead of the photon
             if (!seg.material || len <= 0.0) return 0.0;
-            MacroscopicXS xs = seg.material->macroscopic_xs(energy_MeV);
+            MacroscopicXS xs = material_xs(seg.material);
             if (!config.enable_rayleigh) xs.mu_rs = 0.0;
             if (!config.enable_pair_production || energy_keV < 1022.0) xs.mu_pp = 0.0;
             mu = xs.mu_total();
@@ -247,14 +472,8 @@ TransportResult transport_photon(
         };
 
         double tau_total = 0.0;
-        bool seen_scoring = false;
         size_t num_ladder_segs = 0;
         for (const auto& seg : segments) {
-            if (config.fep_only_mode && seen_scoring &&
-                seg.material && !seg.is_scoring) {
-                break;
-            }
-            if (seg.material && seg.is_scoring) seen_scoring = true;
             double mu, len;
             tau_total += segment_tau(seg, mu, len);
             ++num_ladder_segs;
@@ -278,7 +497,7 @@ TransportResult transport_photon(
                     double d = (t_forced - tau_cum) / mu;
                     // Keep strictly inside the segment for numerical safety
                     d = std::min(std::max(d, 0.0), len * (1.0 - 1e-12));
-                    position += direction * (std::max(seg.t_start, 0.0) + d);
+                    advance((std::max(seg.t_start, t_pos) - t_pos) + d);
                     forced_pending = true;
                     break;
                 }
@@ -289,12 +508,27 @@ TransportResult transport_photon(
         // normal transport: the photon escapes with weight 1.
     }
 
+    // An interaction distance already drawn, as an optical depth -ln(xi), but
+    // not yet used.  Nothing else draws between the draw and its use, so
+    // holding it is the same as drawing it later.
+    bool have_tau = false;
+    double tau = 0.0;
+    auto optical_depth = [&]() -> double {
+        if (have_tau) {
+            have_tau = false;
+            return tau;
+        }
+        double xi = uniform(rng);
+        if (xi < 1e-30) xi = 1e-30;   // avoid log(0)
+        return -std::log(xi);
+    };
+
     for (int step = 0; step < max_steps; ++step) {
         // Minimum energy check
         if (energy_keV < config.min_energy_keV) {
             // Deposit remaining energy at current location
             // Check if we're in a scoring region
-            geometry.trace_ray(position, direction, segments);
+            retrace();
             if (!segments.empty() && segments[0].is_scoring && segments[0].t_start <= 1e-6) {
                 result.energy_deposited_scoring += energy_keV;
                 result.any_interaction_in_scoring = true;
@@ -303,126 +537,137 @@ TransportResult transport_photon(
             break;
         }
 
-        // Trace ray from current position to find what material we're in
-        // and how far to the next boundary
-        geometry.trace_ray(position, direction, segments);
+        energy_MeV = energy_keV * 1e-3;
+        const Material* cur_mat = nullptr;
+        bool in_scoring = false;
+        MacroscopicXS xs{0.0, 0.0, 0.0, 0.0};
+        double s = 0.0;   // distance to the interaction
 
-        if (segments.empty()) {
-            // Photon has escaped the geometry
-            result.escaped = true;
-            result.exit_position = position;
-            result.exit_direction = direction;
-            result.exit_energy_keV = energy_keV;
-            if (config.record_interactions) {
-                result.escape_energy_keV = energy_keV;
-            }
-            break;
-        }
-
-        // Find the segment we're currently in (t_start closest to 0)
-        const PathSegment* current_seg = nullptr;
-        for (const auto& seg : segments) {
-            if (seg.t_start < 1e-8 || (seg.t_end > 1e-8 && seg.t_start <= 1e-8)) {
-                current_seg = &seg;
-                break;
-            }
-        }
-
-        if (!current_seg) {
-            // We're not inside any material — we're in a gap (e.g., bore hole)
-            // Find the next segment we'd enter
-            for (const auto& seg : segments) {
-                if (seg.t_start > 1e-8) {
-                    // Advance to the start of the next segment
-                    position += direction * (seg.t_start + 1e-9);
-                    current_seg = &seg;
-                    break;
+        // ---- Trace-free step ------------------------------------------------
+        // Straight after a scatter the photon is still in the region it
+        // scattered in.  If the distance to its next interaction is shorter
+        // than the distance to the NEAREST surface in any direction, that
+        // interaction is in the same region and no ray trace is needed to say
+        // so: a trace would report this region with a boundary farther off than
+        // the sampled distance.  Same cross sections, same draw, same point.
+        bool interact_here = false;
+        if (!ladder_valid && region_mat != nullptr) {
+            xs = material_xs(region_mat);
+            if (!config.enable_rayleigh) xs.mu_rs = 0.0;
+            if (!config.enable_pair_production || energy_keV < 1022.0) xs.mu_pp = 0.0;
+            const double mu_region = xs.mu_total();
+            if (mu_region > 0.0) {
+                tau = optical_depth();
+                have_tau = true;   // kept for the traced step if this one fails
+                if (tau / mu_region
+                        < geometry.safety_distance(position) - kRegionShortcutMargin_cm) {
+                    have_tau = false;
+                    s = tau / mu_region;
+                    cur_mat = region_mat;
+                    in_scoring = region_scoring;
+                    interact_here = true;
                 }
             }
-            if (!current_seg) {
-                // No more segments — photon escapes
+        }
+
+        if (!interact_here) {
+            // Find what material we're in and how far to the next boundary:
+            // from the ray's segments, tracing first if the direction changed.
+            if (!ladder_valid) retrace();
+            while (i_seg < segments.size() && segments[i_seg].t_end - t_pos <= 0.0) {
+                ++i_seg;   // behind the photon: a fresh trace would not report it
+            }
+
+            if (i_seg >= segments.size()) {
+                // Photon has escaped the geometry
                 result.escaped = true;
                 result.exit_position = position;
                 result.exit_direction = direction;
                 result.exit_energy_keV = energy_keV;
+                if (config.record_interactions) {
+                    result.escape_energy_keV = energy_keV;
+                }
                 break;
             }
-            continue; // Re-trace from new position
-        }
 
-        if (!current_seg->material) {
-            result.escaped = true;
-            result.exit_position = position;
-            result.exit_direction = direction;
-            result.exit_energy_keV = energy_keV;
-            break; // Vacuum — photon escapes
-        }
+            const PathSegment& seg = segments[i_seg];
+            const double t_start_rel = std::max(seg.t_start - t_pos, 0.0);
+            const double t_end_rel   = seg.t_end - t_pos;
 
-        // Compute macroscopic cross-sections in the current material
-        energy_MeV = energy_keV * 1e-3;
-        MacroscopicXS xs = current_seg->material->macroscopic_xs(energy_MeV);
-
-        if (!config.enable_rayleigh) xs.mu_rs = 0.0;
-        if (!config.enable_pair_production || energy_keV < 1022.0) xs.mu_pp = 0.0;
-
-        double mu_total = xs.mu_total();
-        if (mu_total <= 0.0) {
-            // No interactions possible — advance to boundary
-            position += direction * (current_seg->t_end + 1e-9);
-            continue;
-        }
-
-        // Sample interaction distance. A pending forced first interaction
-        // occurs exactly at the current (pre-sampled) position.
-        double s;
-        if (forced_pending) {
-            forced_pending = false;
-            s = 0.0;
-        } else {
-            s = sample_interaction_distance(mu_total, rng);
-        }
-
-        // Distance to the end of the current segment
-        double d_boundary = current_seg->t_end - std::max(current_seg->t_start, 0.0);
-        // If we entered mid-segment, adjust
-        if (current_seg->t_start < 0.0) {
-            d_boundary = current_seg->t_end;
-        }
-
-        if (s >= d_boundary) {
-            // Photon reaches the boundary without interacting.
-            // In FEP-only mode: if leaving a scoring segment, kill the event.
-            if (config.fep_only_mode && current_seg->is_scoring) {
-                // Check if the next region is non-scoring or outside geometry
-                Eigen::Vector3d next_pos = position + direction * (current_seg->t_end + 1e-9);
-                geometry.trace_ray(next_pos, direction, next_segs);
-                bool next_is_scoring = false;
-                for (const auto& ns : next_segs) {
-                    if (ns.t_start < 1e-8 || (ns.t_end > 1e-8 && ns.t_start <= 1e-8)) {
-                        next_is_scoring = ns.is_scoring;
-                        break;
-                    }
-                }
-                if (!next_is_scoring) {
-                    // Energy escaping scoring volume — kill for FEP-only
-                    result.energy_deposited_scoring = 0.0;
-                    result.any_interaction_in_scoring = false;
-                    goto done;
-                }
+            // The segment we're currently in starts at (or within tolerance of)
+            // the photon; otherwise we're in a gap (e.g. bore hole) before it.
+            if (!(t_start_rel < 1e-8 || (t_end_rel > 1e-8 && t_start_rel <= 1e-8))) {
+                // Advance to the start of the next segment
+                advance(t_start_rel + 1e-9);
+                continue;
             }
-            // Advance to just past the boundary
-            position += direction * (current_seg->t_end + 1e-9);
-            continue;
+
+            if (!seg.material) {
+                result.escaped = true;
+                result.exit_position = position;
+                result.exit_direction = direction;
+                result.exit_energy_keV = energy_keV;
+                break; // Vacuum — photon escapes
+            }
+
+            cur_mat = seg.material;
+            in_scoring = seg.is_scoring;
+
+            // Compute macroscopic cross-sections in the current material
+            xs = material_xs(cur_mat);
+
+            if (!config.enable_rayleigh) xs.mu_rs = 0.0;
+            if (!config.enable_pair_production || energy_keV < 1022.0) xs.mu_pp = 0.0;
+
+            double mu_total = xs.mu_total();
+            if (mu_total <= 0.0) {
+                // No interactions possible — advance to boundary
+                advance(t_end_rel + 1e-9);
+                continue;
+            }
+
+            // Sample interaction distance. A pending forced first interaction
+            // occurs exactly at the current (pre-sampled) position.
+            if (forced_pending) {
+                forced_pending = false;
+                s = 0.0;
+            } else {
+                s = optical_depth() / mu_total;
+            }
+
+            // Distance to the end of the current segment
+            const double d_boundary = t_end_rel - t_start_rel;
+
+            if (s >= d_boundary) {
+                // Photon reaches the boundary without interacting.  In FEP-only
+                // mode it is NOT killed for leaving the scoring volume: it may
+                // cross a void (the bore of a coaxial crystal) straight back
+                // into it, or scatter in a dead layer or the housing and return
+                // with its energy intact.  A history ends early only when it
+                // can no longer be full-energy (fep_killed, after each
+                // interaction) -- which is what happens to nearly every photon
+                // that interacts out there.
+                // Advance to just past the boundary
+                advance(t_end_rel + 1e-9);
+                continue;
+            }
         }
 
         // Interaction occurs at distance s
-        position += direction * s;
+        advance(s);
+
+        // Whatever the photon does next, it starts from this region; if it
+        // scatters, its new direction needs a new trace.
+        region_mat = disjoint ? cur_mat : nullptr;
+        region_scoring = in_scoring;
+        ladder_valid = false;
 
         // Select interaction type
         double xi = uniform(rng);
         InteractionType interaction = select_interaction(xs, xi);
 
-        bool in_scoring = current_seg->is_scoring;
+        // The interaction site's region, handed to the electron walks.
+        const ElectronStartRegion here{cur_mat, in_scoring};
 
         switch (interaction) {
 
@@ -443,7 +688,7 @@ TransportResult transport_photon(
             if (config.enable_fluorescence) {
                 // Select which element was photoelectrically absorbed.
                 // Use the material's per-element PE XS weights.
-                int Z_pe = current_seg->material->select_element(energy_MeV, 0 /*PE*/, uniform(rng));
+                int Z_pe = cur_mat->select_element(energy_MeV, 0 /*PE*/, uniform(rng));
                 const FluorescenceData* fl = CrossSectionData::instance().fluorescence(Z_pe);
                 const LFluorescenceData* fl_L = CrossSectionData::instance().l_fluorescence(Z_pe);
                 // Only elements with retained (>= 10 keV) L lines take the L
@@ -472,7 +717,7 @@ TransportResult transport_photon(
                     // f_K = σ_K / σ_PE_total.
                     const auto& xs_data = CrossSectionData::instance();
                     double sigma_K = xs_data.sigma_K_photoelectric(Z_pe, energy_MeV);
-                    double sigma_tot = xs_data.sigma_photoelectric(Z_pe, energy_MeV);
+                    double sigma_tot = cur_mat->element_sigma_pe(energy_MeV, Z_pe);
                     double f_K = (sigma_tot > 0.0) ? std::min(sigma_K / sigma_tot, 1.0) : 1.0;
 
                     if (uniform(rng) >= f_K) {
@@ -571,7 +816,8 @@ TransportResult transport_photon(
                 Eigen::Vector3d pe_dir = sample_photoelectron_direction(
                     direction, pe_kinetic_energy, rng);
                 auto e_result = walk_electron(position, pe_dir, pe_kinetic_energy,
-                                              geometry, config, rng);
+                                              geometry, config, rng,
+                                              /*is_positron=*/false, here);
                 result.energy_deposited_scoring += e_result.deposited_scoring_keV;
                 if (e_result.deposited_scoring_keV > 0.0) result.any_interaction_in_scoring = true;
 
@@ -638,7 +884,7 @@ TransportResult transport_photon(
             }
 
             // Select element for bound-electron Compton correction (S(x,Z))
-            int Z_cs = current_seg->material->select_element(energy_MeV, 1 /*CS*/, uniform(rng));
+            int Z_cs = cur_mat->select_element(energy_MeV, 1 /*CS*/, uniform(rng));
 
             // Sample Compton scatter with bound-electron correction and
             // (optionally) Doppler broadening of the scattered energy.
@@ -662,7 +908,8 @@ TransportResult transport_photon(
                 Eigen::Vector3d e_dir = compton_recoil_direction(
                     dir_in, scatter.new_direction, energy_in, scatter.scattered_energy_keV);
                 auto e_result = walk_electron(position, e_dir, scatter.deposited_energy_keV,
-                                              geometry, config, rng);
+                                              geometry, config, rng,
+                                              /*is_positron=*/false, here);
                 result.energy_deposited_scoring += e_result.deposited_scoring_keV;
                 if (in_scoring || e_result.deposited_scoring_keV > 0.0)
                     result.any_interaction_in_scoring = true;
@@ -773,7 +1020,7 @@ TransportResult transport_photon(
         // ----------------------------------------------------------------
         case InteractionType::Rayleigh: {
             // Select element by Rayleigh XS contribution
-            int Z_rs = current_seg->material->select_element(energy_MeV, 2 /*RS*/, uniform(rng));
+            int Z_rs = cur_mat->select_element(energy_MeV, 2 /*RS*/, uniform(rng));
 
             double cos_theta = sample_rayleigh_cos_theta(Z_rs, energy_keV, rng);
 
@@ -831,9 +1078,10 @@ TransportResult transport_photon(
                 double phi     = kTwoPi * uniform(rng);
                 Eigen::Vector3d dir_neg = rotate_direction(direction, cos_neg, phi);
                 Eigen::Vector3d dir_pos = rotate_direction(direction, cos_pos, phi + kPi);
-                auto e_neg = walk_electron(position, dir_neg, ke_each, geometry, config, rng);
+                auto e_neg = walk_electron(position, dir_neg, ke_each, geometry, config, rng,
+                                           /*is_positron=*/false, here);
                 auto e_pos = walk_electron(position, dir_pos, ke_each, geometry, config, rng,
-                                           /*is_positron=*/true);
+                                           /*is_positron=*/true, here);
                 // The positron annihilates where it comes to rest (or in flight),
                 // not at the creation vertex.  (The e⁻ does not annihilate.)
                 annih_pos       = e_pos.stop_position;

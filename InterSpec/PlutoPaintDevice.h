@@ -23,6 +23,8 @@
  Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
  */
 
+#include "InterSpec_config.h"
+
 #include <string>
 
 #include <Wt/WFont.h>
@@ -44,7 +46,8 @@ namespace Wt
  Text is drawn with one embedded font (DejaVu Sans), whatever the requested family or weight;
  plutovg does not shape complex scripts, so labels should be in a Latin script.
 
- Ported from the CoreGraphics device of the macOS Quick Look extension (CGPaintDevice).
+ Only compiled with the Plutovg raster backend (`INTERSPEC_RASTER_BACKEND`, the default for the stdio
+ MCP server); ported from `CGPaintDevice`.
  */
 class PlutoPaintDevice : public Wt::WPaintDevice
 {
@@ -60,6 +63,11 @@ public:
    @throws std::exception on failure, or for any other format.
    */
   std::string encode( const std::string &format ) const;
+
+  /** The color of the pixel at column `x`, row `y` (from the top left); for checking what was drawn.
+   @throws std::out_of_range outside the image.
+   */
+  Wt::WColor pixel( const int x, const int y ) const;
 
   // WPaintDevice interface
   Wt::WFlags<Wt::PaintDeviceFeatureFlag> features() const override;

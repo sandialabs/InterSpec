@@ -77,66 +77,6 @@ using namespace std;
 
 namespace
 {
-  /** Parses a user distance string to cm; throws a DetectorGeometryInput::FieldError naming the
-   field (`field_id` is the message id of its name) on invalid input.
-   */
-  double distance_cm( Wt::WLineEdit *edit, const char *field_id,
-                      const bool allow_zero_or_empty )
-  {
-    const string txt = SpecUtils::trim_copy( edit->text().toUTF8() );
-    if( txt.empty() )
-    {
-      if( allow_zero_or_empty )
-        return 0.0;
-      throw DetectorGeometryInput::FieldError(
-                      WString::tr("dgi-err-missing").arg( WString::tr(field_id) ).toUTF8(), edit );
-    }
-
-    double dist = -1.0;
-    try
-    {
-      dist = PhysicalUnits::stringToDistance( txt );
-    }catch( std::exception & )
-    {
-    }
-
-    if( IsNan(dist) || IsInf(dist) || (dist < 0.0) || (!allow_zero_or_empty && (dist <= 0.0)) )
-      throw DetectorGeometryInput::FieldError(
-                      WString::tr("dgi-err-invalid").arg( WString::tr(field_id) ).toUTF8(), edit );
-
-    return dist / PhysicalUnits::cm;
-  }//distance_cm(...)
-
-
-  /** A material by name, else by chemical formula ("C0.5H0.5 d=1.2"), else nullptr.
-   `MaterialDB::material()` throws on a miss rather than returning null, which is
-   what the catch is for - without it the formula fallback is never reached.
-   */
-  shared_ptr<const Material> lookup_material( const shared_ptr<const MaterialDB> &matDb,
-                                              const string &name )
-  {
-    if( !matDb || name.empty() )
-      return nullptr;
-
-    try
-    {
-      return matDb->material( name );
-    }catch( std::exception & )
-    {
-    }
-
-    try
-    {
-      const SandiaDecay::SandiaDecayDataBase * const nucDb = DecayDataBaseServer::database();
-      return matDb->materialFromChemicalFormula( name, nucDb );
-    }catch( std::exception & )
-    {
-    }
-
-    return nullptr;
-  }//lookup_material(...)
-
-
   /** The crystal-material combo entries, taken from the GADRAS material table.
 
    Driven by the table rather than hand-listed so the two cannot drift: any
@@ -151,16 +91,6 @@ namespace
   {
     return CeeLoUtils::crystalMaterialNames();
   }//crystal_names()
-
-
-  ceelo::MaterialSpec crystal_material_spec( const int index )
-  {
-    const std::vector<std::string> &names = crystal_names();
-    if( (index >= 0) && (index < static_cast<int>(names.size())) )
-      return CeeLoUtils::gadrasCrystalMaterial( names[static_cast<size_t>(index)] );
-
-    throw runtime_error( WString::tr("dgi-err-crystal").toUTF8() );
-  }//crystal_material_spec(...)
 
 
   /** The crystal a DRFs free text names, as an index into the crystal combo, or -1; see
@@ -184,21 +114,6 @@ namespace
   }//crystal_index_from_resolution(...)
 
 
-  /** Exact match of a stored MaterialSpec back to a crystal combo entry, or -1. */
-  int crystal_index_for_name( const std::string &name )
-  {
-    for( int i = 0; i < static_cast<int>(crystal_names().size()); ++i )
-    {
-      try
-      {
-        if( crystal_material_spec(i).name == name )
-          return i;
-      }catch( std::exception & )
-      {
-      }
-    }
-    return -1;
-  }//crystal_index_for_name(...)
 
 
   string cm_to_str( const double cm )
@@ -322,7 +237,7 @@ void DetectorGeometryInput::init()
       m_crystalMaterial->addItem( WString::fromUTF8(name) );
 
     // Default to NaI, the most common crystal, when the table offers it.
-    const int nai = crystal_index_for_name( "NaI" );
+    const int nai = DetectorGeometryCalc::crystalIndexForMaterialName( "NaI" );
     m_crystalMaterial->setCurrentIndex( (nai >= 0) ? nai : 0 );
     m_crystalMaterial->activated().connect( this, &DetectorGeometryInput::handleUserInput );
   }
@@ -697,36 +612,6 @@ void DetectorGeometryInput::popLayerRow()
 }//popLayerRow()
 
 
-bool DetectorGeometryInput::State::Layer::operator==( const Layer &rhs ) const
-{
-  return (material == rhs.material)
-         && (frontThickness == rhs.frontThickness)
-         && (sideThickness == rhs.sideThickness)
-         && (backThickness == rhs.backThickness)
-         && (seeded == rhs.seeded)
-         && (seededName == rhs.seededName);
-}//State::Layer::operator==
-
-
-bool DetectorGeometryInput::State::operator==( const State &rhs ) const
-{
-  return (shape == rhs.shape)
-         && (crystalMaterial == rhs.crystalMaterial)
-         && (dim1 == rhs.dim1) && (dim2 == rhs.dim2) && (dim3 == rhs.dim3)
-         && (bulletRadius == rhs.bulletRadius)
-         && (boreDiam == rhs.boreDiam) && (boreDepth == rhs.boreDepth)
-         && (deadFront == rhs.deadFront) && (deadSide == rhs.deadSide)
-         && (boreRounded == rhs.boreRounded)
-         && (hasCollimator == rhs.hasCollimator)
-         && (collimatorMaterial == rhs.collimatorMaterial)
-         && (collimatorThickness == rhs.collimatorThickness)
-         && (collimatorExtension == rhs.collimatorExtension)
-         && (layers == rhs.layers)
-         && (seededFromDiameterGuess == rhs.seededFromDiameterGuess)
-         && (importNotes == rhs.importNotes);
-}//State::operator==
-
-
 DetectorGeometryInput::State DetectorGeometryInput::currentState() const
 {
   State state;
@@ -762,7 +647,7 @@ DetectorGeometryInput::State DetectorGeometryInput::currentState() const
   }//for( const LayerRow &row : m_layers )
 
   state.seededFromDiameterGuess = m_seededFromDiameterGuess;
-  state.importNotes = m_importNotes->isHidden() ? string() : m_importNotes->text().toUTF8();
+  state.importNotes = (m_importNotes && !m_importNotes->isHidden()) ? m_importNotes->text().toUTF8() : string();
 
   return state;
 }//DetectorGeometryInput::currentState()
@@ -770,6 +655,7 @@ DetectorGeometryInput::State DetectorGeometryInput::currentState() const
 
 void DetectorGeometryInput::setState( const State &state )
 {
+  const bool was_restoring = m_restoringState;
   m_restoringState = true;
 
   m_shape->setCurrentIndex( state.shape );
@@ -810,7 +696,7 @@ void DetectorGeometryInput::setState( const State &state )
   //  collimator row) to the restored values.
   handleShapeChange();
 
-  m_restoringState = false;
+  m_restoringState = was_restoring;
 }//DetectorGeometryInput::setState(...)
 
 
@@ -835,370 +721,73 @@ bool DetectorGeometryInput::generationReady() const
 
 ceelo::GeometryDescriptor DetectorGeometryInput::toDescriptor() const
 {
-  ceelo::GeometryDescriptor gd;
-
-  const int shape = m_shape->currentIndex();
-  const bool coax = (shape == 1);
-  const bool box = (shape == 2);
-
   try
   {
-    gd.materials.push_back( crystal_material_spec( m_crystalMaterial->currentIndex() ) );
-  }catch( std::exception &e )
+    return DetectorGeometryCalc::toDescriptor( currentState() );
+  }catch( DetectorGeometryCalc::StateError &e )
   {
-    throw FieldError( e.what(), m_crystalMaterial );
-  }
-  gd.crystal_material_index = 0;
-
-  double crystal_len = 0.0;
-  if( box )
-  {
-    const double width = distance_cm( m_dim1, "dgi-fld-width", false );
-    const double height = distance_cm( m_dim2, "dgi-fld-height", false );
-    crystal_len = distance_cm( m_dim3, "dgi-fld-length", false );
-    //The form takes full width/height/length; CeeLo wants the two transverse
-    //  extents halved and the axial one left full (CRYSTAL DIMENSION CONVENTION).
-    gd.set_dimensions( ceelo::BoxDims{ 0.5*width, 0.5*height, crystal_len } );
-    gd.symmetry = ceelo::ResponseSymmetry::Quadrant;
-  }else
-  {
-    const double diam = distance_cm( m_dim1, "dgi-fld-diameter", false );
-    crystal_len = distance_cm( m_dim2, "dgi-fld-length", false );
-    gd.set_dimensions( ceelo::CylinderDims{ 0.5*diam, crystal_len } );
-    gd.symmetry = ceelo::ResponseSymmetry::Axial;
-
-    //Read before the bore, so the bore checks below see the final crystal profile
-    gd.bullet_radius_cm = distance_cm( m_bulletRadius, "dgi-fld-fillet", true );
-
-    if( coax )
+    // The same problem, in the user's language, and pointing at the input it is about
+    string msg = e.what();
+    if( !e.msgId.empty() )
     {
-      const double bore_diam = distance_cm( m_boreDiam, "dgi-fld-bore-diam", true );
-      const double bore_depth = distance_cm( m_boreDepth, "dgi-fld-bore-depth", true );
-      if( (bore_diam > 0.0) != (bore_depth > 0.0) )
-        throw FieldError( WString::tr("dgi-err-bore").toUTF8(), (bore_diam > 0.0) ? m_boreDepth : m_boreDiam );
-      if( bore_diam > 0.0 )
-      {
-        if( 0.5*bore_diam >= 0.5*diam )
-          throw FieldError( WString::tr("dgi-err-bore-size").toUTF8(), m_boreDiam );
-        if( bore_depth >= crystal_len )
-          throw FieldError( WString::tr("dgi-err-bore-size").toUTF8(), m_boreDepth );
-        gd.bore = ceelo::BoreHoleConfig{ 0.5*bore_diam, bore_depth,
-                                         m_boreRounded->isChecked() };
-      }
-    }//if( coax )
-  }//if( box ) / else
+      WString text = WString::tr( e.msgId );
+      if( !e.argMsgId.empty() )
+        text.arg( WString::tr( e.argMsgId ) );
+      else if( e.hasArgText )
+        text.arg( e.argText );
+      msg = text.toUTF8();
+    }//if( !e.msgId.empty() )
 
-  if( !box )
-  {
-    const double dead_front = distance_cm( m_deadFront, "dgi-fld-dead-front", true );
-    const double dead_side = distance_cm( m_deadSide, "dgi-fld-dead-side", true );
-    if( (dead_front > 0.0) || (dead_side > 0.0) )
-      gd.dead_layer = ceelo::DeadLayerConfig{ dead_front, dead_side, 0.0 };
-  }
-
-  //Everything CeeLo asserts on (fillet vs radius/length/dead layer, bore vs
-  //  fillet and vs the active radius), checked once from the library's own
-  //  list, so this form and the ANGLE import can't disagree about what's legal.
-  //  Those preconditions are asserts, so without this a release build would
-  //  silently trace garbage instead of telling the user what's wrong.
-  {
-    const vector<ceelo::GeometryProblem> problems = gd.problems();
-    if( !problems.empty() )
-    {
-      // The input to point the user at
-      WFormWidget *field = nullptr;
-      switch( problems.front() )
-      {
-        case ceelo::GeometryProblem::DimensionsMissing:     field = m_dim1;         break;
-        case ceelo::GeometryProblem::DeadLayerTooThick:     field = m_deadFront;    break;
-        case ceelo::GeometryProblem::BulletOnNonCylinder:
-        case ceelo::GeometryProblem::BulletNotFinite:
-        case ceelo::GeometryProblem::BulletTooWide:
-        case ceelo::GeometryProblem::BulletTooLong:
-        case ceelo::GeometryProblem::BulletNoDeadLayerRoom: field = m_bulletRadius; break;
-        case ceelo::GeometryProblem::BoreOnNonCylinder:
-        case ceelo::GeometryProblem::BoreNotFinite:
-        case ceelo::GeometryProblem::BoreTooWide:
-        case ceelo::GeometryProblem::BoreTooDeep:
-        case ceelo::GeometryProblem::BoreTipTooBlunt:
-        case ceelo::GeometryProblem::BoreOutsideFillet:
-        case ceelo::GeometryProblem::BoreInsideDeadLayer:   field = m_boreDiam;     break;
-      }//switch( problems.front() )
-
-      throw FieldError( WString::tr( CeeLoUtils::geometryProblemMsgId( problems.front() ) ).toUTF8(), field );
-    }//if( !problems.empty() )
-  }
-
-  const shared_ptr<const MaterialDB> matDb = MaterialDB::initialized()
-                                              ? MaterialDB::instance() : nullptr;
-
-  // Back plate of each entry of gd.layers; applied once every layer (and the collimator) is in
-  //  place, innermost first, since each one moves the backs of everything outside it.
-  vector<double> back_thicknesses;
-
-  for( const LayerRow &layer : m_layers )
-  {
-    string mat_name = layer.material->text().toUTF8();
-    SpecUtils::trim( mat_name );
-    const double front = distance_cm( layer.frontThickness, "dgi-fld-layer-front", true );
-    const double side = distance_cm( layer.sideThickness, "dgi-fld-layer-side", true );
-    const double back = distance_cm( layer.backThickness, "dgi-fld-layer-back", true );
-
-    if( mat_name.empty() && (front <= 0.0) && (side <= 0.0) && (back <= 0.0) )
-      continue;  //blank row
-
-    if( (front <= 0.0) && (side <= 0.0) && (back <= 0.0) )
-      throw FieldError( WString::tr("dgi-err-layer").toUTF8(), layer.frontThickness );
-
-    back_thicknesses.push_back( back );
-
-    // A layer seeded from an imported descriptor may name a material this
-    //  session's MaterialDB has never heard of (an ANGLE file defines its own
-    //  materials inline, for instance).  As long as the user has not changed the
-    //  name, the composition it came in with is the right answer.
-    const bool use_seeded = layer.seeded && (mat_name == layer.seededName);
-
-    // No material (or "vacuum"/"void") with a thickness is a gap - an evacuated cryostat space,
-    //  say: it keeps its physical extent (recessing the crystal) and attenuates nothing.
-    if( !use_seeded && CeeLoUtils::isVacuumMaterialName( mat_name ) )
-    {
-      ceelo::LayerSpec gap;
-      gap.material_index = static_cast<int>( gd.materials.size() );
-      gd.materials.push_back( CeeLoUtils::vacuumMaterialSpec() );
-      gap.front_thickness_cm = front;
-      gap.side_thickness_cm = side;
-      gap.z_start_cm = 0.0;
-      gap.z_end_cm = crystal_len;
-      gd.layers.push_back( gap );
-      continue;
-    }//if( a vacuum gap )
-
-    // A generic attenuator - "AN=13.2, AD=1.35 g/cm2" - is not a material name
-    //  and never will resolve as one; it is how a GADRAS import expresses a
-    //  layer the file gives only an effective atomic number and an areal density
-    //  for.  Rebuilding it from the edited text is what lets the user change
-    //  either number and have it mean something.
-    double gen_an = 0.0, gen_ad = 0.0;
-    if( !use_seeded
-        && CeeLoUtils::parseGenericAttenuatorName( mat_name, gen_an, gen_ad ) )
-    {
-      const double thickness = (front > 0.0) ? front : ((side > 0.0) ? side : back);
-      if( thickness <= 0.0 )
-        throw FieldError( WString::tr("dgi-err-layer").toUTF8(), layer.frontThickness );
-
-      ceelo::LayerSpec gspec;
-      gspec.material_index = static_cast<int>( gd.materials.size() );
-      gd.materials.push_back(
-            CeeLoUtils::genericAttenuatorMaterial( gen_an, gen_ad, thickness ) );
-      gspec.front_thickness_cm = front;
-      gspec.side_thickness_cm = side;
-      gspec.z_start_cm = 0.0;
-      gspec.z_end_cm = crystal_len;
-      gd.layers.push_back( gspec );
-      continue;
-    }//if( a generic AN/AD attenuator )
-
-    shared_ptr<const Material> mat;
-    if( !use_seeded )
-    {
-      mat = lookup_material( matDb, mat_name );
-      if( !mat )
-        throw FieldError( WString::tr("dgi-err-material").arg(mat_name).toUTF8(), layer.material );
-    }//if( !use_seeded )
-
-    ceelo::LayerSpec spec;
-    spec.material_index = static_cast<int>( gd.materials.size() );
-    gd.materials.push_back( use_seeded ? *layer.seeded
-                                       : CeeLoUtils::to_ceelo_material(*mat) );
-    spec.front_thickness_cm = front;
-    spec.side_thickness_cm = side;
-    spec.z_start_cm = 0.0;
-    spec.z_end_cm = crystal_len;
-    gd.layers.push_back( spec );
-  }//for( const LayerRow &layer : m_layers )
-
-  if( m_hasCollimator->isChecked() )
-  {
-    string mat_name = m_collimatorMaterial->text().toUTF8();
-    SpecUtils::trim( mat_name );
-    const double thickness = distance_cm( m_collimatorThickness, "dgi-fld-coll-thick", false );
-    const double extension = distance_cm( m_collimatorExtension, "dgi-fld-coll-ext", true );
-
-    // A collimator of nothing is no collimator - it needs a real material.  "galactic vacuum" is a
-    //  real MaterialDB entry (and "galactic" matches it by description), so it has to be refused
-    //  here explicitly, not just by failing to resolve.
-    const shared_ptr<const Material> mat = CeeLoUtils::isVacuumMaterialName( mat_name )
-                                             ? nullptr : lookup_material( matDb, mat_name );
-    if( !mat )
-      throw FieldError( WString::tr("dgi-err-material").arg(mat_name).toUTF8(), m_collimatorMaterial );
-
-    ceelo::CollimatorSpec spec;
-    spec.material_index = static_cast<int>( gd.materials.size() );
-    gd.materials.push_back( CeeLoUtils::to_ceelo_material(*mat) );
-    spec.side_thickness_cm = thickness;
-    spec.z_start_cm = -extension;
-    spec.z_end_cm = crystal_len;
-    gd.collimator = spec;
-  }//if( m_hasCollimator->isChecked() )
-
-  assert( back_thicknesses.size() == gd.layers.size() );
-  for( size_t k = 0; k < gd.layers.size(); ++k )
-  {
-    if( back_thicknesses[k] > 0.0 )
-      gd.set_layer_back_thickness_cm( k, back_thicknesses[k] );
-  }
-
-  // InterSpec measures every distance from the detector face, and forms CeeLo query positions
-  //  itself (CeeLoUtils::sourcePositionFromFace), so the descriptor's reference point is never
-  //  consulted by InterSpec; it is set to the face for anything else that reads the descriptor.
-  gd.reference_point = ceelo::ReferencePoint::EndcapFront;
-
-  return gd;
+    throw FieldError( msg, fieldWidget( e.field, e.layer ) );
+  }//try / catch
 }//toDescriptor()
+
+
+Wt::WFormWidget *DetectorGeometryInput::fieldWidget( const DetectorGeometryCalc::Field field,
+                                                     const int layer ) const
+{
+  using DetectorGeometryCalc::Field;
+
+  const LayerRow * const row = ((layer >= 0) && (layer < static_cast<int>(m_layers.size())))
+                               ? &(m_layers[static_cast<size_t>(layer)]) : nullptr;
+
+  switch( field )
+  {
+    case Field::None:                break;
+    case Field::Shape:               return m_shape;
+    case Field::CrystalMaterial:     return m_crystalMaterial;
+    case Field::Dim1:                return m_dim1;
+    case Field::Dim2:                return m_dim2;
+    case Field::Dim3:                return m_dim3;
+    case Field::BulletRadius:        return m_bulletRadius;
+    case Field::BoreDiameter:        return m_boreDiam;
+    case Field::BoreDepth:           return m_boreDepth;
+    case Field::DeadFront:           return m_deadFront;
+    case Field::DeadSide:            return m_deadSide;
+    case Field::LayerMaterial:       return row ? row->material : nullptr;
+    case Field::LayerFront:          return row ? row->frontThickness : nullptr;
+    case Field::LayerSide:           return row ? row->sideThickness : nullptr;
+    case Field::LayerBack:           return row ? row->backThickness : nullptr;
+    case Field::CollimatorMaterial:  return m_collimatorMaterial;
+    case Field::CollimatorThickness: return m_collimatorThickness;
+    case Field::CollimatorExtension: return m_collimatorExtension;
+  }//switch( field )
+
+  return nullptr;
+}//fieldWidget(...)
 
 
 void DetectorGeometryInput::setFromDescriptor( const ceelo::GeometryDescriptor &gd,
                                                const std::vector<std::string> &notes )
 {
-  const bool box = (gd.shape == ceelo::DetectorShape::Box);
-  const bool coax = !box && gd.bore.has_value();
-  m_shape->setCurrentIndex( box ? 2 : (coax ? 1 : 0) );
-
-  m_substitutedCrystal.clear();
-  if( gd.crystal_material_index >= 0
-      && (gd.crystal_material_index < static_cast<int>(gd.materials.size())) )
-  {
-    const ceelo::MaterialSpec &crystal
-                  = gd.materials[static_cast<size_t>(gd.crystal_material_index)];
-    const int idx = crystal_index_for_name( crystal.name );
-    if( idx >= 0 )
-    {
-      m_crystalMaterial->setCurrentIndex( idx );
-    }else
-    {
-      // Nothing in the list is this material.  The list covers every crystal
-      //  GADRAS knows, so in practice this is only reachable from an ANGLE file,
-      //  which defines its materials inline and so can name anything at all.
-      //  Leaving the combo where it was would quietly rebuild the crystal as
-      //  whatever it happened to show, so fall back to NaI and say so.
-      const int nai = crystal_index_for_name( "NaI" );
-      m_crystalMaterial->setCurrentIndex( (nai >= 0) ? nai : 0 );
-      m_substitutedCrystal = crystal.name;
-    }
-  }//if( the descriptor names a crystal )
-
-  //Inverse of toDescriptor(): the halves come back doubled for display, the
-  //  full length does not.
-  if( box && (gd.dimensions_cm.size() >= 3) )
-  {
-    const ceelo::BoxDims dims = gd.box_dims();
-    m_dim1->setText( cm_to_str( 2.0*dims.half_x_cm ) );
-    m_dim2->setText( cm_to_str( 2.0*dims.half_y_cm ) );
-    m_dim3->setText( cm_to_str( dims.full_length_cm ) );
-  }else if( !box && (gd.dimensions_cm.size() >= 2) )
-  {
-    const ceelo::CylinderDims dims = gd.cylinder_dims();
-    m_dim1->setText( cm_to_str( 2.0*dims.radius_cm ) );
-    m_dim2->setText( cm_to_str( dims.full_length_cm ) );
-    m_dim3->setText( "" );
-  }else
-  {
-    //A descriptor too short for its shape (a hand-edited or truncated file).
-    //  Clear the fields rather than leave the previous detector's numbers
-    //  sitting under the new shape.
-    m_dim1->setText( "" );
-    m_dim2->setText( "" );
-    m_dim3->setText( "" );
-  }
-
-  m_bulletRadius->setText( (gd.bullet_radius_cm > 0.0)
-                           ? cm_to_str( gd.bullet_radius_cm ) : string() );
-
-  if( gd.bore )
-  {
-    m_boreDiam->setText( cm_to_str( 2.0*gd.bore->radius ) );
-    m_boreDepth->setText( cm_to_str( gd.bore->depth ) );
-    m_boreRounded->setChecked( gd.bore->rounded_tip );
-  }else
-  {
-    m_boreDiam->setText( "" );
-    m_boreDepth->setText( "" );
-    m_boreRounded->setChecked( false );
-  }
-
-  if( gd.dead_layer )
-  {
-    m_deadFront->setText( cm_to_str( gd.dead_layer->front ) );
-    m_deadSide->setText( cm_to_str( gd.dead_layer->side ) );
-  }else
-  {
-    m_deadFront->setText( "" );
-    m_deadSide->setText( "" );
-  }
-
-  while( m_layers.size() > 1 )
-    removeLayerRow();
-  if( m_layers.empty() )  //seedFromDiameter() without a setback, or setState(), can leave none
-    addLayerRow( "", "", "", "" );
-
-  bool first = true;
-  for( size_t k = 0; k < gd.layers.size(); ++k )
-  {
-    const ceelo::LayerSpec &layer = gd.layers[k];
-    if( (layer.material_index < 0)
-        || (layer.material_index >= static_cast<int>(gd.materials.size())) )
-      continue;
-    const ceelo::MaterialSpec &mspec = gd.materials[static_cast<size_t>(layer.material_index)];
-    const string name = mspec.name;
-    const string front = cm_to_str( layer.front_thickness_cm );
-    const string side = cm_to_str( layer.side_thickness_cm );
-    const double back_cm = gd.layer_back_thickness_cm( k );
-    const string back = (back_cm > 0.0) ? cm_to_str( back_cm ) : string();
-    const shared_ptr<const ceelo::MaterialSpec> seeded
-                            = make_shared<const ceelo::MaterialSpec>( mspec );
-    if( first )
-    {
-      m_layers[0].seeded = seeded;
-      m_layers[0].seededName = name;
-      m_layers[0].material->setText( WString::fromUTF8(name) );
-      m_layers[0].frontThickness->setText( WString::fromUTF8(front) );
-      m_layers[0].sideThickness->setText( WString::fromUTF8(side) );
-      m_layers[0].backThickness->setText( WString::fromUTF8(back) );
-      first = false;
-    }else
-    {
-      addLayerRow( WString::fromUTF8(name), WString::fromUTF8(front),
-                   WString::fromUTF8(side), WString::fromUTF8(back), seeded );
-    }
-  }//for( size_t k = 0; k < gd.layers.size(); ++k )
-
-  if( first )  //no layers
-  {
-    m_layers[0].seeded.reset();
-    m_layers[0].seededName.clear();
-    m_layers[0].material->setText( "" );
-    m_layers[0].frontThickness->setText( "" );
-    m_layers[0].sideThickness->setText( "" );
-    m_layers[0].backThickness->setText( "" );
-  }
-
-  m_hasCollimator->setChecked( gd.collimator.has_value() );
-  if( gd.collimator
-      && (gd.collimator->material_index >= 0)
-      && (gd.collimator->material_index < static_cast<int>(gd.materials.size())) )
-  {
-    m_collimatorMaterial->setText( WString::fromUTF8(
-              gd.materials[static_cast<size_t>(gd.collimator->material_index)].name ) );
-    m_collimatorThickness->setText( cm_to_str( gd.collimator->side_thickness_cm ) );
-    m_collimatorExtension->setText( cm_to_str( std::max(0.0, -gd.collimator->z_start_cm) ) );
-  }
+  State state = DetectorGeometryCalc::fromDescriptor( gd, 4, &m_substitutedCrystal );
 
   // Import warnings, plus the crystal substitution if there was one - the
   //  substitution changes what gets simulated, so it belongs with them.
   vector<string> all_notes = notes;
   if( !m_substitutedCrystal.empty() )
   {
-    const int idx = m_crystalMaterial->currentIndex();
+    const int idx = state.crystalMaterial;
     const string used = ((idx >= 0) && (idx < static_cast<int>(crystal_names().size())))
                         ? crystal_names()[static_cast<size_t>(idx)] : string();
     all_notes.push_back( "This detector's crystal is " + m_substitutedCrystal
@@ -1207,23 +796,16 @@ void DetectorGeometryInput::setFromDescriptor( const ceelo::GeometryDescriptor &
                          " please set the crystal material yourself." );
   }//if( a crystal was substituted )
 
-  if( all_notes.empty() )
-  {
-    m_importNotes->setText( "" );
-    m_importNotes->hide();
-  }else
-  {
-    string html;
-    for( const string &n : all_notes )
-      html += "<div>" + Wt::Utils::htmlEncode(n) + "</div>";
-    m_importNotes->setText( WString::fromUTF8(html) );
-    m_importNotes->show();
-  }
+  state.importNotes.clear();
+  for( const string &n : all_notes )
+    state.importNotes += "<div>" + Wt::Utils::htmlEncode(n) + "</div>";
 
   // A real descriptor, so no longer the length==diameter guess a seeder may have left.
-  m_seededFromDiameterGuess = false;
+  state.seededFromDiameterGuess = false;
 
-  handleShapeChange();
+  setState( state );
+  if( !m_restoringState )
+    m_changed.emit();
 }//setFromDescriptor(...)
 
 

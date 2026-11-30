@@ -107,6 +107,7 @@ public:
     static const int ReactionToGammaMode;
     static const int NormGammaDecayMode;
     static const int CascadeSumMode;
+    static const int RandomSumMode;
 
     float energy, branchRatio;
     int decayMode;
@@ -526,6 +527,9 @@ protected:
   Wt::WCheckBox *m_showAlphas;
   Wt::WCheckBox *m_showBetas;
   Wt::WCheckBox *m_showCascadeSums;
+
+  /** Shows the random (pile-up) only sums of a nuclide's lines - see RefLineInput::m_showRandomSums. */
+  Wt::WCheckBox *m_showRandomSums;
 
   /** Compact "Dist:" row + input shown under the Cascade Sums checkbox, letting the
    user set the assumed source-to-detector distance used for coincidence summing. */

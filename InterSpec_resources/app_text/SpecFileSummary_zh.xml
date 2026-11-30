@@ -2,25 +2,18 @@
 <messages>
   <!-- sfs- is short for SpecFileSummary
   -->
-  <message id="sfs-spectrum">谱</message>
-  <message id="sfs-alow-edit-cb">允许编辑</message>
-  <message id="sfs-update-display-btn">更新显示</message>
-  <message id="sfs-tt-update-display">在此屏幕上所做的更改可能不会传播到GUI组件，直到您重新加载谱。</message>
   <message id="sfs-file-info-title">文件信息</message>
   <message id="sfs-file-name-label">文件名：</message>
   <message id="sfs-memory-size-label">内存大小：</message>
   <message id="sfs-inspection-label">检查：</message>
   <message id="sfs-lane-label">通道：</message>
   <message id="sfs-location-label">位置：</message>
-  <message id="sfs-no-det-id-btn">无探测器ID</message>
-  <message id="sfs-show-det-id-btn">显示探测器ID</message>
   <message id="sfs-show-pics-btn">显示图片</message>
   <message id="sfs-instrument-type-label">仪器类型：</message>
   <message id="sfs-manufacturer-label">制造商：</message>
   <message id="sfs-model-label">型号：</message>
   <message id="sfs-instrument-id-label">仪器ID：</message>
   <message id="sfs-uuid-label">UUID：</message>
-  <message id="sfs-file-label">文件</message>
   <message id="sfs-remarks-label">备注：</message>
   <message id="sfs-measurement-info-label">测量信息</message>
   <message id="sfs-date-time-label">日期/时间：</message>
@@ -28,7 +21,7 @@
   <message id="sfs-real-time-label">实时间：</message>
   <message id="sfs-detector-name-label">探测器名称：</message>
   <message id="sfs-sample-number-label">样本编号：</message>
-  <message id="sfs-energy-range-label">能量(keV)：</message>
+  <message id="sfs-energy-range-label">能量：</message>
   <message id="sfs-number-channels-label">通道数：</message>
   <message id="sfs-sum-gammas-label">伽马总计：</message>
   <message id="sfs-gamma-cps-label">伽马CPS：</message>
@@ -42,10 +35,42 @@
   <message id="sfs-show-map-btn">显示地图</message>
   <message id="sfs-description-label">描述：</message>
   <message id="sfs-source-type-label">源类型：</message>
-  <message id="sfs-spectra-label">谱</message>
-  <message id="sfs-err-show-map">尝试显示坐标时出错：{1}</message>
   <message id="sfs-err-time-format">将'{1}'转换为日期/时间字符串时出错</message>
   <message id="sfs-err-lat-lon">将经度/纬度转换为有效浮点数时出错</message>
-  <message id="sfs-no-spectrum-to-update">无可更新的谱</message>
+  <message id="sfs-err-pos-time-no-gps">只有具有纬度和经度的测量才能设置位置时间。</message>
+  <message id="sfs-edit">编辑</message>
+  <message id="sfs-tt-edit">允许编辑元信息。离开字段（或按回车键）时更改即应用到文件，并且可以撤销。</message>
+  <message id="sfs-no-spectrum">未加载此类型的谱。</message>
+  <message id="sfs-det-type-label">探测器类型：</message>
+  <message id="sfs-num-samples-label">样本数：</message>
+  <message id="sfs-num-detectors-label">探测器数：</message>
+  <message id="sfs-remarks">备注</message>
+  <message id="sfs-tt-add-remark">添加备注</message>
+  <message id="sfs-tt-del-remark">删除此备注</message>
+  <message id="sfs-no-remarks">无备注</message>
+  <message id="sfs-tt-parse-warning">读取文件时产生的警告</message>
+  <message id="sfs-of-n">/ {1}</message>
+  <message id="sfs-i-of-n">（{1} / {2}）</message>
+  <message id="sfs-tt-prev-sample">上一个样本</message>
+  <message id="sfs-tt-next-sample">下一个样本</message>
+  <message id="sfs-displayed">已显示</message>
+  <message id="sfs-displayed-of-dets">已显示：{1} 个探测器之一</message>
+  <message id="sfs-displayed-of-samples">已显示：{1} 个样本之一</message>
+  <message id="sfs-not-displayed">未显示</message>
+  <message id="sfs-tt-displayed">显示的谱仅为此测量。</message>
+  <message id="sfs-tt-displayed-of-dets">显示的谱是此样本 {1} 个探测器的总和；在此所做的更改只会改变此探测器的部分。</message>
+  <message id="sfs-tt-displayed-of-samples">显示的谱是来自 {2} 个探测器的 {1} 个样本的总和；在此所做的更改只会改变此测量的部分。</message>
+  <message id="sfs-tt-not-displayed">此样本和探测器不属于当前显示的谱。</message>
+  <message id="sfs-no-record">此样本和探测器没有测量</message>
+  <message id="sfs-no-gamma">无伽马谱</message>
+  <message id="sfs-tt-preview">点击查看此谱的更大交互式图表。</message>
+  <message id="sfs-preview-title">样本 {1}</message>
+  <message id="sfs-preview-title-det">样本 {1}，探测器 {2}</message>
+  <message id="sfs-dead-time-label">死时间：</message>
+  <message id="sfs-na">无</message>
+  <message id="sfs-rid-title">仪器核素识别结果</message>
+  <message id="sfs-undo-edit">编辑{1}</message>
+  <message id="sfs-err-duration">无效的时间长度：'{1}'</message>
+  <message id="sfs-err-lane">通道必须是非负整数，而不是 '{1}'</message>
 </messages>
 

@@ -2,5 +2,5 @@
 # scene: id=co60_bare_25 nuclide=Co60 age_s=3.1557e+07 activity_bq=37000 live_time_s=3600 shape=0 dist_cm=25 src_r_cm=0 src_half_len_cm=0 src_mat=none shield=none shield_cm=0 events=20000000
 # counts = activity x live_time x p_emit x eff_with_summing x k_grounding
 peak_keV,net_counts,net_counts_unc,p_emit,eff_with_summing,eff_no_summing,summing_factor,k_grounding
-1173.228,9.360042e+04,8.302e+02,9.98499990e-01,6.36905167e-04,6.34050886e-04,1.004502,1.104971
-1332.492,8.353414e+04,7.860e+02,9.99826014e-01,5.65149551e-04,5.67249921e-04,0.996297,1.109870
+1173.228,9.156157e+04,8.180e+02,9.98499990e-01,6.27747271e-04,6.29600067e-04,0.997057,1.096670
+1332.492,8.299712e+04,7.806e+02,9.99826014e-01,5.65699280e-04,5.67499596e-04,0.996828,1.101663

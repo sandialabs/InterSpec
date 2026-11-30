@@ -313,7 +313,8 @@ Result run_on_file( const std::string &exemplar_filename,
     state = make_shared<RelActCalcAuto::RelActAutoGuiState>( *options.state_override );
   }else if( cached_exemplar )
   {
-    unique_ptr<RelActCalcAuto::RelActAutoGuiState> tmp = cached_exemplar->getRelActAutoGuiState();
+    // The state saved for the exemplar samples, or else the one most recently used in the file.
+    unique_ptr<RelActCalcAuto::RelActAutoGuiState> tmp = cached_exemplar->getRelActAutoGuiState( exemplar_sample_nums );
     if( !tmp )
     {
       result.m_error_msg = "Exemplar '" + exemplar_filename

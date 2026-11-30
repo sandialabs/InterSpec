@@ -797,7 +797,9 @@ namespace
     chi_input.foreground = foreground;
     chi_input.background = background;
     chi_input.foreground_peaks = fore_peaks;
-    chi_input.background_peaks = background ? back_peaks : nullptr;
+    // As the GUI does: background peaks are only handed over for subtraction (create() asserts on
+    //  them otherwise, in dev builds).  Not subtracting still leaves them in the foreground peak.
+    chi_input.background_peaks = (background && background_peak_subtract) ? back_peaks : nullptr;
     chi_input.supplemental_options.compute = false;
 
     const pair<shared_ptr<GammaInteractionCalc::ShieldingSourceChi2Fcn>, ShieldingSourceFitCalc::FitParameters> fcn_pars
@@ -889,8 +891,13 @@ namespace
     auto meas = make_shared<SpecMeas>();
     BOOST_REQUIRE_MESSAGE( meas->load_file( path, SpecUtils::ParserType::Auto ), "Could not load " << path );
 
-    rapidxml::xml_document<char> * const doc = meas->shieldingSourceModel();
-    BOOST_REQUIRE( doc );
+    // Stored tool states are immutable, so modify a copy of the most recently used model, and put it
+    //  back for the same sample numbers.
+    const SampleKeyedToolStates &states = meas->toolStates( SpecMeas::ToolState::ShieldingSourceFit );
+    BOOST_REQUIRE( !states.empty() && states.mostRecent() && states.mostRecent()->first_node() );
+    const std::set<int> model_samples = states.entries().front().samples;
+    std::unique_ptr<rapidxml::xml_document<char>> doc
+                                    = SampleKeyedToolStates::cloneToDoc( states.mostRecent()->first_node() );
     rapidxml::xml_node<char> * const base = doc->first_node( "ShieldingSourceFit" );
     BOOST_REQUIRE( base );
 
@@ -900,6 +907,8 @@ namespace
 
     if( back_decay.has_value() )
       back_decay->serialize( base );
+
+    meas->setToolState( SpecMeas::ToolState::ShieldingSourceFit, model_samples, std::move(doc) );
 
     return meas;
   }//load_exemplar(...)

@@ -366,9 +366,10 @@ T voigt_exp_pdf(const T x, const T mean, const T sigma_gauss, const T gamma_lor,
 
           // Scale by bin width and amplitude
           // The weights are for integration on [-1, 1], so we multiply by (b-a)/2
-          T bin_content = integral * half_width * peak_amplitude;
-          if (bin_content < T(0)) bin_content = T(0);
-          channels[i] += bin_content;
+          // Floor the integral, not the bin content: a peak's amplitude may be negative.
+          T unit_content = integral * half_width;
+          if (unit_content < T(0)) unit_content = T(0);
+          channels[i] += unit_content * peak_amplitude;
       }
   }
 
