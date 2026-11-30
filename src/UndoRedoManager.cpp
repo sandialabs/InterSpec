@@ -110,6 +110,7 @@ UndoRedoManager::UndoRedoManager( InterSpec *parent )
   m_redoMenuDisableUpdate(),
   m_undoMenuToolTipUpdate(),
   m_redoMenuToolTipUpdate(),
+  m_undoOrRedoExecuted(),
   m_PeakModelChange_counter( 0 ),
   m_PeakModelChange_starting_peaks{},
   m_PeakModelChange_starting_background_peaks{},
@@ -863,8 +864,9 @@ void UndoRedoManager::executeUndo()
     Wt::log("error") << message;
     passMessage( message, WarningWidget::WarningMsgHigh );
   }// try / catch
-  
+
   updateMenuItemStates();
+  m_undoOrRedoExecuted.emit();
 }//UndoRedoManager::executeUndo()
 
 
@@ -921,8 +923,9 @@ void UndoRedoManager::executeRedo()
     Wt::log("error") << message;
     passMessage( message, WarningWidget::WarningMsgHigh );
   }// try / catch
-  
+
   updateMenuItemStates();
+  m_undoOrRedoExecuted.emit();
 }//void UndoRedoManager::executeRedo()
 
 
@@ -983,6 +986,12 @@ Wt::Signal<Wt::WString> &UndoRedoManager::undoMenuToolTipUpdate()
 Wt::Signal<Wt::WString> &UndoRedoManager::redoMenuToolTipUpdate()
 {
   return m_redoMenuToolTipUpdate;
+}
+
+
+Wt::Signal<> &UndoRedoManager::undoOrRedoExecuted()
+{
+  return m_undoOrRedoExecuted;
 }
 
 

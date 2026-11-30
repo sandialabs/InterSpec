@@ -154,7 +154,13 @@ public:
   
   /** Updates the tool tip for the redo menu item, based on `description` passed into #addUndoRedoStep. */
   Wt::Signal<Wt::WString> &redoMenuToolTipUpdate();
-  
+
+  /** Emitted after an undo or redo step has been executed (while still #isInUndoOrRedo, so handlers
+   do not add undo/redo steps of their own).  For widgets that show state a step may have changed
+   underneath them - e.g., the peaks of a spectrum - to bring themselves up to date.
+   */
+  Wt::Signal<> &undoOrRedoExecuted();
+
   /** Clears all undo/redo history. */
   void clearUndoRedu();
   
@@ -340,7 +346,8 @@ protected:
   Wt::Signal<bool> m_redoMenuDisableUpdate;
   Wt::Signal<Wt::WString> m_undoMenuToolTipUpdate;
   Wt::Signal<Wt::WString> m_redoMenuToolTipUpdate;
-  
+  Wt::Signal<> m_undoOrRedoExecuted;
+
   size_t m_PeakModelChange_counter;
   std::vector<std::shared_ptr<const PeakDef>> m_PeakModelChange_starting_peaks;
   std::vector<std::shared_ptr<const PeakDef>> m_PeakModelChange_starting_background_peaks;

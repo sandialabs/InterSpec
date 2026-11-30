@@ -112,6 +112,7 @@
 #include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/ShieldingSelect.h"
 #include "InterSpec/SpecMeasManager.h"
+#include "InterSpec/UndoRedoManager.h"
 #include "InterSpec/UserPreferences.h"
 #include "InterSpec/SpectraFileModel.h"
 #include "InterSpec/NativeFloatSpinBox.h"
@@ -1610,6 +1611,10 @@ namespace
           unmatched_rows.push_back( row );
       }//for( DrfPeak *row : rows )
 
+      // Already up to date (e.g., an undo/redo of some other spectrum's peaks): dont re-fit for nothing
+      if( unmatched_rows.empty() && unclaimed.empty() )
+        return;
+
       // The energy of the line a peak is assigned to; negative if none.
       auto line_energy = []( const PeakDef &p ) -> double {
         try
@@ -2337,6 +2342,26 @@ MakeDrf::MakeDrf( InterSpec *viewer )
   m_pfpPanel->setCollapsible( true );
   m_pfpPanel->setCollapsed( true );
   m_interspec->peakFitDetPrefsChanged().connect( this, &MakeDrf::handlePeakFitPrefsChanged );
+
+  // An undo/redo (e.g., Ctrl-Z of a peak edit made in this tool's peak editor, or before it was
+  //  opened) may change the peaks of a displayed spectrum we have rows for - bring the rows up to date.
+  UndoRedoManager * const undoRedo = UndoRedoManager::instance();
+  if( undoRedo )
+  {
+    undoRedo->undoOrRedoExecuted().connect( this, [this](){
+      if( !m_files )
+        return;
+      for( WWidget *w : m_files->children() )
+      {
+        DrfSpecFile * const fileWidget = dynamic_cast<DrfSpecFile *>( w );
+        if( fileWidget )
+        {
+          for( DrfSpecFileSample *sample : fileWidget->fileSamples() )
+            sample->syncPeaksFromFile();
+        }
+      }//for( WWidget *w : m_files->children() )
+    } );
+  }//if( undoRedo )
 
   // ===== Right: the chart, the status (problems and the fitted equation), the peaks and sources =====
   auto chartOwned = std::make_unique<DrfChart>();
