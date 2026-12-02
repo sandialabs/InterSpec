@@ -312,8 +312,8 @@
   <message id="app-mi-view-lbl-nuc-en">Show Nuclide Energies</message>
 
   <!-- The Detectors sub-menu under View -->
-  <message id="app-mi-det-no-name">Det. {1} ({2})</message>
-  <message id="app-mi-det-with-name">Det. {1}</message>
+  <message id="app-mi-det-no-name">Det. {1}</message>
+  <message id="app-mi-det-with-name">Det. {1} ({2})</message>
 
   
   <!-- Items in the "Tools" menu -->

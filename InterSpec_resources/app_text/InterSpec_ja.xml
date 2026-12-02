@@ -297,8 +297,8 @@
   <message id="app-mi-view-lbl-nuc-en">核種エネルギー表示</message>
 
   <!-- The Detectors sub-menu under View -->
-  <message id="app-mi-det-no-name">検出器{1} ({2})</message>
-  <message id="app-mi-det-with-name">検出器{1}</message>
+  <message id="app-mi-det-no-name">検出器{1}</message>
+  <message id="app-mi-det-with-name">検出器{1} ({2})</message>
 
   
   <!-- Items in the "Tools" menu -->

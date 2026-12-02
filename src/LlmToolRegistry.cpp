@@ -5098,8 +5098,11 @@ nlohmann::json ToolRegistry::executeLoadSpectrumFile( const nlohmann::json &para
     file["numRecords"] = meas->num_measurements();
     if( meas->passthrough() )
       file["searchModeOrPassthrough"] = true;
-    if( meas->contains_derived_data() )
+    if( SpecMeas::contains_derived_sample_data( *meas ) )
       file["containsDerivedData"] = true;
+    const map<string,string> summed_dets = SpecMeas::summed_detectors( *meas );
+    if( !summed_dets.empty() )
+      file["summedDetectors"] = summed_dets;  // e.g., {"VD3": "VD1 + VD2"}; not displayed by default
     const set<string> cal_variants = meas->energy_cal_variants();
     if( cal_variants.size() > 1 )
       file["energyCalibrationVariants"] = cal_variants;

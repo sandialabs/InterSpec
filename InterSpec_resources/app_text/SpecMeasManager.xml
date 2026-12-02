@@ -193,6 +193,20 @@
   </message>
   <message id="smm-vd-all-btn">All</message>
 
+  <!-- Detectors that are the sum of other detectors (e.g., RSI "VD3" = VD1 + VD2) -->
+  <message id="smm-det-sums-title">Summed Detectors</message>
+  <message id="smm-det-sums-msg">
+    <div>Some detectors in this file are the sum of other detectors:</div>
+    {1}
+    <div style="margin-top: 10px;">Using them all together would double-count.</div>
+    <div>You can change this later in the <b>View</b>→<b>Detectors</b> menu.</div>
+    <div style="margin-top: 20px; margin-bottom: 5px; white-space: nowrap; font-weight: bold;">
+      Which detectors would you like to use?
+    </div>
+  </message>
+  <message id="smm-det-sums-individual-btn">Individual</message>
+  <message id="smm-det-sums-sums-btn">Sums</message>
+
   <!-- Derived data related text-->
   <message id="smm-derived-window-title">Use Derived Data?</message>
   <message id="smm-derived-window-txt">

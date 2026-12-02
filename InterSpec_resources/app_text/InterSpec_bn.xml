@@ -294,8 +294,8 @@
   <message id="app-mi-view-lbl-nuc-en">নিউক্লাইড শক্তি দেখান</message>
 
   <!-- The Detectors sub-menu under View -->
-  <message id="app-mi-det-no-name">ডিট. {1} ({2})</message>
-  <message id="app-mi-det-with-name">ডিট. {1}</message>
+  <message id="app-mi-det-no-name">ডিট. {1}</message>
+  <message id="app-mi-det-with-name">ডিট. {1} ({2})</message>
 
 
   <!-- Items in the "Tools" menu -->

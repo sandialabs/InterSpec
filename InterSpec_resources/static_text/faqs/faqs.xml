@@ -431,6 +431,10 @@
         <td></td>
       </tr>
       <tr>
+        <td>ASC - GADRAS</td>
+        <td>The text equivalent of PCF files.</td>
+      </tr>
+      <tr>
         <td>CNF - Mirion</td>
         <td></td>
       </tr>
@@ -491,7 +495,7 @@
   <p>
     <code>InterSpec</code> can export spectra to the following formats: <code>N42-2012</code>, 
     <code>N42-2006</code>, <code>CHN</code>, <code>IAEA</code>, <code>SPE</code>, <code>CSV</code>, 
-    <code>TXT</code>, <code>PCF</code>, <code>CNF</code>, <code>SPC</code> (floating-point, integer, and ascii),
+    <code>TXT</code>, <code>PCF</code>, <code>ASC</code> (GADRAS text), <code>CNF</code>, <code>SPC</code> (floating-point, integer, and ascii),
      <code>TKA</code>, <code>EXPLORANIUM GR-130/135</code>, self-contained HTML file, QR-codes, and 
      <code>raddata://</code> URIs 
      (see <a target="_blank" href="https://sandialabs.github.io/InterSpec/tutorials/references/spectrum_in_a_qr_code_uur_latest.pdf">here</a>).

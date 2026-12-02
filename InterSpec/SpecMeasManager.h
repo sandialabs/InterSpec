@@ -560,7 +560,13 @@ protected:
                            const bool checkIfPreviouslyOpened,
                            const bool doPreviousEnergyRangeCheck );
   
-  void selectVirtualDetectorChoice( const std::set<std::string> tokeep,
+  /** Displays the file, after the user chose which detectors to use: the detectors in `to_hide` are
+   removed from the file if `remove_data` is true (or if not displaying as the foreground), and
+   otherwise are just not displayed (see "View" -> "Detectors" menu).  An empty `to_hide` uses all
+   detectors.
+   */
+  void selectVirtualDetectorChoice( const std::set<std::string> to_hide,
+                           const bool remove_data,
                            std::shared_ptr<SpectraFileHeader> header,
                            std::shared_ptr<SpecMeas> meas,
                            const SpecUtils::SpectrumType type,

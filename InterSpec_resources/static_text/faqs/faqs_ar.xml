@@ -369,7 +369,7 @@
     <p>
     يمكن لـ <code>InterSpec</code> تصدير الأطياف إلى التنسيقات التالية: <code>N42-2012</code>،
     <code>N42-2006</code>، <code>CHN</code>، <code>IAEA</code>، <code>SPE</code>، <code>CSV</code>،
-    <code>TXT</code>، <code>PCF</code>، <code>CNF</code>، <code>SPC</code> (نقطة عائمة، عدد صحيح، و ascii)،
+    <code>TXT</code>، <code>PCF</code>، <code>ASC</code> (نص GADRAS)، <code>CNF</code>، <code>SPC</code> (نقطة عائمة، عدد صحيح، و ascii)،
      <code>TKA</code>، <code>EXPLORANIUM GR-130/135</code>، ملف HTML مستقل، رموز QR، و
      <code>raddata://</code> URIs
      (انظر <a target="_blank" href="https://sandialabs.github.io/InterSpec/tutorials/references/spectrum_in_a_qr_code_uur_latest.pdf">هنا</a>).

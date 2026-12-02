@@ -4853,7 +4853,8 @@ void SpecMeasManager::selectDerivedDataChoice( const SpecMeasManager::DerivedDat
 
 
 
-void SpecMeasManager::selectVirtualDetectorChoice( const std::set<std::string> tokeep,
+void SpecMeasManager::selectVirtualDetectorChoice( const std::set<std::string> to_hide,
+                         const bool remove_data,
                          std::shared_ptr<SpectraFileHeader> header,
                          std::shared_ptr<SpecMeas> meas,
                          const SpecUtils::SpectrumType type,
@@ -4870,28 +4871,47 @@ void SpecMeasManager::selectVirtualDetectorChoice( const std::set<std::string> t
     return;
   }//if( !index.isValid() )
   
-  if( !tokeep.empty() )
+  // We either remove the unwanted detectors data, or for the foreground we can keep all the data,
+  //  and just not display the unwanted detectors, so the user can change their mind with the
+  //  "View" -> "Detectors" menu (only the foreground has its own choice of detectors).
+  const bool display_choice_only = (!remove_data && (type == SpecUtils::SpectrumType::Foreground));
+  
+  if( !to_hide.empty() && !display_choice_only )
   {
-    set<string> dets_to_remove;
-    for( const string &name : meas->gamma_detector_names() )
-    {
-      if( SpecUtils::istarts_with(name, "VD") && !tokeep.count(name) )
-        dets_to_remove.insert( name );
-    }
-    
-    meas->remove_detectors_data( dets_to_remove );
+    meas->remove_detectors_data( to_hide );
     
     // Trigger a refresh of row info and selected rows in File Manager
     m_fileModel->removeRows( index.row(), 1 );
     header->setMeasurmentInfo( meas );
     m_fileModel->addRow( header );
     index = m_fileModel->index( header );
-  }//if( !tokeep.empty() )
+  }//if( !to_hide.empty() && !display_choice_only )
   
   const VariantChecksToDo furtherChecks = VariantChecksToDo::None;
   
   displayFile( index.row(), meas, type, checkIfPreviouslyOpened, doPreviousEnergyRangeCheck,
               furtherChecks );
+  
+  // Note: we set the displayed detectors even if `to_hide` is empty, since detectors that are sums
+  //  of others arent displayed by default (see InterSpec::updateGuiForPrimarySpecChange).
+  if( display_choice_only && (m_viewer->measurment(type) == meas) )
+  {
+    vector<string> to_display;
+    for( const string &name : meas->detector_names() )
+    {
+      if( !to_hide.count(name) )
+        to_display.push_back( name );
+    }
+    
+    try
+    {
+      m_viewer->setDetectorsToDisplay( to_display );
+    }catch( std::exception &e )
+    {
+      cerr << "SpecMeasManager::selectVirtualDetectorChoice: failed to set detectors to display: "
+           << e.what() << endl;
+    }
+  }//if( set which detectors to display )
 }//void selectVirtualDetectorChoice(...)
 
 
@@ -4914,7 +4934,7 @@ bool SpecMeasManager::checkForAndPromptUserForDisplayOptions( std::shared_ptr<Sp
   
   bool derivedData = false, energyCal = false;
   if( viewingChecks == VariantChecksToDo::DerivedDataAndMultiEnergyAndMultipleVirtualDets )
-    derivedData = (meas->contains_derived_data() && meas->contains_non_derived_data());
+    derivedData = (SpecMeas::contains_derived_sample_data( *meas ) && meas->contains_non_derived_data());
   
   set<string> cals;
   
@@ -4928,24 +4948,26 @@ bool SpecMeasManager::checkForAndPromptUserForDisplayOptions( std::shared_ptr<Sp
      || (!energyCal && (viewingChecks == VariantChecksToDo::MultiEnergyCalsAndMultiVirtualDets))
      || (viewingChecks == VariantChecksToDo::MultiVirtualDets) )
   {
+    const vector<string> &gamma_dets = meas->gamma_detector_names();
+    
+    // Detectors that SpecUtils found to be sums of other detectors (e.g., RSI "VD3" = VD1 + VD2)
+    const map<string,string> summed_dets = SpecMeas::summed_detectors( *meas );
+    
     vector<string> virtual_detectors;
-    for( const string &name : meas->gamma_detector_names() )
+    for( const string &name : gamma_dets )
     {
       if( SpecUtils::istarts_with( name, "VD" ) )
         virtual_detectors.push_back( name );
     }
     
-    if( virtual_detectors.size() > 1 )
+    if( !summed_dets.empty() || (virtual_detectors.size() > 1) )
     {
-      WString msgtxt = WString::tr("smm-vd-load-msg");
-      if( virtual_detectors.size() > 5 )
-        msgtxt.arg( WString::tr("smm-vd-gt-5dets").arg( static_cast<int>(virtual_detectors.size()) ) );
-      else
-        msgtxt.arg( "" );
+      SimpleDialog *dialog = nullptr;
       
-      SimpleDialog *dialog = SimpleDialog::make( WString::tr("smm-vd-load-title"), msgtxt );
-      
-      auto add_button = [this, dialog, header, meas, type, checkIfPreviouslyOpened, doPreviousEnergyRangeCheck]( string btn_txt, const set<string> &dets, size_t max_txt_size ){
+      // Adds a button that uses all detectors, except `to_hide`
+      auto add_button = [this, &dialog, header, meas, type, checkIfPreviouslyOpened, doPreviousEnergyRangeCheck](
+                            string btn_txt, const set<string> &to_hide, const bool remove_data,
+                            size_t max_txt_size, const WidgetUtils::ButtonRole role ){
         if( btn_txt.size() > max_txt_size )
         {
           SpecUtils::utf8_limit_str_size( btn_txt, max_txt_size - 1 );
@@ -4953,31 +4975,111 @@ bool SpecMeasManager::checkForAndPromptUserForDisplayOptions( std::shared_ptr<Sp
         }
         btn_txt = Wt::Utils::htmlEncode( btn_txt );
           
-        WPushButton *button = dialog->addButton( btn_txt, WidgetUtils::ButtonRole::Neutral );
-        button->clicked().connect( this, [this, dets, header, meas, type, checkIfPreviouslyOpened, doPreviousEnergyRangeCheck](){
-          selectVirtualDetectorChoice( dets, header, meas, type, checkIfPreviouslyOpened, doPreviousEnergyRangeCheck );
+        WPushButton *button = dialog->addButton( btn_txt, role );
+        button->clicked().connect( this, [this, to_hide, remove_data, header, meas, type, checkIfPreviouslyOpened, doPreviousEnergyRangeCheck](){
+          selectVirtualDetectorChoice( to_hide, remove_data, header, meas, type, checkIfPreviouslyOpened, doPreviousEnergyRangeCheck );
         } );
       };//add_button
       
-      add_button( WString::tr("smm-vd-all-btn").toUTF8(), set<string>{}, 6 );
+      const WidgetUtils::ButtonRole neutral = WidgetUtils::ButtonRole::Neutral;
+      
+      if( !summed_dets.empty() )
+      {
+        // Some detectors are sums of others, so using all of them would double-count; we'll offer
+        //  the individual detectors (the default), the sums (in place of their parts), or
+        //  everything.  We only display the choice (keeping all data), so the user can change it in
+        //  the "View" -> "Detectors" menu, which also defaults to not displaying the sums.
+        map<string,set<string>> sum_parts;
+        for( const pair<const string,string> &det_parts : summed_dets )
+        {
+          vector<string> parts;
+          SpecUtils::split( parts, det_parts.second, "+" );
+          for( string &part : parts )
+            SpecUtils::trim( part );
+          sum_parts[det_parts.first].insert( begin(parts), end(parts) );
+        }//for( loop over summed detectors )
+        
+        // For "Sums" we hide the parts of the sums, as well as sums that are part of a larger sum
+        //  (e.g., VD1 = VD3 + VD4, when there is also VD0 = VD2 + VD3 + VD4).
+        set<string> sums, sum_choice_hide;
+        for( const pair<const string,set<string>> &sum_and_parts : sum_parts )
+        {
+          sums.insert( sum_and_parts.first );
+          sum_choice_hide.insert( begin(sum_and_parts.second), end(sum_and_parts.second) );
+          
+          for( const pair<const string,set<string>> &other : sum_parts )
+          {
+            if( (other.first != sum_and_parts.first)
+               && (other.second.size() > sum_and_parts.second.size())
+               && std::includes( begin(other.second), end(other.second),
+                                 begin(sum_and_parts.second), end(sum_and_parts.second) ) )
+            {
+              sum_choice_hide.insert( sum_and_parts.first );
+            }
+          }//for( loop over other sums )
+        }//for( loop over sums )
+        
+        string sums_txt;
+        size_t nlisted = 0;
+        for( const pair<const string,string> &det_parts : summed_dets )
+        {
+          if( ++nlisted > 5 )
+          {
+            sums_txt += "<div>...</div>";
+            break;
+          }
+          sums_txt += "<div style=\"margin-left: 15px;\">" + Wt::Utils::htmlEncode( det_parts.first ) + " = "
+                      + Wt::Utils::htmlEncode( det_parts.second.empty() ? string("?") : det_parts.second ) + "</div>";
+        }//for( loop over summed detectors )
+        
+        dialog = SimpleDialog::make( WString::tr("smm-det-sums-title"),
+                                     WString::tr("smm-det-sums-msg").arg( sums_txt ) );
+        
+        add_button( WString::tr("smm-det-sums-individual-btn").toUTF8(), sums, false, 32, WidgetUtils::ButtonRole::Affirm );
+        add_button( WString::tr("smm-det-sums-sums-btn").toUTF8(), sum_choice_hide, false, 32, neutral );
+        add_button( WString::tr("smm-vd-all-btn").toUTF8(), set<string>{}, false, 32, neutral );
+        
+        return true;
+      }//if( !summed_dets.empty() )
+      
+      WString msgtxt = WString::tr("smm-vd-load-msg");
+      if( virtual_detectors.size() > 5 )
+        msgtxt.arg( WString::tr("smm-vd-gt-5dets").arg( static_cast<int>(virtual_detectors.size()) ) );
+      else
+        msgtxt.arg( "" );
+      
+      dialog = SimpleDialog::make( WString::tr("smm-vd-load-title"), msgtxt );
+      
+      // Returns the virtual detectors not in `tokeep`
+      const auto vds_except = [&virtual_detectors]( const set<string> &tokeep ) -> set<string> {
+        set<string> to_hide;
+        for( const string &name : virtual_detectors )
+        {
+          if( !tokeep.count(name) )
+            to_hide.insert( name );
+        }
+        return to_hide;
+      };//vds_except
+      
+      add_button( WString::tr("smm-vd-all-btn").toUTF8(), set<string>{}, true, 6, neutral );
       
       for( size_t i = 0; (i < 5) && (i < virtual_detectors.size()); ++i )
       {
-        add_button( virtual_detectors[i], set<string>{virtual_detectors[i]}, 6 );
+        add_button( virtual_detectors[i], vds_except({virtual_detectors[i]}), true, 6, neutral );
       }//for( size_t i = 0; (i < 5) && (i < virtual_detectors.size()); ++i )
       
       // If three detectors, let them choose any 1, any 2, or all
       if( virtual_detectors.size() == 3 )
       {
         string btn_txt = virtual_detectors[0] + "+" + virtual_detectors[1];
-        add_button( btn_txt, {virtual_detectors[0], virtual_detectors[1]}, 9 );
+        add_button( btn_txt, vds_except({virtual_detectors[0], virtual_detectors[1]}), true, 9, neutral );
         
         btn_txt = virtual_detectors[1] + "+" + virtual_detectors[2];
-        add_button( btn_txt, {virtual_detectors[1], virtual_detectors[2]}, 9 );
+        add_button( btn_txt, vds_except({virtual_detectors[1], virtual_detectors[2]}), true, 9, neutral );
       }//if( virtual_detectors.size() <= 3 )
       
       return true;
-    }//if( virtual_detectors.size() > 1 )
+    }//if( !summed_dets.empty() || (virtual_detectors.size() > 1) )
   }//if( viewingChecks == VariantChecksToDo::DerivedDataAndMultiEnergyAndMultipleVirtualDets )
   
   
@@ -5364,7 +5466,7 @@ void SpecMeasManager::displayFile( int row,
 
       if( passthrough )
       {
-        const bool hasDerived = measement_ptr ? measement_ptr->contains_derived_data() : false;
+        const bool hasDerived = measement_ptr ? SpecMeas::contains_derived_sample_data( *measement_ptr ) : false;
         const bool hasNonDerived = measement_ptr ? measement_ptr->contains_non_derived_data() : true;
         
         int nspectra_header = static_cast<int>( header->m_samples.size() );
