@@ -34,6 +34,7 @@
 
 #include "InterSpec/PeakDef.h"
 #include "InterSpec/MakeDrfFit.h"
+#include "InterSpec/MakeDrfCalc.h"
 #include "InterSpec/DetectorEfficiency.h"
 #include "InterSpec/BersteinPolynomial.hpp"
 #include "InterSpec/DetectorPeakResponse.h"
@@ -1074,6 +1075,201 @@ BOOST_AUTO_TEST_CASE( test_performEfficiencyFit_birge_inflation )
   }
   BOOST_CHECK_GE( covered, static_cast<int>(pts.size()) - 2 );
 }//test_performEfficiencyFit_birge_inflation
+
+
+/** MakeDrfCalc::efficiencyResiduals against hand-computed answers: the relative residual and its
+ error bar, the curve's fractional uncertainty (the coefficient Jacobian, by hand), the pull of a
+ point the curve was fit to (sigma_m^2 - sigma_f^2, with the Birge scale taken back out of the
+ covariance), its fall-back when that is not positive, and the pull of a point not fit to. */
+BOOST_AUTO_TEST_CASE( test_efficiency_residuals )
+{
+  MakeDrfFit::EffFitResult fit;
+  fit.coefs = { -4.5f, 1.9f, -0.22f };   //keV
+  fit.covRowMajor = { 1.0e-4f, 0.0f, 0.0f,
+                      0.0f, 4.0e-6f, 0.0f,
+                      0.0f, 0.0f, 4.0e-8f };
+  fit.birgeScale = 2.0;
+
+  // The curve's fractional 1-sigma: d(eff)/d(c_i) = eff * ln(E)^i, so sigma/eff = sqrt(J C J')
+  const auto frac_uncert = []( const double energy ) -> double {
+    const double L = std::log( energy );
+    return std::sqrt( 1.0e-4 + 4.0e-6*L*L + 4.0e-8*L*L*L*L );
+  };
+  const auto curve = [&fit]( const float energy ) -> double {
+    return DetectorPeakResponse::expOfLogPowerSeriesEfficiency( energy, fit.coefs );
+  };
+
+  for( const double energy : { 59.5, 661.7, 1332.5 } )
+    BOOST_CHECK_CLOSE( MakeDrfCalc::efficiencyFracUncert( energy, fit ), frac_uncert(energy), 1.0e-3 );
+
+  const auto point = [&curve]( const float energy, const double ratio, const float stat,
+                               const float cert, const float dist ) -> MakeDrfFit::EffFitPoint {
+    MakeDrfFit::EffFitPoint p;
+    p.energy = energy;
+    p.efficiency = static_cast<float>( ratio * curve(energy) );
+    p.fracStatUncert = stat;
+    p.fracCertUncert = cert;
+    p.fracDistUncert = dist;
+    p.sourceKey = "Cs137#0";
+    return p;
+  };
+
+  std::vector<MakeDrfFit::EffFitPoint> pts;
+  pts.push_back( point( 661.7f, 1.05, 0.03f, 0.02f, 0.01f ) );   //fit to, 5% high
+  pts.push_back( point( 122.1f, 0.90, 0.03f, 0.02f, 0.01f ) );   //not fit to, 10% low
+  pts.push_back( point( 344.3f, 1.02, 0.001f, 0.0f, 0.0f ) );    //fit to, but the curve is surer than it
+  pts.push_back( point( 1000.0f, 1.0, 0.03f, 0.0f, 0.0f ) );
+  pts.back().efficiency = 0.0f;                                  //no efficiency: no residual
+
+  const std::vector<bool> used = { true, false, true, true };
+  const std::vector<MakeDrfCalc::EffResidual> res = MakeDrfCalc::efficiencyResiduals( pts, fit, used );
+  BOOST_REQUIRE_EQUAL( res.size(), pts.size() );
+
+  for( size_t i = 0; i < 3; ++i )
+  {
+    const MakeDrfFit::EffFitPoint &p = pts[i];
+    const MakeDrfCalc::EffResidual &r = res[i];
+    BOOST_REQUIRE( r.valid() );
+    BOOST_CHECK_EQUAL( r.usedInFit, used[i] );
+
+    const double m = p.efficiency, f = curve( p.energy );
+    const double fm = std::sqrt( double(p.fracStatUncert)*p.fracStatUncert
+                                 + double(p.fracCertUncert)*p.fracCertUncert
+                                 + double(p.fracDistUncert)*p.fracDistUncert );
+    const double ff = frac_uncert( p.energy );
+
+    BOOST_CHECK_CLOSE( r.measured, m, 1.0e-6 );
+    BOOST_CHECK_CLOSE( r.fit, f, 1.0e-6 );
+    BOOST_CHECK_CLOSE( r.measFracUncert, fm, 1.0e-4 );
+    BOOST_CHECK_CLOSE( r.fitFracUncert, ff, 1.0e-3 );
+    BOOST_CHECK_CLOSE( r.relative, m/f - 1.0, 1.0e-3 );
+    BOOST_CHECK_CLOSE( r.relativeUncert, (m/f)*fm, 1.0e-3 );
+
+    const double meas_var = (m*fm)*(m*fm), fit_var = (f*ff)*(f*ff);
+    double expected_pull = (m - f) / std::sqrt( meas_var + fit_var );
+    if( used[i] && ((meas_var - fit_var/fit.birgeScale) > 1.0e-4*meas_var) )
+      expected_pull = (m - f) / std::sqrt( meas_var - fit_var/fit.birgeScale );
+    BOOST_CHECK_CLOSE( r.pull, expected_pull, 1.0e-2 );
+  }//for( the three points with a residual )
+
+  // The point fit to has the smaller (sigma_m^2 - sigma_f^2) variance: a larger pull than the + form
+  {
+    const double m = pts[0].efficiency, f = curve( pts[0].energy );
+    const double plus_form = (m - f) / std::sqrt( std::pow(m*res[0].measFracUncert, 2) + std::pow(f*res[0].fitFracUncert, 2) );
+    BOOST_CHECK_GT( res[0].pull, plus_form );
+    BOOST_CHECK_GT( res[0].pull, 0.0 );
+  }
+
+  // The point not fit to is low: a negative pull, from the + form
+  BOOST_CHECK_LT( res[1].relative, -0.09 );
+  BOOST_CHECK_LT( res[1].pull, 0.0 );
+
+  // The third point's own variance is smaller than the curve's: the fall-back, + form
+  {
+    const double m = pts[2].efficiency, f = curve( pts[2].energy );
+    const double meas_var = std::pow( m*res[2].measFracUncert, 2 );
+    const double fit_var = std::pow( f*res[2].fitFracUncert, 2 );
+    BOOST_REQUIRE_LT( meas_var, fit_var/fit.birgeScale );
+    BOOST_CHECK_CLOSE( res[2].pull, (m - f)/std::sqrt( meas_var + fit_var ), 1.0e-2 );
+  }
+
+  BOOST_CHECK( !res[3].valid() );
+  BOOST_CHECK( std::isnan( res[3].pull ) );
+
+  // No covariance: no curve uncertainty, and the pull is the measurement's alone
+  {
+    MakeDrfFit::EffFitResult no_cov = fit;
+    no_cov.covRowMajor.clear();
+    BOOST_CHECK_LT( MakeDrfCalc::efficiencyFracUncert( 661.7, no_cov ), 0.0 );
+    const std::vector<MakeDrfCalc::EffResidual> r = MakeDrfCalc::efficiencyResiduals( pts, no_cov );
+    BOOST_REQUIRE( r[0].valid() );
+    BOOST_CHECK( std::isnan( r[0].fitFracUncert ) );
+    const double m = pts[0].efficiency, f = curve( pts[0].energy );
+    BOOST_CHECK_CLOSE( r[0].pull, (m - f)/(m*r[0].measFracUncert), 1.0e-2 );
+    BOOST_CHECK( r[1].usedInFit );  //no flags given: all used
+  }
+
+  // No curve: nothing valid, but the flags are kept
+  {
+    MakeDrfFit::EffFitResult none;
+    const std::vector<MakeDrfCalc::EffResidual> r = MakeDrfCalc::efficiencyResiduals( pts, none, used );
+    for( size_t i = 0; i < r.size(); ++i )
+    {
+      BOOST_CHECK( !r[i].valid() );
+      BOOST_CHECK_EQUAL( r[i].usedInFit, used[i] );
+    }
+  }
+
+  // The same in MeV: residuals don't depend on the energy units the curve is fit in
+  {
+    const std::vector<float> truth = { -4.5f, 1.9f, -0.22f };
+    std::vector<MakeDrfFit::EffFitPoint> mev = make_eff_points( truth, 0.02, 0.0 );
+    for( MakeDrfFit::EffFitPoint &p : mev )
+      p.energy /= 1000.0f;
+    const MakeDrfFit::EffFitResult mev_fit = MakeDrfFit::performEfficiencyFit( mev, 3 );
+    const std::vector<MakeDrfCalc::EffResidual> r = MakeDrfCalc::efficiencyResiduals( mev, mev_fit );
+    BOOST_REQUIRE_EQUAL( r.size(), mev.size() );
+    for( const MakeDrfCalc::EffResidual &v : r )
+    {
+      BOOST_REQUIRE( v.valid() );
+      BOOST_CHECK_SMALL( v.relative, 1.0e-3 );
+      BOOST_CHECK_GT( v.fitFracUncert, 0.0 );
+    }
+  }
+
+  // A real fit to points exactly on a curve: every residual ~0
+  {
+    const std::vector<float> truth = { -4.5f, 1.9f, -0.22f };
+    const std::vector<MakeDrfFit::EffFitPoint> exact = make_eff_points( truth, 0.02, 0.0 );
+    const MakeDrfFit::EffFitResult exact_fit = MakeDrfFit::performEfficiencyFit( exact, 3 );
+    const std::vector<MakeDrfCalc::EffResidual> r = MakeDrfCalc::efficiencyResiduals( exact, exact_fit );
+    BOOST_REQUIRE_EQUAL( r.size(), exact.size() );
+    for( const MakeDrfCalc::EffResidual &v : r )
+    {
+      BOOST_REQUIRE( v.valid() );
+      BOOST_CHECK_SMALL( v.relative, 1.0e-3 );
+      BOOST_CHECK_SMALL( v.pull, 0.1 );
+    }
+  }
+}//test_efficiency_residuals
+
+
+/** Independent of how efficiencyResiduals computes it: with points scattered by exactly their
+ stated uncertainties, the pulls of the points the curve was fit to have unit variance (mean pull^2
+ ~ 1, over many fits).  The (sigma_m^2 + sigma_f^2) form would understate them (here ~0.65, the
+ curve's 3 terms taking out ~3/13 of the variance). */
+BOOST_AUTO_TEST_CASE( test_efficiency_residual_pulls_have_unit_variance )
+{
+  const std::vector<float> truth = { -4.5f, 1.9f, -0.22f };
+
+  double sum_pull2 = 0.0, sum_plus2 = 0.0;
+  size_t n = 0;
+  for( unsigned seed = 1; seed <= 300; ++seed )
+  {
+    const std::vector<MakeDrfFit::EffFitPoint> pts = make_eff_points( truth, 0.03, 0.03, seed );
+    const MakeDrfFit::EffFitResult fit = MakeDrfFit::performEfficiencyFit( pts, 3 );
+    const std::vector<MakeDrfCalc::EffResidual> res = MakeDrfCalc::efficiencyResiduals( pts, fit );
+    BOOST_REQUIRE_EQUAL( res.size(), pts.size() );
+
+    for( const MakeDrfCalc::EffResidual &r : res )
+    {
+      BOOST_REQUIRE( r.valid() && std::isfinite( r.pull ) && std::isfinite( r.fitFracUncert ) );
+      sum_pull2 += r.pull * r.pull;
+
+      const double plus = (r.measured - r.fit)
+                          / std::sqrt( std::pow( r.measured*r.measFracUncert, 2 ) + std::pow( r.fit*r.fitFracUncert, 2 ) );
+      sum_plus2 += plus * plus;
+      n += 1;
+    }
+  }//for( many noisy data sets )
+
+  const double mean_pull2 = sum_pull2 / n;
+  const double mean_plus2 = sum_plus2 / n;
+  BOOST_TEST_MESSAGE( "mean pull^2 = " << mean_pull2 << " (the + form: " << mean_plus2 << ")" );
+  BOOST_CHECK_GT( mean_pull2, 0.9 );
+  BOOST_CHECK_LT( mean_pull2, 1.1 );
+  BOOST_CHECK_LT( mean_plus2, 0.85 );
+}//test_efficiency_residual_pulls_have_unit_variance
 
 
 BOOST_AUTO_TEST_CASE( test_performEfficiencyFit_legacy_wrapper_matches_new )

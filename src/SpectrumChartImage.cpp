@@ -34,10 +34,23 @@
 #include <stdexcept>
 
 #include <Wt/WFont.h>
+#include <Wt/WBrush.h>
+#include <Wt/WRectF.h>
+#include <Wt/WConfig.h>
+#include <Wt/WString.h>
 #include <Wt/WPainter.h>
 #include <Wt/WSvgImage.h>
 #include <Wt/WPaintDevice.h>
+#include <Wt/WVectorImage.h>
+#include <Wt/WCanvasPaintDevice.h>
 #include <Wt/Chart/WDataSeries.h>
+
+#if( INTERSPEC_RASTER_NATIVE && !defined(__APPLE__) )
+#if( !defined(WT_HAS_WRASTERIMAGE) )
+#error "INTERSPEC_RASTER_BACKEND=Native needs CoreGraphics (Apple) or a Wt built with WRasterImage"
+#endif
+#include <Wt/WRasterImage.h>
+#endif
 
 #include "SpecUtils/SpecFile.h"
 #include "SpecUtils/EnergyCalibration.h"
@@ -49,6 +62,14 @@
 #include "InterSpec/ReferenceLineInfo.h"
 #include "InterSpec/SpectrumDataModel.h"
 #include "InterSpec/SpectrumChartImage.h"
+
+#if( INTERSPEC_RASTER_NATIVE && defined(__APPLE__) )
+#include "InterSpec/CGPaintDevice.h"
+#endif
+
+#if( INTERSPEC_RASTER_PLUTOVG )
+#include "InterSpec/PlutoPaintDevice.h"
+#endif
 
 using namespace std;
 using namespace Wt;
@@ -422,6 +443,52 @@ void setRasterRenderer( RasterRenderer renderer )
 }
 
 
+void setDefaultRasterRenderer()
+{
+#if( INTERSPEC_RASTER_PLUTOVG )
+  setRasterRenderer( []( const int width, const int height, const std::string &format,
+                         const WColor &background,
+                         const std::function<void( WPaintDevice & )> &paint ) -> std::string {
+    // plutovg shares one font face (and its glyph cache) between canvases, so draw one at a time.
+    static std::mutex s_pluto_mutex;
+    std::lock_guard<std::mutex> lock( s_pluto_mutex );
+    PlutoPaintDevice device( width, height, background );
+    paint( device );
+    return device.encode( format );
+  } );
+#elif( INTERSPEC_RASTER_NATIVE && defined(__APPLE__) )
+  setRasterRenderer( []( const int width, const int height, const std::string &format,
+                         const WColor &background,
+                         const std::function<void( WPaintDevice & )> &paint ) -> std::string {
+    CGPaintDevice device( width, height );
+    device.fill( background );
+    paint( device );
+    return device.encode( format );
+  } );
+#elif( INTERSPEC_RASTER_NATIVE )
+  setRasterRenderer( []( const int width, const int height, const std::string &format,
+                         const WColor &background,
+                         const std::function<void( WPaintDevice & )> &paint ) -> std::string {
+    if( (format != "png") && (format != "jpeg") )
+      throw std::runtime_error( "Rendering " + format + " images is not supported." );
+
+    // Wt's Direct2D WRasterImage only writes a JPEG for the type "jpg" (anything else gives a PNG).
+    WRasterImage image( (format == "jpeg") ? "jpg" : "png", WLength( width ), WLength( height ) );
+    {
+      // The image starts out transparent.
+      WPainter p( &image );
+      p.fillRect( WRectF( 0, 0, width, height ), WBrush( background ) );
+    }
+    paint( image );
+
+    std::ostringstream out;
+    image.write( out );
+    return out.str();
+  } );
+#endif
+}//void setDefaultRasterRenderer()
+
+
 bool canRenderRaster()
 {
   std::lock_guard<std::mutex> lock( ns_raster_renderer_mutex );
@@ -430,8 +497,12 @@ bool canRenderRaster()
 
 
 std::string renderImage( const int width, const int height, const std::string &format,
-                         const std::function<void( Wt::WPaintDevice & )> &paint )
+                         const std::function<void( Wt::WPaintDevice & )> &paint,
+                         const Wt::WColor &input_background )
 {
+  // A default WColor is opaque black to the paint devices; it means white here, as in the browser.
+  const WColor background = input_background.isDefault() ? WColor( 255, 255, 255 ) : input_background;
+
   if( (width <= 0) || (height <= 0) )
     throw std::runtime_error( "Invalid image size." );
 
@@ -453,7 +524,46 @@ std::string renderImage( const int width, const int height, const std::string &f
   if( !renderer )
     throw std::runtime_error( "Rendering " + format + " images is not available in this build." );
 
-  return renderer( width, height, format, paint );
+  return renderer( width, height, format, background, paint );
 }//renderImage(...)
+
+
+double estimatedTextWidth( const Wt::WString &text, const double font_px )
+{
+  // Count UTF-8 code points, so the estimate is the same on every platform.
+  const std::string utf8 = text.toUTF8();
+  const size_t num_chars = std::count_if( begin(utf8), end(utf8), []( const char c ){
+    return ((static_cast<unsigned char>( c ) & 0xC0) != 0x80);
+  } );
+
+  // Digits are 0.556 em in Helvetica/Arial, but 0.636 em in DejaVu Sans - the sans-serif of many Linux
+  //  browsers (and the only font in the HTTP MCP container), and plutovg's font.
+  return 0.65 * font_px * num_chars;
+}//estimatedTextWidth(...)
+
+
+double textWidth( Wt::WPainter &painter, const Wt::WString &text )
+{
+  // Vector and canvas devices only describe the text; the browser draws it, with its own fonts.
+  WPaintDevice * const device = painter.device();
+  const bool measures = device
+                        && device->features().test( PaintDeviceFeatureFlag::FontMetrics )
+                        && !dynamic_cast<const WVectorImage *>( device )
+                        && !dynamic_cast<const WCanvasPaintDevice *>( device );
+  if( measures )
+    return device->measureText( text ).width();
+
+  return estimatedTextWidth( text, painter.font().sizeLength( 12 ).toPixels() );
+}//textWidth(...)
+
+
+double textWidth( Wt::WPainter &painter, const Wt::WString &text, const Wt::WFont &font )
+{
+  painter.save();
+  painter.setFont( font );
+  const double width = textWidth( painter, text );
+  painter.restore();
+  return width;
+}//textWidth(...)
 
 }//namespace SpectrumChartImage

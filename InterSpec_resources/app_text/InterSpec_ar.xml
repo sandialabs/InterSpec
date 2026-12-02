@@ -83,6 +83,7 @@
   <message id="x-ray">الأشعة السينية</message>
   <message id="Live Time">الوقت الحي</message>
   <message id="Real Time">الوقت الحقيقي</message>
+  <message id="Speed">السرعة</message>
   <message id="Geometry">الهندسة</message>
   <message id="Load">تحميل</message>
   <message id="Mass">الكتلة</message>
@@ -157,7 +158,7 @@
   <message id="window-title-select-det-eff-fcn">اختيار دالة استجابة الكاشف</message>
   <message id="window-title-add-fwhm">إضافة العرض نصف الأقصى إلى دالة استجابة الكاشف</message>
   <message id="window-title-create-drf">إنشاء دالة استجابة الكاشف</message>
-  <message id="window-title-file-parameters">معاملات الملف</message>
+  <message id="window-title-file-meta-info">معلومات الملف الوصفية</message>
   <message id="window-title-energy-range-sum">مجموع نطاق الطاقة</message>
   <message id="window-title-external-rid">التعرف الخارجي</message>
   <message id="window-title-license-credit">إخلاء المسؤولية والتراخيص والائتمان والاتصال</message>
@@ -269,6 +270,8 @@
   <message id="app-mi-tt-view-rid">يظهر نتائج تحليل التعرف للكاشف المضمنة في ملف الطيف.</message>
   <message id="app-mi-view-img">إظهار الصور</message>
   <message id="app-mi-tt-view-img">يظهر الصور المضمنة في ملف الطيف.</message>
+  <message id="app-mi-view-file-meta">معلومات الملف الوصفية</message>
+  <message id="app-mi-tt-view-file-meta">عرض المعلومات الوصفية لملف الطيف - الجهاز وأوقات القياس والمواقع والملاحظات وتحذيرات القراءة ونتائج التعريف من الجهاز - وتحريرها اختياريًا.</message>
   <message id="app-mi-view-feature-markers">علامات الميزات...</message>
   <message id="app-mi-view-hide-feature-markers">إخفاء علامات الميزات</message>
   <message id="app-mi-view-enable-dynamic-ref-lines">إظهار الخطوط المرجعية الديناميكية</message>
@@ -321,8 +324,6 @@
   <message id="app-mi-tt-tools-select-drf">يسمح للمستخدم بتغيير دالة استجابة الكاشف.</message>
   <message id="app-mi-tools-make-drf">إنشاء استجابة الكاشف</message>
   <message id="app-mi-tt-tools-make-drf">إنشاء دالة استجابة الكاشف من بيانات التوصيف.</message>
-  <message id="app-mi-tools-file-par">معاملات الملف</message>
-  <message id="app-mi-tt-tools-file-par">يسمح للمستخدم بعرض/تحرير معاملات الملف. إذا لم يتمكن التطبيق من عرض حساب النشاط، استخدم هذه الأداة لتوفير المعاملات التي لم يوفرها الملف الأصلي؛ يحتاج <code>InterSpec</code> لجميع المعاملات لحساب النشاط.</message>
   <message id="app-mi-tools-en-sum">مجموع نطاق الطاقة</message>
   <message id="app-mi-tt-tools-en-sum">يجمع عدد أشعة جاما في منطقة الاهتمام (ROI). يمكن أيضًا الوصول إليه بالنقر بالزر الأيسر والسحب فوق ROI أثناء الضغط على مفتاحي <kbd><b>ALT</b></kbd> و <kbd><b>SHIFT</b></kbd>.</message>
   <message id="app-mi-tools-query">أداة استعلام الملف</message>

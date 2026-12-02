@@ -352,4 +352,15 @@
   <message id="sfm-col-n-dets">N-Dets.</message>
   <message id="sfm-col-loaded">লোডed</message>
   <message id="sfm-col-file-rid">File RID</message>
+  <message id="sfm-col-title">শিরোনাম</message>
+  <message id="sfm-col-gam-cps">গামা CPS</message>
+  <message id="sfm-col-neut-cps">নিউট্রন CPS</message>
+  <message id="sfm-col-src-type">বর্ণালির ধরন</message>
+  <message id="sfm-col-n-channels">চ্যানেল</message>
+  <message id="sfm-col-instrument">যন্ত্র</message>
+  <message id="sfm-col-serial-num">সিরিয়াল নম্বর</message>
+  <message id="sfm-col-location">অবস্থান</message>
+  <message id="smm-tt-columns-menu">টেবিলে কোন কলাম দেখাবে তা বেছে নিন।</message>
+  <message id="smm-undo-rename-file">বর্ণালি ফাইলের নাম বদলান</message>
+  <message id="smm-undo-set-title">বর্ণালির শিরোনাম সেট করুন</message>
 </messages>

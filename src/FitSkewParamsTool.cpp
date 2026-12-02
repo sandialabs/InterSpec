@@ -68,58 +68,6 @@ using namespace std;
 using namespace Wt;
 
 
-namespace
-{
-  /** Refits each ROI of `peaks` with the skew held at its current values; returns, for each input peak
-   (in the same order), its refit peak - or nullptr where its ROI could not be refit.
-   */
-  vector<shared_ptr<const PeakDef>> refit_peaks_with_fixed_skew( const shared_ptr<const SpecUtils::Measurement> &data,
-                                                                 const shared_ptr<const DetectorPeakResponse> &drf,
-                                                                 const vector<shared_ptr<const PeakDef>> &peaks,
-                                                                 const PeakFitUtils::CoarseResolutionType det_type )
-  {
-    // Copies of the peaks, with the skew not fit, grouped by ROI (as indices into `peaks`)
-    vector<shared_ptr<const PeakDef>> fixed_skew( peaks.size() );
-    map<shared_ptr<const PeakContinuum>, vector<size_t>> roi_indices;
-    for( size_t i = 0; i < peaks.size(); ++i )
-    {
-      const shared_ptr<PeakDef> peak = make_shared<PeakDef>( *peaks[i] );
-      for( size_t k = 0; k < PeakDef::num_skew_parameters( peak->skewType() ); ++k )
-        peak->setFitFor( PeakDef::CoefficientType( PeakDef::SkewPar0 + k ), false );
-      fixed_skew[i] = peak;
-      roi_indices[peak->continuum()].push_back( i );
-    }//for( size_t i = 0; i < peaks.size(); ++i )
-
-    vector<shared_ptr<const PeakDef>> answer( peaks.size() );
-    if( !data )
-      return answer;
-
-    for( pair<const shared_ptr<const PeakContinuum>, vector<size_t>> &roi : roi_indices )
-    {
-      vector<size_t> &indices = roi.second;
-      std::sort( begin(indices), end(indices), [&fixed_skew]( const size_t lhs, const size_t rhs ){
-        return fixed_skew[lhs]->mean() < fixed_skew[rhs]->mean();
-      } );
-
-      vector<shared_ptr<const PeakDef>> roi_peaks;
-      for( const size_t index : indices )
-        roi_peaks.push_back( fixed_skew[index] );
-
-      vector<shared_ptr<const PeakDef>> refit
-        = refitPeaksThatShareROI( data, drf, roi_peaks, det_type, PeakFitLM::SmallRefinementOnly );
-      if( refit.size() != roi_peaks.size() )
-        continue;
-
-      std::sort( begin(refit), end(refit), &PeakDef::lessThanByMeanShrdPtr );
-      for( size_t i = 0; i < indices.size(); ++i )
-        answer[indices[i]] = refit[i];
-    }//for( loop over ROIs )
-
-    return answer;
-  }//refit_peaks_with_fixed_skew(...)
-}//namespace
-
-
 FitSkewParamsTool::FitSkewParamsTool( InterSpec *viewer, std::vector<FitSkewSpectrumInput> drfSpectra )
   : WContainerWidget(),
     m_viewer( viewer ),
@@ -586,33 +534,12 @@ void FitSkewParamsTool::updateSkewParamRows()
   const shared_ptr<const DetectorPeakResponse> drf = meas ? meas->detector() : nullptr;
   const shared_ptr<const PeakFitDetPrefs> drfPrefs = drf ? drf->peakFitDetPrefs() : nullptr;
   const bool measPrefsMatch = measPrefs && (measPrefs->m_peak_skew_type == skewType);
-  const bool isGadras = (skewType == PeakDef::SkewType::GadrasGeneric)
-                        || (skewType == PeakDef::SkewType::GadrasCZT);
 
-  // The GADRAS powers (their energy dependence) are fit by default only when the peaks, of all the
-  //  spectra, can pin them down: more than one ROI, spanning at least the 100 keV PeakFitLM requires
-  //  for energy dependence.
-  bool peaksSpanEnergy = false;
-  if( isGadras )
-  {
-    size_t nrois = 0;
-    bool havePeak = false;
-    double minEnergy = 0.0, maxEnergy = 0.0;
-    for( const size_t index : spectraToFit() )
-    {
-      set<shared_ptr<const PeakContinuum>> rois;
-      for( const shared_ptr<const PeakDef> &peak : m_spectra[index].peaks )
-      {
-        rois.insert( peak->continuum() );
-        minEnergy = havePeak ? (std::min)( minEnergy, peak->mean() ) : peak->mean();
-        maxEnergy = havePeak ? (std::max)( maxEnergy, peak->mean() ) : peak->mean();
-        havePeak = true;
-      }
-      nrois += rois.size();
-    }//for( const size_t index : spectraToFit() )
-
-    peaksSpanEnergy = (nrois > 1) && ((maxEnergy - minEnergy) >= 100.0);
-  }//if( isGadras )
+  // The peaks of all the spectra the shape is fit to: whether they span enough energy to fit the
+  //  GADRAS powers (how the tails change with energy) by default
+  vector<shared_ptr<const PeakDef>> fitPeaks;
+  for( const size_t index : spectraToFit() )
+    fitPeaks.insert( end(fitPeaks), begin(m_spectra[index].peaks), end(m_spectra[index].peaks) );
 
   for( size_t p = 0; p < nparams; ++p )
   {
@@ -632,12 +559,7 @@ void FitSkewParamsTool::updateSkewParamRows()
                               std::nullopt );
     }
 
-    // Fitting across the whole spectrum is what can pin down the GADRAS powers (their energy
-    //  dependence), so they are fit by default here too.
-    const bool fitByDefault = PeakDef::skew_parameter_fit_by_default( skewType, coefType )
-          || (peaksSpanEnergy && ((coefType == PeakDef::CoefficientType::SkewPar2)
-                                  || (coefType == PeakDef::CoefficientType::SkewPar3)));
-    m_paramsGrid->setFit( p, fitByDefault );
+    m_paramsGrid->setFit( p, PeakDef::skew_parameter_fit_by_default( skewType, coefType, fitPeaks ) );
   }//for( each skew param )
 }//void updateSkewParamRows()
 
@@ -773,31 +695,16 @@ void FitSkewParamsTool::doFit()
     spectra.push_back( std::move(spectrum) );
   }//for( const size_t index : m_fitSpectrumIndices )
 
-  // The refinement fit below keeps the starting skew as given, but a fit could never leave both
-  //  GADRAS tail amplitudes at zero (e.g., the shipped generic GADRAS detectors) - so start from the
-  //  defaults instead.  GADRAS skew has no energy dependence, so all peaks have the same values.
-  if( !allPeaks.empty() && (nparams > 0) )
+  // The refinement fit below keeps the starting skew as given, but a fit could never leave both GADRAS
+  //  tail amplitudes at zero (e.g., the shipped generic GADRAS detectors) - so start from the defaults
+  //  instead.  Only for GADRAS, as when a refinement kept the skew near its start.  (A joint fit's
+  //  shared skew now has its whole range, but whether another type's stationary start - Double
+  //  Bortel's single tail - should also be moved has not been measured.)
+  if( (skewType == PeakDef::SkewType::GadrasGeneric) || (skewType == PeakDef::SkewType::GadrasCZT) )
   {
-    vector<double> startValues( nparams, 0.0 );
-    vector<bool> isFit( nparams, false );
-    for( size_t p = 0; p < nparams; ++p )
-    {
-      const PeakDef::CoefficientType coefType = PeakDef::CoefficientType( PeakDef::SkewPar0 + p );
-      startValues[p] = allPeaks.front()->coefficient( coefType );
-      isFit[p] = allPeaks.front()->fitFor( coefType );
-    }
-
-    const vector<double> origValues = startValues;
-    PeakDef::avoid_stationary_skew_start( skewType, startValues, isFit );
-    if( startValues != origValues )
-    {
-      for( const shared_ptr<PeakDef> &peak : allPeaks )
-      {
-        for( size_t p = 0; p < nparams; ++p )
-          peak->set_coefficient( startValues[p], PeakDef::CoefficientType( PeakDef::SkewPar0 + p ) );
-      }
-    }//if( moved off the stationary point )
-  }//if( !allPeaks.empty() )
+    for( const shared_ptr<PeakDef> &peak : allPeaks )
+      PeakDef::avoid_stationary_skew_start( *peak );
+  }
 
   // Get detector type
   shared_ptr<const SpecMeas> meas
@@ -805,8 +712,9 @@ void FitSkewParamsTool::doFit()
   shared_ptr<const PeakFitDetPrefs> prefs = meas ? meas->peakFitDetPrefs() : nullptr;
   assert( prefs || isDrfMode() );
 
-  optional<PeakFitUtils::CoarseResolutionType> resType = PeakFitUtils::CoarseResolutionType::Unknown;
-  if( prefs )
+  // Without a known type from the prefs, leave it empty so the fit classifies from the peaks being fit.
+  optional<PeakFitUtils::CoarseResolutionType> resType;
+  if( prefs && (prefs->m_det_type != PeakFitUtils::CoarseResolutionType::Unknown) )
     resType = prefs->m_det_type;
 
   // Capture data for background thread
@@ -1028,10 +936,10 @@ void FitSkewParamsTool::acceptResults()
     for( const FitSkewSpectrumInput &input : m_drfInputs )
     {
       const PeakFitUtils::CoarseResolutionType detType
-        = skewPrefs ? skewPrefs->m_det_type : PeakFitUtils::coarse_det_type( input.spectrum, meas );
+        = PeakFitUtils::effective_det_type( skewPrefs, input.spectrum, meas );
       const vector<shared_ptr<const PeakDef>> withSkew = applySkewToPeaks( input.allPeaks );
       const vector<shared_ptr<const PeakDef>> refit
-        = refit_peaks_with_fixed_skew( input.spectrum, drf, withSkew, detType );
+        = refitPeaksWithFixedSkew( input.spectrum, drf, withSkew, detType );
       assert( refit.size() == input.allPeaks.size() );
 
       for( size_t i = 0; (i < refit.size()) && (i < input.allPeaks.size()); ++i )
@@ -1056,13 +964,13 @@ void FitSkewParamsTool::acceptResults()
     UndoRedoManager::PeakModelChange peak_undo_creator;
 
     const PeakFitUtils::CoarseResolutionType skewDetType
-      = skewPrefs ? skewPrefs->m_det_type : PeakFitUtils::coarse_det_type( data, meas);
+      = PeakFitUtils::effective_det_type( skewPrefs, data, meas );
 
     // Apply fitted skew parameters to copies of the existing analysis peaks, and refit each ROI; a
     //  ROI that could not be refit keeps the new skew, as is.
     const vector<shared_ptr<const PeakDef>> existing( currentPeaks->begin(), currentPeaks->end());
     const vector<shared_ptr<const PeakDef>> withSkew = applySkewToPeaks( existing);
-    const vector<shared_ptr<const PeakDef>> refit = refit_peaks_with_fixed_skew( data, drf, withSkew, skewDetType );
+    const vector<shared_ptr<const PeakDef>> refit = refitPeaksWithFixedSkew( data, drf, withSkew, skewDetType );
     assert( refit.size() == withSkew.size() );
 
     vector<shared_ptr<const PeakDef>> allRefit;
@@ -1163,7 +1071,7 @@ void FitSkewParamsTool::handleRoiDrag( double new_lower, double new_upper, doubl
       dragFitPrefs = dragMeas->detector() ? dragMeas->detector()->peakFitDetPrefs() : nullptr;
     assert( dragFitPrefs);
     const PeakFitUtils::CoarseResolutionType dragDetType
-      = dragFitPrefs ? dragFitPrefs->m_det_type : PeakFitUtils::coarse_det_type( spectrum, dragMeas);
+      = PeakFitUtils::effective_det_type( dragFitPrefs, spectrum, dragMeas );
 
     const vector<shared_ptr<const PeakDef>> refitPeaks
       = refitPeaksThatShareROI_LM( spectrum, detector, roiPeaks,
@@ -1376,7 +1284,7 @@ void FitSkewParamsTool::changeContinuumTypeNearEnergy( double energy, int contin
       contFitPrefs = contMeas->detector() ? contMeas->detector()->peakFitDetPrefs() : nullptr;
     assert( contFitPrefs);
     const PeakFitUtils::CoarseResolutionType contDetType
-      = contFitPrefs ? contFitPrefs->m_det_type : PeakFitUtils::coarse_det_type( spectrum, contMeas);
+      = PeakFitUtils::effective_det_type( contFitPrefs, spectrum, contMeas );
 
     const vector<shared_ptr<const PeakDef>> refitPeaks
       = refitPeaksThatShareROI_LM( spectrum, detector, roiPeaks,

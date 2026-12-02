@@ -30,11 +30,21 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include <limits>
 #include <cstdint>
 
 #include <Wt/WContainerWidget.h>
 
 struct ColorTheme;
+
+/** Whether the DRF charts plot the measured points the efficiency curve was NOT fit to (hollow, and
+ off-scale ones in a lane at the edge of the plot): what callers pass to DrfChart::setShowUnusedPoints
+ and MakeDrfChart::FitImageInput::showUnusedPoints.  The charts themselves draw them when asked (so
+ that code is always compiled and tested); this decides whether the application asks.
+ */
+#ifndef PLOT_UNUSED_EFF_POINTS
+#define PLOT_UNUSED_EFF_POINTS 0
+#endif
 class DetectorPeakResponse;
 
 namespace Wt
@@ -44,7 +54,11 @@ namespace Wt
 }
 
 /** A measured data point drawn on a DrfChart: an efficiency marker with error bar on the left
- axis, and/or a FWHM marker on the right axis (a value <= 0 draws nothing on that axis). */
+ axis, and/or a FWHM marker on the right axis (a value <= 0 draws nothing on that axis).
+
+ Points with a residual (see MakeDrfCalc::efficiencyResiduals - the chart never computes one) are
+ also drawn in a residual strip under the efficiency plot; the strip shows when any point has one.
+ */
 struct DrfChartPoint
 {
   double energy = 0.0;               //keV
@@ -52,6 +66,14 @@ struct DrfChartPoint
   double fwhm = 0.0, fwhmUncert = 0.0;
   std::string label;                 //tooltip text, e.g. "Cs137 661.7 keV: 12345 counts"
   std::string color;                 //CSS color, or empty for the default
+
+  /** Whether the efficiency curve was fit to this point; drawn hollow when not. */
+  bool usedInFit = true;
+
+  /** measured/curve - 1, its error bar, and the pull (in sigma); NaN when there is none. */
+  double residual = std::numeric_limits<double>::quiet_NaN();
+  double residualUncert = std::numeric_limits<double>::quiet_NaN();
+  double pull = std::numeric_limits<double>::quiet_NaN();
 };//struct DrfChartPoint
 
 
@@ -72,8 +94,10 @@ protected:
 
   std::shared_ptr<const DetectorPeakResponse> m_detector;
 
-  /** A second detector drawn dashed for comparison (#setReferenceDetector), or null. */
+  /** A second detector drawn dashed for comparison (#setReferenceDetector), or null; and its legend
+   label (empty for none). */
   std::shared_ptr<const DetectorPeakResponse> m_reference;
+  Wt::WString m_referenceLabel;
 
   /** Whether to draw the per-angle response curves (only meaningful when the
    detector has a Monte-Carlo / transfer parameterized response). */
@@ -151,10 +175,11 @@ protected:
   /** The measured-point overlay and its options, held for the same reason as #m_xRangeSet: the
    client-side object is rebuilt empty whenever a stub becomes a real element, so everything the
    chart is showing has to be re-sendable.  #m_dataPointsJs is the serialized array literal
-   #setDataPoints last built. */
+   #setDataPoints last built (with its pending flag), the arguments to the JS call. */
   std::string m_dataPointsJs;
   bool m_showEffPoints, m_showFwhmPoints;
   bool m_keepZoom;
+  bool m_showUnusedPoints;
   double m_dataRangeLow, m_dataRangeHigh;
   
   std::map<std::string,Wt::WCssTextRule *> m_cssRules;
@@ -194,12 +219,19 @@ public:
 
   /** Sets (or, with nullptr, clears) a second detector to draw dashed under the first, e.g. the
    detector in use while another is previewed.  Only its efficiency and FWHM curves are drawn.
+   With a `label`, the dashed efficiency curve gets a legend entry saying what it is.
    */
-  void setReferenceDetector( std::shared_ptr<const DetectorPeakResponse> det );
+  void setReferenceDetector( std::shared_ptr<const DetectorPeakResponse> det,
+                             const Wt::WString &label = Wt::WString() );
 
   /** Sets (or, with an empty vector, clears) measured data points to draw over the curves - the
-   efficiency points the Create DRF tool fits, with error bars, and their FWHM markers. */
-  void setDataPoints( const std::vector<DrfChartPoint> &points );
+   efficiency points the Create DRF tool fits, with error bars, and their FWHM markers - and, for
+   points with a residual, the residual strip under the efficiency plot.
+
+   @param residualsPending A fit is under way whose residuals will follow: a strip already shown
+          keeps its room (empty) until then, instead of collapsing and coming back.
+   */
+  void setDataPoints( const std::vector<DrfChartPoint> &points, const bool residualsPending = false );
 
   /** Show/hide the efficiency markers, and the FWHM markers, of #setDataPoints. */
   void setShowEfficiencyPoints( const bool show );
@@ -212,6 +244,10 @@ public:
   /** When true, #updateChart keeps the current x-axis zoom rather than resetting it to the new
    detectors energy range - for a chart whose detector is re-pushed after every re-fit. */
   void setKeepZoomOnUpdate( const bool keep );
+
+  /** Whether the points of #setDataPoints the curve was not fit to (DrfChartPoint::usedInFit false)
+   are drawn; true by default.  See PLOT_UNUSED_EFF_POINTS. */
+  void setShowUnusedPoints( const bool show );
 
 protected:
   /** Computes whatever chart data is out of date (see #m_detectorSerial) and pushes it to the client

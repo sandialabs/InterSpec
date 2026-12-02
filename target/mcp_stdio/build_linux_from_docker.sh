@@ -76,10 +76,11 @@ cmake -S "${InterSpecCodePath}/target/mcp_stdio" -B "${BuildDir}" -G "Unix Makef
   -DCURL_INCLUDE_DIR=/usr/include \
   ${LAUNCHER_ARGS[@]+"${LAUNCHER_ARGS[@]}"}
 
-cmake --build "${BuildDir}" --target InterSpecMcpStdio test_quickjs_sandbox --parallel "$(nproc)"
+cmake --build "${BuildDir}" --target InterSpecMcpStdio test_quickjs_sandbox test_chart_image_render --parallel "$(nproc)"
 
-# The sandbox the assistant's run_javascript runs in; a security boundary, so worth the one link.
-ctest --test-dir "${BuildDir}" -R quickjs_sandbox --output-on-failure
+# The sandbox the assistant's run_javascript runs in (a security boundary, so worth the one link), and
+#  chart images with the plutovg raster backend.
+ctest --test-dir "${BuildDir}" -R "quickjs_sandbox|chart_image_render" --output-on-failure
 
 rm -rf "${InstallDir}/InterSpec-mcp-stdio"
 cmake --install "${BuildDir}" --component McpStdio --prefix "${InstallDir}/InterSpec-mcp-stdio"

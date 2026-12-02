@@ -373,6 +373,18 @@
     </li>    
     {% endif %} <!-- if ActShieldFitSetup.FitOptions.DecayDuringMeasurement -->
 
+    {% if ActShieldFitSetup.FitOptions.CorrectForCascadeSumming %}
+    <li>
+        Predicted peak counts are corrected for true-coincidence (cascade) summing.
+    </li>
+    {% endif %}
+
+    {% if existsIn(ActShieldFitSetup.FitOptions,"CorrectForRandomSumming") and ActShieldFitSetup.FitOptions.CorrectForRandomSumming %}
+    <li>
+        Predicted peak counts are corrected for random (pile-up) summing{% if exists("RandomSumming") %}, with a resolving time of {{ RandomSumming.TimeStr }}{% if RandomSumming.TimeWasFit %}{{ " (fit)" }}{% endif %}{% endif %}.
+    </li>
+    {% endif %}
+
     {% if exists("background") %}
       <li>
       {% if ActShieldFitSetup.FitOptions.BackgroundPeakSubtract %}
@@ -474,6 +486,54 @@ Activities back-decayed to {% if BackDecay.RefTimeIsValid %}{{ BackDecay.RefTime
 {% endif %}
 {% endif %}
 </div> <!-- <div id="BackDecay"> -->
+## endif
+
+## if exists("RandomSumming")
+
+<div id="RandomSumming" style="margin-top: 25px">
+Random (pile-up) summing: a resolving time of {{ RandomSumming.TimeStr }} {% if RandomSumming.TimeWasFit %}(fit from the sum peaks){% else %}(as entered){% endif %}, with a recorded count rate of {{ RandomSumming.TotalRateStr }} cps, takes {{ RandomSumming.LossPercentStr }}% of each peak's counts.
+{% if RandomSumming.HasSumPeaks %}
+<div class="TableScroll">
+<table class="RandomSumSummary ResultTable">
+    <thead><tr>
+        <th>Energy (keV)</th>
+        <th>Sum of (keV)</th>
+        <th>Source</th>
+        <th>Observed</th>
+        <th title="Counts from random summing, tau*K">Random</th>
+        <th title="Counts from decay cascades of the fit nuclides">Cascade</th>
+        <th title="Counts from real lines of the fit nuclides at this energy">Lines</th>
+        <th>Predicted</th>
+        <th>&sigma; off</th>
+        <th title="The resolving time that would make random summing account for what the peak has beyond its cascade and line counts">Implied time (&mu;s)</th>
+    </tr></thead>
+    <tbody>
+## for sp in RandomSumming.SumPeaks
+  <tr>
+    <td>{{ sp.EnergyStr }}</td>
+    <td>{{ sp.SumEnergiesStr }}</td>
+    <td>{{ sp.Label }}</td>
+    <td>{{ sp.ObservedCountsStr }} &plusmn; {{ sp.ObservedUncertStr }}</td>
+    <td>{{ sp.RandomCountsStr }}</td>
+    <td>{{ sp.CascadeCountsStr }}</td>
+    <td>{{ sp.LineCountsStr }}</td>
+    <td>{{ sp.PredictedCountsStr }}</td>
+    <td>{{ sp.NumSigmaOffStr }}</td>
+    <td>{% if sp.HasImpliedTime %}{{ sp.ImpliedTimeStr }}{% endif %}</td>
+  </tr>
+## endfor
+    </tbody>
+</table>
+</div>
+{% endif %}
+{% if RandomSumming.HasNotes %}
+<ul>
+## for msg in RandomSumming.Notes
+  <li>{{ msg }}</li>
+## endfor
+</ul>
+{% endif %}
+</div> <!-- <div id="RandomSumming"> -->
 ## endif
 
 {% if exists("HasActivityUncertBreakdown") and HasActivityUncertBreakdown %}
@@ -582,6 +642,9 @@ Activity uncertainty breakdown:
 {% if exists("ActShieldFitSetup") and ActShieldFitSetup.FitOptions.CorrectForCascadeSumming %}
         <th title="True-coincidence (cascade) summing multiplier applied to the predicted counts (summing-out x1 + summing-in)">Cascade mult.</th>
 {% endif %}
+{% if exists("ActShieldFitSetup") and existsIn(ActShieldFitSetup.FitOptions,"CorrectForRandomSumming") and ActShieldFitSetup.FitOptions.CorrectForRandomSumming %}
+        <th title="Random (pile-up) summing: the fraction of the predicted line counts not lost to summing, and the random-sum counts summed into the peak">Random sum</th>
+{% endif %}
       </tr>
     </thead>
     <tbody>
@@ -609,6 +672,9 @@ Activity uncertainty breakdown:
 {% endif %}
 {% if exists("ActShieldFitSetup") and ActShieldFitSetup.FitOptions.CorrectForCascadeSumming %}
         <td>{% if existsIn(peak,"CascadeCorrection") %}{{ peak.CascadeCorrection.NetMultStr }} (out {{ peak.CascadeCorrection.SummingOutStr }}, in +{{ peak.CascadeCorrection.SummingInStr }}){% endif %}</td>
+{% endif %}
+{% if exists("ActShieldFitSetup") and existsIn(ActShieldFitSetup.FitOptions,"CorrectForRandomSumming") and ActShieldFitSetup.FitOptions.CorrectForRandomSumming %}
+        <td>{% if existsIn(peak,"RandomSumCorrection") %}x{{ peak.RandomSumCorrection.LossMultStr }}{% if peak.RandomSumCorrection.SumInCounts > 0 %}, +{{ peak.RandomSumCorrection.SumInCountsStr }}{% endif %}{% endif %}</td>
 {% endif %}
       </tr>
 ##endfor

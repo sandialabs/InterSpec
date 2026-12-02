@@ -1659,7 +1659,8 @@ pair<bool,Wt::WString> BatchGuiActShieldAnaWidget::canDoAnalysis() const
   if( !peaks || peaks->empty() )
     return {false, WString::tr("bgw-no-ana-act-shield-no-peaks-in-exemplar")};
 
-  const rapidxml::xml_document<char> *shielding_source_model = exemplar->shieldingSourceModel();
+  const shared_ptr<const rapidxml::xml_document<char>> shielding_source_model
+                                                      = exemplar->shieldingSourceModel( exemplar_samples );
   if( !shielding_source_model )
     return {false, WString::tr("bgw-no-ana-act-shield-no-act-fit-model")};
 
@@ -2336,7 +2337,8 @@ std::pair<bool,Wt::WString> BatchGuiIsotopicsByNuclidesWidget::canDoAnalysis() c
     if( !exemplar )
       return { false, WString::tr("bgw-no-ana-iso-no-state-or-exemplar") };
 
-    unique_ptr<RelActCalcAuto::RelActAutoGuiState> state = exemplar->getRelActAutoGuiState();
+    unique_ptr<RelActCalcAuto::RelActAutoGuiState> state
+                                    = exemplar->getRelActAutoGuiState( std::get<2>( exemplar_info ) );
     if( !state )
       return { false, WString::tr("bgw-no-ana-iso-no-state-in-exemplar") };
 

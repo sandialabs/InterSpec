@@ -41,6 +41,13 @@
   <message id="rpd-tt-cascade-dist">Assumed source-to-detector-face distance for the coincidence-summing estimate; closer distances give more summing.  Enter a distance with units, e.g. 2.54 cm.</message>
   <message id="rpd-warn-cascade-example-drf">No detector; summing uses an example HPGe efficiency.</message>
   <message id="rpd-warn-cascade-approx-drf">Summing total-efficiency from an example detector.</message>
+  <message id="rpd-opt-random-sums">Random Sums</message>
+  <message id="rpd-opt-tt-random-sums">
+    Sums of two of the nuclide's lines that its decays never emit together, so only pile-up
+    (random summing) can make them; e.g., Eu-152's 121.8 + 344.3 keV, or Cs-137's 661.7 + 661.7 keV.
+    Marking such a peak as a sum peak lets the Activity/Shielding fit find the pile-up resolving time.
+    Heights are only relative to each other; how large these peaks are depends on the count rate.
+  </message>
   <message id="rpd-opt-escapes">Escape Peaks</message>
   <message id="rpd-prev-nucs">Prev Nucs</message>
   <message id="rpd-det-nucs">Det RID Nucs</message>
@@ -75,6 +82,7 @@
   <message id="rpd-tbl-reaction">Reaction</message>
   <message id="rpd-tbl-norm">NORM</message>
   <message id="rpd-tbl-cascade-sum">Cascade Sum</message>
+  <message id="rpd-tbl-random-sum">Random Sum</message>
 
   <message id="rpd-tbl-hdr-energy">Energy (keV)</message>
   <message id="rpd-tbl-hdr-br">B.R.</message> <!-- branching ratio -->

@@ -19,13 +19,14 @@
 
 #include "SpecUtils/SpecFile.h"
 
+#include "InterSpec/SpectrumChartImage.h"
+
 
 //Forward declarations
 struct ColorTheme;
 
 namespace Wt
 {
-  class WTimer;
   class WCssTextRule;
   class WMemoryResource;
 }//namespace Wt
@@ -86,26 +87,17 @@ public:
   
   void saveChartToImg( const std::string &filename, const bool asPng );
 
-  /** Callback type for asynchronous image capture. */
-  using ImageCaptureCallback = std::function<void( std::string base64Data,
-                                                    std::string mimeType,
-                                                    int widthPx, int heightPx )>;
-
-  /** Capture the chart as a base64-encoded image via JavaScript round-trip.
-   Follows the same pattern as D3SpectrumDisplayDiv::captureChartImage().
+  /** Captures the chart as an image, in the browser, as D3SpectrumDisplayDiv::captureChartImage()
+   does (through `ClientImageRasterizer`, so captures of either chart are made one at a time).
    @param format "png", "jpeg", or "svg"
-   @param maxLongestSide Maximum dimension in pixels (0 = no resizing)
-   @param callback Called with the captured image data
+   @param maxLongestSide Maximum dimension in pixels (0 = no resizing; always capped at
+                         ClientImageRasterizer::sm_max_side_px / sm_max_pixels)
+   @param callback Called exactly once, on the session thread (possibly before this returns), with
+                   the image or why there is none.
+   @throws std::runtime_error if the chart is not rendered.
    */
   void captureChartImage( const std::string &format, int maxLongestSide,
-                          ImageCaptureCallback callback );
-
-  /** How long an in-flight capture is given before it is failed.  Public because it bounds the worst
-   case a captureChartImage() caller can see, which consumers imposing their own deadline (e.g.
-   LlmTools::SharedTool::asyncTimeoutMs) must exceed.  Unlike D3SpectrumDisplayDiv, captures here are
-   not queued - a second request supersedes the first - so this is the whole bound.
-   */
-  static constexpr int sm_image_capture_timeout_ms = 15000;
+                          SpectrumChartImage::ImageCallback callback );
 
   /** Signal when the user clicks on the chart.
    Gives the sample numebr user clicked on and a bitwise or of Wt::KeyboardModifiers.
@@ -371,38 +363,11 @@ protected:
   std::array<int,2> m_displayedSampleNumbers;
   std::array<double,2> m_displayedTimes;
 
-  /** JSignal for receiving captured image data from JavaScript, for captureChartImage().
-   The trailing int is the capture id (see m_activeCaptureId).
-   */
-  std::unique_ptr<Wt::JSignal<std::string, std::string, int, int, int>> m_imageCapturedJS;
-
-  /** Pending callback for captureChartImage(). */
-  ImageCaptureCallback m_pendingImageCallback;
-
-  /** Guard against the browser never answering a capture, so a lost round-trip resolves the caller
-   with a failure instead of leaving it waiting forever.  See D3SpectrumDisplayDiv for details.
-   */
-  std::unique_ptr<Wt::WTimer> m_imageCaptureTimer;
-
-  /** Identifies the in-flight capture so a result arriving after the guard timer fired is discarded
-   rather than delivered to a later capture's callback.  0 means "no capture in flight".
-   */
-  int m_activeCaptureId = 0;
-  int m_nextCaptureId = 1;
-
   /** Resource for serving chart image downloads (WResource-based for wxWidgets compatibility). */
   Wt::WMemoryResource *m_downloadResource;
 
-  /** Handler for the JSignal from JS when image capture completes. */
-  void handleImageCaptured( std::string base64, std::string mimeType, int w, int h, int captureId );
-
-  /** Guard-timer handler: resolves the in-flight capture as failed. */
-  void handleImageCaptureTimeout();
-
   /** Handles downloading an image captured by captureChartImage, for saveChartToImg. */
-  void handleChartImageForDownload( const std::string &filename,
-                                    std::string base64Data, std::string mimeType,
-                                    int widthPx, int heightPx );
+  void handleChartImageForDownload( const std::string &filename, SpectrumChartImage::ImageResult image );
 
   friend class D3TimeChartFilters;
 };//class D3TimeChart_h

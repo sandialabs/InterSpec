@@ -25,6 +25,7 @@
 
 #include <map>
 #include <set>
+#include <array>
 #include <deque>
 #include <vector>
 #include <string>
@@ -71,6 +72,7 @@
 #include <Wt/WDateTime.h>
 #include <Wt/WCheckBox.h>
 #include <Wt/WComboBox.h>
+#include <Wt/WLineEdit.h>
 #include <Wt/WBoxLayout.h>
 
 #include <Wt/WGridLayout.h>
@@ -210,6 +212,48 @@ SpectrumType typeFromInt( int id ){ return SpectrumType(id); }
 
 namespace
 {
+  /** Item delegate whose line-edit editor also saves when it loses focus (the stock one only saves on
+   Enter), so a name typed into the Spectrum Manager table isnt silently dropped.
+   */
+  class SaveOnBlurItemDelegate : public WItemDelegate
+  {
+  protected:
+    virtual std::unique_ptr<WWidget> createEditor( const WModelIndex &index,
+                                                  WFlags<ViewItemRenderFlag> flags ) const override
+    {
+      std::unique_ptr<WWidget> editor = WItemDelegate::createEditor( index, flags );
+      
+      WContainerWidget * const container = dynamic_cast<WContainerWidget *>( editor.get() );
+      WLineEdit * const edit = (container && container->count())
+                                 ? dynamic_cast<WLineEdit *>( container->widget(0) ) : nullptr;
+      assert( edit );
+      if( edit )
+      {
+        WWidget * const editorPtr = editor.get();
+        edit->blurred().connect( this, [this, editorPtr](){ closeEditor().emit( editorPtr, true ); } );
+
+        // Select the existing text, so typing replaces it (e.g., a generated "Combination-..." name).
+        edit->focussed().connect( "function(o,e){ o.select(); }" );
+      }
+      
+      return editor;
+    }//createEditor(...)
+  };//class SaveOnBlurItemDelegate
+  
+  
+  /** Text as a single-line input gives it back (browsers drop line breaks from `<input>` values),
+   without leading/trailing whitespace; comparing names/titles this way keeps opening and leaving an
+   editor, without changing anything, from editing the file.
+   */
+  std::string as_edited_text( std::string text )
+  {
+    text.erase( std::remove_if( begin(text), end(text), []( const char c ){ return (c == '\r') || (c == '\n'); } ),
+                end(text) );
+    SpecUtils::trim( text );
+    return text;
+  }//as_edited_text(...)
+  
+  
   /** Largest file recognized as Batch Decay input when dropped on the app.  Every input becomes a row
    of widgets, so this bounds the work; it is ~10x the largest real file seen (1400 rows, 110 kB).
    */
@@ -1639,6 +1683,15 @@ SpecMeasManager::SpecMeasManager( InterSpec *viewer )
   m_fileModel = std::make_shared<SpectraFileModel>();
   m_treeView->setModel( m_fileModel );
   m_treeView->selectionChanged().connect( this, [this](){ selectionChanged(); } );
+  
+  // File names and titles can be edited in the table; see `SpectraFileModel::isEditable(...)`.
+  //  Not `EditOption::SaveWhenClosed`, which would make Escape save instead of cancel; the delegate
+  //  saves when the editor loses focus, and `deleteSpectrumManager()` saves any open editor.
+  m_treeView->setEditTriggers( EditTrigger::DoubleClicked );
+  m_treeView->setEditOptions( EditOption::SingleEditor );
+  // One delegate per column, as the view connects to each delegates `closeEditor()` per column set.
+  m_treeView->setItemDelegateForColumn( SpectraFileModel::kDisplayName, make_shared<SaveOnBlurItemDelegate>() );
+  m_treeView->setItemDelegateForColumn( SpectraFileModel::kTitle, make_shared<SaveOnBlurItemDelegate>() );
 
   // TODO: (20241028) it doesn't appear necessary to show and then delete the spectrum manager window - but leaving until after v1.0.13 release
   startSpectrumManager(); //initializes
@@ -1735,6 +1788,31 @@ void SpecMeasManager::startSpectrumManager()
     importButton->setMargin(2, Wt::Side::Left);
 
 #endif
+    
+    // Lets the user choose which table columns are shown; saved as the "SpecMgrColumns" preference.
+    WPushButton *columnsBtn = uploadDiv->addNew<WPushButton>();
+    columnsBtn->setStyleClass( "SpecMgrColumnsBtn" );
+    HelpSystem::attachToolTipOn( columnsBtn, WString::tr("smm-tt-columns-menu"), showToolTips );
+    {
+      // A plain WPopupMenu, like "Display as", so it stays a compact dropdown on phones too.
+      //  The items are not checkable ones - Wt toggles those twice when their checkbox is clicked
+      //  (once for the checkbox, once for the click reaching the item) - instead each click toggles
+      //  the column, and the "ColShown" style class draws a check mark.
+      auto columnsMenuOwned = std::make_unique<WPopupMenu>();
+      columnsMenuOwned->setHideOnSelect( false );
+      columnsMenuOwned->addStyleClass( "SpecMgrColumnsMenu" );
+      const vector<bool> shown = shownColumns();
+      for( int col = SpectraFileModel::kDisplayName + 1; col < SpectraFileModel::NumDisplayFields; ++col )
+      {
+        WMenuItem *item = columnsMenuOwned->addItem( Wt::asString( m_fileModel->headerData( col ) ) );
+        item->toggleStyleClass( "ColShown", shown[col] );
+        item->triggered().connect( this, [this, col, item](){
+          setColumnShown( col, !shownColumns()[col] );
+          item->toggleStyleClass( "ColShown", shownColumns()[col] );
+        } );
+      }
+      columnsBtn->setMenu( std::move(columnsMenuOwned) );
+    }
 
     Wt::WContainerWidget *treeDiv   = createTreeViewDiv();
     Wt::WContainerWidget *buttonBar = createButtonBar();
@@ -1803,6 +1881,11 @@ SpecMeasManager::~SpecMeasManager()
 
   if( m_nonSpecFileDialog )
     closeNonSpecFileDialog();
+
+#if( USE_DB_TO_STORE_SPECTRA )
+  // The window refers back to this manager.
+  closePrevSpectraAndStatesDb();
+#endif
 
   // The session is ending, so there is no need for the headers to write the files they track to
   //  temporary files when the SpecMeas objects are destructed (e.g., when `m_tempSpectrumInfoCache`
@@ -5729,6 +5812,11 @@ void SpecMeasManager::removeFile( const std::shared_ptr<SpectraFileHeader> &head
   if( !index.isValid() )
     return;
 
+#if( USE_DB_TO_STORE_SPECTRA )
+  // If the file is part of a saved state, "Store"-ing that state now drops it.
+  m_viewer->stateFileRemoved( header );
+#endif
+
   const std::shared_ptr<SpecMeas> meas = header->measurementIfInMemory();
   if( meas )
   {
@@ -5882,6 +5970,10 @@ std::shared_ptr<SpecMeas> SpecMeasManager::selectedToSpecMeas() const
   if( files_involved.empty() )
     throw runtime_error( "[logic error] Unable to determine contents to use." );
   
+  // Make sure changes in the open analysis tools are in the foreground file, so they come along.
+  if( m_viewer )
+    m_viewer->syncToolStatesToForegroundSpecMeas();
+  
   const string current_time = WDateTime::currentDateTime().toString("yyyyMMdd hh:mm:ss").toUTF8();
   
   // Check if we want samples from a single spectrum file, and if so, we'll clone that SpecMeas
@@ -5919,12 +6011,8 @@ std::shared_ptr<SpecMeas> SpecMeasManager::selectedToSpecMeas() const
     if( !parent_file->filename().empty() )
       newspec->set_filename( "Subset " + current_time + " " + parent_file->filename() );
     
+    // Removes peaks, tool states, etc. for sample numbers that werent all kept.
     newspec->cleanup_orphaned_info();
-    newspec->setShieldingSourceModel( nullptr );
-#if( USE_REL_ACT_TOOL )
-    newspec->setRelActManualGuiState( nullptr );
-    newspec->setRelActAutoGuiState( nullptr );
-#endif
     newspec->displayedSpectrumChangedCallback( SpecUtils::SpectrumType::Foreground, newspec, {}, {} );
     
     return newspec;
@@ -5934,7 +6022,7 @@ std::shared_ptr<SpecMeas> SpecMeasManager::selectedToSpecMeas() const
   // If we are here, we are combining multiple file.
   //  We could probably to a little better preserving the detection system level "meta-info", but
   //  for the moment it isnt clear what the best thing to do is, in general.
-  //  Also, we arent preserving any peaks, which maybe we could do.
+  //  Peaks and tool states for sample numbers whose records are all kept, are preserved.
   shared_ptr<SpecMeas> newspec = make_shared<SpecMeas>();
   
   
@@ -5943,6 +6031,16 @@ std::shared_ptr<SpecMeas> SpecMeasManager::selectedToSpecMeas() const
   //  after cleanup, and its sample numbers who peaks belong to)
   map<set<shared_ptr<SpecUtils::Measurement>>,
       shared_ptr<deque<shared_ptr<const PeakDef>>> > peaks_to_keep;
+  
+  // Similarly for tool states, most recently used first, for each tool.
+  typedef pair<set<shared_ptr<SpecUtils::Measurement>>,SampleKeyedToolStates::DocPtr> MeasToToolState;
+  const size_t num_tool_types = static_cast<size_t>( SpecMeas::ToolState::NumToolStates );
+  array<vector<MeasToToolState>,num_tool_types> tool_states_to_keep;
+
+  // For each tool: how many files have states, and the most recently used state of a file if it
+  //  wasnt for samples that are all kept - samples without a state of their own inherit it.
+  array<size_t,num_tool_types> num_files_with_states{};
+  array<SampleKeyedToolStates::DocPtr,num_tool_types> inherited_state{};
   
   // We'll try to preserve some of the file-level meta information, if it makes sense.
   //  Although using set<string> like below will re-order things, which maybe isnt what we want.
@@ -5990,30 +6088,51 @@ std::shared_ptr<SpecMeas> SpecMeasManager::selectedToSpecMeas() const
     }//for( const int sample : samples )
     
     
+    // The new Measurements for the given sample numbers of `meas`, or empty if not all of them were kept.
+    const auto new_meas_for_samples = [&meas, &old_to_new_meas]( const set<int> &orig_samples )
+                                                  -> set<shared_ptr<SpecUtils::Measurement>> {
+      set<shared_ptr<SpecUtils::Measurement>> new_meas_set;
+      for( const int sample : orig_samples )
+      {
+        for( const auto m : meas->sample_measurements(sample) )
+        {
+          const auto pos = old_to_new_meas.find( m );
+          if( pos == end(old_to_new_meas) )
+            return {};
+          new_meas_set.insert( pos->second );
+        }//for( const auto m : meas->sample_measurements(sample) )
+      }//for( const int sample : orig_samples )
+      return new_meas_set;
+    };//new_meas_for_samples lambda
+    
+    // Tool states saved for sample numbers that are all kept.
+    for( size_t type = 0; type < tool_states_to_keep.size(); ++type )
+    {
+      const vector<SampleKeyedToolStates::Entry> entries
+                       = meas->toolStates( static_cast<SpecMeas::ToolState>(type) ).entries();
+      for( size_t i = 0; i < entries.size(); ++i )
+      {
+        const SampleKeyedToolStates::Entry &entry = entries[i];
+        const set<shared_ptr<SpecUtils::Measurement>> new_meas_set = new_meas_for_samples( entry.samples );
+        const bool keep = (!entry.samples.empty() && !new_meas_set.empty());
+        if( keep )
+          tool_states_to_keep[type].emplace_back( new_meas_set, entry.doc );
+        else if( i == 0 )
+          inherited_state[type] = entry.doc;
+      }//for( size_t i = 0; i < entries.size(); ++i )
+      
+      if( !entries.empty() )
+        num_files_with_states[type] += 1;
+    }//for( loop over tool types )
+    
     for( const set<int> &peakssamples : meas->sampleNumsWithPeaks() )
     {
       shared_ptr<const deque<shared_ptr<const PeakDef>>> peaks = meas->peaks(peakssamples);
       if( !peaks || peaks->empty() )
         continue;
       
-      bool will_keep_all_meas = true;
-      set<shared_ptr<SpecUtils::Measurement>> new_meas_set;
-      
-      for( const int sample : peakssamples )
-      {
-        for( const auto m : meas->sample_measurements(sample) )
-        {
-          if( old_to_new_meas.count(m) )
-          {
-            new_meas_set.insert( old_to_new_meas[m] );
-          }else
-          {
-            will_keep_all_meas = false;
-          }
-        }//for( const auto m : meas->sample_measurements(sample) )
-      }//for( const int sample : peakssamples )
-      
-      if( !will_keep_all_meas )
+      const set<shared_ptr<SpecUtils::Measurement>> new_meas_set = new_meas_for_samples( peakssamples );
+      if( new_meas_set.empty() )
         continue;
       
       
@@ -6111,6 +6230,27 @@ std::shared_ptr<SpecMeas> SpecMeasManager::selectedToSpecMeas() const
       newspec->setPeaks( *peaks, sample_nums );
   }//for( auto meas_to_peaks : peaks_to_keep )
   
+  // Set the tool states least-recently used first, so the most recently used ends up first.
+  for( size_t type = 0; type < tool_states_to_keep.size(); ++type )
+  {
+    SampleKeyedToolStates states;
+    const vector<MeasToToolState> &to_keep = tool_states_to_keep[type];
+    for( auto iter = to_keep.rbegin(); iter != to_keep.rend(); ++iter )
+    {
+      set<int> sample_nums;
+      for( const shared_ptr<SpecUtils::Measurement> &m : iter->first )
+        sample_nums.insert( m->sample_number() );
+      states.set( sample_nums, iter->second );
+    }//for( loop over states to keep )
+    
+    // If only one of the files had states, its samples without a state of their own still inherit
+    //  its most recently used state.  (With several files, there is no "most recently used".)
+    if( (num_files_with_states[type] == 1) && inherited_state[type] )
+      states.set( set<int>{}, inherited_state[type] );
+    
+    if( !states.empty() )
+      newspec->setToolStates( static_cast<SpecMeas::ToolState>(type), states );
+  }//for( loop over tool types )
   
   return newspec;
 }//std::shared_ptr<SpecMeas> SpecMeasManager::selectedToSpecMeas()
@@ -6132,6 +6272,9 @@ void SpecMeasManager::newFileFromSelection()
       selectionChanged();
       
       m_treeView->scrollTo( index, Wt::ScrollHint::EnsureVisible );
+      
+      // So the user can replace the generated name right away.
+      m_treeView->edit( index );
     }// if( index.isValid() )
   }catch( std::exception &e )
   {
@@ -6158,16 +6301,16 @@ void SpecMeasManager::sumSelectedSpectra()
       throw runtime_error( WString::tr("smm-nothing-to-sum").toUTF8() );
     spec->set_sample_number( 1 );
     
-    // We'll put the sum into a new SpecMeas that only gets the file-level information (via
-    //  `SpecFile::operator=`), and not the selections peaks, displayed samples, analysis tool
-    //  states, etc., which are keyed to the original sample numbers, and so dont apply to the sum.
+    // The selections peaks, displayed samples, analysis tool states, etc., are keyed to the original
+    //  sample numbers, so only those for exactly the summed samples apply to the sum.
     const shared_ptr<SpecMeas> meas = make_shared<SpecMeas>();
-    meas->SpecUtils::SpecFile::operator=( *selection );
+    meas->uniqueCopyContents( *selection );
+    meas->rekeySampleKeyedInfoForSum( selection->sample_numbers(), spec->sample_number() );
     meas->remove_measurements( meas->measurements() );
     meas->add_measurement( spec, true );
+    meas->cleanup_orphaned_info();
+    meas->set_uuid( "" );
     meas->set_filename( "summed" );
-    meas->setDetector( selection->detector() );
-    meas->setPeakFitDetPrefs( selection->peakFitDetPrefs() );
     
     shared_ptr<SpectraFileHeader> header = addFile( meas->filename(), meas );
     
@@ -6180,6 +6323,9 @@ void SpecMeasManager::sumSelectedSpectra()
       selectionChanged();
       
       m_treeView->scrollTo( index, Wt::ScrollHint::EnsureVisible );
+      
+      // So the user can replace the generated name right away.
+      m_treeView->edit( index );
     }// if( index.isValid() )
   }catch( std::exception &e )
   {
@@ -6192,6 +6338,144 @@ void SpecMeasManager::sumSelectedSpectra()
   }//try / catch
 }//void SpecMeasManager::sumSelectedSpectra()
 
+
+
+std::vector<bool> SpecMeasManager::shownColumns() const
+{
+  try
+  {
+    return SpectraFileModel::visibleColumnsFromString(
+                            UserPreferences::preferenceValue<std::string>( "SpecMgrColumns", m_viewer ) );
+  }catch( std::exception &e )
+  {
+    Wt::log("error") << "Failed to get SpecMgrColumns preference: " << e.what();
+  }
+  
+  return vector<bool>( SpectraFileModel::NumDisplayFields, true );
+}//std::vector<bool> shownColumns() const
+
+
+void SpecMeasManager::setColumnShown( const int column, const bool shown )
+{
+  if( (column <= SpectraFileModel::kDisplayName) || (column >= SpectraFileModel::NumDisplayFields) )
+    return;
+  
+  vector<bool> columns = shownColumns();
+  columns[column] = shown;
+  
+  try
+  {
+    UserPreferences::setPreferenceValue( "SpecMgrColumns",
+                                         SpectraFileModel::visibleColumnsToString( columns ), m_viewer );
+  }catch( std::exception &e )
+  {
+    Wt::log("error") << "Failed to set SpecMgrColumns preference: " << e.what();
+  }
+  
+  updateColumnLayout();
+}//void setColumnShown( const int column, const bool shown )
+
+
+void SpecMeasManager::updateColumnLayout()
+{
+  if( !m_treeView )
+    return;
+  
+  const vector<bool> shown = shownColumns();
+  
+  for( int col = 0; col < SpectraFileModel::NumDisplayFields; ++col )
+  {
+    double width = 14.0; // In units of FontEx
+    switch( SpectraFileModel::DisplayFields(col) )
+    {
+      case SpectraFileModel::kDisplayName:     width = 17.0; break;
+      case SpectraFileModel::kTitle:           width = 20.0; break;
+      case SpectraFileModel::kNumMeasurements: width = 10.0; break;
+      case SpectraFileModel::kLiveTime:        width = 14.0; break;
+      case SpectraFileModel::kRealTime:        width = 14.0; break;
+      case SpectraFileModel::kGammaCounts:     width = 15.0; break;
+      case SpectraFileModel::kGammaCps:        width = 13.0; break;
+      case SpectraFileModel::kNeutronCounts:   width = 15.0; break;
+      case SpectraFileModel::kNeutronCps:      width = 13.0; break;
+      case SpectraFileModel::kSpectrumTime:    width = 18.0; break;
+      case SpectraFileModel::kNumDetectors:    width = 10.0; break;
+      case SpectraFileModel::kSourceType:      width = 14.0; break;
+      case SpectraFileModel::kNumChannels:     width = 11.0; break;
+      case SpectraFileModel::kInstrument:      width = 18.0; break;
+      case SpectraFileModel::kSerialNumber:    width = 14.0; break;
+      case SpectraFileModel::kLocationName:    width = 16.0; break;
+      case SpectraFileModel::kRiidResult:      width = 16.0; break;
+      case SpectraFileModel::kUploadTime:      width = 16.0; break;
+      case SpectraFileModel::NumDisplayFields: break;
+    }//switch( col )
+    
+    m_treeView->setColumnHidden( col, !shown[col] );
+    
+    // Set the width after hiding: `WTreeView::setColumnHidden(...)` sets Wt's 150px default for
+    //  a column it doesnt have a width for, which `RowStretchTreeView` would take as its share.
+    m_treeView->setColumnWidth( col, WLength( width, WLength::Unit::FontEx ) );
+  }//for( loop over columns )
+  
+  m_treeView->refreshColWidthLayout();
+}//void updateColumnLayout()
+
+
+bool SpecMeasManager::setFileName( const std::shared_ptr<SpecMeas> &meas, const std::string &name )
+{
+  if( !meas )
+    return false;
+  
+  const string newName = as_edited_text( name );
+  const string oldName = meas->filename();
+  if( newName.empty() || (newName == as_edited_text( oldName )) )
+    return false;
+  
+  return m_viewer->applySpecMeasMetaEdit( meas,
+                                          [newName]( SpecMeas &m ){ m.set_filename( newName ); },
+                                          [oldName]( SpecMeas &m ){ m.set_filename( oldName ); },
+                                          false, WString::tr("smm-undo-rename-file").toUTF8() );
+}//bool setFileName(...)
+
+
+bool SpecMeasManager::setSampleTitle( const std::shared_ptr<SpecMeas> &meas, const int sample,
+                                      const std::string &title )
+{
+  if( !meas )
+    return false;
+  
+  const string newTitle = as_edited_text( title );
+  
+  // Records are looked up by detector name when undo/redo executes, so we dont hold onto them.
+  string shownTitle; //The first non-empty title, which is what the displays show, and editors start with
+  vector<pair<string,string>> oldTitles; //{detector name, title}
+  for( const shared_ptr<const SpecUtils::Measurement> &m : meas->sample_measurements( sample ) )
+  {
+    oldTitles.emplace_back( m->detector_name(), m->title() );
+    if( shownTitle.empty() )
+      shownTitle = m->title();
+  }
+  
+  // An unchanged title leaves the records alone, even if their titles differ from each other.
+  if( oldTitles.empty() || (newTitle == as_edited_text( shownTitle )) )
+    return false;
+  
+  const auto setTitles = [sample, newTitle]( SpecMeas &m ){
+    for( const shared_ptr<const SpecUtils::Measurement> &r : m.sample_measurements( sample ) )
+      m.set_title( newTitle, r );
+  };
+  
+  const auto restoreTitles = [sample, oldTitles]( SpecMeas &m ){
+    for( const pair<string,string> &det_title : oldTitles )
+    {
+      const shared_ptr<const SpecUtils::Measurement> r = m.measurement( sample, det_title.first );
+      if( r )
+        m.set_title( det_title.second, r );
+    }
+  };
+  
+  return m_viewer->applySpecMeasMetaEdit( meas, setTitles, restoreTitles, false,
+                                          WString::tr("smm-undo-set-title").toUTF8() );
+}//bool setSampleTitle(...)
 
 
 void SpecMeasManager::selectionChanged()
@@ -6342,6 +6626,10 @@ void SpecMeasManager::deleteSpectrumManager()
   if( !m_spectrumManagerWindow )
     return;
   
+  // Save any in-progress name/title edit (its undo/redo step is added once the window is gone).
+  if( m_treeView )
+    m_treeView->closeEditors( true );
+  
   // Take the table back from the window before deleting it, so it survives for reuse.
   if( m_treeView )
     m_parkedTreeView = m_spectrumManagertreeDiv->removeWidget( m_treeView.get() );
@@ -6387,16 +6675,7 @@ WContainerWidget *SpecMeasManager::createTreeViewDiv()
   m_treeView->setSortingEnabled( true );
   m_treeView->setSelectionMode( Wt::SelectionMode::Extended /*SingleSelection*/ );
   //m_treeView->setColumn1Fixed( false );  // setColumn1Fixed not available in Wt4
-  m_treeView->setColumnWidth( SpectraFileModel::kDisplayName,     WLength( 17, WLength::Unit::FontEx ) );
-  m_treeView->setColumnWidth( SpectraFileModel::kUploadTime,      WLength( 16, WLength::Unit::FontEx ) );
-  m_treeView->setColumnWidth( SpectraFileModel::kRiidResult,      WLength( 16, WLength::Unit::FontEx ) );
-  m_treeView->setColumnWidth( SpectraFileModel::kNumMeasurements, WLength( 10, WLength::Unit::FontEx ) );
-  m_treeView->setColumnWidth( SpectraFileModel::kLiveTime,        WLength( 14, WLength::Unit::FontEx ) );
-  m_treeView->setColumnWidth( SpectraFileModel::kRealTime,        WLength( 14, WLength::Unit::FontEx ) );
-  m_treeView->setColumnWidth( SpectraFileModel::kGammaCounts,     WLength( 15, WLength::Unit::FontEx ) );
-  m_treeView->setColumnWidth( SpectraFileModel::kNeutronCounts,   WLength( 15, WLength::Unit::FontEx ) );
-  m_treeView->setColumnWidth( SpectraFileModel::kSpectrumTime,    WLength( 18, WLength::Unit::FontEx ) );
-  m_treeView->setColumnWidth( SpectraFileModel::kNumDetectors,    WLength( 10, WLength::Unit::FontEx ) );
+  updateColumnLayout();
 
   auto delegate = std::make_shared<WItemDelegate>();
   delegate->setTextFormat( "%.2f" );
@@ -7287,19 +7566,33 @@ void SpecMeasManager::startSaveSelected()
 void SpecMeasManager::browsePrevSpectraAndStatesDb()
 {
   // TODO: Make this be the same implementation as SpecMeasManager::showPreviousSpecFileUsesDialog; but to do that, need to make AutosavedSpectrumBrowser be a MVC widget so we dont put like a million elements into the DOM
-  DbFileBrowser *browser = AuxWindow::make<DbFileBrowser>( this, m_viewer, nullptr );
+
+  // An open window lists what was in the database when it was opened; replace it with a current one.
+  closePrevSpectraAndStatesDb();
+  m_dbFileBrowser = AuxWindow::make<DbFileBrowser>( this, m_viewer, nullptr );
 
   UndoRedoManager *undoRedo = m_viewer->undoRedoManager();
   if( undoRedo && undoRedo->canAddUndoRedoNow() )
   {
-    // Capture via observing_ptr so undo is a no-op if the browser was already closed.
-    Wt::Core::observing_ptr<DbFileBrowser> obsBrowser = browser;
-    undoRedo->addUndoRedoStep( [obsBrowser](){
-      if( obsBrowser )
-        obsBrowser->hide();
+    // Look the window up when undoing (see UndoRedoManager::addUndoRedoStep), rather than capture it.
+    undoRedo->addUndoRedoStep( [](){
+      InterSpec * const viewer = InterSpec::instance();
+      SpecMeasManager * const manager = viewer ? viewer->fileManager() : nullptr;
+      if( manager )
+        manager->closePrevSpectraAndStatesDb();
     }, nullptr, "Show browse previous spectra." );
   }//if( add undo )
 }//void browsePrevSpectraAndStatesDb()
+
+
+void SpecMeasManager::closePrevSpectraAndStatesDb()
+{
+  if( !m_dbFileBrowser )
+    return;
+
+  AuxWindow::deleteAuxWindow( m_dbFileBrowser.get() );
+  assert( !m_dbFileBrowser );
+}//void closePrevSpectraAndStatesDb()
 
 
 #endif //#if( USE_DB_TO_STORE_SPECTRA )

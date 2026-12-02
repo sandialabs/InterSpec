@@ -389,13 +389,16 @@ template void photopeak_function_integral<double>( const double, const double,co
         return answer;
       };
       
-      auto term_condition = [p]( const double left, const double right ) -> bool {
-        return fabs(left - right) < 0.01*p;
+      auto term_condition = [p, sigma]( const double left, const double right ) -> bool {
+        return fabs(left - right) < 1.0E-4*p*sigma;  // (so the area beyond is within 0.01% of p/2)
       };
       
+      // The exponential tail is on the low side, so at least half the area is below the mean; and
+      //  below `mean - 50*sigma - tau*ln(4/p)` there is at most the Gaussian's area beyond 50 sigma,
+      //  plus the exponential's beyond `tau*ln(4/p)` (which is p/4) - so the limit is between them.
       boost::uintmax_t max_iter = 100;
-      const double low_low_limit = mean - 50*sigma;  //50 sigma is arbitrary
-      const double low_up_limit = mean - skew*sigma;
+      const double low_low_limit = mean - 50*sigma - std::max( skew, 0.0 )*std::log( 4.0/p );
+      const double low_up_limit = mean;
       const pair<double,double> lower_val = boost::math::tools::bisect( tail_cdf, low_low_limit,
                                                           low_up_limit, term_condition, max_iter );
       const double lower_x = 0.5*(lower_val.first + lower_val.second);
@@ -407,7 +410,9 @@ template void photopeak_function_integral<double>( const double, const double,co
       };
        
       max_iter = 100;
-      const double up_low_limit = mean;
+      // (with a tail long against the width, the upper limit can be below the mean; it is not below
+      //  the lower one)
+      const double up_low_limit = lower_val.first;
       const double up_up_limit = mean + 7*sigma;
       const pair<double,double> upper_val = boost::math::tools::bisect( upper_cdf, up_low_limit,
                                                           up_up_limit, term_condition, max_iter );
@@ -1542,8 +1547,9 @@ double peak_cdf( const double x, const double mean, const double sigma,
     case PeakDef::SkewType::VoigtPlusBortel:
     {
       assert( skew_pars );
-      // No closed-form CDF; use numerical integration from far below the peak
-      const double far_left = mean - 50.0 * sigma;
+      // No closed-form CDF; use numerical integration from far below the peak - past the Bortel
+      //  tail too (exp(-40) of it is left)
+      const double far_left = mean - 50.0 * sigma - 40.0 * std::max( skew_pars[2], 0.0 );
       return voigt_exp_integral( mean, sigma, skew_pars[0], skew_pars[1], skew_pars[2], far_left, x );
     }
 
@@ -1627,12 +1633,8 @@ double peak_cdf( const double x, const double mean, const double sigma,
                                             const double n_high,
                                             const double x0, const double x1 )
   {
-#ifdef _MSC_VER
-#pragma message( "PeakDef::double_sided_crystal_ball_integral not tested/optimized - normalization for power law below 5 starts being off decently" )
-#else
-#warning "PeakDef::double_sided_crystal_ball_integral not tested/optimized - normalization for power law below 5 starts being off decently"
-#endif
-    
+    // (The area is one: checked 2026-11 against quadrature of the density, to 1E-12, for power laws
+    //  of 1.1 to 8; test_PeakDists' DoubleSidedCrystalBall case checks it at 2.5 and 3.5.)
     const double t0 = (x0 - peak_mean) / peak_sigma;
     const double t1 = (x1 - peak_mean) / peak_sigma;
     
@@ -1750,19 +1752,20 @@ std::pair<double,double> gauss_plus_bortel_coverage_limits( const double mean, c
       return cdf_func( x ) - (1.0 - 0.5 * p);
     };
 
-    auto term_condition = [p]( const double left, const double right ) -> bool {
-      return fabs( left - right ) < 0.01 * p;
+    auto term_condition = [p, sigma]( const double left, const double right ) -> bool {
+      return fabs( left - right ) < 1.0E-4 * p * sigma;  // (see `bortel_coverage_limits`)
     };
 
+    // (below `mean - 50*sigma - tau*ln(4/p)` is less than p/2 of the area; see `bortel_coverage_limits`)
     boost::uintmax_t max_iter = 100;
-    const double low_low_limit = mean - 50 * sigma;
+    const double low_low_limit = mean - 50 * sigma - std::max( tau, 0.0 ) * std::log( 4.0 / p );
     const double low_up_limit = mean;
     const pair<double, double> lower_val = boost::math::tools::bisect( lower_cdf, low_low_limit,
                                                                         low_up_limit, term_condition, max_iter );
     const double lower_x = 0.5 * ( lower_val.first + lower_val.second );
 
     max_iter = 100;
-    const double up_low_limit = mean;
+    const double up_low_limit = lower_val.first;  // (see `bortel_coverage_limits`)
     const double up_up_limit = mean + 10 * sigma;
     const pair<double, double> upper_val = boost::math::tools::bisect( upper_cdf, up_low_limit,
                                                                         up_up_limit, term_condition, max_iter );
@@ -1831,22 +1834,24 @@ std::pair<double,double> double_bortel_coverage_limits( const double mean, const
       return cdf_func( x ) - ( 1.0 - 0.5 * p );
     };
 
-    auto term_condition = [p]( const double left, const double right ) -> bool {
-      return fabs( left - right ) < 0.01 * p;
+    auto term_condition = [p, sigma]( const double left, const double right ) -> bool {
+      return fabs( left - right ) < 1.0E-4 * p * sigma;  // (see `bortel_coverage_limits`)
     };
 
     // Use mean as the upper limit of the lower search, since cdf(mean) ~ 0.5 which is
     //  always > 0.5*p, guaranteeing a sign change.  Using `mean - max_tau*sigma` can fail
     //  when tau values are extreme (e.g., during optimization), collapsing the interval.
+    //  And below `mean - 50*sigma - max_tau*ln(4/p)` is less than p/2 of the area (see
+    //  `bortel_coverage_limits`).
     boost::uintmax_t max_iter = 100;
-    const double low_low_limit = mean - 50.0 * sigma;
+    const double low_low_limit = mean - 50.0 * sigma - std::max( std::max( tau1, tau2 ), 0.0 ) * std::log( 4.0 / p );
     const double low_up_limit = mean;
     const pair<double, double> lower_val = boost::math::tools::bisect( lower_cdf, low_low_limit,
                                                                         low_up_limit, term_condition, max_iter );
     const double lower_x = 0.5 * ( lower_val.first + lower_val.second );
 
     max_iter = 100;
-    const double up_low_limit = mean;
+    const double up_low_limit = lower_val.first;  // (see `bortel_coverage_limits`)
     const double up_up_limit = mean + 7.0 * sigma;
     const pair<double, double> upper_val = boost::math::tools::bisect( upper_cdf, up_low_limit,
                                                                         up_up_limit, term_condition, max_iter );

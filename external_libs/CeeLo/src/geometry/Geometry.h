@@ -57,6 +57,7 @@
 /// ---------------------------------------------------------------------------
 
 #include <Eigen/Core>
+#include <array>
 #include <vector>
 #include <cmath>
 #include <cstdint>
@@ -212,6 +213,13 @@ struct AttenuatorConfig {
                              ///< Used for collimators that extend past the crystal.
 };
 
+/// Margin (cm) by which a particle's reach must fall short of
+/// Geometry::safety_distance() before a caller that knows the region the
+/// particle is in skips the ray trace that would re-derive it.  Ten times the
+/// traces' own 1e-8 cm boundary tolerance, inside which "the region a point is
+/// in" depends on the direction it is traced along.
+constexpr double kRegionShortcutMargin_cm = 1.0e-7;
+
 /// The complete detector geometry: crystal + dead layer + attenuator shells.
 class Geometry {
 public:
@@ -302,6 +310,18 @@ public:
     /// the region it is in. Conservative by construction, never exact.
     double safety_distance(const Eigen::Vector3d& p) const;
 
+    /// True when no two regions overlap, so a point strictly inside one region
+    /// (more than a boundary tolerance from every surface) is in exactly that
+    /// region and a ray trace from it reports that region first.  False only
+    /// for a NEGATIVE dead layer, whose active volume reaches out past the
+    /// crystal into the housing.  Callers that carry "the region I am in"
+    /// between ray traces (the electron walks' start-region hint) do so only
+    /// when this holds.
+    bool regions_disjoint() const {
+        return !dead_layer_ || (dead_layer_->front >= 0.0 && dead_layer_->side >= 0.0
+                                && dead_layer_->back >= 0.0);
+    }
+
     /// Quick test: does the ray hit the outermost boundary of the geometry?
     /// Useful for cone-sampling checks.
     bool ray_hits_outer_boundary(const Eigen::Vector3d& origin,
@@ -372,6 +392,22 @@ private:
     /// Shared prologue of the set_detector overloads: adopt the material and
     /// drop everything sized against the previous crystal.
     void begin_crystal(const Material* material);
+
+    /// The surfaces safety_distance() measures to, each extended to infinity.
+    /// Rebuilt by every setter, so the query itself is a few subtractions:
+    /// the electron walks call it in place of a ray trace.
+    struct SafetySurfaces {
+        std::vector<double> z_planes;                 ///< z = const
+        std::vector<double> radii;                    ///< cylinder: rho = const
+        std::vector<std::array<double, 2>> boxes;     ///< box: |x| = hx, |y| = hy
+        struct Torus { double rho_c, z_c, r_b; };
+        std::vector<Torus> tori;                      ///< bullet fillets
+        bool has_tip = false;                         ///< rounded bore tip sphere
+        double tip_z = 0.0, tip_r = 0.0;
+        bool no_claim = false;                        ///< degenerate corner: report 0
+    };
+    SafetySurfaces safety_;
+    void rebuild_safety_surfaces();
 };
 
 } // namespace ceelo

@@ -37,7 +37,9 @@ struct GadrasDetectorDat;
 struct AngleMaterial;
 struct AngleOutxContents;
 class DetectorPeakResponse;
+struct MeasuredEffPoint;
 
+namespace ceelo{ struct GenerationOptions; }
 namespace SandiaDecay{ class SandiaDecayDataBase; }
 namespace PeakFitUtils{ enum class CoarseResolutionType : int; }
 
@@ -192,10 +194,28 @@ namespace CeeLoUtils
    query with the flat-disk solid angle and cannot answer off-axis at all, despite the import having
    handed us both halves of a proper transfer.
 
+   Once attached, the DRF is put on the response's active crystal face (#restateOnActiveFace): its
+   curve is re-quoted onto that disk and its diameter, setback and hash change, while every far-field
+   efficiency stays what it was.
+
    A no-op (returning false) when the DRF already carries a response, states no geometry, is
    fixed-geometry, or cannot produce a usable anchor.  Never throws.
    */
   bool attachCurveTransferResponse( DetectorPeakResponse &drf );
+
+  /** The detector cascade summing evaluates `drf` as (its full-energy and total efficiencies, and
+   the photon directions, at the source position): `drf` itself, unless it states a
+   geometry (#DetectorPeakResponse::geometry - so not one Flat Disk switched off) but carries no
+   response; then a copy with the curve-transfer response #attachCurveTransferResponse gives it -
+   the response the Activity/Shielding fit models such a detector with - so every tool models the
+   detector the same way.
+
+   `drf` itself when it has a response, states no geometry, is fixed-geometry or invalid, or no
+   transfer can be made.  Cached on the DRF's hash (the last few), so repeated calls are cheap.
+   Thread-safe; never throws.
+   */
+  std::shared_ptr<const DetectorPeakResponse> geometryModeledDrf(
+                                        const std::shared_ptr<const DetectorPeakResponse> &drf );
 
   std::shared_ptr<ceelo::DetectorResponse> makeTransferResponse(
                       const ceelo::GeometryDescriptor &geom,
@@ -214,15 +234,13 @@ namespace CeeLoUtils
 
    That footing is a disk the caller names - the one the efficiency curve in question is (or will
    be) quoted against, i.e. the DRF's stated #DetectorPeakResponse::detectorDiameter, which the
-   flat-disk model multiplies back in - defaulting to the OBJECT disk, `transverse_half_extent()`,
-   which is what Make Detector Response states for a geometry it fits.  Quoting a curve against one
-   disk and reading it back with another scales every efficiency by the ratio of the two (~2.7% for
-   the nai3x3 golden's crystal vs object disk, 2.0x for the czt_box).  It is therefore NOT in
-   general what DetectorPeakResponse::intrinsicEfficiencyEval reports: that quotes the intrinsic
-   against the CRYSTAL disk (#crystalHalfExtent), since "intrinsic" means per photon crossing the
-   crystal face - and that is deliberate: a curve transfer must preserve the ABSOLUTE efficiency,
-   which is what a measurement sees, rather than agree about a convention.  Pinned in
-   test_CeeLoDrfIntegration's `curve_anchor_covariance_flows_to_drf`.
+   flat-disk model multiplies back in - defaulting to the active crystal face (#activeFaceRadius),
+   which is what Make Detector Response states for a geometry it fits, and what
+   DetectorPeakResponse::intrinsicEfficiencyEval quotes against.  Quoting a curve against one disk
+   and reading it back with another scales every efficiency by the ratio of the two.  A curve
+   transfer anchors on the DRF's own stated disk, whatever it is, since it must preserve the
+   ABSOLUTE efficiency, which is what a measurement sees, rather than agree about a convention.
+   Pinned in test_CeeLoDrfIntegration's `curve_anchor_covariance_flows_to_drf`.
 
    Sub-millisecond per evaluation; the ray quadrature is built once
    per distinct distance.  Not thread-safe (build one per thread); the geometry is copied in.
@@ -231,7 +249,7 @@ namespace CeeLoUtils
   {
   public:
     /** @param footing_diameter_cm The disk (cm) #intrinsicFactor quotes the far field against; <= 0
-     for the object disk, 2*`transverse_half_extent()`. */
+     for the active crystal face, 2*#activeFaceRadius. */
     explicit GeometryKernel( const ceelo::GeometryDescriptor &geom, int n_rays = 2048,
                              double footing_diameter_cm = -1.0 );
     ~GeometryKernel();
@@ -245,8 +263,8 @@ namespace CeeLoUtils
 
     /** g(E,d) = K(E,d) * Omega_disk(d_far,a) / K(E,d_far), `a` the footing disk's radius:
      absolute efficiency at `face_dist_cm` divided by this is the far-field intrinsic efficiency on
-     that footing (see above) - not DetectorPeakResponse::intrinsicEfficiencyEval's crystal-disk
-     one.  Reduces to the footing disk's solid angle fraction far from the detector. */
+     that footing (see above) - DetectorPeakResponse::intrinsicEfficiencyEval's, with the default
+     (active-face) footing.  Reduces to the footing disk's solid angle fraction far from the detector. */
     double intrinsicFactor( double energy_keV, double face_dist_cm );
 
     /** d ln(g)/d(d) at `face_dist_cm`, per cm (central difference) - about -2/d far from the
@@ -325,7 +343,20 @@ namespace CeeLoUtils
    */
   void groundResponseToFacePoints( ceelo::DetectorResponse &response,
                                    std::vector<ceelo::GroundingPoint> points,
-                                   const bool curve_derived );
+                                   const bool curve_derived,
+                                   const ceelo::GroundingOptions &options = ceelo::GroundingOptions() );
+
+  /** How InterSpec grounds a response to measured (peak-fit) efficiencies: the points' scatter beyond
+   their counting and certificate uncertainties is estimated from the points themselves (REML, see
+   ceelo::GroundingOptions), and kept within 0.25% - for a calibration with too few lines to show
+   it, about what emission probabilities and peak areas carry for strong lines - and 2.5%, so a set
+   still holding outliers is not weighted flat.
+   */
+  ceelo::GroundingOptions measuredPointGroundingOptions();
+
+  /** The points of a detector characterization (Make Detector Response) as grounding points: those
+   with a distance and an efficiency, each from the detector face, on its axis. */
+  std::vector<ceelo::GroundingPoint> groundingPoints( const std::vector<MeasuredEffPoint> &points );
 
   /** THE far-field on-axis query InterSpec's intrinsic (solid-angle-free) views of a response use:
    DetectorPeakResponse::intrinsicEfficiencyEval, its no-geometry efficiencyFracCovariance, and
@@ -336,17 +367,26 @@ namespace CeeLoUtils
   double farFieldDistanceCm( const ceelo::GeometryDescriptor &gd );
   Eigen::Vector3d farFieldSourcePosition( const ceelo::GeometryDescriptor &gd );
 
-  /** The solid-angle fraction of the CRYSTAL disk (#crystalHalfExtent) at #farFieldDistanceCm: what a
-   response's far-field absolute efficiency is divided by to give its intrinsic efficiency ("per
-   photon crossing the crystal face") - the one definition intrinsicEfficiencyEval and
+  /** The solid-angle fraction of the active crystal face's disk (#activeFaceRadius) at
+   #farFieldDistanceCm: what a response's far-field absolute efficiency is divided by to give its
+   intrinsic efficiency - the one definition intrinsicEfficiencyEval and
    setLegacyEfficiencyFromResponse share.
    */
-  double farFieldCrystalSolidAngle( const ceelo::GeometryDescriptor &gd );
+  double farFieldActiveFaceSolidAngle( const ceelo::GeometryDescriptor &gd );
 
   /** Worker threads for a detector Monte Carlo run from the GUI: all but two cores with 8 or more,
    all but one with 2-7, so the session and the rest of the machine stay responsive.
    */
   unsigned monteCarloThreadCount();
+
+  /** Widens a Monte Carlo run's energy range (`opts.e_min_keV`, `e_max_keV`) to cover the energies of
+   the calibration points it is for: CeeLo's default range starts at 35 keV, and an energy outside the
+   range is answered with the end node's residual (the ray-traced attenuation stays exact).  Down to
+   0.9 of the lowest energy, but not below 20 keV (little of what is emitted lower gets through an
+   endcap and dead layer to be simulated), and up to 1.05 of the highest.  Never narrows the range;
+   non-positive energies are ignored.
+   */
+  void coverEnergiesInMonteCarlo( ceelo::GenerationOptions &opts, const std::vector<double> &energies_keV );
 
   /** The detector face (endcap front) in the crystal-face frame, (0, 0, -endcap_front_offset_cm):
    the point InterSpec's distances are measured to, and the point a source-side ray aims at.
@@ -550,26 +590,51 @@ namespace CeeLoUtils
 
   //====================== MC response -> legacy DRF curve =====================
 
-  /** The half-extent of the CRYSTAL alone, in cm - `descriptor.dimensions_cm[0]`, falling
-   back to `transverse_half_extent()` when that is unset or non-positive.
+  /** The radius, in cm, of the disk with the area of the ACTIVE crystal's front face: for a cylinder
+   the crystal radius less the side dead layer; for a box the equal-area radius of its active face,
+   `sqrt( (2*half_x - 2*side) * (2*half_y - 2*side) / pi )`.  Falls back to the un-thinned crystal
+   when the dead layer would leave nothing, and to `transverse_half_extent()` when the descriptor
+   gives no crystal dimensions.  A rounded (bulletized) front edge and a bore hole do not enter:
+   they lower the intrinsic efficiency quoted against this disk, which is what they physically do.
 
-   This is the disk every INTRINSIC efficiency in InterSpec is quoted against, and the one
-   `DetectorPeakResponse::m_detectorDiameter` records, so that `efficiency()` multiplying by
-   `fractionalSolidAngle(m_detectorDiameter, ...)` undoes exactly what the intrinsic was
-   divided by.
+   This is the disk every INTRINSIC efficiency of a geometry-modeled detector is quoted against -
+   `DetectorPeakResponse::intrinsicEfficiencyEval`, a curve sampled from a response, and the
+   diameter Make Detector Response records for a geometry it fits - so the "intrinsic" efficiency
+   is per photon arriving at the detector face over the active crystal: the far-field full-energy
+   efficiency divided by this disk's solid angle.  End-cap, gap, and dead-layer losses are in it.
 
    Deliberately NOT `ceelo::GeometryDescriptor::transverse_half_extent()`, whose own header
    says not to use it as a physical radius: it sums the side dead layer, every endcap layer
-   and the collimator onto the crystal, and for a box it is the half-DIAGONAL.  Measured
-   (a/a_crystal)^2 on the shipped goldens, 2026-09-18: 1.03 for a canned 3x3 NaI, 1.09 for
-   an HPGe coax, 1.11 for a Detective-X, 2.00 for the CZT box, and 2.37 with a 2 cm lead
-   collar.  Quoting an intrinsic efficiency against that disk makes the detector look that
-   factor less efficient than it is.
-
+   and the collimator onto the crystal, and for a box it is the half-DIAGONAL.
    `transverse_half_extent()` remains the right scale for a far-field DISTANCE, which is
    about the whole object rather than the crystal.
    */
-  double crystalHalfExtent( const ceelo::GeometryDescriptor &descriptor );
+  double activeFaceRadius( const ceelo::GeometryDescriptor &descriptor );
+
+  /** The distance, in cm, from the detector face to the ACTIVE crystal's front face: the attenuator
+   shells' front thicknesses (`endcap_front_offset_cm()`) plus the front dead layer.  The setback
+   that pairs with #activeFaceRadius.
+
+   Not where a source is placed (`endcap_front_offset_cm()` is, correctly, since the dead layer is
+   inside the crystal solid) - only what a flat-disk solid angle, or splitting an efficiency into
+   "solid angle x intrinsic", measures distance to.
+   */
+  double activeFaceSetback( const ceelo::GeometryDescriptor &descriptor );
+
+  /** Puts @p drf on its attached response's active crystal face (#activeFaceRadius,
+   #activeFaceSetback), if it is not already: re-quotes the stored curves against that disk with
+   DetectorPeakResponse::restateReferenceDisk, which leaves the response itself unchanged, and every
+   far-field efficiency of an intrinsic curve (an absolute curve, and its total, stay exact at the
+   distance it was measured at instead).  Called wherever a response is attached to a detector whose stated
+   diameter came from somewhere else (a GADRAS Efficiency.csv, a diameter-only characterization, an
+   import), so that one disk serves the response, the stored curve, and the flat-disk model.
+
+   Setback differences under 0.02 mm (e.g. the 0.01 mm minimum layer a GADRAS geometry with no
+   setback is given) are left alone.  Only for a far-field (intrinsic or absolute) DRF with a
+   response attached; otherwise, or on any failure, does nothing.  Returns whether @p drf was
+   changed (its hash then changes too).  Never throws.
+   */
+  bool restateOnActiveFace( DetectorPeakResponse &drf );
 
 
   /** Fills @p drf's ordinary (non-CeeLo) intrinsic efficiency curve by sampling
@@ -589,7 +654,8 @@ namespace CeeLoUtils
    crystal K-edge so the interpolated curve never bridges one.  The per-point MC
    sigma is carried into `EnergyEffPoint::efficiencyUncert`.
 
-   The detector diameter (the crystal's), setback (the response's endcap offset), geometry type and
+   The detector diameter and setback (the active crystal face's - #activeFaceRadius,
+   #activeFaceSetback), geometry type and
    energy range are taken from the response, so the flat-disk model places the crystal where the
    response does; @p drf's DRF-source is preserved across the call.
 
@@ -622,6 +688,79 @@ namespace CeeLoUtils
    Only meaningful for a response with #responseHasMcBackbone.  Throws on a copy failure.
    */
   std::shared_ptr<const ceelo::DetectorResponse> withoutGrounding( const ceelo::DetectorResponse &resp );
+
+
+  /** Whether @p resp is a Monte-Carlo characterization made before its total efficiency carried a
+   near-field table (generated before 2026-10-02): it has the FEP near-field table, a characterized
+   total, and no near-field total, so close in its total efficiency is the far-field value carried
+   inward - low by a few percent at contact (2.6-5.5% at 0.5 cm for a coaxial HPGe), which
+   under-states cascade summing-out there.  #withNearFieldTotal adds the table.
+   */
+  bool needsNearFieldTotal( const ceelo::DetectorResponse &resp );
+
+  /** A copy of @p resp with the near-field total-efficiency table added
+   (ceelo::ResponseGenerator::add_near_field_total - a few minutes of Monte Carlo; its precision,
+   cancel flag and progress callbacks come from @p options).  Everything else, grounding included,
+   is kept.  Throws ceelo::GenerationCancelled when cancelled, std::runtime_error if
+   #needsNearFieldTotal is false or the copy fails.
+   */
+  std::shared_ptr<ceelo::DetectorResponse> withNearFieldTotal( const ceelo::DetectorResponse &resp,
+                                                               const ceelo::GenerationOptions &options );
+
+
+  /** What a use of a detector asks of its Monte-Carlo characterization - see #assessMcForUse. */
+  struct McUseNeeds
+  {
+    /** Total (any-deposit) efficiency is used: cascade summing. */
+    bool total_efficiency = false;
+
+    /** The nearest a source comes to the detector face (PhysicalUnits); negative when there is no
+     source, or it is not known. */
+    double nearest_distance = -1.0;
+
+    /** A source reaches beside or behind the plane of the detector face. */
+    bool beside_or_behind = false;
+
+    /** Combines two uses of the same detector (e.g. the Activity/Shielding fit and the reference
+     lines' cascade sums): what either needs. */
+    void merge( const McUseNeeds &other );
+  };//struct McUseNeeds
+
+  /** Where a detector's Monte-Carlo characterization falls short of a use, in the order
+   #assessMcForUse checks: the first needs a new characterization, the last only an addition. */
+  enum class McShortfall : int
+  {
+    None,              ///< it covers the use, or there is nothing a Monte-Carlo run can add
+    NoBackCoverage,    ///< a source beside or behind the detector, and no side & back coverage
+    NoTotal,           ///< total efficiency used, and none characterized (nor a total curve)
+    NoNearField,       ///< close in, and a far-field-only or transfer response (no near-field tables)
+    NoResponse,        ///< a modelled geometry but no Monte-Carlo response, and a use that needs one
+    NoNearFieldTotal   ///< close in with total efficiency, and no near-field total (#needsNearFieldTotal)
+  };//enum class McShortfall
+
+  /** The verdict of #assessMcForUse, with what the Monte-Carlo run that covers the use needs. */
+  struct McAssessment
+  {
+    McShortfall shortfall = McShortfall::None;
+
+    /** For NoNearFieldTotal: add the table (#withNearFieldTotal, minutes) - nothing else changes.
+     For an imported efficiency grid's NoTotal: generate its total (the grid is kept).
+     Otherwise a full Monte-Carlo characterization of the detector's geometry, with: */
+    bool contact_profile = false;   ///< the contact profile (a source within ~quarter a radius, or the response has it)
+    bool back_coverage = false;     ///< side & back coverage
+  };//struct McAssessment
+
+  /** Whether @p drf's Monte-Carlo characterization covers @p use, and if not, the run that would.
+   Only for a detector CeeLo models - an attached response, or a stated geometry that is switched
+   on; a fixed-geometry or flat-disk detector gets McShortfall::None (no run can help it).  An
+   imported efficiency grid is the detector's measured characterization, so only its total is ever
+   offered.  "Close in" is within about two crystal radii of the face for the near-field tables, and
+   one radius for the near-field total (where each moves cascade summing by of order a percent).
+   */
+  McAssessment assessMcForUse( const DetectorPeakResponse &drf, const McUseNeeds &use );
+
+  /** One English sentence on @p shortfall and its fix, for fit warnings and logs (empty for None). */
+  std::string mcShortfallDescription( const McShortfall shortfall );
 
 
   /** A copy of @p drf whose ordinary efficiency curve reproduces the attached Monte-Carlo

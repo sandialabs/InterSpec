@@ -2046,3 +2046,64 @@ button.Wt-btn.with-label.LightButton,
   width: 100%;
   box-sizing: border-box; /* Include padding in width calculation */
 }
+
+/* "Store As..." dialog (InterSpec::stateSaveAs); laid out with CSS, so it grows when the list of other files shows */
+.StoreStateAs
+{
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.StoreStateAsFields
+{
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 6px 8px;
+  align-items: baseline;
+}
+
+.StoreStateAsFields > input,
+.StoreStateAsFields > textarea
+{
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.StoreStateAsFields > textarea
+{
+  min-height: 4.5em;
+  resize: vertical;
+}
+
+.StoreStateAsMsg
+{
+  text-align: center;
+}
+
+/* The other open (not displayed) files the user may also save with the state */
+.StoreOtherFiles
+{
+  margin-left: 20px;
+}
+
+.StoreOtherFilesBtns
+{
+  display: flex;
+  gap: 12px;
+  margin-bottom: 3px;
+}
+
+.StoreOtherFilesBtns button.LinkBtn
+{
+  float: none;  /* .LinkBtn sets float:right, which doesnt apply in a flex row anyway */
+}
+
+.StoreOtherFilesList
+{
+  max-height: 35vh;
+  overflow-y: auto;
+  padding: 3px 5px;
+  border: 1px solid var(--interspec-border-color);
+  border-radius: 3px;
+}

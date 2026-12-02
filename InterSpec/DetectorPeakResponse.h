@@ -29,6 +29,7 @@
 #include <cmath>
 #include <cstdint>
 #include <tuple>
+#include <limits>
 #include <thread>
 #include <memory>
 #include <cctype>
@@ -635,6 +636,42 @@ public:
   /** Sets, or with nullptr (or an empty appearance) clears, the appearance; does not change the hash. */
   void setAppearance( std::shared_ptr<const DrfAppearance> appearance );
 
+  /** The pile-up (random summing) resolving time of the detector's electronics - a property of the
+   detector system as much as its efficiency is.  Make Detector Response records the one it corrected
+   its points with; it can be entered in the detector editor; and the Activity/Shielding fit's
+   random-summing correction uses it when no time is entered there (see
+   ShieldingSourceFitCalc::RandomSumSpec).  Not part of the hash, and not carried by #toAppUrl.
+   */
+  struct PileupResolvingTime
+  {
+    /** PhysicalUnits; always positive. */
+    double value = 0.0;
+
+    /** Its 1-sigma uncertainty, PhysicalUnits; zero if not known. */
+    double uncert = 0.0;
+
+    /** True if it was fit to sum peaks (of the calibration spectra), false if it was entered. */
+    bool fromSumPeaks = false;
+
+    /** The value fit to the calibration spectra's sum peaks, and its 1-sigma uncertainty, PhysicalUnits;
+     both zero if it never was.  Kept when #value is later edited (it then no longer is the fit), as
+     the record of what the calibration showed. */
+    double fitValue = 0.0;
+    double fitUncert = 0.0;
+
+    bool operator==( const PileupResolvingTime &rhs ) const;
+    bool operator!=( const PileupResolvingTime &rhs ) const { return !(*this == rhs); }
+  };//struct PileupResolvingTime
+
+  /** See #PileupResolvingTime; empty if not known. */
+  const std::optional<PileupResolvingTime> &pileupResolvingTime() const;
+
+  /** Sets, or with nullopt clears, the resolving time; does not change the hash.
+   Throws std::runtime_error if the value is not positive and finite, or an uncertainty or the fit
+   value negative.
+   */
+  void setPileupResolvingTime( const std::optional<PileupResolvingTime> &tau );
+
   /** The result of parsing an ISOCS .ECC file. */
   struct EccParseResult
   {
@@ -815,8 +852,9 @@ public:
 
    Identical to `efficiencyEval( energy, distance ).value`, so it honours any response
    attached to this DRF: a Monte-Carlo characterization (#ceeloResponse), or the EFFTRAN
-   curve-transfer response CeeLoUtils::attachCurveTransferResponse gives every
-   geometry-bearing DRF at load.  With no response attached this is the legacy flat-disk
+   curve-transfer response CeeLoUtils::attachCurveTransferResponse gives a geometry-bearing DRF
+   when it is imported (a GADRAS Detector.dat, an ANGLE file, ...) - not when a saved one is read
+   back.  With no response attached this is the legacy flat-disk
    value - #flatDiskEfficiency - bit for bit.
 
    Note this is therefore NOT in general
@@ -853,25 +891,25 @@ public:
 
 
   /** The crystal placement #efficiency actually models: with a #ceeloResponse attached, the
-   response's crystal disk (CeeLoUtils::crystalHalfExtent) recessed by the response's endcap offset
-   (`endcap_front_offset_cm()`); otherwise the stated #detectorDiameter and #detectorSetback.  Zero
-   for a fixed-geometry DRF.
+   response's active crystal face - CeeLoUtils::activeFaceRadius, recessed by
+   CeeLoUtils::activeFaceSetback (the endcap layers plus the front dead layer); otherwise the stated
+   #detectorDiameter and #detectorSetback.  Zero for a fixed-geometry DRF.
 
-   The two can disagree - a response's geometry is its own statement of where the crystal is, while
-   the stated diameter and setback are what the legacy curve (#flatDiskEfficiency) was quoted
-   against - so anything that splits an efficiency into "intrinsic x solid angle", or places a
-   flat-disk approximation beside a response-modeled efficiency, must use these rather than the
-   stated values.
+   A detector that has a response attached by InterSpec states these same values (see
+   CeeLoUtils::restateOnActiveFace), but one saved before that, or edited since, need not - and the
+   stated diameter and setback are what the legacy curve (#flatDiskEfficiency) was quoted against -
+   so anything that splits an efficiency into "intrinsic x solid angle", or places a flat-disk
+   approximation beside a response-modeled efficiency, must use these rather than the stated values.
    */
   double modeledCrystalDiameter() const;
   double modeledCrystalSetback() const;
 
   /** The fraction of gammas from an on-axis point source `distance` (PhysicalUnits) from the
-   detector FACE that strike the modeled crystal face: `fractionalSolidAngle( modeledCrystalDiameter(),
+   detector FACE that strike the modeled (active) crystal face: `fractionalSolidAngle( modeledCrystalDiameter(),
    distance + modeledCrystalSetback() )`.  1.0 for a fixed-geometry DRF.
 
    Pairs with #intrinsicEfficiencyEval, which quotes a response's intrinsic efficiency against the
-   same crystal disk: the product is #efficiency exactly for a legacy DRF, and in the far field for
+   same active-face disk: the product is #efficiency exactly for a legacy DRF, and in the far field for
    a response-backed one.
    */
   double geometricEfficiency( const double distance ) const;
@@ -1302,11 +1340,26 @@ public:
                              const std::shared_ptr<const PositionedQuadrature> &quadrature ) const;
 
   /** Like #fepEfficiencyEval, but the probability of depositing *any* energy
-   (for cascade-summing corrections).  Legacy path uses #m_totalEfficiency
-   when present, else returns {0, 0, NeedsMc}.
+   (for cascade-summing corrections).
+
+   An attached #ceeloResponse that characterizes a total gives it.  One that does not (an FEP-only
+   characterization, e.g. an imported grid) gives its own full-energy efficiency at the query
+   position times #curveTotalToPeak, when the DRF has a total-efficiency curve and is not
+   fixed-geometry (whose curves are the answer) - so the total
+   follows the same near-field and off-axis geometry as the full-energy efficiency.  With no
+   response, the legacy flat disk: #m_totalEfficiency times the solid angle.  Otherwise
+   {0, 0, NeedsMc}.
    */
   EffEval totalEfficiencyEval( const float energy, const double theta,
                                const double phi, const double distance ) const;
+
+  /** The far-field total-to-peak ratio of this DRF's own curves: #totalIntrinsicEfficiency over
+   #farFieldIntrinsicEfficiency (both quoted on the same disk, so the ratio does not depend on
+   which), at least one.  What a response that characterizes no total of its own has its
+   full-energy efficiency scaled by (see #totalEfficiencyEval).  Zero without a total-efficiency
+   curve, or where either curve is not positive.
+   */
+  double curveTotalToPeak( const float energy ) const;
 
   /** Gives the fraction of gammas or x-rays from a point source that would strike the detector crystal.
    
@@ -1450,7 +1503,27 @@ public:
   
   /** Throws exception if this is a fixed geometry detector, or if diameter is negative or zero. Recomputes hash. */
   void setDetectorDiameter( const float diameter );
-  
+
+  /** Re-quotes the stored curves against another reference disk without changing any far-field
+   efficiency: the full-energy intrinsic curve (and any total-efficiency curve) is multiplied by
+   (current diameter / @p diameter)^2, and the stated diameter and setback become @p diameter and
+   @p setback (both PhysicalUnits).  Since the curves are per photon crossing the disk, and the
+   flat-disk model multiplies them back by that disk's solid angle, the far-field absolute
+   efficiency - and anything an attached response answers - is unchanged; only the near-field
+   flat-disk shape follows the new disk.  A FarFieldAbsolute curve is left as it is (it is the
+   measurement); only the disk changes, so the efficiency at its measured distance stays exact - and
+   the total-efficiency curve (intrinsic, for either) is re-quoted so it does too, which keeps the
+   peak-to-total at every distance.
+
+   A formula curve is rewritten as "factor*(formula)", so the factor survives serialization.  The
+   (fractional) uncertainties and the measured points are unaffected.  Use
+   CeeLoUtils::restateOnActiveFace to put a geometry-modeled detector on its active crystal face.
+
+   Throws std::runtime_error unless this is a valid far-field (intrinsic or absolute) DRF with a
+   positive diameter, or for a non-positive @p diameter or negative @p setback.  Recomputes the hash.
+   */
+  void restateReferenceDisk( const double diameter, const double setback );
+
   /** Throws exception if this is not a FarFieldAbsolute detector, or if diameter is negative or zero. Recomputes hash. */
   void setAbsoluteEfficiencyDistance( const double distance );
 
@@ -1682,8 +1755,20 @@ protected:
 
   void computeHash();
 
-  /** The value #computeHash stores, as if #m_efficiencySource were `source`. */
+  /** The value #computeHash stores, as if #m_efficiencySource were `source`: #legacyHashValue for a
+   detector InterSpec v1.0.14 could have stored, #stableHashValue for one with anything newer. */
   uint64_t computeHashValue( const DrfSource source ) const;
+
+  /** True if the detector has content the v1.0.14 hash did not cover (FWHM uncertainties, an efficiency
+   uncertainty or total efficiency, measured points, a CeeLo response or geometry, a fixed-geometry
+   setup, an efficiency multiple). */
+  bool hasContentNewerThanV1014() const;
+
+  /** The v1.0.14 hash, through boost::hash_combine - frozen, as users' databases hold it. */
+  uint64_t legacyHashValue( const DrfSource source ) const;
+
+  /** A hash of all the content through ceelo::ContentHasher, so the same on every platform. */
+  uint64_t stableHashValue( const DrfSource source ) const;
   
 protected:
   /** Returns the multiplication factor to convert from absolute to intrinsic efficiency.
@@ -1881,6 +1966,10 @@ protected:
    */
   std::shared_ptr<const DrfAppearance> m_appearance;
 
+  /** See #pileupResolvingTime.  Serialized as the optional <PileupResolvingTime> node (XML +
+   DrfExtra/DB). */
+  std::optional<PileupResolvingTime> m_pileupResolvingTime;
+
   /** Optional raw measured efficiency points the DRF was characterized from
    (see #MeasuredDrfPoints) - provenance + grounding input.
    */
@@ -1907,7 +1996,10 @@ public:
   {
     try
     {
+      // Enough digits that each float is read back as the one it is: the default six leave a
+      //  curve whose terms cancel a few hundredths of a percent from the one that was stored.
       std::stringstream ssv;
+      ssv.precision( std::numeric_limits<float>::max_digits10 );
       for( size_t i = 0; i < vFloat.size(); ++i )
         ssv << (i?" ":"") << vFloat[i];
       std::string result = ssv.str();
@@ -1939,6 +2031,7 @@ public:
     try
     {
       std::stringstream ssv;
+      ssv.precision( std::numeric_limits<float>::max_digits10 );
       for( size_t i = 0; i < effPair.size(); ++i )
         ssv << (i?" ":"") << effPair[i].energy << " " << effPair[i].efficiency;
       std::string result = ssv.str();

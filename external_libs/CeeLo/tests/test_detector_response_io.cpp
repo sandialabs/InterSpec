@@ -42,6 +42,7 @@
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
+#include <random>
 #include <string>
 #include <limits>
 #include <memory>
@@ -1376,6 +1377,8 @@ std::shared_ptr<DetectorResponse> make_kitchen_sink_response() {
     r->model_transfer = SigmaTransferModel{};
     r->floors.fep_far = 0.012;
     r->grounding.curve_derived = true;
+    r->grounding.line_frac_sigma = 0.012;
+    r->grounding.points.front().scatter_outlier = true;
 
     ResponseProvenance& p = r->provenance;
     p.ceelo_version = "test-version";
@@ -2231,5 +2234,190 @@ BOOST_AUTO_TEST_CASE(efficiency_scale_grounds_against_the_whole_detector) {
         BOOST_CHECK_SMALL(resp->grounding.eval_ln_k(E, clamped), 1e-6);
         BOOST_CHECK_CLOSE(resp->eps_fep(E, 0.0, 0.0, 25.0).value,
                           4.0 * element->eps_fep(E, 0.0, 0.0, 25.0).value, 1e-4);
+    }
+}
+
+// One source with many lines (an Eu-152 calibration, say) supplies most of the points; knots at
+// quantiles of the points then all fall in its range, and one interval spans the whole low-energy
+// end, where the model's shape error is largest.  Knots spread in ln-E keep the low end resolved.
+BOOST_AUTO_TEST_CASE(grounding_knots_follow_ln_energy_not_point_count) {
+    const std::shared_ptr<DetectorResponse> resp = make_synthetic_nai(0.5, false);
+
+    // True correction: a 6% bump at ~80 keV on a slow trend.
+    const auto true_ln_k = [](double E) {
+        const double u = (std::log(E) - std::log(80.0)) / 0.35;
+        return 0.06 * std::exp(-u * u) + 0.01 * std::log(E / 300.0);
+    };
+
+    std::vector<GroundingPoint> points;
+    const auto add = [&](double E, const std::string& source) {
+        GroundingPoint gp;
+        gp.energy_keV = E;
+        gp.distance_cm = 25.0;
+        gp.cos_theta = 1.0;
+        gp.frac_stat_sigma = 0.003;
+        gp.frac_cert_sigma = 0.005;
+        gp.source_key = source;
+        gp.measured_eff = resp->eps_fep(E, 0.0, 0.0, 25.0).value * std::exp(true_ln_k(E));
+        points.push_back(gp);
+    };
+    for (const double E : {40.0, 60.0, 81.0, 122.0})
+        add(E, "low");
+    for (int i = 0; i < 40; ++i)
+        add(240.0 * std::pow(1400.0 / 240.0, i / 39.0), "many-line");
+    ResponseGenerator::ground_to_points(*resp, points, /*curve_derived=*/false);
+
+    const std::vector<double>& knots = resp->grounding.knot_ln_energies;
+    BOOST_REQUIRE_EQUAL(knots.size(), 6u);
+    // Quantiles would put the second knot at the 9th point - inside the many-line range.
+    BOOST_CHECK_LT(std::exp(knots[1]), 130.0);
+    for (size_t i = 0; i + 1 < knots.size(); ++i)
+        BOOST_CHECK_LT(knots[i + 1] - knots[i], std::log(3.0));
+
+    // Every knot sits on a measured energy.
+    for (const double k : knots) {
+        bool on_point = false;
+        for (const GroundingPoint& gp : points)
+            on_point = on_point || (std::fabs(std::log(gp.energy_keV) - k) < 1e-9);
+        BOOST_CHECK(on_point);
+    }
+
+    // The bump is recovered at the low-energy points, and the many-line range is not disturbed.
+    for (const GroundingPoint& gp : points) {
+        bool clamped = false;
+        const double err = resp->grounding.eval_ln_k(gp.energy_keV, clamped) - true_ln_k(gp.energy_keV);
+        BOOST_CHECK_MESSAGE(std::fabs(err) < 0.015, gp.energy_keV << " keV: ln k off by " << err);
+    }
+}
+
+// The points' extra scatter, estimated by REML from the fit itself: a known scatter is recovered,
+// gross outliers do not set it (they are flagged, and still fit to), and it stays within its bounds.
+namespace {
+std::vector<GroundingPoint> scattered_points(const DetectorResponse& resp, double scatter, unsigned seed,
+                                             const std::vector<std::pair<double, double>>& outliers = {}) {
+    std::mt19937 rng(seed);
+    std::normal_distribution<double> unit(0.0, 1.0);
+    std::vector<GroundingPoint> points;
+    for (int i = 0; i < 80; ++i) {
+        GroundingPoint gp;
+        gp.energy_keV = 50.0 * std::pow(1500.0 / 50.0, i / 79.0);
+        gp.distance_cm = 25.0;
+        gp.cos_theta = 1.0;
+        gp.frac_stat_sigma = 0.003;
+        gp.frac_cert_sigma = 0.005;
+        gp.source_key = (i % 2) ? "a" : "b";
+        gp.measured_eff = resp.eps_fep(gp.energy_keV, 0.0, 0.0, 25.0).value * 1.03
+                          * std::exp(gp.frac_stat_sigma * unit(rng) + scatter * unit(rng));
+        points.push_back(gp);
+    }
+    for (const auto& eo : outliers) {  // (index, factor)
+        points[static_cast<size_t>(eo.first)].measured_eff *= eo.second;
+    }
+    return points;
+}
+GroundingOptions estimating(double lo = 0.0025, double hi = 0.025) {
+    GroundingOptions o;
+    o.estimate_line_scatter = true;
+    o.min_line_frac_sigma = lo;
+    o.max_line_frac_sigma = hi;
+    return o;
+}
+}  // namespace
+
+BOOST_AUTO_TEST_CASE(grounding_estimates_line_scatter) {
+    const std::shared_ptr<DetectorResponse> resp = make_synthetic_nai(0.5, false);
+
+    // Each true scatter, over a few noise draws: the estimate's median is close to it.
+    for (const double scatter : {0.005, 0.01, 0.02}) {
+        std::vector<double> estimates;
+        for (unsigned seed = 1; seed <= 9; ++seed) {
+            ResponseGenerator::ground_to_points(*resp, scattered_points(*resp, scatter, seed), false, estimating());
+            estimates.push_back(resp->grounding.line_frac_sigma);
+        }
+        std::sort(estimates.begin(), estimates.end());
+        BOOST_CHECK_MESSAGE(std::fabs(estimates[4] / scatter - 1.0) < 0.25,
+                            "true scatter " << scatter << ": median estimate " << estimates[4]);
+    }
+
+    // Consistent points: the estimate goes to its lower bound, and is recorded.
+    ResponseGenerator::ground_to_points(*resp, scattered_points(*resp, 0.0, 3), false, estimating());
+    BOOST_CHECK_CLOSE(resp->grounding.line_frac_sigma, 0.0025, 1e-6);
+
+    // Far too scattered for the upper bound: held at it.
+    ResponseGenerator::ground_to_points(*resp, scattered_points(*resp, 0.08, 3), false, estimating());
+    BOOST_CHECK_CLOSE(resp->grounding.line_frac_sigma, 0.025, 1e-6);
+}
+
+BOOST_AUTO_TEST_CASE(grounding_line_scatter_ignores_gross_outliers) {
+    const std::shared_ptr<DetectorResponse> resp = make_synthetic_nai(0.5, false);
+    const std::vector<std::pair<double, double>> outliers{{10, 0.75}, {40, 1.20}, {65, 0.85}};
+
+    ResponseGenerator::ground_to_points(*resp, scattered_points(*resp, 0.005, 5), false, estimating());
+    const double clean = resp->grounding.line_frac_sigma;
+
+    ResponseGenerator::ground_to_points(*resp, scattered_points(*resp, 0.005, 5, outliers), false,
+                                        estimating());
+    const GroundingBlock& g = resp->grounding;
+    BOOST_CHECK_CLOSE(g.line_frac_sigma, clean, 15.0 /*percent*/);
+    for (size_t i = 0; i < g.points.size(); ++i) {
+        const bool is_outlier = (i == 10) || (i == 40) || (i == 65);
+        if (is_outlier) BOOST_CHECK_MESSAGE(g.points[i].scatter_outlier, "point " << i << " not flagged");
+    }
+    // Still fit to: all 80 points are in the block.
+    BOOST_CHECK_EQUAL(g.points.size(), 80u);
+
+    // The flags and the scatter survive a save and load, and are part of the content.
+    const std::string xml = resp->to_xml_string();
+    const std::shared_ptr<DetectorResponse> back = DetectorResponse::from_xml_string(xml);
+    BOOST_CHECK_CLOSE(back->grounding.line_frac_sigma, g.line_frac_sigma, 1e-9);
+    for (size_t i = 0; i < g.points.size(); ++i)
+        BOOST_CHECK_EQUAL(back->grounding.points[i].scatter_outlier, g.points[i].scatter_outlier);
+    BOOST_CHECK_EQUAL(back->content_hash(), resp->content_hash());
+}
+
+BOOST_AUTO_TEST_CASE(grounding_without_scatter_is_unchanged) {
+    // Not asked for, nothing is added or flagged, and nothing new is written - an existing
+    // response keeps its bytes.  A fixed scatter (no estimate) is just the lower bound.
+    const std::shared_ptr<DetectorResponse> resp = make_synthetic_nai(0.5, false);
+    ResponseGenerator::ground_to_points(*resp, scattered_points(*resp, 0.01, 7, {{10, 0.7}}), false);
+    BOOST_CHECK_EQUAL(resp->grounding.line_frac_sigma, 0.0);
+    for (const GroundingPoint& p : resp->grounding.points) BOOST_CHECK(!p.scatter_outlier);
+    const std::string xml = resp->to_xml_string();
+    BOOST_CHECK(xml.find("lineSigma") == std::string::npos);
+    BOOST_CHECK(xml.find("scatterOutlier") == std::string::npos);
+
+    GroundingOptions fixed;
+    fixed.min_line_frac_sigma = 0.004;
+    ResponseGenerator::ground_to_points(*resp, scattered_points(*resp, 0.01, 7), false, fixed);
+    BOOST_CHECK_CLOSE(resp->grounding.line_frac_sigma, 0.004, 1e-9);
+
+    // Curve-derived points take no scatter.
+    ResponseGenerator::ground_to_points(*resp, scattered_points(*resp, 0.01, 7), true, estimating());
+    BOOST_CHECK_EQUAL(resp->grounding.line_frac_sigma, 0.0);
+}
+
+// Few, sparse points: a knot target that lands on an energy already taken is made up by splitting
+// the widest interval that has a point inside it, so the knot count is kept.
+BOOST_AUTO_TEST_CASE(grounding_knots_made_up_when_targets_coincide) {
+    const std::shared_ptr<DetectorResponse> resp = make_synthetic_nai(0.5, false);
+    std::vector<GroundingPoint> points;
+    for (const double E : {50.0, 55.0, 60.0, 65.0, 70.0, 75.0, 1000.0, 1100.0, 1200.0, 1300.0, 1400.0}) {
+        GroundingPoint gp;
+        gp.energy_keV = E;
+        gp.distance_cm = 25.0;
+        gp.cos_theta = 1.0;
+        gp.frac_stat_sigma = 0.01;
+        gp.measured_eff = 1.02 * resp->eps_fep(E, 0.0, 0.0, 25.0).value;
+        points.push_back(gp);
+    }
+    ResponseGenerator::ground_to_points(*resp, points, /*curve_derived=*/false);
+
+    const std::vector<double>& knots = resp->grounding.knot_ln_energies;
+    BOOST_CHECK_EQUAL(knots.size(), 6u);
+    for (size_t i = 0; i + 1 < knots.size(); ++i)
+        BOOST_CHECK_GT(knots[i + 1] - knots[i], 0.01);
+    for (const GroundingPoint& gp : points) {
+        bool clamped = false;
+        BOOST_CHECK_CLOSE(std::exp(resp->grounding.eval_ln_k(gp.energy_keV, clamped)), 1.02, 0.05);
     }
 }

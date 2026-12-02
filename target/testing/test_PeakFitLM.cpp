@@ -53,6 +53,7 @@
 #include "InterSpec/PeakFitLM.h"
 #include "InterSpec/PeakDists.h"
 #include "InterSpec/PeakFitUtils.h"
+#include "InterSpec/PeakFitDetPrefs.h"
 #include "InterSpec/DecayDataBaseServer.h"
 
 using namespace std;
@@ -1143,6 +1144,234 @@ BOOST_AUTO_TEST_CASE( test_fit_spectra_energy_dependence_across_spectra )
 }//test_fit_spectra_energy_dependence_across_spectra
 
 
+// A joint fit whose energy-dependent skew is exactly degenerate: one peak, given in two spectra with ROIs
+//  of the same center, so its skew anchors are determined only in the one combination that gives the
+//  skew there (the ROIs span over 100 keV, so the dependence is fit).  The fit still succeeds with
+//  finite uncertainties, and the two copies of the peak agree.  (This is the covariance's null-space
+//  case; developer-check builds also compare that covariance to Ceres' dense SVD.)
+BOOST_AUTO_TEST_CASE( test_fit_spectra_degenerate_skew_anchors )
+{
+  const double mean = 661.66, sigma = (1.0 + 0.0012*mean) / 2.35482;
+  const double skew_at_0 = 0.3, skew_slope = 0.0006;
+  const shared_ptr<SpecUtils::Measurement> data = make_bortel_spectrum( { mean }, 3000.0f, skew_at_0, skew_slope );
+
+  vector<PeakFitLM::SpectrumPeaks> spectra;
+  for( const double half_width : { 60.0, 20.0 } )
+  {
+    auto cont = make_shared<PeakContinuum>();
+    cont->setType( PeakContinuum::OffsetType::Linear );
+    cont->setRange( mean - half_width, mean + half_width );
+    auto peak = make_shared<PeakDef>( mean + 0.1*sigma, 1.05*sigma, 4.0E4 );
+    peak->setContinuum( cont );
+    spectra.push_back( { data, { peak } } );
+  }
+
+  const PeakFitLM::MultiSpectrumFitResults result = PeakFitLM::fit_peaks_in_spectra_LM( spectra, 0.0, 0.0,
+                                   PeakFitUtils::CoarseResolutionType::High, PeakDef::SkewType::Bortel );
+  BOOST_REQUIRE_MESSAGE( result.status == PeakFitLM::FitPeaksResults::FitPeaksResultsStatus::Success, result.error_message );
+  BOOST_REQUIRE( result.skew_relation.has_value() );
+  BOOST_REQUIRE( result.skew_relation->energy_dependent_skew_pars[0].has_value() );
+  BOOST_REQUIRE_EQUAL( result.spectra.size(), 2 );
+
+  const optional<double> skew = result.skew_relation->value_at( 0, mean );
+  BOOST_REQUIRE( skew.has_value() );
+  BOOST_CHECK_CLOSE( *skew, skew_at_0 + skew_slope*mean, 3.0 );
+
+  for( const PeakFitLM::FitPeaksResults &spec_result : result.spectra )
+  {
+    BOOST_REQUIRE_EQUAL( spec_result.fit_peaks.size(), 1 );
+    const shared_ptr<const PeakDef> &p = spec_result.fit_peaks[0];
+    BOOST_CHECK_SMALL( p->mean() - mean, 0.05 );
+    BOOST_CHECK_CLOSE( p->peakArea(), 5.0E4, 1.0 );
+    BOOST_CHECK_CLOSE( p->coefficient( PeakDef::SkewPar0 ), *skew, 1.0E-6 );
+
+    // The skew at the peak is determined, though its anchors are not
+    const double skew_uncert = p->uncertainty( PeakDef::SkewPar0 );
+    BOOST_CHECK( std::isfinite( skew_uncert ) && (skew_uncert > 0.0) && (skew_uncert < 0.1*(*skew)) );
+    BOOST_CHECK( std::isfinite( p->amplitudeUncert() ) && (p->amplitudeUncert() > 0.0)
+                 && (p->amplitudeUncert() < 0.05*p->amplitude()) );
+    BOOST_CHECK( std::isfinite( p->meanUncert() ) && (p->meanUncert() > 0.0) && (p->meanUncert() < sigma) );
+  }//for( loop over spectra )
+}//test_fit_spectra_degenerate_skew_anchors
+
+
+namespace
+{
+  /** A noise-free synthetic spectrum of peaks of `skew_type` (one skew value, linear in energy:
+   `skew_at_0 + skew_slope*energy`), 5E4 counts each, on a flat background of 20 counts a channel. */
+  shared_ptr<SpecUtils::Measurement> make_skewed_spectrum( const vector<double> &means,
+                                                           const PeakDef::SkewType skew_type,
+                                                           const double skew_at_0, const double skew_slope )
+  {
+    const size_t num_channels = 8192;
+    auto cal = make_shared<SpecUtils::EnergyCalibration>();
+    cal->set_polynomial( num_channels, {0.0f, 3000.0f / num_channels}, {} );
+
+    const shared_ptr<const vector<float>> energies = cal->channel_energies();
+    vector<double> counts( num_channels, 20.0 );
+    for( const double mean : means )
+    {
+      PeakDef peak( mean, (1.0 + 0.0012*mean) / 2.35482, 5.0E4 );
+      peak.setSkewType( skew_type );
+      peak.set_coefficient( skew_at_0 + skew_slope*mean, PeakDef::SkewPar0 );
+      peak.gauss_integral( energies->data(), counts.data(), num_channels );
+    }
+
+    auto data = make_shared<SpecUtils::Measurement>();
+    data->set_gamma_counts( make_shared<vector<float>>( counts.begin(), counts.end() ), 600.0f, 600.0f );
+    data->set_energy_calibration( cal );
+    return data;
+  }//make_skewed_spectrum(...)
+
+
+  /** Starting peaks, one ROI each (+-6 FWHM), off the truth by 0.1 sigma in mean, 5 % in width, and 20 %
+   in area, of `skew_type` with its first skew value at `skew_start`, fit. */
+  vector<shared_ptr<const PeakDef>> skewed_start_peaks( const vector<double> &means,
+                                                        const PeakDef::SkewType skew_type, const double skew_start )
+  {
+    vector<shared_ptr<const PeakDef>> peaks;
+    for( const double mean : means )
+    {
+      const double sigma = (1.0 + 0.0012*mean) / 2.35482;
+      auto cont = make_shared<PeakContinuum>();
+      cont->setType( PeakContinuum::OffsetType::Linear );
+      cont->setRange( mean - 6.0*2.35482*sigma, mean + 6.0*2.35482*sigma );
+
+      auto peak = make_shared<PeakDef>( mean + 0.1*sigma, 1.05*sigma, 6.0E4 );
+      peak->setContinuum( cont );
+      peak->setSkewType( skew_type );
+      peak->set_coefficient( skew_start, PeakDef::SkewPar0 );
+      peak->setFitFor( PeakDef::SkewPar0, true );
+      peaks.push_back( peak );
+    }
+    return peaks;
+  }//skewed_start_peaks(...)
+}//namespace
+
+
+// A joint refinement (`SmallRefinementOnly`, as Make Detector Response and the skew tool fit) whose shared
+//  skew starts on the limit of its range, far from the truth: the skew is not confined to a window
+//  about its start, and the parameter pressed against its bound does not stall the fit.  (With the
+//  skew windowed, and without the active set, this fit ended at 1.02/1.11, its peaks' chi2/dof
+//  summing to ~170.)
+BOOST_AUTO_TEST_CASE( test_fit_spectra_skew_starting_on_its_limit )
+{
+  const vector<double> means{ 122.06, 344.28, 778.9, 1408.0, 2614.5 };
+  const double skew_at_0 = 1.2, skew_slope = 0.0004;
+  const shared_ptr<SpecUtils::Measurement> data
+                  = make_skewed_spectrum( means, PeakDef::SkewType::GaussExp, skew_at_0, skew_slope );
+
+  double lower = 0.0, upper = 0.0, start = 0.0, step = 0.0;
+  BOOST_REQUIRE( PeakDef::skew_parameter_range( PeakDef::SkewType::GaussExp, PeakDef::SkewPar0, lower, upper, start, step ) );
+
+  const vector<PeakFitLM::SpectrumPeaks> spectra{ { data, skewed_start_peaks( means, PeakDef::SkewType::GaussExp, lower ) } };
+  const PeakFitLM::MultiSpectrumFitResults result = PeakFitLM::fit_peaks_in_spectra_LM( spectra, 0.0, 0.0,
+                                   PeakFitUtils::CoarseResolutionType::High, PeakDef::SkewType::GaussExp,
+                                   PeakFitLM::SmallRefinementOnly );
+  BOOST_REQUIRE_MESSAGE( result.status == PeakFitLM::FitPeaksResults::FitPeaksResultsStatus::Success, result.error_message );
+  BOOST_REQUIRE( result.skew_relation.has_value() );
+  BOOST_REQUIRE_EQUAL( result.spectra.size(), 1 );
+  BOOST_REQUIRE_EQUAL( result.spectra[0].fit_peaks.size(), means.size() );
+
+  for( size_t i = 0; i < means.size(); ++i )
+  {
+    const shared_ptr<const PeakDef> &p = result.spectra[0].fit_peaks[i];
+    const optional<double> skew = result.skew_relation->value_at( 0, p->mean() );
+    BOOST_REQUIRE( skew.has_value() );
+    BOOST_CHECK_CLOSE( *skew, skew_at_0 + skew_slope*means[i], 3.0 );
+    BOOST_CHECK_CLOSE( p->peakArea(), 5.0E4, 1.0 );
+    BOOST_CHECK_SMALL( p->mean() - means[i], 0.02 );
+    BOOST_CHECK_LT( p->chi2dof(), 0.5 );
+  }//for( loop over peaks )
+}//test_fit_spectra_skew_starting_on_its_limit
+
+
+// The VoigtPlusBortel exception: in a joint fit with a Bortel skew, an x-ray peak given as VoigtPlusBortel
+//  is fit - not just reported - as VoigtPlusBortel, its Lorentzian width and R held, its tail the shared
+//  (energy dependent) one.  (Until 2026-11 it was fit as a Bortel peak, then relabelled: its area here
+//  came out ~5 % low, and the shape reported was not the one fit.)
+BOOST_AUTO_TEST_CASE( test_fit_spectra_voigt_exception )
+{
+  const vector<double> gamma_means{ 122.06, 344.28, 778.9, 1408.0 };
+  const double xray_mean = 98.44, gamma_lor = 0.15, mix_r = 0.2;
+  const double tau_at_0 = 0.3, tau_slope = 0.0002;
+
+  shared_ptr<SpecUtils::Measurement> data = make_skewed_spectrum( gamma_means, PeakDef::SkewType::Bortel,
+                                                                  tau_at_0, tau_slope );
+  {// Add the x-ray
+    const shared_ptr<const vector<float>> energies = data->channel_energies();
+    vector<double> counts( begin(*data->gamma_counts()), end(*data->gamma_counts()) );
+    PeakDef xray( xray_mean, (1.0 + 0.0012*xray_mean) / 2.35482, 5.0E4 );
+    xray.setSkewType( PeakDef::SkewType::VoigtPlusBortel );
+    xray.set_coefficient( gamma_lor, PeakDef::SkewPar0 );
+    xray.set_coefficient( mix_r, PeakDef::SkewPar1 );
+    xray.set_coefficient( tau_at_0 + tau_slope*xray_mean, PeakDef::SkewPar2 );
+    xray.gauss_integral( energies->data(), counts.data(), counts.size() );
+    data->set_gamma_counts( make_shared<vector<float>>( counts.begin(), counts.end() ), 600.0f, 600.0f );
+  }
+
+  vector<shared_ptr<const PeakDef>> start = skewed_start_peaks( gamma_means, PeakDef::SkewType::Bortel, 0.5 );
+  {
+    const shared_ptr<const PeakDef> one = skewed_start_peaks( { xray_mean }, PeakDef::SkewType::Bortel, 0.5 ).front();
+    auto xray = make_shared<PeakDef>( *one );
+    xray->setSkewType( PeakDef::SkewType::VoigtPlusBortel );
+    xray->set_coefficient( gamma_lor, PeakDef::SkewPar0 );
+    xray->set_coefficient( mix_r, PeakDef::SkewPar1 );
+    xray->set_coefficient( 0.5, PeakDef::SkewPar2 );
+    start.insert( begin(start), xray );
+  }
+
+  const vector<PeakFitLM::SpectrumPeaks> spectra{ { data, start } };
+  const PeakFitLM::MultiSpectrumFitResults result = PeakFitLM::fit_peaks_in_spectra_LM( spectra, 0.0, 0.0,
+                                   PeakFitUtils::CoarseResolutionType::High, PeakDef::SkewType::Bortel );
+  BOOST_REQUIRE_MESSAGE( result.status == PeakFitLM::FitPeaksResults::FitPeaksResultsStatus::Success, result.error_message );
+  BOOST_REQUIRE( result.skew_relation.has_value() );
+  BOOST_REQUIRE_EQUAL( result.spectra.size(), 1 );
+  BOOST_REQUIRE_EQUAL( result.spectra[0].fit_peaks.size(), gamma_means.size() + 1 );
+
+  for( const shared_ptr<const PeakDef> &p : result.spectra[0].fit_peaks )
+  {
+    BOOST_CHECK_CLOSE( p->peakArea(), 5.0E4, 1.0 );
+    BOOST_CHECK_LT( p->chi2dof(), 0.5 );
+
+    const optional<double> tau = result.skew_relation->value_at( 0, p->mean() );
+    BOOST_REQUIRE( tau.has_value() );
+    BOOST_CHECK_CLOSE( *tau, tau_at_0 + tau_slope*p->mean(), 3.0 );
+
+    if( fabs( p->mean() - xray_mean ) < 1.0 )
+    {
+      BOOST_REQUIRE( p->skewType() == PeakDef::SkewType::VoigtPlusBortel );
+      BOOST_CHECK_CLOSE( p->coefficient( PeakDef::SkewPar0 ), gamma_lor, 1.0E-9 );
+      BOOST_CHECK_CLOSE( p->coefficient( PeakDef::SkewPar1 ), mix_r, 1.0E-9 );
+      // The tail reported is the shared one at this peak (the ROI's centre), not at the lower end of the
+      //  spectrum
+      BOOST_CHECK_CLOSE( p->coefficient( PeakDef::SkewPar2 ), *tau, 1.0E-4 );
+    }else
+    {
+      BOOST_CHECK( p->skewType() == PeakDef::SkewType::Bortel );
+    }
+  }//for( loop over the fit peaks )
+}//test_fit_spectra_voigt_exception
+
+
+// A joint fit that is cancelled before it starts says so, rather than returning peaks.
+BOOST_AUTO_TEST_CASE( test_fit_spectra_cancelled )
+{
+  const vector<double> means{ 344.28, 1408.0 };
+  const shared_ptr<SpecUtils::Measurement> data
+                  = make_skewed_spectrum( means, PeakDef::SkewType::GaussExp, 1.2, 0.0004 );
+  const vector<PeakFitLM::SpectrumPeaks> spectra{ { data, skewed_start_peaks( means, PeakDef::SkewType::GaussExp, 1.0 ) } };
+
+  const auto cancel = make_shared<std::atomic<bool>>( true );
+  const PeakFitLM::MultiSpectrumFitResults result = PeakFitLM::fit_peaks_in_spectra_LM( spectra, 0.0, 0.0,
+                                   PeakFitUtils::CoarseResolutionType::High, PeakDef::SkewType::GaussExp,
+                                   PeakFitLM::SmallRefinementOnly, {}, cancel );
+  BOOST_CHECK( result.status != PeakFitLM::FitPeaksResults::FitPeaksResultsStatus::Success );
+  BOOST_CHECK( result.spectra.empty() );
+  BOOST_CHECK( !result.skew_relation.has_value() );
+}//test_fit_spectra_cancelled
+
+
 BOOST_AUTO_TEST_CASE( test_skew_relation_value_at )
 {
   PeakFitLM::FitPeaksResults::SkewRelation sr;
@@ -1165,3 +1394,123 @@ BOOST_AUTO_TEST_CASE( test_skew_relation_value_at )
   BOOST_CHECK( !sr.value_at( 2, 100.0 ).has_value() );
   BOOST_CHECK( !sr.value_at( 6, 100.0 ).has_value() );
 }//test_skew_relation_value_at
+
+
+// A peak that has just been made (e.g., from a click on the spectrum) has no skew values yet: its
+//  skew coefficients are all zero, and marked to be fit.  For the Bortel family that is exactly a pure
+//  Gaussian.  A fit has to be able to find the tail from there: for Double Bortel the starting values
+//  are moved off of zero (where neither second-tail parameter changes the shape), and for Bortel the
+//  derivative with respect to tau is not zero at tau = 0.
+BOOST_AUTO_TEST_CASE( test_new_peak_fits_skew )
+{
+  set_data_dir();
+
+  const double true_tau = 1.2;  //keV
+  const vector<double> means{ 661.66 };
+  const shared_ptr<SpecUtils::Measurement> data = make_bortel_spectrum( means, 3000.0f, true_tau, 0.0 );
+
+  // Every one of these can describe a Bortel-tailed peak.
+  for( const PeakDef::SkewType skew_type : { PeakDef::SkewType::Bortel, PeakDef::SkewType::GaussPlusBortel,
+                                              PeakDef::SkewType::DoubleBortel, PeakDef::SkewType::VoigtPlusBortel } )
+  {
+    BOOST_TEST_CONTEXT( "Skew type " << PeakDef::to_string( skew_type ) )
+    {
+      auto peak = make_shared<PeakDef>( *bortel_start_peaks( means ).front() );
+      peak->setSkewType( skew_type );  // coefficients left as a new peak has them: zero, and fit for
+      for( size_t i = 0; i < PeakDef::num_skew_parameters( skew_type ); ++i )
+      {
+        const PeakDef::CoefficientType ct = PeakDef::CoefficientType( PeakDef::SkewPar0 + i );
+        BOOST_REQUIRE_EQUAL( peak->coefficient( ct ), 0.0 );
+        BOOST_REQUIRE( peak->fitFor( ct ) );
+      }
+
+      vector<shared_ptr<const PeakDef>> fit;
+      BOOST_REQUIRE_NO_THROW( fit = PeakFitLM::fit_peaks_in_roi_LM( { peak }, data,
+                                               PeakFitUtils::CoarseResolutionType::High, {} ) );
+      BOOST_REQUIRE_EQUAL( fit.size(), 1 );
+
+      // The spectrum has no noise, so a fit that finds the tail has a chi2 of about zero; a Gaussian
+      //  fit to this peak has a chi2/dof in the hundreds.
+      BOOST_CHECK_MESSAGE( fit[0]->chi2dof() < 1.0, "chi2/dof = " << fit[0]->chi2dof()
+                           << ", so the tail was not fit (area " << fit[0]->amplitude() << ")" );
+      BOOST_CHECK_CLOSE( fit[0]->amplitude(), 5.0E4, 1.0 );
+
+      if( skew_type == PeakDef::SkewType::Bortel )
+        BOOST_CHECK_CLOSE( fit[0]->coefficient( PeakDef::SkewPar0 ), true_tau, 2.0 );
+    }
+  }//for( loop over skew types )
+
+
+  // And as a click on the spectrum gets fit, with the preferences asking for a Bortel skew
+  {
+    auto prefs = make_shared<PeakFitDetPrefs>();
+    prefs->m_det_type = PeakFitUtils::CoarseResolutionType::High;
+    prefs->m_peak_skew_type = PeakDef::SkewType::Bortel;
+
+    const double sigma = (1.0 + 0.0012*means[0]) / 2.35482;
+    vector<shared_ptr<const PeakDef>> fit;
+    PeakFitLM::fit_peak_for_user_click_LM( fit, data, {}, means[0] + 0.1*sigma, 1.05*sigma, 4.0E4,
+                                           static_cast<float>( means[0] - 15.0*sigma ),
+                                           static_cast<float>( means[0] + 15.0*sigma ), prefs, nullptr );
+    BOOST_REQUIRE_EQUAL( fit.size(), 1 );
+    BOOST_CHECK( fit[0]->skewType() == PeakDef::SkewType::Bortel );
+    BOOST_CHECK_CLOSE( fit[0]->coefficient( PeakDef::SkewPar0 ), true_tau, 2.0 );
+    BOOST_CHECK_CLOSE( fit[0]->amplitude(), 5.0E4, 1.0 );
+  }
+}//test_new_peak_fits_skew
+
+
+// No peak amplitude may be negative in a ROI where a peak's mean or width is fit, unless
+//  `AllowNegativeAmplitudes` is given; with every shape fixed, amplitudes are plain linear estimates
+//  and may be.  A noise-free spectrum with a dip where a second peak is placed shows all three.
+BOOST_AUTO_TEST_CASE( test_nonneg_amplitude_gating )
+{
+  set_data_dir();
+
+  const size_t num_channels = 400;
+  auto cal = make_shared<SpecUtils::EnergyCalibration>();
+  cal->set_polynomial( num_channels, {500.0f, 0.25f}, {} );
+  const shared_ptr<const vector<float>> energies = cal->channel_energies();
+
+  const double sigma = 0.8, dip_mean = 548.0, dip_area = -500.0;
+  vector<double> counts( num_channels, 200.0 );
+  PeakDef( 540.0, sigma, 2.0E4 ).gauss_integral( energies->data(), counts.data(), num_channels );
+  PeakDef( dip_mean, sigma, dip_area ).gauss_integral( energies->data(), counts.data(), num_channels );
+  BOOST_REQUIRE( *std::min_element( begin(counts), end(counts) ) > 100.0 );
+
+  auto data = make_shared<SpecUtils::Measurement>();
+  data->set_gamma_counts( make_shared<vector<float>>( begin(counts), end(counts) ), 600.0f, 600.0f );
+  data->set_energy_calibration( cal );
+
+  // Returns the amplitude fit for the peak at the dip
+  const auto dip_amplitude = [&]( const bool fit_shapes, const Wt::WFlags<PeakFitLM::PeakFitLMOptions> options ) -> double {
+    auto cont = make_shared<PeakContinuum>();
+    cont->setType( PeakContinuum::OffsetType::Linear );
+    cont->setRange( 530.0, 556.0 );
+
+    vector<shared_ptr<const PeakDef>> input;
+    for( const pair<double,double> &mean_amp : { pair<double,double>( 540.0, 1.9E4 ), pair<double,double>( dip_mean, 100.0 ) } )
+    {
+      auto peak = make_shared<PeakDef>( mean_amp.first, sigma, mean_amp.second );
+      peak->setContinuum( cont );
+      peak->setFitFor( PeakDef::Mean, fit_shapes );
+      peak->setFitFor( PeakDef::Sigma, fit_shapes );
+      input.push_back( peak );
+    }
+
+    const vector<shared_ptr<const PeakDef>> fit
+      = PeakFitLM::fit_peaks_in_roi_LM( input, data, PeakFitUtils::CoarseResolutionType::High, options );
+    BOOST_REQUIRE_EQUAL( fit.size(), 2 );
+    const shared_ptr<const PeakDef> &at_dip = (fabs( fit[0]->mean() - dip_mean ) < fabs( fit[1]->mean() - dip_mean ))
+                                              ? fit[0] : fit[1];
+    return at_dip->amplitude();
+  };//dip_amplitude
+
+  Wt::WFlags<PeakFitLM::PeakFitLMOptions> allow_negative;
+  allow_negative |= PeakFitLM::PeakFitLMOptions::AllowNegativeAmplitudes;
+
+  BOOST_CHECK_EQUAL( dip_amplitude( true, {} ), 0.0 );
+  BOOST_CHECK_CLOSE( dip_amplitude( true, allow_negative ), dip_area, 2.0 );
+  BOOST_CHECK_CLOSE( dip_amplitude( false, {} ), dip_area, 0.1 );
+  BOOST_CHECK_CLOSE( dip_amplitude( false, allow_negative ), dip_area, 0.1 );
+}//test_nonneg_amplitude_gating

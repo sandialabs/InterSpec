@@ -118,7 +118,23 @@ Material::Material(std::string name, double density_g_per_cm3,
     }
 }
 
-MacroscopicXS Material::macroscopic_xs(double energy_MeV) const {
+/// Materials of up to this many elements keep each element's cross sections in
+/// the cache entry, for select_element().
+constexpr size_t kMaxKeptElements = 8;
+
+struct Material::XsCacheEntry {
+    uint64_t id;
+    double e;
+    MacroscopicXS xs;
+    /// Each element's microscopic cross sections (barn) at `e`, in composition
+    /// order -- exactly what CrossSectionData::all_cross_sections() returns, so
+    /// select_element() samples from the same numbers either way.  Only when
+    /// `kept` (the material has at most kMaxKeptElements elements).
+    bool kept;
+    std::array<CrossSectionData::PartialCrossSections, kMaxKeptElements> sigma;
+};
+
+const Material::XsCacheEntry& Material::cached_xs(double energy_MeV) const {
     // Per-thread LRU cache keyed on (cache_id_, exact energy).
     // simulate_thread runs at a single fixed primary energy that only changes at
     // Compton vertices, so the same (material, energy) recurs across every transport
@@ -139,44 +155,61 @@ MacroscopicXS Material::macroscopic_xs(double energy_MeV) const {
     // continuum) produce many distinct doubles, so an unbounded map would grow
     // without bound -- kN covers the small per-thread working set of materials at
     // the locally-stable current energy.
-    struct Entry { uint64_t id; double e; MacroscopicXS xs; };
+    // Entries stay in their slots; `order` lists the slots most recently used
+    // first, so promoting or inserting one moves a few index bytes, not entries.
     static constexpr int kN = 8;
-    static thread_local std::array<Entry, kN> cache{};
-    static thread_local int n_filled = 0;
+    struct Cache {
+        std::array<XsCacheEntry, kN> entries{};
+        std::array<uint8_t, kN> order{};
+        int n_filled = 0;
+    };
+    static thread_local Cache tls;   // one thread-local lookup for all of it
 
-    for (int i = 0; i < n_filled; ++i) {
-        if (cache[i].id == cache_id_ && cache[i].e == energy_MeV) {
-            MacroscopicXS hit = cache[i].xs;          // copy out, never a reference
-            if (i != 0) {                              // move-to-front (keep hot)
-                for (int j = i; j > 0; --j) cache[j] = cache[j - 1];
-                cache[0] = Entry{cache_id_, energy_MeV, hit};
-            }
-            return hit;
+    for (int k = 0; k < tls.n_filled; ++k) {
+        const uint8_t slot = tls.order[k];
+        const XsCacheEntry& entry = tls.entries[slot];
+        if (entry.id == cache_id_ && entry.e == energy_MeV) {
+            for (int j = k; j > 0; --j) tls.order[j] = tls.order[j - 1];   // move to front
+            tls.order[0] = slot;
+            return entry;
         }
     }
 
+    // Insert at the front, evicting the least recently used entry when full.
+    const int n = tls.n_filled;
+    const uint8_t slot = static_cast<uint8_t>(n < kN ? n : tls.order[kN - 1]);
+    for (int j = (n < kN ? n : kN - 1); j > 0; --j) tls.order[j] = tls.order[j - 1];
+    tls.order[0] = slot;
+    if (n < kN) tls.n_filled = n + 1;
+
+    XsCacheEntry& entry = tls.entries[slot];
+    entry.id = cache_id_;
+    entry.e = energy_MeV;
+    entry.kept = composition_.size() <= kMaxKeptElements;
+    MacroscopicXS& result = entry.xs;
+    result = MacroscopicXS{0.0, 0.0, 0.0, 0.0};
+
+    // A miss is a new energy (a Compton vertex), at which the per-element cache
+    // of all_cross_sections() would miss too: compute directly, with one log10.
     const auto& xs_data = CrossSectionData::instance();
-
-    MacroscopicXS result{0.0, 0.0, 0.0, 0.0};
-
+    const double log10_E = std::log10(energy_MeV);
     for (size_t i = 0; i < composition_.size(); ++i) {
         int Z = composition_[i].Z;
-        auto sigma = xs_data.all_cross_sections(Z, energy_MeV);
+        const auto sigma = xs_data.compute_cross_sections(Z, energy_MeV, log10_E);
+        if (entry.kept) entry.sigma[i] = sigma;
 
         // Σ_type = n_i * σ_type (barn) * 1e-24 (cm²/barn)
-        double n = number_densities_[i] * kBarnToCm2;
-        result.mu_pe += n * sigma.sigma_pe;
-        result.mu_cs += n * sigma.sigma_cs;
-        result.mu_rs += n * sigma.sigma_rs;
-        result.mu_pp += n * sigma.sigma_pp;
+        double n_i = number_densities_[i] * kBarnToCm2;
+        result.mu_pe += n_i * sigma.sigma_pe;
+        result.mu_cs += n_i * sigma.sigma_cs;
+        result.mu_rs += n_i * sigma.sigma_rs;
+        result.mu_pp += n_i * sigma.sigma_pp;
     }
+    return entry;
+}
 
-    // Insert at front (LRU eviction of the last slot).
-    if (n_filled < kN) ++n_filled;
-    for (int j = n_filled - 1; j > 0; --j) cache[j] = cache[j - 1];
-    cache[0] = Entry{cache_id_, energy_MeV, result};
-
-    return result;
+MacroscopicXS Material::macroscopic_xs(double energy_MeV) const {
+    return cached_xs(energy_MeV).xs;   // a copy: callers mutate theirs
 }
 
 double Material::mu_total(double energy_MeV) const {
@@ -207,9 +240,11 @@ int Material::select_element(double energy_MeV, int interaction_type, double xi)
     }
     double running_sum = 0.0;
 
+    const XsCacheEntry& cached = cached_xs(energy_MeV);
     for (size_t i = 0; i < composition_.size(); ++i) {
         int Z = composition_[i].Z;
-        auto sigma = xs_data.all_cross_sections(Z, energy_MeV);
+        const CrossSectionData::PartialCrossSections sigma =
+            cached.kept ? cached.sigma[i] : xs_data.all_cross_sections(Z, energy_MeV);
 
         double contribution = 0.0;
         switch (interaction_type) {
@@ -237,6 +272,15 @@ int Material::select_element(double energy_MeV, int interaction_type, double xi)
 
     // Rounding: return last element
     return composition_.back().Z;
+}
+
+double Material::element_sigma_pe(double energy_MeV, int Z) const {
+    const XsCacheEntry& cached = cached_xs(energy_MeV);
+    if (cached.kept) {
+        for (size_t i = 0; i < composition_.size(); ++i)
+            if (composition_[i].Z == Z) return cached.sigma[i].sigma_pe;
+    }
+    return CrossSectionData::instance().all_cross_sections(Z, energy_MeV).sigma_pe;
 }
 
 double Material::number_density(size_t component_index) const {

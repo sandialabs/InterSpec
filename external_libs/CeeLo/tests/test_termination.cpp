@@ -86,6 +86,35 @@ BOOST_AUTO_TEST_CASE(fep_precision_converges) {
     BOOST_CHECK_LE(rel_prec, 0.025); // within 25% of target (batch overshoot)
 }
 
+BOOST_AUTO_TEST_CASE(precision_target_is_not_overshot) {
+    // A short run on many threads: when one merge meets the target the others
+    // are mid-batch.  Batches are sized from the events still needed, so the run
+    // stops near the target rather than well past it (with full-size batches a
+    // run like this ended at about half the requested relative precision, ~3x
+    // the events).  0.75 allows (4/3)^2 = 1.8x the events the target needed.
+    Material nai = make_NaI();
+    EfficiencyCalculator calc;
+    calc.set_fep_window_keV(kTestFepWindowKeV);
+    calc.set_detector(&nai, CylinderDims{3.81, 7.62});
+    calc.set_point_source(Eigen::Vector3d(0.0, 0.0, -10.0));
+
+    SimulationConfig config;
+    config.energy_keV = 662.0;
+    config.termination.target_fep_rel_precision = 0.01;
+    config.termination.min_events = 1000;
+    config.termination.max_events = 10000000; // safety cap
+    config.num_threads = 8;
+    config.batch_size = 2000;
+
+    const auto result = calc.compute(config);
+
+    BOOST_CHECK(result.stop_reason == StopReason::FepPrecision);
+    const double rel_prec = result.fep_uncertainty / result.full_energy_peak_efficiency;
+    BOOST_TEST_MESSAGE("events " << result.num_events_simulated << ", FEP rel. precision " << rel_prec);
+    BOOST_CHECK_LE(rel_prec, 0.01);
+    BOOST_CHECK_GT(rel_prec, 0.0075);
+}
+
 BOOST_AUTO_TEST_CASE(wall_time_terminates) {
     Material nai = make_NaI();
     EfficiencyCalculator calc;

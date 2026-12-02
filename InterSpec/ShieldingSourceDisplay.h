@@ -116,6 +116,8 @@ namespace ShieldSourcePullTrend
   struct TrendResult;
 }//namespace ShieldSourcePullTrend
 
+namespace CeeLoUtils{ struct McUseNeeds; }
+
 class InterSpec;
 class SourceFitModel;
 class ShieldingSelect;
@@ -631,7 +633,7 @@ public:
     void deSerialize( const ::rapidxml::xml_node<char> *base_node );
 
     /** Creates the state representing the results of a model fit, so it can be serialized to XML,
-     and for example stored into a `SpecMeas` using `SpecMeas::setShieldingSourceModel(...)`, all
+     and for example stored into a `SpecMeas` using `SpecMeas::setToolState(...)`, all
      without needing a GUI (e.g., from batch analysis).
 
      The fitted values (activities, ages, shielding dimensions, mass fractions) become the models
@@ -753,16 +755,22 @@ public:
   //reset(): removes all shielding and sources; removes all peaks from fit
   void reset( const bool set_use_peaks_false );
 
-  //newForegroundSet(): call this function to reset the 'm_modifiedThisForeground'
-  //  variable, so we can kinda track if the current state of this model should
-  //  be associated with the current foregorund.
+  /** Resets per-foreground transient state (e.g., the background-peak check), for when a new
+   foreground file is loaded.
+   */
   void newForegroundSet();
   
-  //userChangedDuringCurrentForeground(): lets you know if the user has changed
-  //  this foreground at all by adding or removing shielding, fitting for
-  //  shielding, uploading a model, or if they modified a shielding since the
-  //  last time newForegroundSet() has been called.
-  bool userChangedDuringCurrentForeground() const;
+  /** Returns if the user has changed the model (an edit, an explicit fit, or loading a
+   model/preset) since #markStateSaved was last called.  Automatic fits, and peaks changing because
+   other sample numbers are displayed, do not count.
+
+   Used so the model is only saved to the foreground `SpecMeas`, for the displayed sample numbers,
+   when the user actually did something with it; see `InterSpec::saveShieldingSourceModelToForegroundSpecMeas()`.
+   */
+  bool stateNeedsSaving() const;
+
+  /** Marks the current model as saved to (or just loaded from) the foreground `SpecMeas`. */
+  void markStateSaved();
   
   //addSourceIsotopesToShieldings(): called _after_ an isotope is added to
   //  m_sourceModel
@@ -805,6 +813,21 @@ public:
 
   /** Handler for the volumetric-efficiency method combo; records undo/redo and refits the chart. */
   void volEffMethodChanged();
+
+  /** Handler for the random-summing row (checkbox, resolving time, "fit"): reads the widgets into
+   #m_randomSumSpec, records undo/redo, and re-fits the chart. */
+  void randomSumInputChanged();
+
+  /** Sets #m_randomSumSpec and the random-summing widgets to `spec`; does not add an undo/redo step. */
+  void setRandomSumSpec( const ShieldingSourceFitCalc::RandomSumSpec &spec );
+
+  /** Updates the random-summing row: which widgets are enabled, the status text (how many sum peaks
+   are marked for the fit, or the fit result), and whether to offer marking likely sum peaks. */
+  void updateRandomSumDisplay();
+
+  /** Marks the peaks SumPeakUtils::find_sum_peaks finds, among those with no source, as sum peaks;
+   with undo/redo. */
+  void assignSumPeaks();
 
   /** Handler for the "Back decay" checkbox and value entry: reads the widgets into #m_backDecaySpec,
    records undo/redo, and updates the shown back-decay values.  Does not re-fit, as back-decay does
@@ -883,6 +906,13 @@ public:
   SourceFitModel *sourceFitModel();
   
   ShieldingSourceFitCalc::ShieldingSourceFitOptions fitOptions() const;
+
+  /** What the fit, as currently entered, asks of the detector's Monte-Carlo characterization
+   (GammaInteractionCalc::detector_use_needs, from the distance, offsets and material shieldings):
+   so the Detector Response Modify dialog can offer what the detector lacks.  Total efficiency when
+   correcting for cascade summing.  No needs for a fixed geometry or a distance that does not parse.
+   */
+  CeeLoUtils::McUseNeeds detectorUseNeeds() const;
 protected:
   /** Sets the widget state for a fit that is starting (shows progress/cancel, sets the fit
    button to its "Updating…" state).  When `autoTriggered` is false (manual fit) the rest of
@@ -918,11 +948,10 @@ protected:
   
   int m_width, m_height, m_nResizeSinceHint;
 
-  //m_modifiedThisForeground: tracks if the user has modified this
-  //  ShieldingSourceDisplay for the current foreground.
-  //As of 20140706 it hasnt been tested that this state is actually properly
-  //  tracked.
-  bool m_modifiedThisForeground;
+  /** If the user has changed the model since it was last saved to, or loaded from, the foreground
+   `SpecMeas`; see #stateNeedsSaving.
+   */
+  bool m_stateNeedsSaving;
 
   std::shared_ptr<PeakModel> m_peakModel;       //the main model owned by m_specViewer; co-owned here
   InterSpec *m_specViewer;
@@ -1075,6 +1104,29 @@ protected:
 
   /** Non-empty when the value currently in #m_backDecayEdit could not be used; shown as the status. */
   Wt::WString m_backDecayInputError;
+
+  /** The random-summing (pile-up) option row: enable checkbox, the resolving time (us), whether to
+   fit it, a status text, and a button to mark likely sum peaks. */
+  Wt::WCheckBox *m_randomSumCb = nullptr;
+  Wt::WLineEdit *m_randomSumTimeEdit = nullptr;
+  Wt::WCheckBox *m_randomSumFitCb = nullptr;
+  Wt::WText *m_randomSumStatus = nullptr;
+  Wt::WPushButton *m_randomSumAssignBtn = nullptr;
+
+  /** The random-summing option; the source of truth for #fitOptions. */
+  ShieldingSourceFitCalc::RandomSumSpec m_randomSumSpec;
+
+  /** What the last fit found for random summing (e.g., "fit 0.62 +- 0.01 us, 1.0% loss"), shown in
+   #m_randomSumStatus until the option is changed; empty if the last fit did not use it. */
+  Wt::WString m_randomSumLastResultTxt;
+
+  /** Set when the peaks change, so the random-summing row (whose likely-sum-peak search is not
+   cheap) is updated once, at the next render, rather than on every peak-model signal. */
+  bool m_randomSumDisplayNeedsUpdate = false;
+
+  /** Whether random summing is on and a sum peak marked for the fit may be partly a cascade sum
+   (see #updateRandomSumDisplay), which keeps cascade summing correction available. */
+  bool m_randomSumCascadePeaks = false;
 
   Wt::WPushButton *m_fixedGeomMcBtn = nullptr;
   Wt::WText *m_fixedGeomLockedNote;

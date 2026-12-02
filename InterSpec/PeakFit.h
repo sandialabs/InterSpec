@@ -310,6 +310,48 @@ std::vector< std::shared_ptr<const PeakDef> >
                             const Wt::WFlags<PeakFitLM::PeakFitLMOptions> fit_options );
 
 
+/** The chi2 of `peaks` - their Gaussians and skew, and their continua - against the data, per channel,
+ over the channels from `startx` to `endx` (keV).
+ */
+double evaluate_chi2dof_for_range( const std::vector<PeakDef> &peaks,
+                                   const std::shared_ptr<const SpecUtils::Measurement> &dataH,
+                                   const double startx,
+                                   const double endx );
+
+
+/** Refits each ROI of `peaks` with the skew held at its current values, so only the amplitudes, means,
+ widths, and continua adjust (by a small refinement) - e.g., after a skew fit across many peaks has been
+ applied to them.  Returns, for each input peak (in the same order), its refit peak - or nullptr where
+ its ROI could not be refit.
+ */
+std::vector<std::shared_ptr<const PeakDef>>
+    refitPeaksWithFixedSkew( const std::shared_ptr<const SpecUtils::Measurement> &data,
+                             const DetctorPtr &detector,
+                             const std::vector<std::shared_ptr<const PeakDef>> &peaks,
+                             const PeakFitUtils::CoarseResolutionType det_type );
+
+
+/** Moves the mean and width of `peak`, whose shape (skew type or values) has been changed from that of
+ `before`, so that its shape falls to half its maximum at the same two energies as that of `before`.
+
+ A shape's location parameter is not always where its maximum is: an exponential tail convolved with
+ the Gaussian (ExGauss) moves the maximum away from the mean, and widens the peak.  A fit that starts
+ from the mean and width of a Gaussian, and refines them only a little (#refitPeaksWithFixedSkew),
+ can then not reach the data; this moves them to where the new shape matches the old one.  Shapes
+ with a Gaussian core reaching past half maximum (GaussExp, Crystal Ball, ...) are left about where
+ they were.
+
+ Only a mean, and width, that are fit for are changed.  Returns whether the peak was changed; it is
+ not if it (or `before`) is not a Gaussian-type peak, the half-maximum points can not be found, the
+ change would be implausibly large, or it would be negligible (under 1E-4 of the width).
+
+ The half-maximum points are not always where a fit of the new shape would put them: a Gaussian fit
+ follows the body of a peak with a narrow core on a broad base (GADRAS CZT shapes at low energy), not
+ its half maximum.  So a refit should also be tried from the unmoved peak (as `fitSharedSkew` does).
+ */
+bool keep_peak_half_max_points( PeakDef &peak, const PeakDef &before );
+
+
 enum MultiPeakInitialGuessMethod
 {
   UniformInitialGuess,    //With a rough prefit performed

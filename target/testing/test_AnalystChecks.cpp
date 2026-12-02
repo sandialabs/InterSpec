@@ -50,12 +50,14 @@
 
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/PeakDef.h"
+#include "InterSpec/PeakFit.h"
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/PeakModel.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/UserPreferences.h"
 #include "InterSpec/AnalystChecks.h"
 #include "InterSpec/PhysicalUnits.h"
+#include "InterSpec/PeakFitUtils.h"
 #include "InterSpec/PeakFitDetPrefs.h"
 #include "InterSpec/DecayDataBaseServer.h"
 #include "InterSpec/DetectorPeakResponse.h"
@@ -250,6 +252,73 @@ BOOST_FIXTURE_TEST_CASE( test_drf_change_adopts_peak_fit_prefs, InterSpecTestFix
   m_interspec->detectorChanged().emit( plain_drf );
   BOOST_CHECK( meas->peakFitDetPrefs() == user_prefs );
 }//test_drf_change_adopts_peak_fit_prefs
+
+
+// A DRF change that leaves the spectrum's prefs with an Unknown detector type keeps the type already
+//  classified from the spectrum's data, or else classifies it from the cached hint peaks.
+BOOST_FIXTURE_TEST_CASE( test_drf_change_keeps_classified_det_type, InterSpecTestFixture )
+{
+  // HPGe spectrum with no detector metadata, so its default prefs leave the type Unknown
+  const string path = SpecUtils::append_path( g_test_file_dir,
+                                   "rel_act_auto/pu_610_775/48xmDT-CBNMPu93-10cm-Fe16-Cd00-0.spe" );
+  const shared_ptr<SpecMeas> meas = make_shared<SpecMeas>();
+  BOOST_REQUIRE( meas->load_file( path, SpecUtils::ParserType::Auto, path ) );
+  m_interspec->setSpectrum( meas, { *meas->sample_numbers().begin() }, SpecUtils::SpectrumType::Foreground, {} );
+  Wt::WApplication::instance()->processEvents();
+  const set<int> samples = m_interspec->displayedSamples( SpecUtils::SpectrumType::Foreground );
+  const shared_ptr<const SpecUtils::Measurement> data
+                                    = m_interspec->displayedHistogram( SpecUtils::SpectrumType::Foreground );
+  BOOST_REQUIRE( data );
+
+  auto czt_drf = make_shared<DetectorPeakResponse>();
+  BOOST_REQUIRE_NO_THROW( czt_drf->fromGadrasDirectory(
+                            SpecUtils::append_path( g_test_file_dir, "gadras_detectors/CZT_1.5x2x2_text" ) ) );
+  BOOST_REQUIRE( czt_drf->peakFitDetPrefs() );
+  auto typeless_prefs = make_shared<PeakFitDetPrefs>( *czt_drf->peakFitDetPrefs() );
+  typeless_prefs->m_det_type = PeakFitUtils::CoarseResolutionType::Unknown;
+  auto typeless_drf = make_shared<DetectorPeakResponse>( *czt_drf );
+  typeless_drf->setPeakFitDetPrefs( typeless_prefs );
+  auto plain_drf = make_shared<DetectorPeakResponse>( *czt_drf );
+  plain_drf->setPeakFitDetPrefs( nullptr );
+
+  // No hint peaks yet: going back to the default prefs leaves the type Unknown
+  meas->setAutomatedSearchPeaks( samples, make_shared<SpecMeas::PeakDeque>() );
+  m_interspec->detectorChanged().emit( typeless_drf );
+  BOOST_REQUIRE( meas->peakFitDetPrefs() );
+  BOOST_CHECK( meas->peakFitDetPrefs()->m_det_type == PeakFitUtils::CoarseResolutionType::Unknown );
+  m_interspec->detectorChanged().emit( plain_drf );
+  BOOST_REQUIRE( meas->peakFitDetPrefs() );
+  BOOST_CHECK( meas->peakFitDetPrefs()->m_det_type == PeakFitUtils::CoarseResolutionType::Unknown );
+
+  // A type classified from the data (as the hint-peak search writes back) survives a DRF whose prefs
+  //  give none; the DRF's peak shape is still taken, and they stay marked as from the DRF.
+  auto classified = make_shared<PeakFitDetPrefs>( *meas->peakFitDetPrefs() );
+  classified->m_det_type = PeakFitUtils::CoarseResolutionType::High;
+  classified->m_source = PeakFitDetPrefs::LoadingSource::FromSpectralData;
+  meas->setPeakFitDetPrefs( classified );
+  m_interspec->detectorChanged().emit( typeless_drf );
+  BOOST_REQUIRE( meas->peakFitDetPrefs() );
+  BOOST_CHECK( meas->peakFitDetPrefs()->m_det_type == PeakFitUtils::CoarseResolutionType::High );
+  BOOST_CHECK( meas->peakFitDetPrefs()->m_peak_skew_type == PeakDef::SkewType::GadrasCZT );
+  BOOST_CHECK( meas->peakFitDetPrefs()->m_source == PeakFitDetPrefs::LoadingSource::FromDetectorPeakResponse );
+
+  // The DRF-changed signal can fire again for the same DRF (loading a default DRF does); still High
+  m_interspec->detectorChanged().emit( typeless_drf );
+  BOOST_CHECK( meas->peakFitDetPrefs()->m_det_type == PeakFitUtils::CoarseResolutionType::High );
+
+  // Reverting from the DRF's prefs to the defaults classifies from the cached hint peaks
+  auto prefs_for_search = make_shared<PeakFitDetPrefs>();
+  prefs_for_search->m_det_type = PeakFitUtils::CoarseResolutionType::High;
+  const vector<shared_ptr<const PeakDef>> found
+             = ExperimentalAutomatedPeakSearch::search_for_peaks( data, nullptr, nullptr, true, prefs_for_search );
+  BOOST_REQUIRE( found.size() > 10 );
+  meas->setAutomatedSearchPeaks( samples, make_shared<SpecMeas::PeakDeque>( begin(found), end(found) ) );
+  m_interspec->detectorChanged().emit( plain_drf );
+  BOOST_REQUIRE( meas->peakFitDetPrefs() );
+  BOOST_CHECK( meas->peakFitDetPrefs()->m_det_type == PeakFitUtils::CoarseResolutionType::High );
+  BOOST_CHECK( meas->peakFitDetPrefs()->m_source == PeakFitDetPrefs::LoadingSource::FromSpectralData );
+  BOOST_CHECK( meas->peakFitDetPrefs()->m_peak_skew_type != PeakDef::SkewType::GadrasCZT );
+}//test_drf_change_keeps_classified_det_type
 
 
 BOOST_FIXTURE_TEST_CASE( test_escape_peak_check_in_range_peaks, InterSpecTestFixture )
@@ -1424,6 +1493,37 @@ BOOST_FIXTURE_TEST_CASE( test_fit_user_peak_probe_reports_why, InterSpecTestFixt
   BOOST_REQUIRE( real.fitPeak );
   BOOST_CHECK_SMALL( real.fitPeak->mean() - 279.15, 0.3 );
 }//test_fit_user_peak_probe_reports_why
+
+
+// A spectrum without detector metadata keeps its load-time peak-fit prefs' Unknown detector type until
+//  something classifies it; editing a peak's FWHM, with the refit that follows, must classify it too.
+//  With Unknown the refit kept the FWHM within half the given value, rather than going back to the data.
+BOOST_FIXTURE_TEST_CASE( test_edit_peak_refit_classifies_unknown_det_type, InterSpecTestFixture )
+{
+  const shared_ptr<SpecMeas> meas = load_analyst_test_spectrum( m_interspec, sm_q567_file );
+  BOOST_REQUIRE( meas );
+  auto prefs = meas->peakFitDetPrefs() ? make_shared<PeakFitDetPrefs>( *meas->peakFitDetPrefs() )
+                                       : make_shared<PeakFitDetPrefs>();
+  prefs->m_det_type = PeakFitUtils::CoarseResolutionType::Unknown;
+  meas->setPeakFitDetPrefs( prefs );
+
+  AnalystChecks::FitPeakOptions fit_options;
+  fit_options.energy = 279.15;
+  const AnalystChecks::FitPeakStatus fit = AnalystChecks::fit_user_peak( fit_options, m_interspec );
+  BOOST_REQUIRE( fit.significant && fit.fitPeak );
+  const double fit_fwhm = fit.fitPeak->fwhm();
+
+  AnalystChecks::EditAnalysisPeakOptions edit_options;
+  edit_options.energy = fit.fitPeak->mean();
+  edit_options.fwhm = 2.5 * fit_fwhm;
+  const AnalystChecks::EditAnalysisPeakStatus edit = AnalystChecks::edit_analysis_peak( edit_options, m_interspec );
+  BOOST_REQUIRE( edit.success && edit.refitPerformed && edit.modifiedPeak.has_value() );
+  const double edit_fwhm = (*edit.modifiedPeak)->fwhm();
+  BOOST_TEST_MESSAGE( "279 keV FWHM: fit " << fit_fwhm << ", after setting " << 2.5*fit_fwhm << " and refitting "
+                      << edit_fwhm );
+  BOOST_CHECK_CLOSE( edit_fwhm, fit_fwhm, 5.0 );
+  BOOST_CHECK( meas->peakFitDetPrefs()->m_det_type == PeakFitUtils::CoarseResolutionType::Unknown );
+}//test_edit_peak_refit_classifies_unknown_det_type
 
 
 // A candidate peak near a strong line's backscatter peak, when a weaker (here spurious) peak matches

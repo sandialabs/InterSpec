@@ -246,22 +246,6 @@ public:
     /// Outermost extent radius (for overlap checking).
     double outermost_extent_radius() const;
 
-    /// Result of FEP-only source transmission with stochastic Rayleigh.
-    struct SourceTransmissionResult {
-        double weight;                  ///< Transmission weight (product of exp(-mu_no_rs * L))
-        Eigen::Vector3d direction;      ///< May be modified by Rayleigh scatters
-        Eigen::Vector3d exit_position;  ///< 3D point where photon exits outermost shield
-    };
-
-    /// Compute transmission through source material + shields with stochastic Rayleigh.
-    /// Same as compute_transmission() but treats Rayleigh elastically: weights by
-    /// exp(-mu_no_rs * path) and stochastically applies Rayleigh direction changes.
-    SourceTransmissionResult compute_transmission_fep_only(
-        const Eigen::Vector3d& position,
-        const Eigen::Vector3d& direction,
-        double energy_MeV,
-        std::mt19937_64& rng) const;
-
     /// A secondary photon produced in source material (e.g., 511 keV from PP).
     struct SourceSecondaryPhoton {
         enum class Origin : std::uint8_t {
@@ -402,6 +386,39 @@ public:
                                       const Eigen::Vector3d& direction,
                                       double energy_keV,
                                       double* path_cm = nullptr) const;
+
+    /// A photon leaving the source geometry, as fep_only_scattered_walk()
+    /// delivers it.
+    struct FepSourceWalk {
+        /// Expected-value weight of the history; 0 when it cannot be full-energy.
+        double weight = 0.0;
+        Eigen::Vector3d position{0.0, 0.0, 0.0};   ///< where it leaves the source geometry
+        Eigen::Vector3d direction{0.0, 0.0, 1.0};
+        /// The start energy, less what in-window Compton scatters took.
+        double energy_keV = 0.0;
+    };
+
+    /// FEP-only transport (EfficiencyCalculator::enable_fep_only_mode) counts
+    /// the photons that leave the source still in the full-energy window in two
+    /// parts: those that cross it without interacting (no_interaction_probability)
+    /// and those that scatter on the way out -- Rayleigh, or Compton costing less
+    /// than the window -- and leave in a new direction.  This follows one photon
+    /// of the second part:
+    ///   - its first interaction is forced to be a scatter on the emission ray
+    ///     (weight 1 - exp(-tau_scatter)); later scatters are sampled;
+    ///   - photoabsorption and pair production are not sampled but carried as
+    ///     weight exp(-mu_absorb * path) over every path it travels;
+    ///   - each scatter turns it, and it is re-traced from there; a Compton
+    ///     scatter that brings its loss to `fep_window_keV` or more ends the
+    ///     history (weight 0).
+    /// Unbiased for that part from any emission direction, so the caller samples
+    /// emission over the whole sphere: what reaches the detector includes photons
+    /// emitted away from it and turned back.
+    FepSourceWalk fep_only_scattered_walk(const Eigen::Vector3d& position,
+                                          const Eigen::Vector3d& direction,
+                                          double energy_keV,
+                                          double fep_window_keV,
+                                          std::mt19937_64& rng) const;
 
     /// Full analog MC transport through source material + shielding.
     /// Tracks the photon through source material and concentric shielding shells,

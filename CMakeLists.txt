@@ -215,6 +215,19 @@ endif()
 
 option(USE_NATIVE_HTTP_CLIENT "Enables a native per-platform HTTPS client for LLM API calls" ${DEFAULT_USE_NATIVE_HTTP_CLIENT})
 
+# How PNG/JPEG images of server-side painted charts (SpectrumChartImage) are made:
+#  - Native:  the platform's graphics library - CoreGraphics on macOS/iOS, Wt's Direct2D WRasterImage
+#             on Windows (or a Wt built with WRasterImage elsewhere, if asked for explicitly);
+#  - Plutovg: plutovg, fetched and compiled in (cmake/Plutovg.cmake); the stdio MCP server's default
+#             on every platform, and never the default otherwise;
+#  - Browser: no server-side raster; the SVG is rasterized by the connected browser
+#             (ClientImageRasterizer).
+#  Empty (the default) picks per build, once Wt has been found (below).
+if( NOT DEFINED INTERSPEC_RASTER_BACKEND )  # (so a parent project may set it as a normal variable)
+  set( INTERSPEC_RASTER_BACKEND "" CACHE STRING "Raster image backend: Native, Plutovg, Browser, or empty for this build's default" )
+  set_property( CACHE INTERSPEC_RASTER_BACKEND PROPERTY STRINGS "" Native Plutovg Browser )
+endif()
+
 
 if(BUILD_FOR_WEB_DEPLOYMENT)
     set(TRY_TO_STATIC_LINK OFF)
@@ -331,6 +344,59 @@ else( InterSpec_FETCH_DEPENDENCIES )
 endif( InterSpec_FETCH_DEPENDENCIES )
 
 
+# Resolve INTERSPEC_RASTER_BACKEND (see its declaration above).  Into a normal variable, so that
+#  the cached value stays "" (= per-build default) and switching build kinds never leaves a stale choice.
+set( _wt_config_h "" )
+foreach( _dir ${Wt_INCLUDE_DIR} "${wt_BINARY_DIR}" )
+  if( _dir AND EXISTS "${_dir}/Wt/WConfig.h" )
+    set( _wt_config_h "${_dir}/Wt/WConfig.h" )
+    break()
+  endif()
+endforeach()
+if( _wt_config_h )
+  file( STRINGS "${_wt_config_h}" _wt_raster_define REGEX "^#define WT_HAS_WRASTERIMAGE" )
+  if( _wt_raster_define )
+    set( WT_HAS_WRASTERIMAGE ON )
+  else()
+    set( WT_HAS_WRASTERIMAGE OFF )
+  endif()
+else()
+  set( WT_HAS_WRASTERIMAGE ${WIN32} )  # Wt's default WRasterImage is Direct2D on Windows only
+endif()
+
+if( INTERSPEC_RASTER_BACKEND )
+  set( _raster_backend "${INTERSPEC_RASTER_BACKEND}" )
+elseif( BUILD_AS_MCP_STDIO_SERVER )
+  set( _raster_backend Plutovg )
+elseif( APPLE OR (WIN32 AND WT_HAS_WRASTERIMAGE) )
+  set( _raster_backend Native )
+else()
+  # Linux included, even with a Wt that has WRasterImage: that is GraphicsMagick there.
+  set( _raster_backend Browser )
+  if( WIN32 )
+    message( WARNING "This Wt has no WRasterImage (Direct2D), so chart images will be rasterized by the "
+                     "browser; build Wt with WT_WRASTERIMAGE_IMPLEMENTATION=Direct2D (its Windows default)." )
+  endif()
+endif()
+
+if( NOT _raster_backend MATCHES "^(Native|Plutovg|Browser)$" )
+  message( FATAL_ERROR "INTERSPEC_RASTER_BACKEND must be Native, Plutovg, Browser, or empty; not '${_raster_backend}'" )
+endif()
+if( (_raster_backend STREQUAL "Native") AND NOT (APPLE OR WT_HAS_WRASTERIMAGE) )
+  message( FATAL_ERROR "INTERSPEC_RASTER_BACKEND=Native needs CoreGraphics (Apple) or a Wt with WRasterImage." )
+endif()
+if( (_raster_backend STREQUAL "Browser") AND BUILD_AS_MCP_STDIO_SERVER )
+  message( FATAL_ERROR "The stdio MCP server has no browser, so INTERSPEC_RASTER_BACKEND can not be Browser." )
+endif()
+
+set( INTERSPEC_RASTER_NATIVE OFF )
+set( INTERSPEC_RASTER_PLUTOVG OFF )
+set( INTERSPEC_RASTER_BROWSER OFF )
+string( TOUPPER "${_raster_backend}" _raster_backend_upper )
+set( INTERSPEC_RASTER_${_raster_backend_upper} ON )
+message( STATUS "Raster image backend: ${_raster_backend}" )
+
+
 
 
 set(sources
@@ -374,6 +440,8 @@ set(sources
     src/IsotopeSearchByEnergyModel.cpp
     src/SpectrumChart.cpp
     src/SpectrumChartImage.cpp
+    src/SessionTimer.cpp
+    src/ClientImageRasterizer.cpp
     src/SpectrumDataModel.cpp
     src/HelpSystem.cpp
     src/InjaLogDialog.cpp
@@ -381,6 +449,7 @@ set(sources
     src/InterSpecServer.cpp
     src/PopupDiv.cpp
     src/SpecMeas.cpp
+    src/SampleKeyedToolStates.cpp
     src/PeakFit.cpp
     src/PeakFitUtils.cpp
     src/PeakFitDetPrefs.cpp
@@ -432,15 +501,19 @@ set(sources
     src/DrfSelect.cpp
     src/DrfChart.cpp
     src/MakeDrf.cpp
+    src/MakeDrfPeakEditWindow.cpp
     src/MakeDrfSrcDef.cpp
     src/MakeDrfChart.cpp
     src/MakeDrfFit.cpp
     src/MakeDrfCalc.cpp
+    src/MakeDrfWorkspace.cpp
+    src/MakeDrfSumming.cpp
     src/MakeFwhmForDrf.cpp
     src/CeeLoUtils.cpp
     src/CascadeSummingCalc.cpp
     src/MakeFixedGeomResponse.cpp
     src/MakeMcResponseForDrf.cpp
+    src/DetectorGeometryState.cpp
     src/DetectorGeometryInput.cpp
     src/DetectorGeometryDiagram.cpp
     src/EccUncertOptions.cpp
@@ -470,6 +543,7 @@ set(sources
     external_libs/SpecUtils/d3_resources/SpectrumChartD3.js
     external_libs/SpecUtils/d3_resources/SpectrumChartD3.css
     src/D3TimeChart.cpp
+    src/GpsSpeed.cpp
     src/ZipArchive.cpp
     src/MultimediaDisplay.cpp
     src/MoreNuclideInfo.cpp
@@ -488,6 +562,7 @@ set(sources
     src/SimpleActivityCalc.cpp
     src/RefLineDynamic.cpp
     src/AnalystChecks.cpp
+    src/SumPeakUtils.cpp
     src/BatchPeak.cpp
     src/BatchActivity.cpp
     src/BatchInfoLog.cpp
@@ -541,6 +616,8 @@ set(headers
     InterSpec/IsotopeSearchByEnergyModel.h
     InterSpec/SpectrumChart.h
     InterSpec/SpectrumChartImage.h
+    InterSpec/SessionTimer.h
+    InterSpec/ClientImageRasterizer.h
     InterSpec/SpectrumDataModel.h
     InterSpec/HelpSystem.h
     InterSpec/InjaLogDialog.h
@@ -548,6 +625,7 @@ set(headers
     InterSpec/InterSpecServer.h
     InterSpec/PopupDiv.h
     InterSpec/SpecMeas.h
+    InterSpec/SampleKeyedToolStates.h
     InterSpec/PeakFit.h
     InterSpec/PeakFit_imp.hpp
     InterSpec/PeakFitUtils.h
@@ -600,15 +678,19 @@ set(headers
     InterSpec/DrfSelect.h
     InterSpec/DrfChart.h
     InterSpec/MakeDrf.h
+    InterSpec/MakeDrfPeakEditWindow.h
     InterSpec/MakeDrfSrcDef.h
     InterSpec/MakeDrfChart.h
     InterSpec/MakeDrfFit.h
     InterSpec/MakeDrfCalc.h
+    InterSpec/MakeDrfWorkspace.h
+    InterSpec/MakeDrfSumming.h
     InterSpec/MakeFwhmForDrf.h
     InterSpec/CeeLoUtils.h
     InterSpec/CascadeSummingCalc.h
     InterSpec/MakeFixedGeomResponse.h
     InterSpec/MakeMcResponseForDrf.h
+    InterSpec/DetectorGeometryState.h
     InterSpec/DetectorGeometryInput.h
     InterSpec/DetectorGeometryDiagram.h
     InterSpec/EccUncertOptions.h
@@ -636,6 +718,7 @@ set(headers
     InterSpec/ShowRiidInstrumentsAna.h
     InterSpec/D3SpectrumDisplayDiv.h
     InterSpec/D3TimeChart.h
+    InterSpec/GpsSpeed.h
     InterSpec/ZipArchive.h
     InterSpec/MultimediaDisplay.h
     InterSpec/MoreNuclideInfo.h
@@ -656,6 +739,7 @@ set(headers
     InterSpec/SimpleActivityCalc.h
     InterSpec/RefLineDynamic.h
     InterSpec/AnalystChecks.h
+    InterSpec/SumPeakUtils.h
     InterSpec/BatchPeak.h
     InterSpec/BatchActivity.h
     InterSpec/BatchInfoLog.h
@@ -663,8 +747,8 @@ set(headers
 )
 
 if(USE_DB_TO_STORE_SPECTRA)
-    list(APPEND sources src/DbFileBrowser.cpp)
-    list(APPEND headers InterSpec/DbFileBrowser.h)
+    list(APPEND sources src/DbFileBrowser.cpp src/UserStatePackage.cpp)
+    list(APPEND headers InterSpec/DbFileBrowser.h InterSpec/UserStatePackage.h)
 endif(USE_DB_TO_STORE_SPECTRA)
 
 
@@ -739,6 +823,7 @@ if( USE_REL_ACT_TOOL )
   list( APPEND sources
         src/PeakFitLM.cpp
         src/RelActCalc.cpp
+        src/RelActCalcCascade.cpp
         src/RelActCalcAuto.cpp
         src/RelActCalcAuto_Roi.cpp
         src/RelActCalcManual.cpp
@@ -763,11 +848,14 @@ if( USE_REL_ACT_TOOL )
         InterSpec/RelActCalc.h
         InterSpec/RelActCalc_imp.hpp
         InterSpec/RelActCalc_CeresJetTraits.hpp
+        InterSpec/RelActCalcCascade.h
+        InterSpec/RelActCalcCascade_imp.hpp
         InterSpec/RelActCalcAuto.h
         InterSpec/RelActCalcAuto_imp.hpp
         InterSpec/RelActCalcAuto_Roi.h
         InterSpec/RelActCalcAuto_EnergyCal_imp.hpp
         InterSpec/RelActCalcAuto_ActiveSet.hpp
+        InterSpec/RelActCalcAuto_PreFit.hpp
         InterSpec/RelActCalcAuto_Conditioning.hpp
         InterSpec/RelActCalcAuto_Search_imp.hpp
         InterSpec/RelActCalcAuto_Profile_imp.hpp
@@ -815,6 +903,16 @@ if( (NOT IOS) AND (NOT ANDROID) AND (NOT BUILD_FOR_WEB_DEPLOYMENT) )
 endif( (NOT IOS) AND (NOT ANDROID) AND (NOT BUILD_FOR_WEB_DEPLOYMENT) )
 
 
+# CoreGraphics paint device: Quick Look uses it whatever the raster backend, and it is the Native one.
+if( APPLE )
+  list( APPEND sources src/CGPaintDevice.cpp )
+  list( APPEND headers InterSpec/CGPaintDevice.h )
+endif( APPLE )
+
+if( INTERSPEC_RASTER_PLUTOVG )
+  include( ${CMAKE_CURRENT_SOURCE_DIR}/cmake/Plutovg.cmake )
+endif( INTERSPEC_RASTER_PLUTOVG )
+
 if( BUILD_AS_OSX_APP )
   list( APPEND sources target/macos/macOsUtils.mm target/macos/NativeMenu.mm )
   list( APPEND headers target/macos/macOsUtils.h target/macos/NativeMenu.h )
@@ -829,8 +927,8 @@ if( USE_LLM_INTERFACE )
     list( APPEND headers InterSpec/LlmMcpDispatcher.h InterSpec/LlmMcpResource.h )
   endif( USE_MCP_SERVER )
 
-  list( APPEND sources src/LlmSessionTimer.cpp src/LlmInterface.cpp src/LlmApiProtocol.cpp src/LlmToolRegistry.cpp src/LlmKnowledgeBase.cpp src/LlmIsotopicsTool.cpp src/LlmActivityFitTool.cpp src/LlmRelActManualTool.cpp src/LlmConfig.cpp src/LlmModelPresets.cpp src/LlmPromptTemplate.cpp src/LlmConfigWindow.cpp src/LlmConversationHistory.cpp src/LlmToolGui.cpp src/LlmJsSandboxBridge.cpp src/LlmInteractionDisplay.cpp src/LlmSubAgentFollowup.cpp src/LlmBenchmarkRunner.cpp )
-  list( APPEND headers InterSpec/LlmSessionTimer.h InterSpec/LlmInterface.h InterSpec/LlmApiProtocol.h InterSpec/LlmToolRegistry.h InterSpec/LlmKnowledgeBase.h InterSpec/LlmIsotopicsTool.h InterSpec/LlmActivityFitTool.h InterSpec/LlmRelActManualTool.h InterSpec/LlmConfig.h InterSpec/LlmModelPresets.h InterSpec/LlmPromptTemplate.h InterSpec/LlmConfigWindow.h InterSpec/LlmConversationHistory.h InterSpec/LlmToolGui.h InterSpec/LlmJsSandboxBridge.h InterSpec/LlmInteractionDisplay.h InterSpec/LlmSubAgentFollowup.h InterSpec/LlmBenchmarkRunner.h )
+  list( APPEND sources src/LlmInterface.cpp src/LlmApiProtocol.cpp src/LlmToolRegistry.cpp src/LlmKnowledgeBase.cpp src/LlmIsotopicsTool.cpp src/LlmActivityFitTool.cpp src/LlmDrfTool.cpp src/LlmRelActManualTool.cpp src/LlmConfig.cpp src/LlmModelPresets.cpp src/LlmPromptTemplate.cpp src/LlmConfigWindow.cpp src/LlmConversationHistory.cpp src/LlmToolGui.cpp src/LlmJsSandboxBridge.cpp src/LlmInteractionDisplay.cpp src/LlmSubAgentFollowup.cpp src/LlmBenchmarkRunner.cpp )
+  list( APPEND headers InterSpec/LlmInterface.h InterSpec/LlmApiProtocol.h InterSpec/LlmToolRegistry.h InterSpec/LlmKnowledgeBase.h InterSpec/LlmIsotopicsTool.h InterSpec/LlmActivityFitTool.h InterSpec/LlmDrfTool.h InterSpec/LlmRelActManualTool.h InterSpec/LlmConfig.h InterSpec/LlmModelPresets.h InterSpec/LlmPromptTemplate.h InterSpec/LlmConfigWindow.h InterSpec/LlmConversationHistory.h InterSpec/LlmToolGui.h InterSpec/LlmJsSandboxBridge.h InterSpec/LlmInteractionDisplay.h InterSpec/LlmSubAgentFollowup.h InterSpec/LlmBenchmarkRunner.h )
   list( APPEND OTHER_InterSpec_SUPPORT_FILES InterSpec_resources/LlmJsSandbox.js )
   list( APPEND OTHER_InterSpec_SUPPORT_FILES data/llm_model_presets.xml data/llm_tools_config.xml
     data/llm_agent_MainAgent.xml data/llm_agent_NuclideId.xml data/llm_agent_ActivityFit.xml
@@ -1185,6 +1283,26 @@ if( BUILD_AS_OSX_APP OR (APPLE AND BUILD_AS_WX_WIDGETS_APP) )
 
   target_link_libraries( InterSpecLib PUBLIC ${COCOA_LIBRARY} ${APPKIT_LIBRARY} ${COREDATA_LIBRARY} ${FOUNDATION_LIBRARY} )
 endif()
+
+if( APPLE )
+  # For CGPaintDevice.  (Cocoa/Carbon would bring these in for some builds, but not a plain local server.)
+  FIND_LIBRARY( COREGRAPHICS_LIBRARY CoreGraphics )
+  FIND_LIBRARY( CORETEXT_LIBRARY CoreText )
+  FIND_LIBRARY( IMAGEIO_LIBRARY ImageIO )
+  FIND_LIBRARY( COREFOUNDATION_LIBRARY CoreFoundation )
+  MARK_AS_ADVANCED( COREGRAPHICS_LIBRARY CORETEXT_LIBRARY IMAGEIO_LIBRARY COREFOUNDATION_LIBRARY )
+  target_link_libraries( InterSpecLib PUBLIC ${COREGRAPHICS_LIBRARY} ${CORETEXT_LIBRARY}
+                                             ${IMAGEIO_LIBRARY} ${COREFOUNDATION_LIBRARY} )
+endif( APPLE )
+
+if( INTERSPEC_RASTER_PLUTOVG )
+  target_link_libraries( InterSpecLib PRIVATE plutovg::plutovg )
+endif( INTERSPEC_RASTER_PLUTOVG )
+
+if( WIN32 AND INTERSPEC_RASTER_NATIVE )
+  # Wt's Direct2D WRasterImage; only pulled out of a static wt.lib once InterSpec references it.
+  target_link_libraries( InterSpecLib PUBLIC d2d1 dwrite windowscodecs )
+endif( WIN32 AND INTERSPEC_RASTER_NATIVE )
 
 # The native HTTP backends need frameworks/libs the blocks above do not necessarily provide -
 #  Foundation is only linked for the app-bundle and wxWidgets builds, which misses the plain

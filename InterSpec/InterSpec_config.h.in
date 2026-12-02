@@ -88,6 +88,13 @@
 // TODO: figure out stuff behind enabling/requiring MCP authorization a little better.
 #define MCP_ENABLE_AUTH 1
 
+// How server-side painted images become PNG/JPEG (CMake INTERSPEC_RASTER_BACKEND); exactly one is 1.
+//  Native = CoreGraphics (Apple) or Wt::WRasterImage; Plutovg = plutovg; Browser = SVG rasterized by
+//  the connected browser.  See SpectrumChartImage::setDefaultRasterRenderer().
+#cmakedefine01 INTERSPEC_RASTER_NATIVE
+#cmakedefine01 INTERSPEC_RASTER_PLUTOVG
+#cmakedefine01 INTERSPEC_RASTER_BROWSER
+
 #cmakedefine01 SpecUtils_ENABLE_D3_CHART
 #cmakedefine01 SpecUtils_NO_BOOST_LIB
 

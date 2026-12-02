@@ -55,6 +55,9 @@ using nlohmann::json;
 
 namespace
 {
+  const string ns_empty_string;
+
+
   std::filesystem::path to_fs_path( const string &utf8 )
   {
 #ifdef _WIN32
@@ -903,6 +906,78 @@ void discard( Inspection &insp )
 }//discard(...)
 
 
+bool removeDatabaseItems( Inspection &insp )
+{
+  const auto is_database_type = []( const string &typeId ) -> bool {
+    const UserLibrary::AssetType * const type = UserLibrary::assetType( typeId );
+    return type && type->databaseImport;
+  };
+
+  set<string> removed_paths;
+  vector<IncomingItem> kept;
+  for( IncomingItem &item : insp.items )
+  {
+    if( !is_database_type( item.typeId ) )
+    {
+      kept.push_back( item );
+      continue;
+    }
+
+    removed_paths.insert( item.relPath );
+    if( item.found.isFolder )
+      remove_folder( item.found.path );
+    else
+      SpecUtils::remove_file( item.found.path );
+  }//for( loop over items )
+
+  if( removed_paths.empty() )
+    return !insp.items.empty();
+
+  insp.items = std::move( kept );
+
+  // Their type's folder is left empty (anything else in it was not an item, so was already removed).
+  if( !insp.stagingDir.empty() )
+  {
+    for( const UserLibrary::AssetType &type : UserLibrary::assetTypes() )
+    {
+      if( !type.databaseImport )
+        continue;
+      vector<string> folders = type.legacyFolders;
+      folders.push_back( type.folder );
+      for( const string &folder : folders )
+        remove_folder( SpecUtils::append_path( insp.stagingDir, folder ) );
+    }
+  }//if( !insp.stagingDir.empty() )
+
+  vector<UserLibrary::ManifestItem> manifest_items;
+  for( const UserLibrary::ManifestItem &mi : insp.manifest.items )
+  {
+    if( !is_database_type( mi.type ) && !removed_paths.count( mi.path ) )
+      manifest_items.push_back( mi );
+  }
+  insp.manifest.items = std::move( manifest_items );
+
+  for( vector<string> *paths : { &insp.added, &insp.changed } )
+  {
+    paths->erase( std::remove_if( begin(*paths), end(*paths),
+                    [&removed_paths]( const string &p ){ return removed_paths.count( p ) > 0; } ),
+                  end(*paths) );
+  }
+
+  // The installed package's manifest should only list what it holds.
+  if( insp.hadManifest && !insp.stagingDir.empty() )
+  {
+    const string path = SpecUtils::append_path( insp.stagingDir, UserLibrary::ManifestFileName );
+    std::ofstream output( to_fs_path( path ), ios::out | ios::binary | ios::trunc );
+    output << insp.manifest.toJson();
+    if( !output )
+      throw runtime_error( "Could not write the package's manifest." );
+  }
+
+  return !insp.items.empty();
+}//removeDatabaseItems(...)
+
+
 void uninstall( const std::string &packageId )
 {
   std::lock_guard<std::mutex> install_lock( ns_install_mutex );
@@ -972,7 +1047,7 @@ std::string packagePathFor( const CreateItem &ci )
 
   if( ci.databaseDrf )
     return type->folder + "/" + UserLibrary::sanitizeFileName( ci.databaseDrf->name(), "detector" ) + ".drf.xml";
-  if( ci.generatedData )
+  if( ci.generatedData || !ci.generatedFiles.empty() )
     return type->folder + "/" + ci.generatedName;
 
   const string root = ci.root.empty() ? item_root_dir( item ) : ci.root;
@@ -1009,7 +1084,7 @@ std::vector<std::pair<std::string,std::string>> packageFilesFor( const CreateIte
     throw runtime_error( "Unknown item type '" + item.typeId + "'" );
 
   vector<pair<string,string>> answer;
-  if( ci.databaseDrf || ci.generatedData )
+  if( ci.databaseDrf || ci.generatedData || !ci.generatedFiles.empty() )
     return answer;  //written from memory
 
   const string root = ci.root.empty() ? item_root_dir( item ) : ci.root;
@@ -1144,6 +1219,30 @@ std::vector<PreflightIssue> preflight( const CreateRequest &request, const Limit
       continue;
     }//if( ci.generatedData )
 
+    // A folder written from memory (e.g. a saved app state from the database): its files' paths.  Names
+    //  of a database-import type are not identities (two saved states may share a name), so not checked.
+    if( !ci.generatedFiles.empty() )
+    {
+      try
+      {
+        const string folder = checkEntryName( packagePathFor( ci ), limits );
+        for( const pair<string,shared_ptr<const string>> &f : ci.generatedFiles )
+        {
+          const string path = checkEntryName( folder + "/" + f.first, limits );
+          const string key = UserLibrary::collisionKey( path );
+          if( paths_seen.count( key ) )
+            add( "Two files would be '" + path + "' in the package.", true );
+          paths_seen[key] = "generated:" + path;
+          num_files += 1;
+          total_bytes += f.second ? f.second->size() : size_t(0);
+        }
+      }catch( std::exception &e )
+      {
+        add( e.what(), true );
+      }
+      continue;
+    }//if( !ci.generatedFiles.empty() )
+
     // A template's includes must be beside it, to come along in the package (and a packaged template
     //  may only include files in its own folder).
     if( SpecUtils::iends_with( type->id, "_template" ) )
@@ -1227,21 +1326,7 @@ UserLibrary::Manifest create( const CreateRequest &request, std::ostream &output
   manifest.formatVersion = UserLibrary::Manifest::sm_formatVersion;
   manifest.created = UserLibrary::nowIsoUtc();
 
-  string build;
-#if( BUILD_AS_ELECTRON_APP )
-  build = "desktop app";
-#elif( BUILD_AS_OSX_APP )
-  build = "macOS app";
-#elif( IOS )
-  build = "iOS app";
-#elif( ANDROID )
-  build = "Android app";
-#elif( BUILD_AS_WX_WIDGETS_APP )
-  build = "desktop app";
-#else
-  build = "local server";
-#endif
-  manifest.createdWith = "InterSpec " + UserLibrary::interSpecVersion() + " (" + build + ")";
+  manifest.createdWith = UserLibrary::createdWith();
 
   // Earlier versions of this package, as this user made them: their change notes, and item ids.
   map<string,string> previous_ids;  // source key -> item_id
@@ -1300,6 +1385,22 @@ UserLibrary::Manifest create( const CreateRequest &request, std::ostream &output
       manifest.items.push_back( mi );
       continue;
     }//if( ci.generatedData )
+
+    if( !ci.generatedFiles.empty() )
+    {
+      vector<pair<string,string>> hashes;
+      for( const pair<string,shared_ptr<const string>> &f : ci.generatedFiles )
+      {
+        const string &data = f.second ? *f.second : ns_empty_string;
+        hashes.emplace_back( f.first, UserLibrary::sha256OfData( data.data(), data.size() ) );
+        if( written.insert( mi.path + "/" + f.first ).second )
+          zip.add_file( mi.path + "/" + f.first, data );
+      }
+      mi.sha256 = UserLibrary::sha256OfFileHashes( std::move( hashes ) );
+      sources[mi.itemId] = key;
+      manifest.items.push_back( mi );
+      continue;
+    }//if( !ci.generatedFiles.empty() )
 
     mi.sha256 = UserLibrary::sha256OfItem( item.found );
     mi.intendedOverride = ci.intendedOverride;

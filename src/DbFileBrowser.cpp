@@ -22,13 +22,22 @@
  */
 #include "InterSpec_config.h"
 
+#include <sstream>
+#include <functional>
+
 #include <Wt/WTree.h>
+#include <Wt/WText.h>
+#include <Wt/Utils.h>
 #include <Wt/WImage.h>
 #include <Wt/WLabel.h>
+#include <Wt/WAnchor.h>
+#include <Wt/WServer.h>
 #include <Wt/Dbo/ptr.h>
+#include <Wt/WCheckBox.h>
 #include <Wt/WLineEdit.h>
 #include <Wt/WMenuItem.h>
-#include <Wt/WText.h>
+#include <Wt/WResource.h>
+#include <Wt/Http/Response.h>
 #include <Wt/WTextArea.h>
 #include <Wt/WTreeNode.h>
 #include <Wt/WIconPair.h>
@@ -50,8 +59,11 @@
 #include "InterSpec/GroupBox.h"
 #include "InterSpec/DataBaseUtils.h"
 #include "InterSpec/SpecMeasManager.h"
+#include "InterSpec/WidgetUtils.h"
 #include "InterSpec/SpectraFileModel.h"
+#include "InterSpec/UserStatePackage.h"
 #include "InterSpec/RowStretchTreeView.h"
+#include "InterSpec/UserLibraryPackage.h"
 
 
 using namespace std;
@@ -65,7 +77,92 @@ namespace
   //  have the time/description take up space via a "&nbsp;", but I'm not sure I like all this
   //  wasted space, so we'll leave this kinda wierdness alone for now
   const char * const ns_empty_descrip_label = "";// "&nbsp;";
+
+
+  /** Adds a checkbox (shown only in select mode, by CSS) before a tree row's label.  Clicking it does
+   not select (or, double-clicking, load) the row.
+   */
+  WCheckBox *add_row_checkbox( WTreeNode *node )
+  {
+    WText * const label = node ? node->label() : nullptr;
+    WContainerWidget * const row = label ? dynamic_cast<WContainerWidget *>( label->parent() ) : nullptr;
+    if( !row )
+      return nullptr;
+
+    WCheckBox *cb = row->insertBefore( std::make_unique<WCheckBox>(), label );
+    cb->addStyleClass( "SnapshotSelectCb" );
+    cb->clicked().preventPropagation();
+    cb->doubleClicked().preventPropagation();
+    return cb;
+  }//add_row_checkbox(...)
 }//namespace
+
+
+/** Writes a package of saved states, and of spectrum files that are not part of a state
+ (UserStatePackage::writePackage), when requested.  Runs off the session thread, so it holds only plain
+ values and a database session nothing else uses.
+ */
+class SnapshotBrowser::ExportResource : public Wt::WResource
+{
+public:
+  ExportResource( std::shared_ptr<DataBaseUtils::DbSession> sql, const long long userId,
+                  std::vector<long long> stateIds, std::vector<long long> fileIds, const std::string &filename )
+    : WResource(),
+      m_sql( std::move( sql ) ),
+      m_userId( userId ),
+      m_stateIds( std::move( stateIds ) ),
+      m_fileIds( std::move( fileIds ) ),
+      m_sessionId( wApp ? wApp->sessionId() : string() )
+  {
+    suggestFileName( WString::fromUTF8( filename ), ContentDisposition::Attachment );
+  }
+
+  virtual ~ExportResource()
+  {
+    beingDeleted();
+  }
+
+  virtual void handleRequest( const Wt::Http::Request &, Wt::Http::Response &response ) override
+  {
+    try
+    {
+      if( !m_sql )
+        throw runtime_error( "the database is not available" );
+
+      // Not "application/zip": browsers and download managers may unzip it, or add ".zip".
+      response.setMimeType( "application/octet-stream" );
+
+      // Every state and spectrum file is read (and the package's size checked) before anything is written,
+      //  so a failure is still an error response.
+      UserStatePackage::writePackage( *m_sql, m_userId, m_stateIds, m_fileIds, response.out() );
+    }catch( std::exception &e )
+    {
+      cerr << "SnapshotBrowser::ExportResource: " << e.what() << endl;
+      response.setStatus( 500 );
+      response.setMimeType( "text/plain" );
+      response.out() << "Could not export: " << e.what();
+
+      const string msg = e.what();
+      Wt::WServer * const server = Wt::WServer::instance();
+      if( server && !m_sessionId.empty() )
+      {
+        server->post( m_sessionId, [msg](){
+          passMessage( WString::tr("sb-export-failed").arg( Wt::Utils::htmlEncode( WString::fromUTF8( msg ) ) ),
+                       WarningWidget::WarningMsgHigh );
+          if( wApp )
+            wApp->triggerUpdate();
+        } );
+      }//if( server )
+    }//try / catch
+  }//handleRequest(...)
+
+private:
+  const std::shared_ptr<DataBaseUtils::DbSession> m_sql;
+  const long long m_userId;
+  const std::vector<long long> m_stateIds;
+  const std::vector<long long> m_fileIds;  ///< spectrum files that are not part of a state
+  const std::string m_sessionId;
+};//class SnapshotBrowser::ExportResource
 
 
 namespace
@@ -274,7 +371,8 @@ SnapshotBrowser::get_user_states_collection( Dbo::ptr<InterSpecUser> user,
     const char *stateQueryTxt = "A.InterSpecUser_id = ? AND A.StateType = ? AND A.SnapshotTagParent_id IS NULL";
     query = session->session()->query<Dbo::ptr<UserState> >(
               "SELECT DISTINCT A FROM UserState A JOIN UserFileInDb B "
-              "ON (A.ForegroundId = B.id OR A.BackgroundId = B.id OR A.SecondForegroundId = B.id) "
+              "ON (A.ForegroundId = B.id OR A.BackgroundId = B.id OR A.SecondForegroundId = B.id"
+              " OR B.OtherFileOfState_id = A.id) "
               "AND B.UUID = ? "
               "LEFT JOIN UserState C "
               "ON (C.ForegroundId = B.id OR C.BackgroundId = B.id OR C.SecondForegroundId = B.id) "
@@ -344,7 +442,16 @@ SnapshotBrowser::SnapshotBrowser( SpecMeasManager *manager,
     m_header( header ),
     m_finished(),
     m_editWindow( nullptr ),
-    m_nrows( 0 )
+    m_nrows( 0 ),
+    m_manageMode( buttonBar != nullptr ),
+    m_exportSql( nullptr ),
+    m_unsavedNode( nullptr ),
+    m_unsavedAllCheck( nullptr ),
+    m_selectModeCb( nullptr ),
+    m_summaryTxt( nullptr ),
+    m_allNone( nullptr ),
+    m_exportBtn( nullptr ),
+    m_deleteBtn( nullptr )
 {
   wApp->useStyleSheet( "InterSpec_resources/DbFileBrowser.css" );
   
@@ -370,6 +477,20 @@ SnapshotBrowser::SnapshotBrowser( SpecMeasManager *manager,
   //  m_viewer->m_user.session() could be used in other threads, messing
   //  things up (Dbo::Session is not thread safe).
   m_session.reset( new DataBaseUtils::DbSession( *m_viewer->sql() ) );
+
+  if( m_manageMode )
+  {
+    try
+    {
+      m_exportSql = std::make_shared<DataBaseUtils::DbSession>( *m_viewer->sql() );
+    }catch( std::exception &e )
+    {
+      cerr << "SnapshotBrowser: could not open a database session for exports: " << e.what() << endl;
+    }
+
+    // Spectrum files open now: listed as unsaved spectra, they can not be deleted.
+    m_openFileIds = openFileIds();
+  }//if( m_manageMode )
   
   int row = 0;
   if( m_header && !m_header->m_uuid.empty() )
@@ -413,6 +534,24 @@ SnapshotBrowser::SnapshotBrowser( SpecMeasManager *manager,
     Wt::WTreeNode *root = m_snapshotTable->treeRoot();
     
     DataBaseUtils::DbTransaction transaction( *m_session );
+
+    // The other (not displayed) files of all the states, looked up once
+    m_otherFiles.clear();
+    if( user )
+    {
+      Dbo::collection<Dbo::ptr<UserFileInDb>> other_files = m_session->session()->find<UserFileInDb>()
+        .where( "InterSpecUser_id = ? AND OtherFileOfState_id IS NOT NULL" )
+        .bind( user.id() )
+        .orderBy( "id" );
+      for( const Dbo::ptr<UserFileInDb> &file : other_files )
+        m_otherFiles[file->otherFileOfState.id()].push_back( file );
+    }//if( user )
+
+    if( m_manageMode && user )
+    {
+      m_fileBytes = UserStatePackage::spectrumFileBytes( *m_session->session(), user.id() );
+      m_stateBytes = UserStatePackage::stateBytes( *m_session->session(), user.id(), m_fileBytes );
+    }
     
     Dbo::collection< Dbo::ptr<UserState> > query = SnapshotBrowser::get_user_states_collection( user, m_session, m_header );
     
@@ -464,6 +603,24 @@ SnapshotBrowser::SnapshotBrowser( SpecMeasManager *manager,
       Wt::WTreeNode *unsavedNode = root->addChildNode( std::move(unsavedNodeOwner) );
       unsavedNode->setChildCountPolicy( Wt::ChildCountPolicy::Enabled );
       unsavedNode->setToolTip( WString::tr("sb-tt-unsaved-spectra-node") );
+      m_unsavedNode = unsavedNode;
+
+      if( m_manageMode )
+      {
+        m_unsavedAllCheck = add_row_checkbox( unsavedNode );
+        if( m_unsavedAllCheck )
+        {
+          m_unsavedAllCheck->setToolTip( WString::tr("sb-tt-select-all-unsaved") );
+          m_unsavedAllCheck->changed().connect( this, [this](){
+            for( pair<WTreeNode * const,WCheckBox *> &cb : m_fileChecks )
+            {
+              if( cb.second->isEnabled() )
+                cb.second->setChecked( m_unsavedAllCheck->isChecked() );
+            }
+            updateCheckedSummary();
+          } );
+        }//if( m_unsavedAllCheck )
+      }//if( m_manageMode )
       
       for( Dbo::collection<Dbo::ptr<UserFileInDb>>::const_iterator file_iter = autosaved_files_query.begin();
           file_iter != autosaved_files_query.end(); ++file_iter )
@@ -477,7 +634,13 @@ SnapshotBrowser::SnapshotBrowser( SpecMeasManager *manager,
           .arg(file->filename)
           .arg( uploadTime.toString(DATE_TIME_FORMAT_STR) );
         
-        Wt::WTreeNode *spectraNode = unsavedNode->addChildNode( std::make_unique<Wt::WTreeNode>( txt ) );
+        // Plain text: the file name is the user's (or from a package), not markup.
+        Wt::WTreeNode *spectraNode = unsavedNode->addChildNode( std::make_unique<Wt::WTreeNode>( WString() ) );
+        if( spectraNode->label() )
+        {
+          spectraNode->label()->setTextFormat( Wt::TextFormat::Plain );
+          spectraNode->label()->setText( txt );
+        }
         
         WString tt = WString::tr("sb-tt-unsaved-spectrum-node")
           .arg( file->filename )
@@ -502,7 +665,25 @@ SnapshotBrowser::SnapshotBrowser( SpecMeasManager *manager,
         }//if( rowDiv )
         
         m_UserFileInDbLookup[spectraNode] = file;
+
+        if( m_manageMode )
+        {
+          WCheckBox * const cb = add_row_checkbox( spectraNode );
+          if( cb )
+          {
+            m_fileChecks[spectraNode] = cb;
+            if( m_openFileIds.count( file.id() ) )
+            {
+              cb->disable();
+              cb->setToolTip( WString::tr("sb-tt-file-open") );
+            }
+            cb->changed().connect( this, &SnapshotBrowser::updateCheckedSummary );
+          }
+        }//if( m_manageMode )
       }//for( loop over unsaved spectra )
+
+      if( m_manageMode )
+        updateUnsavedNodeLabel();
       
       // Only expand the node these spectra are under, if we dont have any explicitly saved states
       if( m_nrows <= 1 )
@@ -518,7 +699,14 @@ SnapshotBrowser::SnapshotBrowser( SpecMeasManager *manager,
         snapshot_iter != query.end(); ++snapshot_iter )
     {
       const Dbo::ptr<UserState> &snapshot = *snapshot_iter;
-      Wt::WTreeNode *snapshotNode = root->addChildNode( std::make_unique<Wt::WTreeNode>( snapshot->name ) );
+      // Names are user text (maybe from someone else's package), not markup: the label is made plain
+      //  before it is given the name.
+      Wt::WTreeNode *snapshotNode = root->addChildNode( std::make_unique<Wt::WTreeNode>( WString() ) );
+      if( snapshotNode->label() )
+      {
+        snapshotNode->label()->setTextFormat( Wt::TextFormat::Plain );
+        snapshotNode->label()->setText( snapshot->name );
+      }
     
       //snapshotNode->addStyleClass( "SnapshotRow" );
       
@@ -573,6 +761,26 @@ SnapshotBrowser::SnapshotBrowser( SpecMeasManager *manager,
         editBtn->setToolTip( WString::tr("sb-tt-edit-state") );
         editBtn->clicked().connect( this, &SnapshotBrowser::startEditSelected );
         editBtn->doubleClicked().preventPropagation();
+
+        // Export this state, with its tags: the package is made when the link is followed.
+        auto resource = std::make_shared<ExportResource>( m_exportSql, user.id(), vector<long long>{ snapshot.id() },
+                                                  vector<long long>(),
+                                                  UserStatePackage::packageFileName( { snapshot->name.toUTF8() } ) );
+        WLink link( resource );
+        link.setTarget( LinkTarget::NewWindow );
+        WAnchor *exportBtn = rowDiv->addNew<WAnchor>( link );
+        WImage *exportImg = exportBtn->addNew<WImage>( "InterSpec_resources/images/download_small.svg" );
+        exportImg->resize( WLength(16), WLength(16) );
+        exportBtn->addStyleClass( "DelSnapshotBtn" );
+        exportBtn->setToolTip( WString::tr("sb-tt-export-state") );
+        exportBtn->doubleClicked().preventPropagation();
+
+        WCheckBox * const cb = add_row_checkbox( snapshotNode );
+        if( cb )
+        {
+          m_stateChecks[snapshotNode] = cb;
+          cb->changed().connect( this, &SnapshotBrowser::updateCheckedSummary );
+        }
       }//if( buttonBar && rowDiv )
       
       snapshotNode->setChildCountPolicy(Wt::ChildCountPolicy::Disabled);
@@ -640,7 +848,12 @@ SnapshotBrowser::SnapshotBrowser( SpecMeasManager *manager,
         tagIconOwner->icon2()->addStyleClass( "Wt-icon SnapshotIcon" );
 
         Wt::WTreeNode *versionNode = snapshotNode->addChildNode(
-          std::make_unique<Wt::WTreeNode>( name, std::move(tagIconOwner) ) );
+          std::make_unique<Wt::WTreeNode>( WString(), std::move(tagIconOwner) ) );
+        if( versionNode->label() )
+        {
+          versionNode->label()->setTextFormat( Wt::TextFormat::Plain );
+          versionNode->label()->setText( name );
+        }
         
         const Wt::WDateTime serializeTime = version->serializeTime.addSecs(secondsOffset);
         tooltip = serializeTime.toString(DATE_TIME_FORMAT_STR)
@@ -666,6 +879,25 @@ SnapshotBrowser::SnapshotBrowser( SpecMeasManager *manager,
     transaction.commit();
     layout->addWidget( std::move(tablecontainerOwner), ++row, 0 );
     layout->setRowStretch( row, 1 );
+
+    // How much is stored; in select mode, what is checked (with "All"/"None").
+    if( m_manageMode )
+    {
+      auto summaryOwner = std::make_unique<WContainerWidget>();
+      summaryOwner->addStyleClass( "SnapshotSummary" );
+      m_summaryTxt = summaryOwner->addNew<WText>();
+      m_summaryTxt->addStyleClass( "SnapshotSummaryTxt" );
+      m_allNone = summaryOwner->addNew<WContainerWidget>();
+      m_allNone->addStyleClass( "SnapshotAllNone" );
+      WPushButton *all = m_allNone->addNew<WPushButton>( WString::tr("sb-select-all") );
+      all->addStyleClass( "LinkBtn" );
+      all->clicked().connect( this, [this](){ setAllChecked( true ); } );
+      WPushButton *none = m_allNone->addNew<WPushButton>( WString::tr("sb-select-none") );
+      none->addStyleClass( "LinkBtn" );
+      none->clicked().connect( this, [this](){ setAllChecked( false ); } );
+      m_allNone->hide();
+      layout->addWidget( std::move(summaryOwner), ++row, 0 );
+    }//if( m_manageMode )
 
     {
       auto timeLabelOwner = std::make_unique<WText>( ns_empty_descrip_label );
@@ -708,6 +940,22 @@ SnapshotBrowser::SnapshotBrowser( SpecMeasManager *manager,
       layout->addWidget( std::move(buttonboxOwner), ++row, 0 );
     }
 
+    if( m_manageMode )
+    {
+      // On phones the footer is the window's header, with the back button on its left: there, the
+      //  checkbox goes at the start of the summary line instead.
+      WContainerWidget * const select_parent = (m_viewer->isPhone() && m_summaryTxt)
+                                                 ? dynamic_cast<WContainerWidget *>( m_summaryTxt->parent() )
+                                                 : nullptr;
+      if( select_parent )
+        m_selectModeCb = select_parent->insertWidget( 0, std::make_unique<WCheckBox>( WString::tr("sb-select-mode") ) );
+      else
+        m_selectModeCb = footer->addNew<WCheckBox>( WString::tr("sb-select-mode") );
+      m_selectModeCb->addStyleClass( "SnapshotSelectMode" );
+      m_selectModeCb->setToolTip( WString::tr("sb-tt-select-mode") );
+      m_selectModeCb->changed().connect( this, [this](){ setSelectMode( m_selectModeCb->isChecked() ); } );
+    }//if( m_manageMode )
+
     m_loadSpectraButton = footer->addNew<WPushButton>( WString::tr("sb-load-spectrum-only") );
     WidgetUtils::applyButtonRole( m_loadSpectraButton, WidgetUtils::ButtonRole::Neutral );
     m_loadSpectraButton->clicked().connect( this, [this](){ loadSpectraSelected(); } );
@@ -719,6 +967,21 @@ SnapshotBrowser::SnapshotBrowser( SpecMeasManager *manager,
     m_loadSnapshotButton->setDefault(true);
     //m_loadSnapshotButton->setIcon( "InterSpec_resources/images/time.svg" );
     m_loadSnapshotButton->disable();
+
+    if( m_manageMode )
+    {
+      m_deleteBtn = footer->addNew<WPushButton>( WString::tr("sb-delete-checked").arg( 0 ) );
+      WidgetUtils::applyButtonRole( m_deleteBtn, WidgetUtils::ButtonRole::Destructive );
+      m_deleteBtn->clicked().connect( this, &SnapshotBrowser::startDeleteChecked );
+      m_deleteBtn->hide();
+
+      m_exportBtn = footer->addNew<WPushButton>( WString::tr("sb-export-checked").arg( 0 ) );
+      WidgetUtils::applyButtonRole( m_exportBtn, WidgetUtils::ButtonRole::Affirm );
+      m_exportBtn->setToolTip( WString::tr("sb-tt-export-checked") );
+      m_exportBtn->hide();
+
+      updateCheckedSummary();
+    }//if( m_manageMode )
 
     if( !buttonBar )
     {
@@ -745,6 +1008,16 @@ SnapshotBrowser::SnapshotBrowser( SpecMeasManager *manager,
     //m_finished(),
     m_editWindow = nullptr;
     m_nrows = 0;
+    m_manageMode = false;
+    m_stateChecks.clear();
+    m_fileChecks.clear();
+    m_unsavedNode = nullptr;
+    m_unsavedAllCheck = nullptr;
+    m_selectModeCb = nullptr;
+    m_summaryTxt = nullptr;
+    m_allNone = nullptr;
+    m_exportBtn = nullptr;
+    m_deleteBtn = nullptr;
     
     WText *txt = addNew<WText>( WString::tr("sb-err-making-browser-txt") );
     txt->addStyleClass( "ErrorTxt" );
@@ -768,8 +1041,6 @@ void SnapshotBrowser::addSpectraNodes(Dbo::collection< Dbo::ptr<UserState> >::co
   //add in foreground/background/2ndfore
   typedef Dbo::collection< Dbo::ptr<UserFileInDb> > Spectras;
   
-  const int secondsOffset = wApp->environment().timeZoneOffset().count() * 60;
-  
   for( int i = 0; i < 3; i++ )
   {
     //loop through each SpecUtils::SpectrumType because sometimes there can be one spectra that is in multiple types
@@ -779,8 +1050,6 @@ void SnapshotBrowser::addSpectraNodes(Dbo::collection< Dbo::ptr<UserState> >::co
                                   .bind( (*versionIterator)->backgroundId )
                                   .bind( (*versionIterator)->secondForegroundId );
     
-    string pre = "";
-    string post = "";
     SpecUtils::SpectrumType spectratype = SpecUtils::SpectrumType(i);
     
     for( Dbo::collection< Dbo::ptr<UserFileInDb> >::const_iterator spectraIterator = spectras.begin();
@@ -801,60 +1070,64 @@ void SnapshotBrowser::addSpectraNodes(Dbo::collection< Dbo::ptr<UserState> >::co
         continue;
       }
       
-      if( m_header && !m_header->m_uuid.empty() && (*spectraIterator)->uuid==m_header->m_uuid)
-      {
-        //bold the spectra that is pulled in
-        pre = "<b>";
-        post = "</b>";
-      } //!m_uuid.empty() && (*spectraIterator)->uuid==m_uuid
-      else
-      { //default look is not bolded
-        pre = "";
-        post = "";
-      } //default look is not bolded
-      
-      const auto nodeTxt = pre + " " + (*spectraIterator)->filename
-                           + " <i>(" + descriptionText(spectratype)+")</i>" + post;
-      Wt::WTreeNode *spectraNode = versionNode->addChildNode( std::make_unique<Wt::WTreeNode>( nodeTxt ) );
-      
-      // Hack in letting user double click on row to load just the spectrum
-      auto label = spectraNode->label();
-      WContainerWidget *rowDiv = label ? dynamic_cast<WContainerWidget *>( label->parent() ) : nullptr;
-      if( rowDiv )
-      {
-        rowDiv->doubleClicked().connect( this, [this,spectraNode](){
-          const set<WTreeNode *> sets = m_snapshotTable->selectedNodes();
-          if( !sets.empty() && ((*begin(sets)) == spectraNode) )
-            loadSpectraSelected();
-#if( PERFORM_DEVELOPER_CHECKS )
-          else
-            log_developer_error( __func__, "Got double click on SnapshotBrowser spectrum but that wasnt what was selected." );
-#endif
-        } );
-      }//if( rowDive )
-      
-      
-      
-      if( m_header && !m_header->m_uuid.empty() )
-      {
-        //disable all child spectra tree nodes, so the user can only select the snapshot
-        //spectraNode->disable();
-      } //!m_uuid.empty()
-      
-      const Wt::WDateTime serializeTime = (*spectraIterator)->serializeTime.addSecs(secondsOffset);
-      WString tooltip = serializeTime.toString(DATE_TIME_FORMAT_STR);
-      if( !((*spectraIterator)->description).empty() )
-        tooltip += " -- " + (*spectraIterator)->description;
-      
-      spectraNode->setToolTip( tooltip );
-      
-      //Add to lookup table (also the HEAD)
-      m_UserFileInDbLookup[spectraNode] = *spectraIterator;
+      addSpectrumNode( versionNode, *spectraIterator, WString::fromUTF8( descriptionText(spectratype) ) );
       break;
     } //iterate through the spectra contained in this snapshot
   } //for( int i = 0; i < 3; i++ ) -- loop through SpecUtils::SpectrumType
   
+  // The other files of the state (open, but not displayed, when it was saved)
+  const map<long long,vector<Dbo::ptr<UserFileInDb>>>::const_iterator other_pos = m_otherFiles.find( versionIterator->id() );
+  if( other_pos != end(m_otherFiles) )
+  {
+    for( const Dbo::ptr<UserFileInDb> &file : other_pos->second )
+      addSpectrumNode( versionNode, file, WString::tr("sb-other-file-label") );
+  }
 } //void SnapshotBrowser::addSpectraNodes(Dbo::collection< Dbo::ptr<UserState> >::const_iterator versionIterator, Wt::WTreeNode *versionNode)
+
+
+void SnapshotBrowser::addSpectrumNode( Wt::WTreeNode *stateNode, const Wt::Dbo::ptr<UserFileInDb> &file,
+                                       const Wt::WString &roleTxt )
+{
+  if( !file )
+    return;
+  
+  // Bold the spectrum that is pulled in
+  const bool isHeaderFile = (m_header && !m_header->m_uuid.empty() && (file->uuid == m_header->m_uuid));
+  const string pre = isHeaderFile ? "<b>" : "";
+  const string post = isHeaderFile ? "</b>" : "";
+  
+  // The file name may come from someone else's package (see UserStatePackage): shown as text.
+  const auto nodeTxt = pre + " " + Wt::Utils::htmlEncode( file->filename )
+                       + " <i>(" + Wt::Utils::htmlEncode( roleTxt.toUTF8() ) + ")</i>" + post;
+  Wt::WTreeNode *spectraNode = stateNode->addChildNode( std::make_unique<Wt::WTreeNode>( nodeTxt ) );
+  
+  // Hack in letting user double click on row to load just the spectrum
+  auto label = spectraNode->label();
+  WContainerWidget *rowDiv = label ? dynamic_cast<WContainerWidget *>( label->parent() ) : nullptr;
+  if( rowDiv )
+  {
+    rowDiv->doubleClicked().connect( this, [this,spectraNode](){
+      const set<WTreeNode *> sets = m_snapshotTable->selectedNodes();
+      if( !sets.empty() && ((*begin(sets)) == spectraNode) )
+        loadSpectraSelected();
+#if( PERFORM_DEVELOPER_CHECKS )
+      else
+        log_developer_error( __func__, "Got double click on SnapshotBrowser spectrum but that wasnt what was selected." );
+#endif
+    } );
+  }//if( rowDive )
+  
+  const int secondsOffset = wApp->environment().timeZoneOffset().count() * 60;
+  const Wt::WDateTime serializeTime = file->serializeTime.addSecs(secondsOffset);
+  WString tooltip = serializeTime.toString(DATE_TIME_FORMAT_STR);
+  if( !(file->description).empty() )
+    tooltip += " -- " + file->description;
+  
+  spectraNode->setToolTip( tooltip );
+  
+  //Add to lookup table (also the HEAD)
+  m_UserFileInDbLookup[spectraNode] = file;
+}//void addSpectrumNode(...)
 
 //Updates the buttons when a row is selected
 void SnapshotBrowser::selectionChanged()
@@ -885,8 +1158,11 @@ void SnapshotBrowser::selectionChanged()
     m_buttonbox->hide();
     m_loadSnapshotButton->enable();
     m_loadSpectraButton->disable();
-    m_descriptionLabel->setText("<i>"+ userstate->description + "</i>");
-    m_timeLabel->setText("<b>" + serializeTime.toString(DATE_TIME_FORMAT_STR) + "</b>");
+    m_descriptionLabel->setText( "<i>" + Wt::Utils::htmlEncode( userstate->description ) + "</i>" );
+    string time_txt = "<b>" + serializeTime.toString(DATE_TIME_FORMAT_STR).toUTF8() + "</b>";
+    if( m_manageMode )  //a top-level row: with its tags and auto-saved work
+      time_txt += " \xC2\xB7 " + UserStatePackage::bytesText( stateBytes( userstate, m_stateChecks.count( selectedTreeNode ) > 0 ) );
+    m_timeLabel->setText( WString::fromUTF8( time_txt ) );
     
     if( m_editWindow )
     {
@@ -905,8 +1181,12 @@ void SnapshotBrowser::selectionChanged()
     m_buttonbox->enable();
     m_loadSpectraButton->enable();
     m_loadSnapshotButton->disable();
-    m_descriptionLabel->setText("<i>" + dbfile->description + "</i>");
-    m_timeLabel->setText("<b>" + serializeTime.toString(DATE_TIME_FORMAT_STR) + "</b>");
+    m_descriptionLabel->setText( "<i>" + Wt::Utils::htmlEncode( dbfile->description ) + "</i>" );
+    string time_txt = "<b>" + serializeTime.toString(DATE_TIME_FORMAT_STR).toUTF8() + "</b>";
+    const map<long long,size_t>::const_iterator size_pos = m_fileBytes.find( dbfile.id() );
+    if( m_manageMode && (size_pos != end(m_fileBytes)) )
+      time_txt += " \xC2\xB7 " + UserStatePackage::bytesText( size_pos->second );
+    m_timeLabel->setText( WString::fromUTF8( time_txt ) );
     
     if( m_editWindow )
     {
@@ -948,7 +1228,7 @@ void SnapshotBrowser::startDeleteSelected()
   WText *label = node->label();
   const string name = label ? label->text().toUTF8() : string("");
   
-  WString msg = WString::tr("sb-confirm-delete-msg").arg(name);
+  WString msg = WString::tr("sb-confirm-delete-msg").arg( Wt::Utils::htmlEncode( name ) );
   
   // We will rely on the SimpleDialog covering everything else to know that the selection didnt change or anything...
   SimpleDialog *dialog = SimpleDialog::make( title, msg );
@@ -1059,7 +1339,7 @@ void SnapshotBrowser::startEditSelected()
       transaction.commit();
       if( node->label() )
         node->label()->setText( nameEdit->text() );
-      m_descriptionLabel->setText( "<i>" + description->text().toUTF8() + "</i>" );
+      m_descriptionLabel->setText( "<i>" + Wt::Utils::htmlEncode( description->text() ) + "</i>" );
     }catch( ... )
     {
       passMessage( WString::tr("sb-err-modifying-state"), WarningWidget::WarningMsgHigh );
@@ -1142,22 +1422,48 @@ void SnapshotBrowser::deleteSelected()
     return;
   }
   
+  // The "HEAD" node stands for its top-level state, which is deleted with all its tags: remove its whole row.
+  WTreeNode *row = node;
+  if( node->parentNode() )
+  {
+    const auto parentpos = m_UserStateLookup.find( node->parentNode() );
+    if( (parentpos != end(m_UserStateLookup)) && (parentpos->second == state) )
+      row = node->parentNode();
+  }
+
   try
   {
-    if( m_viewer->currentAppStateDbId() == state.id() )
-      m_viewer->resetCurrentAppStateDbId();
-      
-    UserState::removeFromDatabase( state, *m_session );
-      
+    const long long state_id = state.id();
+    bool is_top_level = true;
     string name;
-    if( node->label() )
-      name = node->label()->text().toUTF8();
+    {
+      DataBaseUtils::DbTransaction transaction( *m_session );
+      is_top_level = !state->snapshotTagParent;
+      name = state->name.toUTF8();
+      transaction.commit();
+    }
+    UserState::removeFromDatabase( state, *m_session );
+
+    // Open files of the state (connected or not) shouldnt hold on to it anymore.
+    m_viewer->disconnectFilesFromState( state_id );
     
-    m_UserStateLookup.erase( m_UserStateLookup.find(node) );
-    m_snapshotTable->treeRoot()->removeChildNode(node);
-    m_nrows -= 1;
+    removeTreeNode( row );
+    if( is_top_level )
+    {
+      m_stateBytes.erase( state_id );
+      m_nrows -= 1;
+    }else
+    {
+      // A tag: its parent state no longer carries its spectra.
+      const long long user_id = m_viewer->user().id();
+      DataBaseUtils::DbTransaction transaction( *m_session );
+      m_fileBytes = UserStatePackage::spectrumFileBytes( *m_session->session(), user_id );
+      m_stateBytes = UserStatePackage::stateBytes( *m_session->session(), user_id, m_fileBytes );
+      transaction.commit();
+    }
+    updateCheckedSummary();
     
-    passMessage( WString::tr("sb-snapshot-removed").arg(name), WarningWidget::WarningMsgInfo );
+    passMessage( WString::tr("sb-snapshot-removed").arg( Wt::Utils::htmlEncode( name ) ), WarningWidget::WarningMsgInfo );
   }catch( ... )
   {
     passMessage( WString::tr("sb-err-removing-snapshot"), WarningWidget::WarningMsgHigh );
@@ -1169,6 +1475,428 @@ void SnapshotBrowser::deleteSelected()
     m_editWindow = nullptr;
   }//if( m_editWindow )
 }//void deleteSelected()
+
+
+void SnapshotBrowser::setSelectMode( const bool select )
+{
+  if( !m_manageMode )
+    return;
+
+  toggleStyleClass( "SelectMode", select );
+  if( m_loadSpectraButton )
+    m_loadSpectraButton->setHidden( select );
+  if( m_loadSnapshotButton )
+    m_loadSnapshotButton->setHidden( select );
+  if( m_exportBtn )
+    m_exportBtn->setHidden( !select );
+  if( m_deleteBtn )
+    m_deleteBtn->setHidden( !select );
+  if( m_allNone )
+    m_allNone->setHidden( !select );
+
+  if( !select )
+    setAllChecked( false );  //also updates the summary
+  else
+    updateCheckedSummary();
+}//void setSelectMode( const bool select )
+
+
+void SnapshotBrowser::setAllChecked( const bool checked )
+{
+  for( pair<WTreeNode * const,WCheckBox *> &cb : m_stateChecks )
+    cb.second->setChecked( checked );
+  for( pair<WTreeNode * const,WCheckBox *> &cb : m_fileChecks )
+  {
+    if( cb.second->isEnabled() )
+      cb.second->setChecked( checked );
+  }
+  updateCheckedSummary();
+}//void setAllChecked( const bool checked )
+
+
+std::vector<Wt::WTreeNode *> SnapshotBrowser::checkedStateNodes() const
+{
+  // In the order shown, so an export lists them that way.
+  vector<WTreeNode *> answer;
+  for( WTreeNode * const node : m_snapshotTable->treeRoot()->childNodes() )
+  {
+    const map<WTreeNode *,WCheckBox *>::const_iterator pos = m_stateChecks.find( node );
+    if( (pos != end(m_stateChecks)) && pos->second->isChecked() )
+      answer.push_back( node );
+  }
+  return answer;
+}//checkedStateNodes()
+
+
+std::vector<Wt::WTreeNode *> SnapshotBrowser::checkedFileNodes() const
+{
+  vector<WTreeNode *> answer;
+  if( !m_unsavedNode )
+    return answer;
+
+  for( WTreeNode * const node : m_unsavedNode->childNodes() )
+  {
+    const map<WTreeNode *,WCheckBox *>::const_iterator pos = m_fileChecks.find( node );
+    if( (pos != end(m_fileChecks)) && pos->second->isChecked() && pos->second->isEnabled() )
+      answer.push_back( node );
+  }
+  return answer;
+}//checkedFileNodes()
+
+
+size_t SnapshotBrowser::stateBytes( const Wt::Dbo::ptr<UserState> &state, const bool withChildren ) const
+{
+  if( !state )
+    return 0;
+
+  if( withChildren )
+  {
+    const map<long long,size_t>::const_iterator pos = m_stateBytes.find( state.id() );
+    return (pos == end(m_stateBytes)) ? size_t(0) : pos->second;
+  }
+
+  size_t answer = 0;
+  set<long long> ids{ state->foregroundId, state->backgroundId, state->secondForegroundId };
+  const map<long long,vector<Dbo::ptr<UserFileInDb>>>::const_iterator other_pos = m_otherFiles.find( state.id() );
+  if( other_pos != end(m_otherFiles) )
+  {
+    for( const Dbo::ptr<UserFileInDb> &file : other_pos->second )
+      ids.insert( file.id() );
+  }
+  
+  for( const long long id : ids )
+  {
+    const map<long long,size_t>::const_iterator pos = m_fileBytes.find( id );
+    answer += (pos == end(m_fileBytes)) ? size_t(0) : pos->second;
+  }
+  return answer;
+}//stateBytes(...)
+
+
+size_t SnapshotBrowser::unsavedBytes() const
+{
+  size_t answer = 0;
+  if( !m_unsavedNode )
+    return answer;
+
+  for( WTreeNode * const node : m_unsavedNode->childNodes() )
+  {
+    const map<WTreeNode *,Dbo::ptr<UserFileInDb>>::const_iterator file = m_UserFileInDbLookup.find( node );
+    if( (file == end(m_UserFileInDbLookup)) || !file->second )
+      continue;
+    const map<long long,size_t>::const_iterator pos = m_fileBytes.find( file->second.id() );
+    answer += (pos == end(m_fileBytes)) ? size_t(0) : pos->second;
+  }
+  return answer;
+}//unsavedBytes()
+
+
+void SnapshotBrowser::updateUnsavedNodeLabel()
+{
+  if( !m_unsavedNode || !m_unsavedNode->label() )
+    return;
+
+  // (The tree shows how many spectra there are.)
+  m_unsavedNode->label()->setText( WString::tr("sb-unsaved-spectra-parent-node-label-size")
+                                    .arg( WString::fromUTF8( UserStatePackage::bytesText( unsavedBytes() ) ) ) );
+}//updateUnsavedNodeLabel()
+
+
+void SnapshotBrowser::updateCheckedSummary()
+{
+  if( !m_manageMode || !m_summaryTxt )
+    return;
+
+  const bool select = m_selectModeCb && m_selectModeCb->isChecked();
+  if( !select )
+  {
+    size_t total = 0;
+    for( const pair<WTreeNode * const,WCheckBox *> &cb : m_stateChecks )
+    {
+      const map<WTreeNode *,Dbo::ptr<UserState>>::const_iterator pos = m_UserStateLookup.find( cb.first );
+      if( pos != end(m_UserStateLookup) )
+        total += stateBytes( pos->second, true );
+    }
+
+    m_summaryTxt->setText( WString::tr("sb-summary").arg( static_cast<int>( m_stateChecks.size() ) )
+                             .arg( WString::fromUTF8( UserStatePackage::bytesText( total ) ) ) );
+    return;
+  }//if( !select )
+
+  // This window does not block the rest of the app: a spectrum opened since it was made (or since the boxes
+  //  last changed) can no longer be checked either - what would be exported is its copy in the database,
+  //  not the work now on screen.
+  const set<long long> open_now = openFileIds();
+  for( const pair<WTreeNode * const,WCheckBox *> &cb : m_fileChecks )
+  {
+    const map<WTreeNode *,Dbo::ptr<UserFileInDb>>::const_iterator file = m_UserFileInDbLookup.find( cb.first );
+    if( (file == end(m_UserFileInDbLookup)) || !file->second || !cb.second->isEnabled()
+        || !open_now.count( file->second.id() ) )
+      continue;
+
+    m_openFileIds.insert( file->second.id() );
+    cb.second->setChecked( false );
+    cb.second->disable();
+    cb.second->setToolTip( WString::tr("sb-tt-file-open") );
+  }//for( loop over the unsaved spectra's checkboxes )
+
+  const vector<WTreeNode *> state_nodes = checkedStateNodes();
+  const vector<WTreeNode *> file_nodes = checkedFileNodes();
+
+  vector<long long> state_ids, file_ids;
+  vector<string> state_names, file_names;
+  size_t state_bytes = 0, file_bytes = 0;
+  for( WTreeNode * const node : state_nodes )
+  {
+    const map<WTreeNode *,Dbo::ptr<UserState>>::const_iterator pos = m_UserStateLookup.find( node );
+    if( (pos == end(m_UserStateLookup)) || !pos->second )
+      continue;
+    state_ids.push_back( pos->second.id() );
+    state_names.push_back( pos->second->name.toUTF8() );
+    state_bytes += stateBytes( pos->second, true );
+  }
+
+  for( WTreeNode * const node : file_nodes )
+  {
+    const map<WTreeNode *,Dbo::ptr<UserFileInDb>>::const_iterator file = m_UserFileInDbLookup.find( node );
+    if( (file == end(m_UserFileInDbLookup)) || !file->second )
+      continue;
+    file_ids.push_back( file->second.id() );
+    file_names.push_back( file->second->filename );
+    const map<long long,size_t>::const_iterator pos = m_fileBytes.find( file->second.id() );
+    file_bytes += (pos == end(m_fileBytes)) ? size_t(0) : pos->second;
+  }
+
+  // Larger, or (each spectrum file is two files of a package, after the package's own) with more files, than
+  //  InterSpec accepts as one package: export fewer at a time.
+  const UserLibraryPackage::Limits limits;
+  const size_t max_bytes = limits.maxTotalBytes;
+  const size_t max_spectra = (limits.maxEntries - 1) / 2;
+  const bool too_large = ((state_bytes + file_bytes) > max_bytes);
+  const bool too_many = (file_ids.size() > max_spectra);
+
+  WString summary = WString::tr("sb-summary-checked")
+                      .arg( static_cast<int>( state_ids.size() ) )
+                      .arg( static_cast<int>( file_nodes.size() ) )
+                      .arg( WString::fromUTF8( UserStatePackage::bytesText( state_bytes + file_bytes ) ) );
+  if( too_large )
+    summary += WString::fromUTF8( " " ) + WString::tr("sb-export-too-large")
+                                            .arg( WString::fromUTF8( UserStatePackage::bytesText( max_bytes ) ) );
+  else if( too_many )
+    summary += WString::fromUTF8( " " ) + WString::tr("sb-export-too-many").arg( static_cast<int>( max_spectra ) );
+  m_summaryTxt->setText( summary );
+
+  m_deleteBtn->setText( WString::tr("sb-delete-checked").arg( static_cast<int>( state_ids.size() + file_nodes.size() ) ) );
+  m_deleteBtn->setEnabled( !state_ids.empty() || !file_nodes.empty() );
+
+  const bool can_export = (!state_ids.empty() || !file_ids.empty()) && !too_large && !too_many;
+  m_exportBtn->setText( WString::tr("sb-export-checked").arg( static_cast<int>( state_ids.size() + file_ids.size() ) ) );
+  m_exportBtn->setEnabled( can_export );
+
+  // The export button gets a new resource for each set of states and spectrum files, so a resource never
+  //  changes while it may be serving a request.
+  if( can_export && m_viewer->user() )
+  {
+    auto resource = std::make_shared<ExportResource>( m_exportSql, m_viewer->user().id(), state_ids, file_ids,
+                                                      UserStatePackage::packageFileName( state_names, file_names ) );
+    WLink link( resource );
+    link.setTarget( LinkTarget::NewWindow );
+    m_exportBtn->setLink( link );
+  }else
+  {
+    m_exportBtn->setLink( WLink() );
+  }
+
+  // The "all unsaved spectra" box follows the boxes under it.
+  if( m_unsavedAllCheck )
+  {
+    bool all = false;
+    for( const pair<WTreeNode * const,WCheckBox *> &cb : m_fileChecks )
+    {
+      if( !cb.second->isEnabled() )
+        continue;
+      all = cb.second->isChecked();
+      if( !all )
+        break;
+    }
+    m_unsavedAllCheck->setChecked( all );
+  }//if( m_unsavedAllCheck )
+}//void updateCheckedSummary()
+
+
+std::set<long long> SnapshotBrowser::openFileIds() const
+{
+  std::set<long long> answer;
+  SpectraFileModel * const model = m_manager ? m_manager->model() : nullptr;
+  for( int i = 0; model && (i < model->rowCount()); ++i )
+  {
+    const shared_ptr<SpectraFileHeader> header = model->fileHeader( i );
+    const Dbo::ptr<UserFileInDb> entry = header ? header->dbEntry() : Dbo::ptr<UserFileInDb>();
+    if( entry )
+      answer.insert( entry.id() );
+  }
+  return answer;
+}//openFileIds()
+
+
+void SnapshotBrowser::removeTreeNode( Wt::WTreeNode *node )
+{
+  if( !node )
+    return;
+
+  std::function<void(WTreeNode *)> forget;
+  forget = [this, &forget]( WTreeNode *n ){
+    m_UserStateLookup.erase( n );
+    m_UserFileInDbLookup.erase( n );
+    m_stateChecks.erase( n );
+    m_fileChecks.erase( n );
+    for( WTreeNode * const kid : n->childNodes() )
+      forget( kid );
+  };
+  forget( node );
+
+  if( node == m_unsavedNode )
+  {
+    m_unsavedNode = nullptr;
+    m_unsavedAllCheck = nullptr;
+  }
+
+  WTreeNode * const parent = node->parentNode();
+  if( parent )
+    parent->removeChildNode( node );  //the returned unique_ptr deletes the node
+}//void removeTreeNode( Wt::WTreeNode *node )
+
+
+void SnapshotBrowser::startDeleteChecked()
+{
+  const vector<WTreeNode *> state_nodes = checkedStateNodes();
+  const vector<WTreeNode *> file_nodes = checkedFileNodes();
+  if( state_nodes.empty() && file_nodes.empty() )
+    return;
+
+  size_t bytes = 0;
+  for( WTreeNode * const node : state_nodes )
+  {
+    const map<WTreeNode *,Dbo::ptr<UserState>>::const_iterator pos = m_UserStateLookup.find( node );
+    if( pos != end(m_UserStateLookup) )
+      bytes += stateBytes( pos->second, true );
+  }
+  for( WTreeNode * const node : file_nodes )
+  {
+    const map<WTreeNode *,Dbo::ptr<UserFileInDb>>::const_iterator file = m_UserFileInDbLookup.find( node );
+    const map<long long,size_t>::const_iterator pos = (file != end(m_UserFileInDbLookup)) && file->second
+                                                       ? m_fileBytes.find( file->second.id() ) : end(m_fileBytes);
+    bytes += (pos == end(m_fileBytes)) ? size_t(0) : pos->second;
+  }
+
+  // The dialog covers the browser, so what is checked can not change while it is up.
+  SimpleDialog *dialog = SimpleDialog::make( WString::tr("sb-confirm-delete-checked-title"),
+                                             WString::tr("sb-confirm-delete-checked-msg")
+                                               .arg( static_cast<int>( state_nodes.size() ) )
+                                               .arg( static_cast<int>( file_nodes.size() ) )
+                                               .arg( WString::fromUTF8( UserStatePackage::bytesText( bytes ) ) ) );
+  dialog->addButton( WString::tr("Cancel"), WidgetUtils::ButtonRole::Dismiss );
+  WPushButton *yes = dialog->addButton( WString::tr("sb-delete"), WidgetUtils::ButtonRole::Destructive );
+  yes->clicked().connect( this, &SnapshotBrowser::deleteChecked );
+}//void startDeleteChecked()
+
+
+void SnapshotBrowser::deleteChecked()
+{
+  const vector<WTreeNode *> state_nodes = checkedStateNodes();
+  const vector<WTreeNode *> file_nodes = checkedFileNodes();
+
+  size_t num_states = 0, num_files = 0, num_in_use = 0;
+  bool any_failed = false;
+
+  for( WTreeNode * const node : state_nodes )
+  {
+    const map<WTreeNode *,Dbo::ptr<UserState>>::const_iterator pos = m_UserStateLookup.find( node );
+    if( (pos == end(m_UserStateLookup)) || !pos->second )
+      continue;
+
+    const Dbo::ptr<UserState> state = pos->second;
+    const long long state_id = state.id();
+    try
+    {
+      UserState::removeFromDatabase( state, *m_session );
+      m_viewer->disconnectFilesFromState( state_id );  //(open files of the state shouldnt hold on to it)
+      removeTreeNode( node );
+      m_stateBytes.erase( state_id );
+      m_nrows -= 1;
+      num_states += 1;
+    }catch( std::exception &e )
+    {
+      any_failed = true;
+      cerr << "SnapshotBrowser::deleteChecked: removing state " << state_id << ": " << e.what() << endl;
+    }
+  }//for( loop over checked states )
+
+  // Files opened since this window was made (opening one may reconnect it to its row here) can not be deleted either.
+  const set<long long> open_now = openFileIds();
+
+  for( WTreeNode * const node : file_nodes )
+  {
+    const map<WTreeNode *,Dbo::ptr<UserFileInDb>>::const_iterator pos = m_UserFileInDbLookup.find( node );
+    if( (pos == end(m_UserFileInDbLookup)) || !pos->second )
+      continue;
+
+    Dbo::ptr<UserFileInDb> file = pos->second;
+    const long long file_id = file.id();
+    if( m_openFileIds.count( file_id ) || open_now.count( file_id ) )
+    {
+      num_in_use += 1;
+      continue;
+    }
+
+    try
+    {
+      DataBaseUtils::DbTransaction transaction( *m_session );
+
+      // A row a saved state uses (or older rows hang off) is only ever removed with that state.
+      if( UserFileInDb::isOwnedByState( file, *m_session->session() ) )
+      {
+        transaction.commit();
+        num_in_use += 1;
+        continue;
+      }
+
+      file.remove();  //its UserFileInDbData goes with it (OnDeleteCascade)
+      transaction.commit();
+
+      removeTreeNode( node );
+      m_fileBytes.erase( file_id );
+      num_files += 1;
+    }catch( std::exception &e )
+    {
+      any_failed = true;
+      cerr << "SnapshotBrowser::deleteChecked: removing spectrum file " << file_id << ": " << e.what() << endl;
+    }
+  }//for( loop over checked unsaved spectra )
+
+  if( m_unsavedNode && m_unsavedNode->childNodes().empty() )
+  {
+    removeTreeNode( m_unsavedNode );
+    m_nrows -= 1;
+  }else
+  {
+    updateUnsavedNodeLabel();
+  }
+
+  if( num_states || num_files )
+    passMessage( WString::tr("sb-deleted-checked").arg( static_cast<int>( num_states ) )
+                   .arg( static_cast<int>( num_files ) ), WarningWidget::WarningMsgInfo );
+  if( num_in_use )
+    passMessage( WString::tr("sb-not-deleted-in-use").arg( static_cast<int>( num_in_use ) ), WarningWidget::WarningMsgMedium );
+  if( any_failed )
+    passMessage( WString::tr("sb-err-removing-snapshot"), WarningWidget::WarningMsgHigh );
+
+  if( m_editWindow )
+    AuxWindow::deleteAuxWindow( m_editWindow.get() );
+
+  selectionChanged();
+  updateCheckedSummary();
+}//void deleteChecked()
 
 
 void SnapshotBrowser::loadSnapshotSelected()
@@ -1213,11 +1941,8 @@ void SnapshotBrowser::loadSnapshotSelected()
   {
     m_viewer->loadStateFromDb( dbstate );
     
-    WString msg = "Snapshot '";
-    msg += dbstate.get()->name;
-    msg += "' loaded";
-    
-    passMessage( msg.toUTF8(), WarningWidget::WarningMsgInfo );
+    passMessage( WString::tr("sb-state-loaded").arg( Wt::Utils::htmlEncode( dbstate.get()->name ) ),
+                 WarningWidget::WarningMsgInfo );
   }catch( std::exception &e )
   {
     passMessage( WString::tr("sb-failed-to-load-state"), WarningWidget::WarningMsgHigh );

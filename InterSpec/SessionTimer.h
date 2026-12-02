@@ -1,5 +1,5 @@
-#ifndef LlmSessionTimer_h
-#define LlmSessionTimer_h
+#ifndef SessionTimer_h
+#define SessionTimer_h
 /* InterSpec: an application to analyze spectral gamma radiation data.
 
  Copyright 2018 National Technology & Engineering Solutions of Sandia, LLC
@@ -40,15 +40,15 @@
  called, even if it was already due.  Pending waits are cancelled when stopped, so a long interval
  does not hold up the Wt server stopping.
  */
-class LlmSessionTimer
+class SessionTimer
 {
 public:
   /** Creates a stopped timer for the current session (`wApp` must be set). */
-  explicit LlmSessionTimer( std::function<void()> callback );
-  ~LlmSessionTimer();
+  explicit SessionTimer( std::function<void()> callback );
+  ~SessionTimer();
 
-  LlmSessionTimer( const LlmSessionTimer & ) = delete;
-  LlmSessionTimer &operator=( const LlmSessionTimer & ) = delete;
+  SessionTimer( const SessionTimer & ) = delete;
+  SessionTimer &operator=( const SessionTimer & ) = delete;
 
   void setInterval( std::chrono::milliseconds interval );
   void setSingleShot( bool single_shot );
@@ -65,6 +65,6 @@ public:
 
 private:
   std::shared_ptr<State> m_state;
-};//class LlmSessionTimer
+};//class SessionTimer
 
-#endif //LlmSessionTimer_h
+#endif //SessionTimer_h

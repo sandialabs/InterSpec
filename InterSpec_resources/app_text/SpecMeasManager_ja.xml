@@ -356,4 +356,15 @@
   <message id="sfm-col-n-dets">検出器数</message>
   <message id="sfm-col-loaded">読込済</message>
   <message id="sfm-col-file-rid">ファイルRID</message>
+  <message id="sfm-col-title">タイトル</message>
+  <message id="sfm-col-gam-cps">γ CPS</message>
+  <message id="sfm-col-neut-cps">中性子 CPS</message>
+  <message id="sfm-col-src-type">スペクトル種別</message>
+  <message id="sfm-col-n-channels">チャンネル数</message>
+  <message id="sfm-col-instrument">測定器</message>
+  <message id="sfm-col-serial-num">シリアル番号</message>
+  <message id="sfm-col-location">場所</message>
+  <message id="smm-tt-columns-menu">表に表示する列を選択します。</message>
+  <message id="smm-undo-rename-file">スペクトルファイル名を変更</message>
+  <message id="smm-undo-set-title">スペクトルのタイトルを設定</message>
 </messages>

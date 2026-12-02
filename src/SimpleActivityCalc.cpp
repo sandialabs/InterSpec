@@ -1612,7 +1612,8 @@ void SimpleActivityCalc::handleBackgroundSubtractChanged()
           ? m_viewer->measurment( SpecUtils::SpectrumType::Foreground )->peakFitDetPrefs() : nullptr;
         assert( sacFitPrefs );
         const PeakFitUtils::CoarseResolutionType sacDetType
-          = sacFitPrefs ? sacFitPrefs->m_det_type : PeakFitUtils::coarse_det_type( background, nullptr );
+          = PeakFitUtils::effective_det_type( sacFitPrefs, background,
+                                              m_viewer->measurment( SpecUtils::SpectrumType::Background ) );
 
         const vector<PeakDef> fit_peaks = fitPeaksInRange( lower_x, upper_x,
                                              ncausalitysigma, stat_threshold, hypothesis_threshold, updated_back_roi_peaks,

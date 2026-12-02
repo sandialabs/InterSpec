@@ -26,9 +26,11 @@
 #include "InterSpec_config.h"
 
 #include <map>
+#include <atomic>
 #include <memory>
 #include <string>
 #include <vector>
+#include <optional>
 
 #include <Wt/WContainerWidget.h>
 #include <Wt/Core/observing_ptr.hpp>
@@ -37,8 +39,8 @@
 #include "InterSpec/GroupBox.h"
 #include "InterSpec/MakeDrfFit.h"
 #include "InterSpec/MakeDrfCalc.h"
-#include "InterSpec/MakeDrfChart.h"
 #include "InterSpec/PeakFitUtils.h"
+#include "InterSpec/MakeDrfSumming.h"
 #include "InterSpec/DetectorEfficiency.h"
 
 namespace ceelo{ class DetectorResponse; }
@@ -59,16 +61,18 @@ namespace Wt
   class WLabel;
   class WPanel;
   class WComboBox;
+  class WTimer;
   class WLineEdit;
   class WCheckBox;
   class WTabWidget;
+  class WProgressBar;
   class WFormWidget;
   class WGridLayout;
   class WDoubleSpinBox;
   class WSuggestionPopup;
 }
 
-namespace { class DrfPeak; }
+namespace { class DrfPeak; class DrfSpecFileSample; }
 
 class MakeDrf;
 struct SrcLibLineInfo;
@@ -118,9 +122,9 @@ public:
   Wt::Signal<bool> &farFieldIntrinsicEfficiencyIsValid();
   
   /** Assembles a SpecMeas with a single (summed, if need be) spectrum for
-   each sample number that has a peak being used; has peaks as well, source information as
-   remarks ("Source: ..." GADRAS-style, and "InterSpec-Source: ..." with uncertainties and assay
-   details), and the assembled DRF (see #assembleDrf) embedded.
+   each sample number that has a peak being used; has peaks as well, the sources as entered
+   (recorded as the file's measured items, see MakeDrfCalc::assembleCalFile; and as GADRAS-style
+   "Source: ..." remarks, for other programs), and the assembled DRF (see #assembleDrf) embedded.
    
    Will return nullptr on error.
    */
@@ -185,6 +189,17 @@ public:
    */
   void replacePeaks( const std::map<std::shared_ptr<const PeakDef>,std::shared_ptr<const PeakDef>> &old_to_new );
 
+  /** Keeps a detector response that was made - by this tool, or by another (e.g., the DRF tools of
+   the LLM interface): adds it to the user's stored responses (`addToLibrary`; one already there,
+   by its hash, is only marked as used now - see DrfSelect::updateLastUsedTimeOrAddToDb), and/or
+   makes it the session's current one (`makeActive`).
+
+   Throws std::runtime_error if there is no response or session, or the database could not be
+   written (the user has then been told why).
+   */
+  static void storeDrf( InterSpec *interspec, std::shared_ptr<DetectorPeakResponse> drf,
+                        const bool addToLibrary, const bool makeActive );
+
 protected:
   /** Recomputes the fits from the current source/peak inputs.
 
@@ -201,6 +216,19 @@ protected:
   /** "Diameter only" <-> "Detector geometry" toggle: seeds the geometry form from the diameter the
    first time, back-fills the diameter from the geometry, and re-fits. */
   void handleGeometryModeChanged();
+
+  /** What the three handlers above do, but for the re-fit: shows the inputs that go with the
+   choice made. */
+  void applyFwhmTypeChoice();
+  void applyFixedGeometryChoice();
+  void applyGeometryModeChoice();
+
+  /** Sets the detector description and the fit options to those of the response embedded in a
+   characterization file - one with its sources recorded, see MakeDrfCalc::assembleCalFile - so
+   opening such a file picks the work up where it was left.  Does not re-fit.  Does nothing for
+   any other file.
+   */
+  void seedFromCharacterization( const SpecMeas &file );
 
   /** Sets the sidebars width: wider when the full geometry form is showing.  Width is only ever set
    from here, never in CSS - Wt's layout measures its items off-screen, so CSS sizes confuse it. */
@@ -242,6 +270,13 @@ protected:
   void handlePeakFitPrefsChanged();
   
   void peakPreviewShown( DrfPeak *peak );
+
+  /** Opens the dialog to adjust the peaks of a sample (see MakeDrfPeakEditWindow). */
+  void showSamplePeakEditor( DrfSpecFileSample *sample );
+
+  /** The peaks of a sample were edited: redraws them in the main chart if it is shown there, and
+   brings the sample's peak rows, and so the fit, up to date. */
+  void handleSamplePeaksEdited( DrfSpecFileSample *sample );
   
   void fitFwhmEqn( std::vector< std::shared_ptr<const PeakDef> > peaks );
   void updateFwhmEqn( std::vector<float> coefs, std::vector<float> uncerts,
@@ -249,7 +284,44 @@ protected:
                       const int functionalForm, //see DetectorPeakResponse::ResolutionFnctForm
                       const int fitid );
   
-  void fitEffEqn( std::vector<MakeDrfFit::EffFitPoint> data );
+  /** What a fit needs to also correct the points for coincidence summing (see MakeDrfSumming.h);
+   defined in MakeDrf.cpp. */
+  struct SummingJob;
+
+  /** What the summing correction of a fit gave; defined in MakeDrf.cpp. */
+  struct SummingOutcome;
+
+  /** Fits the efficiency equation to `data` on a worker thread.  With `summing`, the fit is to the
+   points as measured, the summing factors are computed with the DRF it gives, and the equation is
+   fit again to the points with them divided out (#applySummingOutcome then takes the corrected
+   points). */
+  void fitEffEqn( std::vector<MakeDrfFit::EffFitPoint> data,
+                  std::shared_ptr<const SummingJob> summing = nullptr );
+
+  /** Takes the corrected points of a summing correction, before its fit is shown. */
+  void applySummingOutcome( const SummingOutcome &outcome );
+
+  /** Sets #m_dataFitPoints from the points given to the fit, by #m_dataFitKeys. */
+  void assignDataFitPoints( const std::vector<MakeDrfFit::EffFitPoint> &effpoints );
+
+  /** The summing correction as chosen: off, or on with the resolving time fit or entered. */
+  MakeDrfCalc::SummingOptions summingOptions() const;
+
+  /** The summing checkbox or its resolving-time inputs changed. */
+  void handleSummingOptionsChanged();
+
+  /** The user typed a resolving time. */
+  void handleSummingTauEdited();
+
+  /** Whether the resolving time is being fit: there are sum peaks to fit it to, and "Fit" is checked. */
+  bool summingTauIsFit() const;
+
+  /** Shows, in the resolving-time box, the time fit (while it is fit; empty until there is one), or
+   else the one entered - and lets it be edited only then. */
+  void updateSummingTauBox();
+
+  /** Shows what the last summing correction did, or why there is none. */
+  void updateSummingStatus();
   
   /** Error message is not empty, only when there is an error. */
   void updateEffEqn( MakeDrfFit::EffFitResult result,
@@ -259,6 +331,10 @@ protected:
   /** Pushes the current fit (as a preview DRF) and data points to the chart, and re-seeds the
    embedded geometry/MC tool with it. */
   void updateChartDetector();
+
+  /** Sends #m_dataPoints (with their residuals, once there is a curve) to the chart;
+   `fitPending` when a fit, and so new residuals, will follow. */
+  void updateChartPoints( const bool fitPending );
 
   /** The DRF the current fit describes, WITHOUT a CeeLo response or geometry attached - the
    chart preview and the MC tool's seed.  Throws when there is no valid fit. */
@@ -338,6 +414,79 @@ protected:
   
   Wt::WCheckBox *m_airAttenuate;
 
+  /** "Correct for coincidence summing" (MakeDrfSumming.h), and its resolving-time row: the entered
+   time (in microseconds; optional), and - shown only when the spectra have sum peaks that can be fit
+   - whether to fit it to them instead (the entered time is then not used, and disabled). */
+  Wt::WCheckBox *m_summingCb;
+  Wt::WContainerWidget *m_summingTauRow;
+  Wt::WLineEdit *m_summingTauEdit;
+  Wt::WCheckBox *m_summingTauFit;
+
+  /** The resolving time the user entered (the text of #m_summingTauEdit while they can edit it): while
+   the time is fit, the box shows the fit value instead, and gets this back when it is not. */
+  std::string m_summingTauEntered;
+
+  /** What the summing correction did (resolving time, factor range), or why it was not made. */
+  Wt::WText *m_summingStatus;
+
+  /** The summing correction of the fit shown - the resolving time the DRF then carries; empty when
+   there is none.  And why the last one asked for could not be made (empty if it was). */
+  std::optional<MakeDrfCalc::SummingResult> m_summingResult;
+  std::string m_summingError;
+
+  /** Whether a fit that corrects for summing is being made. */
+  bool m_summingPending;
+
+  /** A quick Monte Carlo response of the described geometry, made in the background whenever the
+   geometry changes and no response has been generated with the geometry tool: for the summing
+   correction's total efficiency, and the chart's dashed "Monte Carlo (uncorrected)" curve.  A
+   response generated with the tool (any MC method) is used instead, and stops it being made.
+   */
+  struct BackgroundMcProgress;
+  std::shared_ptr<ceelo::DetectorResponse> m_bgMcResponse;
+  std::string m_bgMcKey;            ///< What #m_bgMcResponse is of (see #mcGeometryKey)
+  std::string m_bgMcRunKey;         ///< What the run in progress (or waiting to start) is of; empty if none
+  std::string m_bgMcError;          ///< Why the last run failed, for #m_bgMcRunKey's geometry
+  int m_bgMcRunId;
+  bool m_bgMcRunning;
+  std::shared_ptr<std::atomic<bool>> m_bgMcCancel;
+  std::shared_ptr<BackgroundMcProgress> m_bgMcProgress;
+  Wt::WTimer *m_bgMcDelay;          ///< Waits for the geometry to stop changing before a run starts
+  Wt::WContainerWidget *m_bgMcRow;
+  Wt::WProgressBar *m_bgMcProgressBar;
+  Wt::WText *m_bgMcText;
+
+  /** The dashed curve's DRF, and what it was drawn from. */
+  std::shared_ptr<const DetectorPeakResponse> m_mcCurveDrf;
+  std::string m_mcCurveKey;   ///< What #m_mcCurveDrf was drawn from (response, geometry, distance); empty if nothing
+
+  /** What identifies a Monte Carlo response's detector: the geometry and efficiency multiple of
+   `geom`; empty if it has no full geometry. */
+  static std::string mcGeometryKey( const MakeDrfCalc::GeometryChoice &geom );
+
+  /** What a background run for `geom` is of: its #mcGeometryKey and the energy range it has to cover
+   (that of the measured points, see CeeLoUtils::coverEnergiesInMonteCarlo), which `eMin`/`eMax`
+   (keV) are set to; empty if there is no full geometry. */
+  std::string backgroundMcRunKey( const MakeDrfCalc::GeometryChoice &geom, double &eMin, double &eMax ) const;
+
+  /** The Monte Carlo response for `geom`: one generated with the geometry tool, else the background
+   one if it is of `geom`; null if there is none. */
+  std::shared_ptr<const ceelo::DetectorResponse> mcResponseFor( const MakeDrfCalc::GeometryChoice &geom ) const;
+
+  /** Starts, schedules, or cancels the background Monte Carlo for `geom` as needed, and updates its
+   row and the dashed curve. */
+  void updateBackgroundMc( const MakeDrfCalc::GeometryChoice &geom );
+  void startBackgroundMc();
+  void backgroundMcProgressed( const int runId );
+  void backgroundMcFinished( const int runId, std::shared_ptr<ceelo::DetectorResponse> response,
+                             const std::string &error );
+  void cancelBackgroundMc();
+  void updateBackgroundMcRow();
+
+  /** Sets the chart's dashed curve to the Monte Carlo response for `geom`, without its correction to
+   the points; clears it if there is none. */
+  void updateMcCurve( const MakeDrfCalc::GeometryChoice &geom );
+
   /** "Select peaks..." hint in the fit sections, shown until there are data points to fit. */
   Wt::WText *m_fitNeedsDataTxt;
 
@@ -372,9 +521,17 @@ protected:
    opens the Store/Export dialog - see #requestStoreExport; -1 when none. */
   int m_storeAfterGenerationId;
 
+  /** That response's arrival started a re-fit (to correct for summing with it), so the Store/Export
+   dialog waits for the fit: it opens once the efficiency fit next completes (or does not start). */
+  bool m_storeAfterFit;
+
   /** The open Store/Export dialog, if any.  Its download resources point at this widget, so it is
    closed in the destructor (e.g. a phone rotation closes the tool under it). */
   Wt::Core::observing_ptr<AuxWindow> m_saveAsWindow;
+
+  /** The open dialog to adjust a sample's peaks, if any; closed in the destructor, as it edits the
+   peaks of samples of this widget. */
+  Wt::Core::observing_ptr<AuxWindow> m_peakEditWindow;
   
   /** Identifies current fit for FWHM.  Fits are done in an auxiliary thread,
    and the user may change things before the fit is done, and some fits take a
@@ -405,8 +562,18 @@ protected:
 
   /** The per-peak data behind the chart, CSV summary and reference sheet, and the (flat-disk)
    diameter it was computed with. */
-  std::vector<MakeDrfChart::DataPoint> m_dataPoints;
+  std::vector<MakeDrfCalc::EffDataPoint> m_dataPoints;
   double m_dataDiameter;
+
+  /** Parallel to #m_dataPoints: the point each gave the efficiency fit (intrinsic, per element, in the
+   equation's energy units), if it gave one - what the curve, and the residuals, are computed on. */
+  std::vector<std::optional<MakeDrfFit::EffFitPoint>> m_dataFitPoints;
+
+  /** Parallel to #m_dataPoints: the source key and energy (keV) of the point each gave, which find it
+   among the points given to the fit; an empty key for a peak that gave none.  And the index of its
+   point among those #handleSourcesUpdates made, before they were sorted (-1 if none). */
+  std::vector<std::pair<std::string,float>> m_dataFitKeys;
+  std::vector<int> m_dataRawPointIndex;
 
   /** The efficiency multiple (MakeDrfCalc::GeometryChoice::efficiencyMultiple) #m_dataPoints were fit
    with: the fitted equation is one element's, so everything shown for the detector is this times it. */

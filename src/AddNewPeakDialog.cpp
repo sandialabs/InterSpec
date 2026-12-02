@@ -418,9 +418,17 @@ void AddNewPeakDialog::updateAssociateWithCb()
     else if( line->m_reaction )
       src = line->m_reaction->name();
     
-    char buffer[32] = { '\0' };
-    snprintf( buffer, sizeof(buffer), " %.1f keV", line->m_energy );
-    src += buffer + line->particlestr();
+    char buffer[64] = { '\0' };
+    if( (line->m_sum_energies[0] > 0.0f) && (line->m_sum_energies[1] > 0.0f) )
+    {
+      // Associating with a sum line makes the peak a sum peak, so say so
+      snprintf( buffer, sizeof(buffer), " sum %.1f+%.1f keV", line->m_sum_energies[0], line->m_sum_energies[1] );
+      src += buffer;
+    }else
+    {
+      snprintf( buffer, sizeof(buffer), " %.1f keV", line->m_energy );
+      src += buffer + line->particlestr();
+    }
     
     m_associateWithNuclide->setText( WString::tr("anpd-associate-with").arg(src) );
   }else
@@ -640,13 +648,28 @@ void AddNewPeakDialog::setRefLineSrcToPeak()
         
       case ReferenceLineInfo::RefLine::RefGammaType::CoincidenceSumPeak:
       case ReferenceLineInfo::RefLine::RefGammaType::SumGammaPeak:
-        line = nullptr; //Setting this realtion in peaks not supported yet...
+        // A sum of two photons marks the peak as their sum; a sum of three can not be.
+        src_type = PeakDef::SourceGammaType::SumPeak;
+        if( !(line->m_sum_energies[0] > 0.0f) || !(line->m_sum_energies[1] > 0.0f) )
+          line = nullptr;
         break;
     }//switch( line->m_source_type )
   }//if( nearby_ref_line.first && (nearby_ref_line.second < static_cast<int>(nearby_ref_line.first->m_ref_lines.size())) )
   
   
-  if( asscociate && (line && (line->m_parent_nuclide || line->m_element || line->m_reaction)) )
+  if( asscociate && line && (src_type == PeakDef::SourceGammaType::SumPeak) )
+  {
+    m_candidatePeak->setSumPeak( line->m_sum_energies[0], line->m_sum_energies[1], line->m_parent_nuclide );
+    m_candidatePeak->useForShieldingSourceFit( true );
+
+    Wt::WColor color;
+    ReferencePhotopeakDisplay * const refTool = m_viewer->referenceLinesWidget();
+    if( line->m_parent_nuclide && refTool )
+      color = refTool->suggestColorForSource( line->m_parent_nuclide->symbol );
+    if( color.isDefault() )
+      color = line->m_color;
+    m_candidatePeak->setLineColor( color );
+  }else if( asscociate && (line && (line->m_parent_nuclide || line->m_element || line->m_reaction)) )
   {
     if( line->m_parent_nuclide )
     {

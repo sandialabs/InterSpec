@@ -134,9 +134,56 @@ div.SampleSelectRow .NextNextSample{
 
 div.DispType .SpecTitle {
   margin-top: 10px; /* If info table 4 rows, then title is partially cutoff if we make this 15px, like I like. */
-  text-overflow: ellipsis;
+  display: flex;
   white-space: nowrap;
   overflow: hidden;
+}
+
+div.DispType .SpecTitle > .SpecTitleLabel {
+  flex: none;
+  margin-right: 0.3em;
+}
+
+/* The WInPlaceEdit: its text and its <input> (shown while editing) take the same space, so
+   clicking to edit doesnt move anything. */
+div.DispType .SpecTitle > .SpecTitleEdit {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+}
+
+div.DispType .SpecTitle > .SpecTitleEdit > span {
+  display: block;
+}
+
+div.DispType .SpecTitle .SpecTitleTxt {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+div.DispType .SpecTitle .SpecTitleTxt:hover {
+  text-decoration: underline dotted;
+}
+
+div.DispType .SpecTitle.EmptyTitle .SpecTitleTxt {
+  opacity: 0.5;
+}
+
+div.DispType .SpecTitle .SpecTitleInput, div.DispType .SpecTitle .SpecTitleInput:focus {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  height: auto;
+  margin: 0;
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  outline: none;
+  box-shadow: inset 0 -1px 0 var(--interspec-border-color);
+  font: inherit;
+  line-height: inherit;
+  color: inherit;
+  background: transparent;
 }
 
 .CompactFileManager .StretcherRow {

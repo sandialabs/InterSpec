@@ -39,6 +39,7 @@
 #include <boost/iostreams/device/back_inserter.hpp>
 
 
+#include <Wt/Utils.h>
 #include <Wt/Dbo/Dbo.h>
 #include <Wt/WString.h>
 #include <Wt/WSpinBox.h>
@@ -64,12 +65,14 @@
 #endif
 
 #include "3rdparty/date/include/date/date.h"
+#include "external_libs/SpecUtils/3rdparty/nlohmann/json.hpp"
 
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/PopupDiv.h"
 #include "SpecUtils/DateTime.h"
 #include "InterSpec/InterSpec.h"
 #include "SpecUtils/Filesystem.h"
+#include "SpecUtils/StringAlgo.h"
 #include "InterSpec/InterSpecUser.h"
 #include "InterSpec/DataBaseUtils.h"
 #include "InterSpec/DetectorPeakResponse.h"
@@ -395,16 +398,24 @@ void mapDbClasses( Wt::Dbo::Session *session )
 }//void mapDbClasses( Wt::Dbo::Session *session )
 
 
-FileToLargeForDbException::FileToLargeForDbException( const size_t saveSize, const size_t limit )
+FileToLargeForDbException::FileToLargeForDbException( const size_t saveSize, const size_t limit,
+                                                      const std::string &filename )
   : std::exception(),
-    m_msg{ message().toUTF8() },
     m_saveSize( saveSize ),
-    m_limit( limit )
+    m_limit( limit ),
+    m_filename( filename ),
+    m_msg{ message().toUTF8() }
 {
 }
 
 Wt::WString FileToLargeForDbException::message() const
 {
+  if( !m_filename.empty() )
+    return WString::tr( "err-save-file-to-large-for-db" )
+      .arg( Wt::Utils::htmlEncode( m_filename ) )
+      .arg( static_cast<int>(m_saveSize/1024) )
+      .arg( static_cast<int>(m_limit/1024) );
+
   return WString::tr( "err-save-to-large-for-db" )
     .arg( static_cast<int>(m_saveSize/1024) )
     .arg( static_cast<int>(m_limit/1024) );
@@ -424,6 +435,38 @@ UserState::UserState()
     showingPeakLabels( 0 ), showingWindows( 0 )
 {
 }
+
+
+void UserState::addProvenanceEvent( std::string &provenance, const std::string &event,
+                                    const std::vector<std::pair<std::string,std::string>> &details )
+{
+  nlohmann::json events = nlohmann::json::array();
+  nlohmann::json entry = nlohmann::json::object();
+  if( !SpecUtils::trim_copy( provenance ).empty() )
+  {
+    try
+    {
+      nlohmann::json previous = nlohmann::json::parse( provenance );
+      if( previous.is_array() )
+        events = std::move( previous );
+      else
+        entry["previous"] = provenance;
+    }catch( std::exception & )
+    {
+      entry["previous"] = provenance;
+    }
+  }//if( there is already a provenance )
+
+  const auto now = chrono::time_point_cast<chrono::microseconds>( chrono::system_clock::now() );
+  entry["event"] = event;
+  entry["utc"] = SpecUtils::to_extended_iso_string( now ) + "Z";
+  for( const pair<string,string> &detail : details )
+    entry[detail.first] = detail.second;
+  events.push_back( std::move( entry ) );
+
+  // Details may come from files from elsewhere: replace, rather than throw on, invalid UTF-8.
+  provenance = events.dump( -1, ' ', false, nlohmann::json::error_handler_t::replace );
+}//void UserState::addProvenanceEvent(...)
 
 
 void UserState::removeFromDatabase( Wt::Dbo::ptr<UserState> state,
@@ -485,6 +528,10 @@ void UserState::removeFromDatabase( Wt::Dbo::ptr<UserState> state,
       if( !dbfile )
         continue;
       
+      // Another session (e.g., the apps, while the "Previous..." window is open) may have written this row
+      //  since this session cached it; deleting a stale version would fail.
+      dbfile.reread();
+      
 #if( PERFORM_DEVELOPER_CHECKS )
       if( nother_states != 0 )
       {
@@ -498,7 +545,24 @@ void UserState::removeFromDatabase( Wt::Dbo::ptr<UserState> state,
       if( nother_states == 0 )
         dbfile.remove();
     }//for( const long long int dbid : file_indices )
-    
+
+    // The other (not displayed) files of the state.  These are removed explicitly, before the state, as
+    //  otherwise the database would cascade-delete them, and Wt::Dbo then fail to delete its cached copies.
+    const vector<Dbo::ptr<UserFileInDb>> otherFiles( state->otherFiles.begin(), state->otherFiles.end() );
+    for( Dbo::ptr<UserFileInDb> dbfile : otherFiles )
+    {
+      if( file_indices.count( dbfile.id() ) )
+        continue; //Already removed above (shouldnt happen)
+
+      dbfile.reread(); //(as above, in case another session has written it since)
+
+      // A row also used by another state (shouldnt happen) is just unlinked from this one.
+      if( UserFileInDb::numStatesUsingFile( *session.session(), dbfile.id(), state.id() ) == 0 )
+        dbfile.remove();
+      else
+        dbfile.modify()->otherFileOfState.reset();
+    }//for( const Dbo::ptr<UserFileInDb> &dbfile : otherFiles )
+
     state.remove();
   }catch( std::exception &e )
   {
@@ -576,6 +640,9 @@ void UserFileInDbData::setFileData( const std::string &path,
 }//void setFileData( const std::string &path )
 
 
+const char * const UserFileInDb::sm_importedSessionId = "imported-from-package";
+
+
 UserFileInDb::UserFileInDb()
   : userHasModified( false ),
     numSamples( 0 ),
@@ -599,8 +666,9 @@ size_t UserFileInDb::numStatesUsingFile( Wt::Dbo::Session &session,
     return 0;
   
   Dbo::collection<Dbo::ptr<UserState>> states = session.find<UserState>()
-    .where( "(ForegroundId = ? OR BackgroundId = ? OR SecondForegroundId = ?) AND id <> ?" )
-    .bind( fileId ).bind( fileId ).bind( fileId ).bind( excludeStateId );
+    .where( "(ForegroundId = ? OR BackgroundId = ? OR SecondForegroundId = ?"
+            " OR id = (SELECT OtherFileOfState_id FROM UserFileInDb WHERE id = ?)) AND id <> ?" )
+    .bind( fileId ).bind( fileId ).bind( fileId ).bind( fileId ).bind( excludeStateId );
   
   return states.size();
 }//size_t numStatesUsingFile(...)
@@ -710,7 +778,7 @@ void UserFileInDbData::setFileData( std::shared_ptr<const SpecMeas> spectrumFile
 #endif
     
   if( memsize > pre_mem_size_size )
-    throw FileToLargeForDbException( memsize, pre_mem_size_size );
+    throw FileToLargeForDbException( memsize, pre_mem_size_size, spectrumFile->filename() );
 
   fileData.reserve( reserved_size );
     
@@ -748,7 +816,7 @@ void UserFileInDbData::setFileData( std::shared_ptr<const SpecMeas> spectrumFile
   if( actual > UserFileInDb::sm_maxFileSizeBytes )
   {
     fileData.clear();
-    throw FileToLargeForDbException( actual, UserFileInDb::sm_maxFileSizeBytes );
+    throw FileToLargeForDbException( actual, UserFileInDb::sm_maxFileSizeBytes, spectrumFile->filename() );
   }//if( file is too big to save to database )
 }//void UserFileInDbData::setFileData( std::shared_ptr<SpecMeas> spectrumFile )
 
@@ -890,7 +958,7 @@ InterSpecUser::InterSpecUser()
 InterSpecUser::InterSpecUser( const std::string &username,
                               InterSpecUser::DeviceType type )
  : m_userName( username ),
-   m_deviceType( type ),
+   m_deviceType( static_cast<int>( type ) ),
    m_accessCount( 0 ),
    m_spectraFilesOpened( 0 ),
    m_firstAccessUTC( boost::posix_time::second_clock::universal_time() )
@@ -898,14 +966,40 @@ InterSpecUser::InterSpecUser( const std::string &username,
 }//InterSpecUser::InterSpecUser(...)
 
 
+Wt::Dbo::ptr<InterSpecUser> InterSpecUser::findForLogin( Wt::Dbo::Session &session,
+                                                       const std::string &userName )
+{
+  // The old per-device names only count with the device type they were made with, so a user that is
+  //  really called, e.g., "bob_phone" is never taken for "bob".
+  const Dbo::collection<Dbo::ptr<InterSpecUser>> users = session.find<InterSpecUser>()
+    .where( "userName = ? OR (userName = ? AND deviceType = ?) OR (userName = ? AND deviceType = ?)" )
+    .bind( userName )
+    .bind( userName + "_phone" ).bind( static_cast<int>( InterSpecDeviceType::Phone ) )
+    .bind( userName + "_tablet" ).bind( static_cast<int>( InterSpecDeviceType::Tablet ) )
+    .orderBy( "currentAccessStartUTC DESC, previousAccessUTC DESC, id DESC" )
+    .limit( 1 );
+
+  for( const Dbo::ptr<InterSpecUser> &user : users )
+    return user;
+
+  return Dbo::ptr<InterSpecUser>();
+}//findForLogin(...)
+
+
 const std::string &InterSpecUser::userName() const
 {
   return m_userName;
 }
 
-int InterSpecUser::deviceType() const
+InterSpecUser::DeviceType InterSpecUser::deviceType() const
 {
-  return m_deviceType;
+  switch( m_deviceType )
+  {
+    case static_cast<int>( InterSpecDeviceType::Phone ):  return InterSpecDeviceType::Phone;
+    case static_cast<int>( InterSpecDeviceType::Tablet ): return InterSpecDeviceType::Tablet;
+    default: break;
+  }
+  return InterSpecDeviceType::Desktop;
 }
 
 

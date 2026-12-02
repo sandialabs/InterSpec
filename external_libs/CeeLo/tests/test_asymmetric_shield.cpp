@@ -127,36 +127,46 @@ BOOST_AUTO_TEST_CASE(analytic_cylinder_zero_side_wall) {
     BOOST_CHECK_EQUAL(trans_radial, 1.0);
 }
 
-BOOST_AUTO_TEST_CASE(fep_only_transmission_zero_dimensions) {
-    // FEP-only stochastic-Rayleigh transmission: zero path through a
-    // zero-thickness dimension gives weight exactly 1; a nonzero path
-    // weights by exp(-mu_no_rayleigh * path) deterministically.
+BOOST_AUTO_TEST_CASE(fep_only_strata_zero_dimensions) {
+    // FEP-only's two source strata through a zero-thickness dimension: the
+    // photon crosses nothing, so it is untouched with probability exactly 1 and
+    // has nothing to scatter on (the scattered stratum's weight is 0); through a
+    // nonzero one it is untouched with probability exp(-mu_total * path).
     Material pb = make_Lead();
-    double energy_MeV = 0.662;
-    MacroscopicXS xs = pb.macroscopic_xs(energy_MeV);
-    double mu_no_rs = xs.mu_pe + xs.mu_cs + xs.mu_pp;
+    const double energy_keV = 662.0;
+    const MacroscopicXS xs = pb.macroscopic_xs(energy_keV * 1e-3);
+    const double mu_total = xs.mu_total();
 
     std::mt19937_64 rng(12345);
+    const Eigen::Vector3d origin(0, 0, 0), axial(0, 0, 1), radial(1, 0, 0);
 
     SourceGeometry sg_side;
-    sg_side.configure_cylindrical(Eigen::Vector3d(0, 0, 0), 2.0, 3.0,
-                                  Eigen::Matrix3d::Identity());
+    sg_side.configure_cylindrical(origin, 2.0, 3.0, Eigen::Matrix3d::Identity());
     sg_side.add_shield(&pb, 0.3, 0.0);
-    auto res_axial = sg_side.compute_transmission_fep_only(
-        Eigen::Vector3d(0, 0, 0), Eigen::Vector3d(0, 0, 1), energy_MeV, rng);
-    BOOST_CHECK_EQUAL(res_axial.weight, 1.0);
+    BOOST_CHECK_EQUAL(sg_side.no_interaction_probability(origin, axial, energy_keV), 1.0);
+    BOOST_CHECK_EQUAL(sg_side.fep_only_scattered_walk(origin, axial, energy_keV, 0.75, rng).weight, 0.0);
 
     SourceGeometry sg_ends;
-    sg_ends.configure_cylindrical(Eigen::Vector3d(0, 0, 0), 2.0, 3.0,
-                                  Eigen::Matrix3d::Identity());
+    sg_ends.configure_cylindrical(origin, 2.0, 3.0, Eigen::Matrix3d::Identity());
     sg_ends.add_shield(&pb, 0.0, 0.2);
-    auto res_radial = sg_ends.compute_transmission_fep_only(
-        Eigen::Vector3d(0, 0, 0), Eigen::Vector3d(1, 0, 0), energy_MeV, rng);
-    BOOST_CHECK_EQUAL(res_radial.weight, 1.0);
+    BOOST_CHECK_EQUAL(sg_ends.no_interaction_probability(origin, radial, energy_keV), 1.0);
+    BOOST_CHECK_EQUAL(sg_ends.fep_only_scattered_walk(origin, radial, energy_keV, 0.75, rng).weight, 0.0);
+    BOOST_CHECK_CLOSE(sg_ends.no_interaction_probability(origin, axial, energy_keV),
+                      std::exp(-mu_total * 0.2), 1e-6);
 
-    auto res_axial2 = sg_ends.compute_transmission_fep_only(
-        Eigen::Vector3d(0, 0, 0), Eigen::Vector3d(0, 0, 1), energy_MeV, rng);
-    BOOST_CHECK_CLOSE(res_axial2.weight, std::exp(-mu_no_rs * 0.2), 1e-6);
+    // Along the shielded axis a scatter is forced, so a history that does not
+    // leave the window carries a weight no larger than the scatter probability.
+    const double p_scatter = -std::expm1(-(xs.mu_cs + xs.mu_rs) * 0.2);
+    int survived = 0;
+    for (int i = 0; i < 2000; ++i) {
+        const auto walk = sg_ends.fep_only_scattered_walk(origin, axial, energy_keV, 0.75, rng);
+        BOOST_REQUIRE_LE(walk.weight, p_scatter * (1.0 + 1e-12));
+        if (walk.weight > 0.0) {
+            ++survived;
+            BOOST_CHECK_GT(walk.energy_keV, energy_keV - 0.75);
+        }
+    }
+    BOOST_CHECK_GT(survived, 0);
 }
 
 BOOST_AUTO_TEST_CASE(analytic_rectangular_per_axis) {

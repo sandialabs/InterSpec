@@ -14,6 +14,10 @@
   <message id="dsfs-back-peak-txt">These peaks will be subtracted from other samples</message>
   <message id="dsfs-is-background-cb">Is Background?</message>
   <message id="dsfs-all-peaks-cb">All Peaks</message>
+  <message id="dsfs-edit-peaks-btn">Edit Peaks...</message>
+  <message id="md-pe-window-title">Peaks of {1}</message>
+  <message id="md-pe-cancel-tt">Puts the peaks back to how they were when this window was opened.</message>
+  <message id="md-pe-instructions">Drag the edge of a ROI to change its extent; right-click a peak to refit it, or to change its continuum or skew type.  Changes are kept with the spectrum, and are used for the detector response as you make them.</message>
   
   <message id="md-det-diam">Det. Diameter</message>
   <message id="md-det-setback">Det. Setback</message>
@@ -49,6 +53,55 @@
     <br />
     This is a larger effect at lower energies, or larger calibration distances.
   </message>
+  <message id="md-summing-cb">Correct for summing</message>
+  <message id="md-tt-summing">
+    Corrects each efficiency point for coincidence summing in its calibration spectrum, so the
+    efficiency fit is that of the line alone: true-coincidence (cascade) summing - the line's gammas
+    lost to summing with others of the same decay, and other pairs summing into it - and random
+    (pile-up) summing at the spectrum's count rate.  Each point is divided by its summing factor (shown
+    in its tooltip); the factors are computed as the Activity/Shielding fit computes them, with the DRF
+    fit to the points as measured.
+    <br />
+    Cascade summing needs the detector's total efficiency, from a Monte Carlo of its full geometry: a
+    quick one is made in the background (or the response generated with the geometry tool is used).  It
+    matters most for cascade nuclides (Co-60, Eu-152, Ba-133, Na-22, ...) close to the detector.  Pile-up
+    needs the detector's resolving time, which is optional: entered, or fit to the sum peaks marked in the
+    spectra.  The DRF records the resolving time, and the Activity/Shielding fit then uses it.
+  </message>
+  <message id="md-summing-tau-label">Pile-up time</message>
+  <message id="md-summing-tau-fit-n">Fit to {1} sum peak(s)</message>
+  <message id="md-summing-tau-placeholder">optional</message>
+  <message id="md-summing-tau-fit-placeholder">fit</message>
+  <message id="md-summing-tau-units">us</message>
+  <message id="md-tt-summing-tau">
+    The pile-up (random summing) resolving time, in microseconds - one for the detector, and optional:
+    with none, only cascade summing is corrected for.  Typically 0.5 to 2 us for HPGe electronics with
+    pile-up rejection.  When the calibration spectra have sum peaks it can be fit to (marked in the Peak
+    Manager, e.g. a peak given the source "Cs137 661.66+661.66 keV"), "Fit" fits it to them instead.
+  </message>
+  <message id="md-summing-status-pending">Computing the summing corrections...</message>
+  <message id="md-summing-status-error">Not corrected for summing: {1}</message>
+  <message id="md-summing-status-fit">Summing corrected: tau {1} us fit to {2} sum peak(s) in {3} spectra; factors {4}.</message>
+  <message id="md-summing-status-entered">Summing corrected: tau {1} us entered; factors {2}.</message>
+  <message id="md-summing-status-no-tau">Cascade summing corrected (factors {1}); random summing not corrected for, as there is no resolving time.</message>
+  <message id="md-summing-status-with-notes">{1} {2} note(s) - hover to see.</message>
+  <message id="md-summing-err-need-geom">it needs the detector's total efficiency, so its full geometry ("Detector geometry", above), not just its diameter.</message>
+  <message id="md-summing-err-mc-pending">waiting for the quick Monte Carlo of the geometry (Detector section), for the detector's total efficiency.</message>
+  <message id="md-summing-err-mc-failed">the quick Monte Carlo of the geometry, for the detector's total efficiency, failed: {1}</message>
+  <message id="md-bgmc-waiting">Once the geometry stops changing, the detector as described is simulated (quick Monte Carlo), for the dashed curve on the chart and the summing correction.</message>
+  <message id="md-bgmc-running">Simulating the detector as described (quick Monte Carlo), for the dashed curve on the chart and the summing correction...</message>
+  <message id="md-bgmc-failed">The quick Monte Carlo of the geometry failed: {1}</message>
+  <message id="md-tt-bgmc">
+    A quick Monte Carlo of the detector as described (on its axis, 1% per energy) is made in the background
+    whenever the geometry changes: drawn dashed on the chart as simulated, so you can see how well the
+    description matches the measurements, and giving the summing correction the detector's total
+    efficiency.  The DRF made is not changed by it: for a Monte Carlo response in the DRF, pick a method
+    under Location Support and generate one, which is then used here instead.
+  </message>
+  <message id="md-mc-curve-label">Monte Carlo (uncorrected)</message>
+  <message id="md-summing-err-fixed-geom">it is only made for sources at a distance.</message>
+  <message id="md-summing-point-tt">Summing factor {1} (cascade {2}, pile-up {3}).</message>
+  <message id="md-summing-point-tt-no-cascade">Summing factor {1} (pile-up {3}; cascade not computed).</message>
   <message id="md-peak-fit-prefs-title">Peak Fit Prefs</message>
   <message id="md-show-fwhm-markers">Show FWHM points</message>
   <message id="md-mi-peaks-phone">Peaks To Use</message>
@@ -73,10 +126,11 @@
     automatically be loaded and used.
   </message>
   <message id="md-tt-export-n42">
-    Export a N42 file containing all spectra and peaks used to create this DRF.
-    Source and shielding information is also usually stored into the file as well to,
-    in principal, except for detector diameter and equation orders,
-    provide all the input information used to create the DRF.
+    Export a N42 file that is the complete record of this characterization: every spectrum and
+    peak used, each source as it was entered (activity and its uncertainty, assay date, distance,
+    and shielding), and the detector response.
+    Opening the file in InterSpec, and then this tool, restores the sources, the detector
+    description, and the fit options - so the work can be checked, or carried on.
   </message>
   <message id="md-export-drf-xml">Export detector efficiency XML.</message>
   <message id="md-tt-export-drf-xml">
@@ -114,6 +168,9 @@
   <message id="md-chart-intrinsic-eff-plus-label">Intrinsic Eff. +2σ</message>
   <message id="md-chart-intrinsic-eff-minus-label">Fit Intrinsic Eff. -2σ</message>
   <message id="md-chart-fit-fwhm-label">Fit FWHM</message>
+  <message id="md-chart-key-used">used in fit</message>
+  <message id="md-chart-key-unused">not used in fit</message>
+  <message id="md-chart-key-offscale">not used, off scale (value shown)</message>
 
   <!-- msd- is short for MakeDrfSrcDef -->
   <message id="msd-distance">Distance</message>

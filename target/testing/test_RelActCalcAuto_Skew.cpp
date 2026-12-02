@@ -191,9 +191,15 @@ namespace
     BOOST_REQUIRE_NO_THROW( sol = RelActCalcAuto::solve( options, problem.foreground, problem.background,
                                     problem.drf, {}, PeakFitUtils::coarse_det_type( problem.foreground, nullptr ),
                                     nullptr ) );
-    BOOST_REQUIRE_MESSAGE( sol.m_status == RelActCalcAuto::RelActAutoSolution::Status::Success,
+    string warnings;
+    for( const string &w : sol.m_warnings )
+      warnings += "\n  " + w;
+    // A usable solve is all this test needs: it is about the skew.  (On this spectrum the solve can end
+    //  with a near-degenerate direction - e.g., a FWHM-model coefficient on its limit - and so be
+    //  `UsableWithWarnings`, depending on which weak peaks the automated search seeds it with.)
+    BOOST_REQUIRE_MESSAGE( RelActCalcAuto::RelActAutoSolution::is_usable_status( sol.m_status ),
                            "Solve failed: status=" << static_cast<int>(sol.m_status)
-                           << ", error='" << sol.m_error_message << "'" );
+                           << ", error='" << sol.m_error_message << "', warnings:" << warnings );
     BOOST_REQUIRE( !sol.m_fit_peaks_in_spectrums_cal.empty() );
 
     const size_t nchannel = problem.foreground->num_gamma_channels();

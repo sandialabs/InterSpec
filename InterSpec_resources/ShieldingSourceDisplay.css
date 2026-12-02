@@ -175,6 +175,38 @@
   color: var(--interspec-error-color);
 }
 
+/* The random-summing row: checkbox, resolving-time entry (us), and "Fit" on one line; under them what
+   the fit will do (or did), de-emphasized and wrapped to the controls' width like .DrfUncertStatus,
+   then the link that marks the likely sum peaks. */
+.ShieldingSourceDisplay .FitOptionsRow.RandomSumRow > .CbNoLineBreak
+{
+  display: inline-flex;
+}
+
+.ShieldingSourceDisplay .FitOptionsRow > .RandomSumTimeEdit
+{
+  width: 4em;
+  margin-left: 6px;
+  font-size: inherit;
+}
+
+.ShieldingSourceDisplay .FitOptionsRow > .RandomSumTimeUnits
+{
+  margin-left: 2px;
+  margin-right: 6px;
+}
+
+.ShieldingSourceDisplay .FitOptionsRow > .RandomSumStatus
+{
+  display: block;
+  width: 0;
+  min-width: 100%;
+  font-size: smaller;
+  font-style: italic;
+  opacity: 0.8;
+  color: var(--interspec-fainter-text-color);
+}
+
 /* Result and info text the user may want to copy gets the shared .SelectableTxt class in C++ (see
    InterSpec.css).  The nuclide name and half-life are the exception: they are only selectable while
    the header is not the tappable phone accordion header, so that is done here.  Text that is

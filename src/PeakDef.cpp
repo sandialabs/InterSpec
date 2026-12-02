@@ -24,7 +24,11 @@
 #include "InterSpec_config.h"
 
 #include <map>
+#include <set>
 #include <regex>
+#include <cctype>
+#include <cstring>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <iostream>
@@ -218,7 +222,8 @@ size_t findROILimitHighRes( const PeakDef &peak, const std::shared_ptr<const Mea
   
   // The plan is to iterate over the V&V test files and adjust these next quantities to most closely
   //  match the human selected ROI widths.
-  //  Also, need to investigate highres_shrink_roi(...) to work better, for example the Cs137 peak of a shielded specturm
+  //  Also, need to investigate narrowing the ROI of a high resolution peak after it is fit, for example the Cs137
+  //  peak of a shielded spectrum
   const double min_width_mult = 0.75;
   const float nominal_fwhm_mult = 2.0f;
   const float steep_fwhm_mult = 3.5f;
@@ -893,6 +898,9 @@ std::ostream &operator<<( std::ostream &stream, const PeakDef &peak )
   }else if( peak.m_sourceGammaType == PeakDef::AnnihilationGamma )
   {
     stream << ", Annihilation Gamma";
+  }else if( peak.isSumPeak() )
+  {
+    stream << ", sum peak " << peak.m_sumEnergies[0] << "+" << peak.m_sumEnergies[1] << " keV";
   }
   
   stream << ", " << *peak.m_continuum
@@ -1079,6 +1087,22 @@ void PeakDef::equalEnough( const PeakDef &lhs, const PeakDef &rhs )
              lhs.m_reactionEnergy, rhs.m_reactionEnergy );
     throw runtime_error( buffer );
   }
+
+  for( size_t i = 0; i < 2; ++i )
+  {
+    if( fabs(lhs.m_sumEnergies[i] - rhs.m_sumEnergies[i]) > 0.001 )
+    {
+      snprintf(buffer, sizeof(buffer),
+               "PeakDef sum-peak energy %i of LHS (%1.8E keV) vs RHS (%1.8E keV) doesnt match.",
+               int(i), lhs.m_sumEnergies[i], rhs.m_sumEnergies[i] );
+      throw runtime_error( buffer );
+    }
+  }//for( size_t i = 0; i < 2; ++i )
+
+  if( (lhs.m_sumNuclide != rhs.m_sumNuclide) || (lhs.m_sumElement != rhs.m_sumElement)
+     || (lhs.m_sumReaction != rhs.m_sumReaction) )
+    throw runtime_error( "PeakDef sum-peak source label of LHS ('" + lhs.sourceName()
+                         + "') vs RHS ('" + rhs.sourceName() + "') doesnt match." );
   
   if( lhs.m_useForEnergyCal != rhs.m_useForEnergyCal )
   {
@@ -1276,6 +1300,10 @@ void PeakDef::reset()
   m_xrayEnergy                = 0.0;
   m_reaction                  = NULL;
   m_reactionEnergy            = 0.0;
+  m_sumEnergies               = { 0.0f, 0.0f };
+  m_sumNuclide                = nullptr;
+  m_sumElement                = nullptr;
+  m_sumReaction               = nullptr;
 
   m_lineColor                 = Wt::WColor();
   
@@ -1930,25 +1958,109 @@ bool PeakDef::skew_parameter_fit_by_default( const SkewType skew_type, const Coe
 }//bool skew_parameter_fit_by_default(...)
 
 
+bool PeakDef::skew_parameter_fit_by_default( const SkewType skew_type, const CoefficientType coef,
+                                             const std::vector<std::shared_ptr<const PeakDef>> &peaks )
+{
+  if( skew_parameter_fit_by_default( skew_type, coef ) )
+    return true;
+
+  const bool is_gadras = (skew_type == SkewType::GadrasGeneric) || (skew_type == SkewType::GadrasCZT);
+  if( !is_gadras || ((coef != CoefficientType::SkewPar2) && (coef != CoefficientType::SkewPar3)) )
+    return false;
+
+  std::set<std::shared_ptr<const PeakContinuum>> rois;
+  double min_energy = std::numeric_limits<double>::max(), max_energy = -std::numeric_limits<double>::max();
+  for( const std::shared_ptr<const PeakDef> &peak : peaks )
+  {
+    if( !peak )
+      continue;
+    rois.insert( peak->continuum() );
+    min_energy = std::min( min_energy, peak->mean() );
+    max_energy = std::max( max_energy, peak->mean() );
+  }
+
+  return (rois.size() > 1) && ((max_energy - min_energy) >= 100.0);
+}//bool skew_parameter_fit_by_default(...)
+
+
 void PeakDef::avoid_stationary_skew_start( const SkewType skew_type, std::vector<double> &values,
                                            const std::vector<bool> &is_fit )
 {
-  if( (skew_type != SkewType::GadrasGeneric) && (skew_type != SkewType::GadrasCZT) )
-    return;
-
-  assert( (values.size() == 6) && (is_fit.size() == 6) );
-  // Only both amplitudes being zero is stationary; a negative amplitude still adds to the tail
-  //  fraction, so is not.
-  if( (values.size() < 2) || (is_fit.size() < 2) || (values[0] != 0.0) || (values[1] != 0.0) )
-    return;
-
-  for( size_t i = 0; i < 2; ++i )
-  {
+  // Moves coefficient `index`, if it is being fit, to its starting value
+  const auto restart = [&]( const size_t index ){
     double lower, upper, starting, step;
-    if( is_fit[i] && skew_parameter_range( skew_type, CoefficientType( SkewPar0 + i ), lower, upper, starting, step ) )
-      values[i] = starting;
-  }
+    if( (index < values.size()) && (index < is_fit.size()) && is_fit[index]
+        && skew_parameter_range( skew_type, CoefficientType( SkewPar0 + index ), lower, upper, starting, step ) )
+    {
+      values[index] = starting;
+    }
+  };//restart
+
+  switch( skew_type )
+  {
+    case SkewType::GadrasGeneric:
+    case SkewType::GadrasCZT:
+      assert( (values.size() == 6) && (is_fit.size() == 6) );
+      // Only both amplitudes being zero is stationary; a negative amplitude still adds to the tail
+      //  fraction, so is not.
+      if( (values.size() >= 2) && (values[0] == 0.0) && (values[1] == 0.0) )
+      {
+        restart( 0 );
+        restart( 1 );
+      }
+      break;
+
+    case SkewType::DoubleBortel:
+      // tau1, tau2 - tau1, eta: with both tails the same, and none of the area in the second, neither
+      //  of the last two changes the shape
+      if( (values.size() >= 3) && (values[1] == 0.0) && (values[2] == 0.0) )
+      {
+        restart( 1 );
+        restart( 2 );
+      }
+      break;
+
+    case SkewType::VoigtPlusBortel:
+#if( !USE_PSEUDO_VOIGT_DISTRIBUTION )
+      // The true-Voigt shape is computed as an exact Gaussian, derivative and all, at a Lorentzian
+      //  width this small (`voigt_exp_tail.hpp`); the default pseudo-Voigt is not stationary there
+      if( !values.empty() && (values[0] == 0.0) )
+        restart( 0 );
+#endif
+      break;
+
+    // (tau == 0 is not stationary: see the header)
+    case SkewType::Bortel:
+    case SkewType::NoSkew:
+    case SkewType::GaussExp:
+    case SkewType::CrystalBall:
+    case SkewType::ExpGaussExp:
+    case SkewType::DoubleSidedCrystalBall:
+    case SkewType::GaussPlusBortel:
+    case SkewType::NumSkewType:
+      break;
+  }//switch( skew_type )
 }//void avoid_stationary_skew_start(...)
+
+
+void PeakDef::avoid_stationary_skew_start( PeakDef &peak )
+{
+  const SkewType skew_type = peak.skewType();
+  const size_t num_pars = num_skew_parameters( skew_type );
+  vector<double> values( num_pars, 0.0 );
+  vector<bool> is_fit( num_pars, false );
+  for( size_t i = 0; i < num_pars; ++i )
+  {
+    const CoefficientType coef = CoefficientType( SkewPar0 + i );
+    values[i] = peak.coefficient( coef );
+    is_fit[i] = peak.fitFor( coef );
+  }
+
+  avoid_stationary_skew_start( skew_type, values, is_fit );
+
+  for( size_t i = 0; i < num_pars; ++i )
+    peak.set_coefficient( values[i], CoefficientType( SkewPar0 + i ) );
+}//void avoid_stationary_skew_start( PeakDef &peak )
 
 
 double PeakDef::extract_energy_from_peak_source_string( std::string &str )
@@ -2052,6 +2164,41 @@ void PeakDef::gammaTypeFromUserInput( std::string &txt,
 {
   
   type = PeakDef::NormalGamma;
+
+  // Whether the bare abbreviation `abbrev` ("se" or "de") is a whole word of `txt` (so the "de" of
+  //  "cascade sum" is not taken as a double escape peak) while the rest still names a source (so
+  //  "Se 75" and "Se xray" stay selenium, while "Co60 se" and "se Th232 2614" are escape peaks),
+  //  and if so, removes it.
+  const auto take_word = [&txt]( const char * const abbrev ) -> bool {
+    vector<string> words;
+    SpecUtils::split( words, txt, " \t" );
+    bool found = false;
+    string remaining;
+    for( size_t i = 0; i < words.size(); ++i )
+    {
+      const string &word = words[i];
+      if( !found && SpecUtils::iequals_ascii( word, abbrev ) )
+      {
+        found = true;
+        continue;
+      }
+      remaining += (remaining.empty() ? "" : " ") + word;
+    }
+
+    if( !found )
+      return false;
+
+    // Does what is left name a source, beyond x-ray words, units, and numbers?
+    string rest = SpecUtils::to_lower_ascii_copy( remaining );
+    for( const char * const word : { "x-ray", "xray", "x ray", "kev", "mev" } )
+      SpecUtils::ireplace_all( rest, word, "" );
+    const bool names_source = std::any_of( begin(rest), end(rest), []( const char c ){ return std::isalpha( static_cast<unsigned char>(c) ) != 0; } );
+    if( !names_source )
+      return false;
+
+    txt = remaining;
+    return true;
+  };//take_word lamda
   
   if( SpecUtils::icontains( txt, "s.e." ) )
   {
@@ -2062,20 +2209,13 @@ void PeakDef::gammaTypeFromUserInput( std::string &txt,
     type = PeakDef::SingleEscapeGamma;
     SpecUtils::ireplace_all( txt, "single escape", "" );
     SpecUtils::ireplace_all( txt, "single-escape", "" );
-  }else if( SpecUtils::iequals_ascii( txt, "s.e." )
-     || SpecUtils::iequals_ascii( txt, "se" )
-     || SpecUtils::iequals_ascii( txt, "escape" ) )
+  }else if( SpecUtils::iequals_ascii( txt, "escape" ) )
   {
     type = PeakDef::SingleEscapeGamma;
     txt = "";
-  }else if( SpecUtils::icontains( txt, "se " ) && txt.size() > 5 )
+  }else if( take_word( "se" ) )
   {
     type = PeakDef::SingleEscapeGamma;
-    SpecUtils::ireplace_all( txt, "se ", "" );
-  }else if( SpecUtils::icontains( txt, " se" ) && txt.size() > 5 )
-  {
-    type = PeakDef::SingleEscapeGamma;
-    SpecUtils::ireplace_all( txt, " se", "" );
   }else if( SpecUtils::icontains( txt, "d.e." ) )
   {
     type = PeakDef::DoubleEscapeGamma;
@@ -2085,19 +2225,9 @@ void PeakDef::gammaTypeFromUserInput( std::string &txt,
     type = PeakDef::DoubleEscapeGamma;
     SpecUtils::ireplace_all( txt, "double escape", "" );
     SpecUtils::ireplace_all( txt, "double-escape", "" );
-  }else if( SpecUtils::icontains( txt, "de " ) && txt.size() > 5 )
+  }else if( take_word( "de" ) )
   {
     type = PeakDef::DoubleEscapeGamma;
-    SpecUtils::ireplace_all( txt, "de ", "" );
-  }else if( SpecUtils::icontains( txt, " de" ) && txt.size() > 5 )
-  {
-    type = PeakDef::DoubleEscapeGamma;
-    SpecUtils::ireplace_all( txt, " de", "" );
-  }else if( SpecUtils::iequals_ascii( txt, "d.e." )
-           || SpecUtils::iequals_ascii( txt, "de" )  )
-  {
-    type = PeakDef::DoubleEscapeGamma;
-    txt = "";
   }else if( SpecUtils::icontains( txt, "x-ray" )
       || SpecUtils::icontains( txt, "xray" )
      || SpecUtils::icontains( txt, "x ray" ) )
@@ -2110,6 +2240,75 @@ void PeakDef::gammaTypeFromUserInput( std::string &txt,
   
   SpecUtils::trim( txt );
 }//PeakDef::SourceGammaType gammaType( std::string txt )
+
+
+bool PeakDef::sumPeakFromUserInput( std::string &txt, float &energy_a, float &energy_b )
+{
+  // Two numbers joined by a "+", each optionally followed by a unit; the first number must start
+  //  a word, so the "60" of "Co60+..." is not taken as an energy.
+  static const std::regex sum_regex(
+        "(?:^|\\s)(\\d+(?:\\.\\d*)?|\\.\\d+)\\s*(kev|mev)?\\s*\\+\\s*(\\d+(?:\\.\\d*)?|\\.\\d+)\\s*(kev|mev)?(?=\\s|$)",
+        std::regex::ECMAScript | std::regex::icase );
+
+  std::smatch match;
+  if( !std::regex_search( txt, match, sum_regex ) )
+    return false;
+
+  double a = 0.0, b = 0.0;
+  if( !SpecUtils::parse_double( match[1].str().c_str(), match[1].length(), a )
+     || !SpecUtils::parse_double( match[3].str().c_str(), match[3].length(), b ) )
+    return false;
+
+  // A unit after the second number also applies to a first number without one ("1.17+1.33 MeV");
+  //  a unit after only the first number applies to it alone.
+  const string unit_a = match[2].str(), unit_b = match[4].str();
+  const bool a_mev = SpecUtils::iequals_ascii( unit_a.empty() ? unit_b : unit_a, "mev" );
+  const bool b_mev = SpecUtils::iequals_ascii( unit_b, "mev" );
+  if( a_mev )
+    a *= 1000.0;
+  if( b_mev )
+    b *= 1000.0;
+
+  // Photon energies, so positive, finite, and below 100 MeV
+  const double max_energy = 1.0E5;
+  if( !(a > 0.0) || !(b > 0.0) || !(a < max_energy) || !(b < max_energy) )
+    return false;
+
+  string remaining = match.prefix().str() + " " + match.suffix().str();
+
+  // Remove the words that only say this is a sum peak; whats left is the source label.  Split on
+  //  whitespace only, so a reaction label keeps its comma ("H(n,g)"); a separator at a word's
+  //  ends ("Co60, sum") is dropped.
+  vector<string> words;
+  SpecUtils::split( words, remaining, " \t" );
+  string label;
+  for( string word : words )
+  {
+    while( !word.empty() && strchr( ",;:", word.back() ) )
+      word.pop_back();
+    while( !word.empty() && strchr( ",;:", word.front() ) )
+      word.erase( begin(word) );
+    if( word.empty() )
+      continue;
+
+    const char * const filler[] = { "sum", "sums", "cascade", "cascade-sum", "random", "random-sum",
+      "coincidence", "coincidence-sum", "pile-up", "pileup", "peak", "keV", "MeV"
+    };
+
+    bool is_filler = false;
+    for( const char * const f : filler )
+      is_filler = is_filler || SpecUtils::iequals_ascii( word, f );
+
+    if( !is_filler )
+      label += (label.empty() ? "" : " ") + word;
+  }//for( const string &word : words )
+
+  energy_a = static_cast<float>( std::min(a, b) );
+  energy_b = static_cast<float>( std::max(a, b) );
+  txt = label;
+
+  return true;
+}//bool sumPeakFromUserInput(...)
 
 
 const Wt::WColor &PeakDef::lineColor() const
@@ -2810,6 +3009,7 @@ rapidxml::xml_node<char> *PeakDef::toXml( rapidxml::xml_node<char> *parent,
     case PeakDef::SingleEscapeGamma: gammaTypeVal = "SingleEscapeGamma"; break;
     case PeakDef::DoubleEscapeGamma: gammaTypeVal = "DoubleEscapeGamma"; break;
     case PeakDef::XrayGamma:         gammaTypeVal = "XrayGamma";         break;
+    case PeakDef::SumPeak:           gammaTypeVal = "SumPeak";           break;
   }//switch( m_sourceGammaType )
 
   
@@ -2882,6 +3082,32 @@ rapidxml::xml_node<char> *PeakDef::toXml( rapidxml::xml_node<char> *parent,
     node = doc->allocate_node( node_element, "Type", gammaTypeVal );
     rctn_node->append_node( node );
   }//if( m_reaction )
+
+  // Added 20261119 without incrementing the XML version, as earlier versions ignore it, and so just
+  //  load the peak without a source.
+  if( isSumPeak() )
+  {
+    xml_node<char> *sum_node = doc->allocate_node( node_element, "SumPeak" );
+    peak_node->append_node( sum_node );
+
+    snprintf( buffer, sizeof(buffer), "%1.8e %1.8e", m_sumEnergies[0], m_sumEnergies[1] );
+    val = doc->allocate_string( buffer );
+    sum_node->append_node( doc->allocate_node( node_element, "Energies", val ) );
+
+    const char *label_tag = nullptr;
+    if( m_sumNuclide )
+      label_tag = "Nuclide";
+    else if( m_sumElement )
+      label_tag = "Element";
+    else if( m_sumReaction )
+      label_tag = "Reaction";
+
+    if( label_tag )
+    {
+      val = doc->allocate_string( sourceName().c_str() );
+      sum_node->append_node( doc->allocate_node( node_element, label_tag, val ) );
+    }
+  }//if( isSumPeak() )
   
   return peak_node;
 }//rapidxml::xml_node<char> *toXml(...)
@@ -3151,6 +3377,7 @@ void PeakDef::fromXml( const rapidxml::xml_node<char> *peak_node,
   xml_node<char> *nuc_node = peak_node->first_node("Nuclide",7);
   xml_node<char> *xray_node = peak_node->first_node("XRay",4);
   xml_node<char> *rctn_node = peak_node->first_node("Reaction",8);
+  const xml_node<char> * const sum_node = peak_node->first_node("SumPeak",7);
   
   try
   {
@@ -3335,12 +3562,61 @@ void PeakDef::fromXml( const rapidxml::xml_node<char> *peak_node,
       if( !m_reaction )
         throw std::runtime_error( "Couldnt find reaction '" + reaction + "'" );
     }//if( rctn_node )
+
+    if( sum_node )
+    {
+      const xml_node<char> * const energies_node = sum_node->first_node( "Energies", 8 );
+      vector<float> energies;
+      if( !energies_node
+         || !SpecUtils::split_to_floats( energies_node->value(), energies_node->value_size(), energies )
+         || (energies.size() != 2) )
+        throw runtime_error( "Ill specified sum peak energies" );
+
+      const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
+      const auto node_str = []( const xml_node<char> *node ) -> string {
+        return SpecUtils::trim_copy( string( node->value(), node->value_size() ) );
+      };
+
+      const SandiaDecay::Nuclide *nuc = nullptr;
+      const SandiaDecay::Element *el = nullptr;
+      const ReactionGamma::Reaction *rctn = nullptr;
+
+      if( const xml_node<char> * const label_node = sum_node->first_node( "Nuclide", 7 ) )
+      {
+        nuc = db->nuclide( node_str(label_node) );
+        if( !nuc )
+          throw runtime_error( "Invalid sum peak nuclide '" + node_str(label_node) + "'" );
+      }else if( const xml_node<char> * const label_node = sum_node->first_node( "Element", 7 ) )
+      {
+        el = db->element( node_str(label_node) );
+        if( !el )
+          throw runtime_error( "Invalid sum peak element '" + node_str(label_node) + "'" );
+      }else if( const xml_node<char> * const label_node = sum_node->first_node( "Reaction", 8 ) )
+      {
+        const string name = node_str( label_node );
+        vector<ReactionGamma::ReactionPhotopeak> photopeaks;
+        ReactionGammaServer::database()->gammas( name, photopeaks );
+        for( const ReactionGamma::ReactionPhotopeak &rp : photopeaks )
+        {
+          if( rp.reaction && (rp.reaction->name() == name) )
+            rctn = rp.reaction;
+        }
+        if( !rctn )
+          throw runtime_error( "Invalid sum peak reaction '" + name + "'" );
+      }//if( nuclide ) / else element / else reaction
+
+      setSumPeak( energies[0], energies[1], nuc, el, rctn );
+    }//if( sum_node )
   }catch( std::exception &e )
   {
     m_radparticleIndex = -1;
     m_transition = NULL;
     m_sourceGammaType = NormalGamma;
     m_parentNuclide = NULL;
+    m_sumEnergies = { 0.0f, 0.0f };
+    m_sumNuclide = nullptr;
+    m_sumElement = nullptr;
+    m_sumReaction = nullptr;
     
     stringstream msg;
     msg << "Failed to assign peak at " << mean() << " keV to nuclide/xray/reaction: " << e.what();
@@ -3816,6 +4092,7 @@ std::string PeakDef::gaus_peaks_to_json(const std::vector<std::shared_ptr<const 
         case XrayGamma:         type = "x-ray";  break;
         case DoubleEscapeGamma: type = "D.E.";   break;
         case SingleEscapeGamma: type = "S.E.";   break;
+        case SumPeak:           type = "sum";    break;
       }//switch( p.sourceGammaType() )
       
       return string(",") + q + "type" + q + ":" + q + type + q;
@@ -3877,6 +4154,20 @@ std::string PeakDef::gaus_peaks_to_json(const std::vector<std::shared_ptr<const 
              << srcTypeJSON( p.sourceGammaType() )
         << "}";
     }//if( m_reaction )
+
+    if( p.isSumPeak() )
+    {
+      // "name" is the optional source label; "energies" the two summing energies.
+      const std::array<float,2> energies = p.sumPeakEnergies();
+      const string label = p.sourceName();
+      answer << "," << q << "sum" << q
+        << ":{"
+             << q << "name" << q << ":" << q << label << q << ","
+             << q << "energy" << q << ":" << (energies[0] + energies[1]) << ","
+             << q << "energies" << q << ":[" << energies[0] << "," << energies[1] << "]"
+             << srcTypeJSON( p.sourceGammaType() )
+        << "}";
+    }//if( p.isSumPeak() )
 
     answer << "}";
   }//for( size_t i = 0; i < peaks.size(); ++i )
@@ -4424,6 +4715,10 @@ bool PeakDef::operator==( const PeakDef &rhs ) const
       && m_transition==rhs.m_transition
       && m_sourceGammaType==rhs.m_sourceGammaType
       && m_radparticleIndex==rhs.m_radparticleIndex
+      && m_sumEnergies==rhs.m_sumEnergies
+      && m_sumNuclide==rhs.m_sumNuclide
+      && m_sumElement==rhs.m_sumElement
+      && m_sumReaction==rhs.m_sumReaction
       && m_useForEnergyCal==rhs.m_useForEnergyCal
       && m_useForShieldingSourceFit==rhs.m_useForShieldingSourceFit
       && m_useForManualRelEff==rhs.m_useForManualRelEff
@@ -4444,6 +4739,10 @@ void PeakDef::clearSources()
   m_reaction = nullptr;
   m_sourceGammaType = PeakDef::NormalGamma;
   m_xrayEnergy = m_reactionEnergy = 0.0f;
+  m_sumEnergies = { 0.0f, 0.0f };
+  m_sumNuclide = nullptr;
+  m_sumElement = nullptr;
+  m_sumReaction = nullptr;
 }//void PeakDef::clearSources()
 
 
@@ -4451,7 +4750,7 @@ bool PeakDef::hasSourceGammaAssigned() const
 {
   return ((m_parentNuclide && m_transition && m_radparticleIndex>=0) 
     || (m_parentNuclide && (m_sourceGammaType == PeakDef::SourceGammaType::AnnihilationGamma))
-    || m_xrayElement || m_reaction);
+    || m_xrayElement || m_reaction || isSumPeak());
 }
 
 
@@ -4463,6 +4762,12 @@ std::string PeakDef::sourceName() const
     return m_xrayElement->symbol;
   if( m_reaction )
     return m_reaction->name();
+  if( m_sumNuclide )
+    return m_sumNuclide->symbol;
+  if( m_sumElement )
+    return m_sumElement->symbol;
+  if( m_sumReaction )
+    return m_sumReaction->name();
   return "";
 }
 
@@ -4471,6 +4776,15 @@ void PeakDef::setNuclearTransition( const SandiaDecay::Nuclide *parentNuclide,
                                     const int index,
                                     const SourceGammaType sourceType )
 {
+  if( sourceType == PeakDef::SumPeak )
+    throw std::invalid_argument( "PeakDef::setNuclearTransition: use setSumPeak for a sum peak" );
+
+  // Whatever this sets, the peak is no longer a sum peak.
+  m_sumEnergies = { 0.0f, 0.0f };
+  m_sumNuclide = nullptr;
+  m_sumElement = nullptr;
+  m_sumReaction = nullptr;
+
   m_transition = transition;
   m_sourceGammaType = sourceType;
   
@@ -4507,6 +4821,10 @@ void PeakDef::setXray( const SandiaDecay::Element *el, const float energy )
     m_reaction = NULL;
     m_reactionEnergy = 0.0f;
     m_sourceGammaType = PeakDef::NormalGamma;
+    m_sumEnergies = { 0.0f, 0.0f };
+    m_sumNuclide = nullptr;
+    m_sumElement = nullptr;
+    m_sumReaction = nullptr;
   }//if( el )
 }//void setXray( const SandiaDecay::Element *el, const float energy )
 
@@ -4515,11 +4833,18 @@ void PeakDef::setReaction( const ReactionGamma::Reaction *rctn,
                            const float energy,
                            const SourceGammaType sourceType )
 {
+  if( rctn && (sourceType == PeakDef::SumPeak) )
+    throw std::invalid_argument( "PeakDef::setReaction: use setSumPeak for a sum peak" );
+
   m_reaction = rctn;
   m_reactionEnergy = energy;
   
   if( rctn )
   {
+    m_sumEnergies = { 0.0f, 0.0f };
+    m_sumNuclide = nullptr;
+    m_sumElement = nullptr;
+    m_sumReaction = nullptr;
     m_radparticleIndex = -1;
     m_parentNuclide = NULL;
     m_transition = NULL;
@@ -4586,8 +4911,68 @@ float PeakDef::reactionEnergy() const
 }
 
 
+void PeakDef::setSumPeak( const float energy_a, const float energy_b,
+                          const SandiaDecay::Nuclide *nuclide_label,
+                          const SandiaDecay::Element *element_label,
+                          const ReactionGamma::Reaction *reaction_label )
+{
+  if( !(energy_a > 0.0f) || !(energy_b > 0.0f) || IsInf(energy_a) || IsInf(energy_b) )
+    throw std::invalid_argument( "PeakDef::setSumPeak: energies must be positive" );
+
+  const int nlabels = (nuclide_label ? 1 : 0) + (element_label ? 1 : 0) + (reaction_label ? 1 : 0);
+  if( nlabels > 1 )
+    throw std::invalid_argument( "PeakDef::setSumPeak: at most one source label may be given" );
+
+  clearSources();
+  m_sourceGammaType = PeakDef::SumPeak;
+  m_sumEnergies = { std::min(energy_a, energy_b), std::max(energy_a, energy_b) };
+  m_sumNuclide = nuclide_label;
+  m_sumElement = element_label;
+  m_sumReaction = reaction_label;
+}//void setSumPeak(...)
+
+
+bool PeakDef::isSumPeak() const
+{
+  return (m_sourceGammaType == PeakDef::SumPeak) && (m_sumEnergies[0] > 0.0f);
+}
+
+
+std::array<float,2> PeakDef::sumPeakEnergies() const
+{
+  return isSumPeak() ? m_sumEnergies : std::array<float,2>{ 0.0f, 0.0f };
+}
+
+
+const SandiaDecay::Nuclide *PeakDef::sumPeakNuclide() const
+{
+  return isSumPeak() ? m_sumNuclide : nullptr;
+}
+
+
+const SandiaDecay::Element *PeakDef::sumPeakElement() const
+{
+  return isSumPeak() ? m_sumElement : nullptr;
+}
+
+
+const ReactionGamma::Reaction *PeakDef::sumPeakReaction() const
+{
+  return isSumPeak() ? m_sumReaction : nullptr;
+}
+
+
+bool PeakDef::useForShieldingSourceFitAsSumPeak() const
+{
+  return m_useForShieldingSourceFit && isSumPeak();
+}
+
+
 float PeakDef::gammaParticleEnergy() const
 {
+  if( isSumPeak() )
+    return m_sumEnergies[0] + m_sumEnergies[1];
+
   if( m_parentNuclide )
   {
     switch( m_sourceGammaType )
@@ -4606,6 +4991,8 @@ float PeakDef::gammaParticleEnergy() const
       case DoubleEscapeGamma:
         if( m_transition && (m_radparticleIndex >= 0) )
           return m_transition->products.at(m_radparticleIndex).energy - 2.0f*510.9989f;
+      break;
+      case SumPeak:
       break;
     }
   }//if( m_parentNuclide )
@@ -4629,6 +5016,9 @@ float PeakDef::gammaParticleEnergy() const
         
       case DoubleEscapeGamma:
         return m_reactionEnergy - 2.0f*510.9989f;
+
+      case SumPeak:
+        break;
     }//switch( m_sourceGammaType )
   }//if( m_reaction )
   
@@ -4686,6 +5076,10 @@ void PeakDef::inheritUserSelectedOptions( const PeakDef &parent,
   {
     setReaction( parent.m_reaction, parent.m_reactionEnergy,
                  parent.m_sourceGammaType );
+  }else if( parent.isSumPeak() )
+  {
+    setSumPeak( parent.m_sumEnergies[0], parent.m_sumEnergies[1], parent.m_sumNuclide,
+                parent.m_sumElement, parent.m_sumReaction );
   }else
   {
     m_reaction = NULL;
@@ -4695,6 +5089,10 @@ void PeakDef::inheritUserSelectedOptions( const PeakDef &parent,
     m_radparticleIndex = -1;
     m_sourceGammaType = NormalGamma;
     m_xrayEnergy = m_reactionEnergy = 0.0;
+    m_sumEnergies = { 0.0f, 0.0f };
+    m_sumNuclide = nullptr;
+    m_sumElement = nullptr;
+    m_sumReaction = nullptr;
   }//if( parent nuclide ) / else / else
   
   m_lineColor = parent.lineColor();
@@ -4858,7 +5256,8 @@ double PeakDef::lowerX() const
       double lowx = mean - 8.0*sigma;
       while( lowx < (mean - 4.0*sigma) )
       {
-        const double cumulative = PeakDists::bortel_indefinite_integral(lowx, mean, sigma, skew);
+        // (the indefinite integral goes from -0.5 to 0.5)
+        const double cumulative = PeakDists::bortel_indefinite_integral(lowx, mean, sigma, skew) + 0.5;
         if( cumulative > 0.025 )
           return lowx;
         lowx += 0.1*sigma;
@@ -4962,7 +5361,7 @@ double PeakDef::lowerX() const
       catch( std::exception & )
       {
         // Fallback if coverage_limits fails
-        return mean - (8.0*sigma + R*tau*sigma*10.0);
+        return mean - (8.0*sigma + 10.0*R*tau);
       }
     }//case VoigtPlusBortel:
 
@@ -4978,7 +5377,7 @@ double PeakDef::lowerX() const
       }
       catch( std::exception & )
       {
-        return mean - (8.0*sigma + R*tau*sigma*10.0);
+        return mean - (8.0*sigma + 10.0*R*tau);
       }
     }//case GaussPlusBortel:
 
@@ -4996,7 +5395,7 @@ double PeakDef::lowerX() const
       catch( std::exception & )
       {
         const double tau2 = tau1 + tau2_delta;
-        return mean - (8.0*sigma + std::max(tau1, tau2)*sigma*10.0);
+        return mean - (8.0*sigma + 10.0*std::max(tau1, tau2));
       }
     }//case DoubleBortel:
 
@@ -5115,7 +5514,8 @@ double PeakDef::upperX() const
       {
         const auto limits = PeakDists::voigt_exp_coverage_limits( mean, sigma, gamma_lor,
                                                                   R, tau, 0.05 );
-        return limits.second;
+        // (a long tail can put the upper 2.5% point below the mean: keep the core in, as for Bortel)
+        return std::max( limits.second, mean + 4.0*sigma );
       }
       catch( std::exception & )
       {
@@ -5132,7 +5532,8 @@ double PeakDef::upperX() const
       try
       {
         const auto limits = PeakDists::gauss_plus_bortel_coverage_limits( mean, sigma, R, tau, 0.05 );
-        return limits.second;
+        // (a long tail can put the upper 2.5% point below the mean: keep the core in, as for Bortel)
+        return std::max( limits.second, mean + 4.0*sigma );
       }
       catch( std::exception & )
       {
@@ -5149,7 +5550,8 @@ double PeakDef::upperX() const
       try
       {
         const auto limits = PeakDists::double_bortel_coverage_limits( mean, sigma, tau1, tau2_delta, eta, 0.05 );
-        return limits.second;
+        // (a long tail can put the upper 2.5% point below the mean: keep the core in, as for Bortel)
+        return std::max( limits.second, mean + 4.0*sigma );
       }
       catch( std::exception & )
       {

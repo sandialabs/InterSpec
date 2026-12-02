@@ -357,4 +357,15 @@
   <message id="sfm-col-n-dets">Det. sz.</message>
   <message id="sfm-col-loaded">Betöltve</message>
   <message id="sfm-col-file-rid">Fájl RID</message>
+  <message id="sfm-col-title">Cím</message>
+  <message id="sfm-col-gam-cps">Gam. CPS</message>
+  <message id="sfm-col-neut-cps">Neut. CPS</message>
+  <message id="sfm-col-src-type">Spektr. típus</message>
+  <message id="sfm-col-n-channels">Csatornák</message>
+  <message id="sfm-col-instrument">Műszer</message>
+  <message id="sfm-col-serial-num">Sorozatszám</message>
+  <message id="sfm-col-location">Helyszín</message>
+  <message id="smm-tt-columns-menu">Válassza ki, mely oszlopok jelenjenek meg a táblázatban.</message>
+  <message id="smm-undo-rename-file">Spektrumfájl átnevezése</message>
+  <message id="smm-undo-set-title">Spektrum címének beállítása</message>
 </messages>

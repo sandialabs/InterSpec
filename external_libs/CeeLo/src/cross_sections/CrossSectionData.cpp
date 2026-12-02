@@ -57,6 +57,30 @@ const CrossSectionData& CrossSectionData::instance() {
     return inst;
 }
 
+namespace {
+/// A scattering-function node's value: its packed log10 code decoded (0 = S is 0).
+double decode_angular_linear(const PhotonAngularCurve& curve, size_t index) {
+    const uint16_t code = g_photon_angular_log_value_q[curve.data_offset + index];
+    if (code == 0) return 0.0;
+    return pow10(static_cast<double>(curve.value_offset)
+                 + static_cast<double>(code - 1) * curve.value_scale);
+}
+} // namespace
+
+CrossSectionData::CrossSectionData() {
+    size_t n_slots = 0;
+    for (int Z = 1; Z <= kMaxZ; ++Z) {
+        const PhotonAngularCurve& c = g_photon_epics_data[Z - 1].scattering_function;
+        n_slots = std::max(n_slots, static_cast<size_t>(c.data_offset) + c.size);
+    }
+    s_value_.assign(n_slots, 0.0);
+    for (int Z = 1; Z <= kMaxZ; ++Z) {
+        const PhotonAngularCurve& c = g_photon_epics_data[Z - 1].scattering_function;
+        for (size_t i = 0; i < c.size; ++i)
+            s_value_[c.data_offset + i] = decode_angular_linear(c, i);
+    }
+}
+
 const ElementData& CrossSectionData::element(int Z) const {
     assert(Z >= 1 && Z <= kMaxZ);
     return g_element_data[Z - 1];
@@ -65,7 +89,7 @@ const ElementData& CrossSectionData::element(int Z) const {
 double CrossSectionData::sample_rayleigh_x(int Z, double x_max,
                                            std::mt19937_64& rng) const {
     assert(Z >= 1 && Z <= kMaxZ);
-    thread_local std::uniform_real_distribution<double> uniform(0.0, 1.0);
+    std::uniform_real_distribution<double> uniform(0.0, 1.0);
 
     // Below the grid (very low energy / pure forward): F≈const ⇒ G ∝ x^2,
     // so x = x_max * sqrt(U).
@@ -246,22 +270,14 @@ double CrossSectionData::interpolate_angular_log_log(
 // Linear-in-value interpolation on a log-spaced grid. Used for S(x,Z), which
 // rises smoothly from zero to Z.
 double CrossSectionData::interpolate_log_lin(
-    const PhotonAngularCurve& curve, double log_x)
+    const PhotonAngularCurve& curve, double log_x) const
 {
     const uint16_t n = curve.size;
     if (n == 0) return 0.0;
 
     const float* log_grid = g_photon_angular_log_x + curve.data_offset;
-    const uint16_t* packed_log_values =
-        g_photon_angular_log_value_q + curve.data_offset;
-
-    const auto decode = [=](size_t index) {
-        const uint16_t code = packed_log_values[index];
-        if (code == 0) return 0.0;
-        const double stored = static_cast<double>(curve.value_offset)
-                            + static_cast<double>(code - 1) * curve.value_scale;
-        return pow10(stored);
-    };
+    const double* value = s_value_.data() + curve.data_offset;
+    const auto decode = [=](size_t index) { return value[index]; };
 
     // Clamp to grid bounds
     if (log_x <= log_grid[0]) return decode(0);
@@ -330,40 +346,52 @@ CrossSectionData::all_cross_sections(int Z, double energy_MeV) const {
     // macroscopic_xs() miss path each query every element of the current material
     // at the same (locally-stable) primary energy, so the small per-energy working
     // set fits; secondaries at many distinct energies are handled by LRU eviction.
+    // Entries stay in their slots; `order` lists the slots most recently used
+    // first, so promoting or inserting one moves a few index bytes, not entries.
     struct CacheEntry { int Z; double e; PartialCrossSections xs; };
     static constexpr int kCacheN = 16;
-    static thread_local std::array<CacheEntry, kCacheN> cache{};
-    static thread_local int n_filled = 0;
-    for (int i = 0; i < n_filled; ++i) {
-        if (cache[i].Z == Z && cache[i].e == energy_MeV) {
-            PartialCrossSections hit = cache[i].xs;      // copy out, never a reference
-            if (i != 0) {                                 // move-to-front (keep hot)
-                for (int j = i; j > 0; --j) cache[j] = cache[j - 1];
-                cache[0] = CacheEntry{Z, energy_MeV, hit};
-            }
-            return hit;
+    struct Cache {
+        std::array<CacheEntry, kCacheN> entries{};
+        std::array<uint8_t, kCacheN> order{};
+        int n_filled = 0;
+    };
+    static thread_local Cache tls;   // one thread-local lookup for all of it
+    for (int k = 0; k < tls.n_filled; ++k) {
+        const uint8_t slot = tls.order[k];
+        const CacheEntry& entry = tls.entries[slot];
+        if (entry.Z == Z && entry.e == energy_MeV) {
+            for (int j = k; j > 0; --j) tls.order[j] = tls.order[j - 1];   // move to front
+            tls.order[0] = slot;
+            return entry.xs;
         }
     }
 
-    // Compute each process against its own direct EPDL grid.
-    const PartialCrossSections result = [&]() -> PartialCrossSections {
-        double log_E = std::log10(energy_MeV);
-        const auto& data = g_photon_epics_data[Z - 1];
-        return PartialCrossSections{
-            interpolate_log_log(data.photoelectric, log_E),
-            interpolate_log_log(data.compton, log_E),
-            interpolate_rayleigh(Z, data.rayleigh, log_E),
-            energy_MeV >= 1.022
-                ? interpolate_log_log(data.pair_production, log_E)
-                : 0.0
-        };
-    }();
+    const PartialCrossSections result =
+        compute_cross_sections(Z, energy_MeV, std::log10(energy_MeV));
 
-    // Insert at front (LRU eviction of the last slot).
-    if (n_filled < kCacheN) ++n_filled;
-    for (int j = n_filled - 1; j > 0; --j) cache[j] = cache[j - 1];
-    cache[0] = CacheEntry{Z, energy_MeV, result};
+    // Insert at the front, evicting the least recently used entry when full.
+    const int n = tls.n_filled;
+    const uint8_t slot = static_cast<uint8_t>(n < kCacheN ? n : tls.order[kCacheN - 1]);
+    for (int j = (n < kCacheN ? n : kCacheN - 1); j > 0; --j) tls.order[j] = tls.order[j - 1];
+    tls.order[0] = slot;
+    if (n < kCacheN) tls.n_filled = n + 1;
+    tls.entries[slot] = CacheEntry{Z, energy_MeV, result};
     return result;
+}
+
+CrossSectionData::PartialCrossSections
+CrossSectionData::compute_cross_sections(int Z, double energy_MeV, double log_E) const {
+    assert(Z >= 1 && Z <= kMaxZ);
+    // Each process against its own direct EPDL grid.
+    const auto& data = g_photon_epics_data[Z - 1];
+    return PartialCrossSections{
+        interpolate_log_log(data.photoelectric, log_E),
+        interpolate_log_log(data.compton, log_E),
+        interpolate_rayleigh(Z, data.rayleigh, log_E),
+        energy_MeV >= 1.022
+            ? interpolate_log_log(data.pair_production, log_E)
+            : 0.0
+    };
 }
 
 double CrossSectionData::form_factor_F(int Z, double x) const {

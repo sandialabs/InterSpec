@@ -78,6 +78,7 @@
 #include "InterSpec/ReactionGamma.h"
 
 #include "InterSpec/FitPeaksForNuclides.h"
+#include "InterSpec/SumPeakUtils.h"
 
 #include "SpecUtils/SpecFile.h"
 #include "SpecUtils/Filesystem.h"
@@ -518,6 +519,10 @@ namespace
         case PeakDef::XrayGamma:
         case PeakDef::SingleEscapeGamma:
         case PeakDef::DoubleEscapeGamma:
+          break;
+
+        case PeakDef::SumPeak:   //used by the Act/Shield fit only when correcting for random summing
+          useShield = true;
           break;
       }//switch( peak.sourceGammaType() )
 
@@ -2864,7 +2869,18 @@ AutomaticRoiPartitionResult partition_automatic_roi_pair(
     if( chk.valid )
       return r;
 #if( PERFORM_DEVELOPER_CHECKS )
-    assert( 0 && "partition_automatic_roi_pair produced an invalid transaction" );
+    {
+      // The pair can arrive already cutting an atom's core (adjacent cores that overlap, or a
+      //  narrower margin where it was built); only a violation this partition introduced is a bug.
+      const AutomaticRoiTransactionCheck own = validate_automatic_roi_transaction(
+          { left, right }, r.components, r.orphaned_atoms, foreground, fwhm_at_energy,
+          constraints.peak_core_num_fwhm, true );
+      if( !own.valid )
+      {
+        cerr << "partition_automatic_roi_pair produced an invalid transaction: " << own.failure_reason << endl;
+        assert( 0 && "partition_automatic_roi_pair produced an invalid transaction" );
+      }
+    }
 #endif
     if( left.protected_geometry || right.protected_geometry )
       return r;  // cannot merge across protected geometry; keep the (flagged) result
@@ -3647,7 +3663,8 @@ AutomaticRoiTransactionCheck validate_automatic_roi_transaction(
     const std::vector<RoiAtom> &reported_orphans,
     const std::shared_ptr<const SpecUtils::Measurement> &foreground,
     const std::function<double(double)> &fwhm_at_energy,
-    const double peak_core_num_fwhm )
+    const double peak_core_num_fwhm,
+    const bool cores_relative_to_before )
 {
   AutomaticRoiTransactionCheck chk;
 
@@ -3694,6 +3711,16 @@ AutomaticRoiTransactionCheck validate_automatic_roi_transaction(
   const double spec_lo = have_cal ? foreground->gamma_channel_lower( 0 ) : 0.0;
   const double spec_hi = have_cal
       ? foreground->gamma_channel_upper( foreground->num_gamma_channels() - 1 ) : 0.0;
+
+  // Each atom's component extent before the transaction, if cores are only checked against it.
+  std::map<uint64_t,std::pair<double,double>> before_extent;
+  if( cores_relative_to_before )
+  {
+    for( const AutomaticRoiComponent &c : before )
+      for( const RoiAtom &a : c.atoms )
+        before_extent[a.id] = { c.lower, c.upper };
+  }
+
   for( const AutomaticRoiComponent &c : after )
   {
     for( const RoiAtom &a : c.atoms )
@@ -3706,8 +3733,14 @@ AutomaticRoiTransactionCheck validate_automatic_roi_transaction(
       const double hw = atomlayer_core_halfwidth( a.energy, fwhm_at_energy, peak_core_num_fwhm );
       if( std::isfinite(hw) && have_cal )
       {
-        const double clo = std::max( a.energy - hw, spec_lo );
-        const double chi = std::min( a.energy + hw, spec_hi );
+        double clo = std::max( a.energy - hw, spec_lo );
+        double chi = std::min( a.energy + hw, spec_hi );
+        const auto prev = before_extent.find( a.id );
+        if( prev != std::end(before_extent) )
+        {
+          clo = std::max( clo, prev->second.first );
+          chi = std::min( chi, prev->second.second );
+        }
         if( (clo < c.lower - 1.0e-6) || (chi > c.upper + 1.0e-6) )
         {
           std::ostringstream message;
@@ -3944,7 +3977,21 @@ static AutomaticRoiReconcileResult reconcile_automatic_components_impl(
   out.failure_reason = converged ? chk.failure_reason
                                   : "automatic ROI reconciliation did not converge";
 #if( PERFORM_DEVELOPER_CHECKS )
-  assert( out.valid );
+  if( !out.valid )
+  {
+    // As in partition_automatic_roi_pair: the components can arrive already cutting an atom's core,
+    //  and only a violation this reconcile introduced (or not converging) is a bug.
+    const AutomaticRoiTransactionCheck own = converged
+        ? validate_automatic_roi_transaction( before, out.components, out.orphaned_atoms, foreground,
+                                              fwhm_at_energy, constraints.peak_core_num_fwhm, true )
+        : AutomaticRoiTransactionCheck{};
+    if( !own.valid )
+    {
+      cerr << "reconcile_automatic_components: invalid result: "
+           << (converged ? own.failure_reason : out.failure_reason) << endl;
+      assert( 0 && "reconcile_automatic_components produced an invalid result" );
+    }
+  }
 #endif
   return out;
 }//reconcile_automatic_components_impl
@@ -9372,6 +9419,7 @@ std::vector<PeakDef> compute_observable_peaks(
         //  refit like any other (see fit_peaks_for_nuclide_relactauto, before translate_peaks_to_orig_cal).
         Wt::WFlags<PeakFitLM::PeakFitLMOptions> refine_amount = observable_refit_freedom( roi_peaks, det_type, config );
         refine_amount |= PeakFitLM::PeakFitLMOptions::NoSparseDataLikelihood;
+        refine_amount |= PeakFitLM::PeakFitLMOptions::AllowNegativeAmplitudes;  // as this refit was tuned with
 
         // Use fit_peaks_in_spectrum_LM rather than refitPeaksThatShareROI_LM: when a peak becomes
         // INSIGNIFICANT in the (honest) refit it is reported in `lost_peaks` and DROPPED here.
@@ -21967,6 +22015,25 @@ PeakFitResult fit_peaks_for_nuclide_relactauto(
     assign_escape_peak_relationships( result.observable_peaks, det_type, config.escape_peaks_non_hpge );
     assign_escape_peak_relationships( result.uncombined_fit_peaks, det_type, config.escape_peaks_non_hpge );
 
+    // Label peaks the fit left unattributed that are the sum of two larger peaks - a cascade of an
+    //  assigned nuclide, or a random sum the dead time allows - as sum peaks.
+    if( orig_foreground )
+    {
+      const double live_time = orig_foreground->live_time(), real_time = orig_foreground->real_time();
+      const double total_counts = orig_foreground->gamma_count_sum();
+      for( std::vector<PeakDef> *peaks : { &result.fit_peaks, &result.observable_peaks, &result.uncombined_fit_peaks } )
+      {
+        // Only labelling: a failure here must not fail the fit
+        try
+        {
+          SumPeakUtils::assign_sum_peak_relationships( *peaks, live_time, real_time, total_counts );
+        }catch( std::exception &e )
+        {
+          cerr << "fit_peaks_for_nuclides: labelling sum peaks failed: " << e.what() << endl;
+        }
+      }
+    }//if( orig_foreground )
+
     // Mirror the use-flag defaults that PeakModel::setNuclide applies on the manual
     // double-click path, so "Fit Source" peaks are pre-selected for shielding/source
     // and manual rel-eff fits where appropriate.
@@ -23199,9 +23266,11 @@ PeakFitResult fit_peaks_for_nuclides(
   static_cast<void>( detail::take_automatic_roi_diagnostics() );
   static_cast<void>( detail::take_roi_plan_trace() );
   clear_dev_check_failures();
-  const PeakFitUtils::CoarseResolutionType det_type = peak_fit_prefs
-    ? peak_fit_prefs->m_det_type
-    : PeakFitUtils::coarse_det_type( foreground, nullptr );
+  // Callers normally pass prefs with a resolved type (`prefs_with_effective_det_type`); if they did
+  //  not, classify from the data here rather than use the Unknown (NaI-like) settings.  The functions
+  //  `peak_fit_prefs` is passed on to resolve an Unknown type themselves, the same way.
+  const PeakFitUtils::CoarseResolutionType det_type
+                           = PeakFitUtils::effective_det_type( peak_fit_prefs, foreground, nullptr );
 
   const std::vector<std::shared_ptr<const PeakDef>> auto_search_peaks
                                     = detection_evidence_peaks( input_auto_search_peaks, foreground );

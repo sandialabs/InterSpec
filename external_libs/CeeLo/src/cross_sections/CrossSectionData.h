@@ -38,6 +38,7 @@
 
 #include <cstdint>
 #include <cmath>
+#include <vector>
 #include <cassert>
 #include <random>
 
@@ -218,6 +219,12 @@ public:
     };
     PartialCrossSections all_cross_sections(int Z, double energy_MeV) const;
 
+    /// all_cross_sections() without its per-thread cache, for a caller that
+    /// keeps its own (Material) and supplies log10(energy_MeV) once for all its
+    /// elements.  The same numbers bit for bit.
+    PartialCrossSections compute_cross_sections(int Z, double energy_MeV,
+                                                double log10_energy_MeV) const;
+
     /// Atomic form factor F(x,Z) for coherent (Rayleigh) scattering, with x the
     /// momentum transfer in inverse angstroms.  The Rayleigh angular
     /// distribution is dSigma/dOmega ~ (1 + mu^2) F(x,Z)^2.  sample_rayleigh_x()
@@ -272,7 +279,7 @@ public:
     double atomic_weight(int Z) const;
 
 private:
-    CrossSectionData() = default;
+    CrossSectionData();
 
     // Interpolation helpers: binary search + log-log linear interpolation.
     // log_x is log10 of the query point.
@@ -285,8 +292,16 @@ private:
     // Log-log interpolation helper for the form factor F(x,Z).
     static double interpolate_angular_log_log(const PhotonAngularCurve& curve,
                                              double log_x);
-    // Linear interpolation helper for scattering functions (not log-log in y).
-    static double interpolate_log_lin(const PhotonAngularCurve& curve, double log_x);
+    // Linear interpolation helper for scattering functions (not log-log in y),
+    // over the node values decoded once into s_value_.
+    double interpolate_log_lin(const PhotonAngularCurve& curve, double log_x) const;
+
+    /// The scattering-function nodes, decoded from their packed log10 codes,
+    /// at the curves' own data offsets (other slots unused).  The Compton
+    /// rejection loop evaluates S two nodes at a time, so decoding at start-up
+    /// rather than per evaluation saves two exp2 per try; the values are the
+    /// ones the per-evaluation decode produced.
+    std::vector<double> s_value_;
 
 };
 

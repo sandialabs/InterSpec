@@ -325,6 +325,7 @@ namespace
       "photopeak_detection_efficiency", "available_detector_efficiency_functions",
       "detector_efficiency_function_info", "compton_scatter_peak_check", "escape_peak_check",
       "sum_peak_check", "beta_continuum_check", "activity_fit_one_off",
+      "drf_list", "drf_chart_image", "drf_geometry_image",
       // Turn handling itself, and the agent server's session tools.
       "assistant_submit_prompt", "invoke_agent", "assistant_get_result", "assistant_cancel",
       "upload_file", "list_session_files", "close_session"
@@ -894,9 +895,11 @@ LlmMcpDispatcher::Outcome LlmMcpDispatcher::handle_tool_call( const json &id, co
 
   const bool is_turn = ((tool_name == "assistant_submit_prompt") || (tool_name == "invoke_agent"));
 
-  // How long a non-streaming client waits for a turn, before being told it is still running.
+  // How long a non-streaming client waits for a turn, before being told it is still running.  It is
+  //  this dispatcher's argument for a turn; another tool that has a `wait_seconds` is given it.
   const int wait_ms = turn_wait_ms( arguments, sm_default_turn_wait_s, sm_max_turn_wait_s );
-  arguments.erase( "wait_seconds" );
+  if( is_turn )
+    arguments.erase( "wait_seconds" );
 
   std::string turn_id;
   std::shared_ptr<PendingCall> pending, cancel_target;

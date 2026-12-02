@@ -95,7 +95,6 @@
 #include "InterSpec/DecayDataBaseServer.h"
 
 #include "QuickJsSandbox.h"
-#include "PlutoPaintDevice.h"
 
 #ifdef _WIN32
 // After the Boost.Asio (via Wt) headers, which need <winsock2.h> before <windows.h>.
@@ -783,13 +782,15 @@ int main( int argc, char **argv )
     return run_benchmarks ? sm_exit_setup_error : 6;
   }
 
-  // Chart images (get_spectrum_image, get_time_chart_image) are drawn here, as there is no browser.
-  SpectrumChartImage::setRasterRenderer( []( const int width, const int height, const std::string &format,
-                                             const std::function<void( Wt::WPaintDevice & )> &paint ){
-    PlutoPaintDevice device( width, height );
-    paint( device );
-    return device.encode( format );
-  } );
+  // Chart images (get_spectrum_image, get_time_chart_image) are drawn here, as there is no browser:
+  //  with plutovg, or the platform's graphics library (CMake INTERSPEC_RASTER_BACKEND).
+  static_assert( !INTERSPEC_RASTER_BROWSER, "The stdio MCP server has no browser to rasterize images" );
+  SpectrumChartImage::setDefaultRasterRenderer();
+  if( !SpectrumChartImage::canRenderRaster() )
+  {
+    std::cerr << "Error: this build can not render chart images." << std::endl;
+    return run_benchmarks ? sm_exit_setup_error : 6;
+  }
 
   // The assistant's run_javascript tool, as there is no browser for its sandbox.
   LlmTools::setJavaScriptRunner( &run_javascript );

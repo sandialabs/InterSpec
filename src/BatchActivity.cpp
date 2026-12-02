@@ -1732,7 +1732,9 @@ BatchActivityFitResult fit_activities_in_file( const std::string &exemplar_filen
   }//if( backfile )
   
   
-  const rapidxml::xml_document<char> *model_xml = cached_exemplar_n42->shieldingSourceModel();
+  // The model saved for the exemplar samples, or else the one most recently used in the exemplar file.
+  const shared_ptr<const rapidxml::xml_document<char>> model_xml
+                                        = cached_exemplar_n42->shieldingSourceModel( exemplar_sample_nums );
   const rapidxml::xml_node<char> *base_node = model_xml ? model_xml->first_node() : nullptr;
   if( !base_node )
   {
@@ -2126,7 +2128,12 @@ BatchActivityFitResult fit_activities_in_file( const std::string &exemplar_filen
 
         unique_ptr<rapidxml::xml_document<char>> model_xml( new rapidxml::xml_document<char>() );
         state.serialize( model_xml.get() );
-        out_meas->setShieldingSourceModel( std::move(model_xml) );
+
+        // Keyed by the same sample numbers `BatchPeak::fit_peaks_in_file(...)` set the peaks for.
+        const set<int> model_samples = (out_meas->num_measurements() == 1)
+                                        ? out_meas->sample_numbers()
+                                        : foreground_peak_fit_result.sample_numbers;
+        out_meas->setToolState( SpecMeas::ToolState::ShieldingSourceFit, model_samples, std::move(model_xml) );
 
         // Without the DRF used for the fit, the model in the file isnt re-fittable.
         if( out_meas->detector() != detector )
