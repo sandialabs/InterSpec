@@ -27,6 +27,7 @@
 #pragma warning(disable:4244)
 #pragma warning(disable:4800)
 
+#include <map>
 #include <ctime>
 #include <tuple>
 #include <mutex>
@@ -13244,7 +13245,7 @@ std::set<int> InterSpec::validForegroundSamples() const
     sample_nums.erase( s );
   
   // If we have "derived" and non-derived data, then don't let derived data be a valid foreground.
-  const bool hasDerivedData = m_dataMeasurement->contains_derived_data();
+  const bool hasDerivedData = SpecMeas::contains_derived_sample_data( *m_dataMeasurement );
   const bool hasNonDerivedData = m_dataMeasurement->contains_non_derived_data();
   
   set<int> to_rm;
@@ -13254,7 +13255,7 @@ std::set<int> InterSpec::validForegroundSamples() const
     
     for( const std::shared_ptr<const SpecUtils::Measurement> &m : meass )
     {
-      if( hasDerivedData && hasNonDerivedData && m->derived_data_properties() )
+      if( hasDerivedData && hasNonDerivedData && SpecMeas::is_derived_sample_data( *m ) )
         to_rm.insert( samplenum );
       
       switch( m->source_type() )
@@ -14735,6 +14736,12 @@ void InterSpec::updateGuiForPrimarySpecChange( std::set<int> display_sample_nums
   const vector<string> &neut_det_names = m_dataMeasurement
                                  ? m_dataMeasurement->neutron_detector_names()
                                  : vector<string>();
+  
+  // Detectors that are sums of other detectors (e.g., RSI "VD3" = VD1 + VD2) aren't displayed by
+  //  default, so the data isnt double-counted; the user can still check them in this menu.
+  const map<string,string> summed_dets = m_dataMeasurement
+                                         ? SpecMeas::summed_detectors( *m_dataMeasurement )
+                                         : map<string,string>();
 
   for( size_t index = 0; index < det_nums.size(); ++index )
   {
@@ -14750,9 +14757,13 @@ void InterSpec::updateGuiForPrimarySpecChange( std::set<int> display_sample_nums
       continue;
     }
 
+    const auto sum_pos = summed_dets.find( name );
+    const bool is_sum = (sum_pos != end(summed_dets));
+    
     WString title;
     if( name.size() )
-      title = WString::tr("app-mi-det-with-name").arg(detnum).arg(name);
+      title = WString::tr("app-mi-det-with-name").arg(detnum)
+                .arg( (is_sum && !sum_pos->second.empty()) ? (name + " = " + sum_pos->second) : name );
     else
       title = WString::tr("app-mi-det-no-name").arg(detnum);
     
@@ -14766,12 +14777,12 @@ void InterSpec::updateGuiForPrimarySpecChange( std::set<int> display_sample_nums
     {
 #if( USE_OSX_NATIVE_MENU || USING_ELECTRON_NATIVE_MENU )
       WCheckBox *cb = new WCheckBox( title );
-      cb->setChecked( true );
+      cb->setChecked( !is_sum );
       PopupDivMenuItem *item = m_detectorToShowMenu->addWidget( cb, false );
 #else
       PopupDivMenuItem *item = m_detectorToShowMenu->addMenuItem(title,"",false);
       item->setCheckable( true );
-      item->setChecked( true );
+      item->setChecked( !is_sum );
       Wt::WCheckBox *cb = item->checkBox();
       if( !cb )
         throw runtime_error( "Serious error creating checkbox in menu item" );
@@ -15538,7 +15549,7 @@ vector<pair<float,int> > InterSpec::passthroughTimeToSampleNumber() const
   /* If we have both "derived" data and non-derived data, we dont want to count the derived data
      spectra as background, because then weird things happen.
    */
-  const bool hasDerivedData = m_dataMeasurement->contains_derived_data();
+  const bool hasDerivedData = SpecMeas::contains_derived_sample_data( *m_dataMeasurement );
   const bool hasNonDerivedData = m_dataMeasurement->contains_non_derived_data();
   
   // We'll first grab foreground, background, and derived samples separately, then combine them
@@ -15561,7 +15572,7 @@ vector<pair<float,int> > InterSpec::passthroughTimeToSampleNumber() const
     
     for( const std::shared_ptr<const SpecUtils::Measurement> &m : meass )
     {
-      if( hasDerivedData && hasNonDerivedData && m->derived_data_properties() )
+      if( hasDerivedData && hasNonDerivedData && SpecMeas::is_derived_sample_data( *m ) )
       {
         isDerived = true;
         continue;

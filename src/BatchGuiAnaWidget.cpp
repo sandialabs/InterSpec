@@ -135,6 +135,7 @@ namespace
       case SpecUtils::SaveSpectrumAsType::Txt:
       case SpecUtils::SaveSpectrumAsType::Csv:
       case SpecUtils::SaveSpectrumAsType::Pcf:
+      case SpecUtils::SaveSpectrumAsType::Asc:
       case SpecUtils::SaveSpectrumAsType::N42_2006:
       case SpecUtils::SaveSpectrumAsType::N42_2012:
       case SpecUtils::SaveSpectrumAsType::ExploraniumGr130v0:
@@ -2574,9 +2575,11 @@ FileConvertOpts::FileConvertOpts()
 
     if( !isMobile )
     {
-      string description;
-      if( descrip_bundle.resolveKey(label, description) )
+      // Note: with Wt 4, `resolveKey(...)` takes the locale, and returns the result
+      const Wt::LocalizedString resolved = descrip_bundle.resolveKey( Wt::WLocale::currentLocale(), label );
+      if( resolved.success )
       {
+        string description = resolved.value;
         SpecUtils::trim( description );
 
         description = Wt::Utils::htmlEncode( description, Wt::Utils::HtmlEncodingFlag::EncodeNewLines );
@@ -2601,6 +2604,7 @@ FileConvertOpts::FileConvertOpts()
   addFormatItem( "CSV", SpecUtils::SaveSpectrumAsType::Csv );
   addFormatItem( "TXT", SpecUtils::SaveSpectrumAsType::Txt );
   addFormatItem( "PCF", SpecUtils::SaveSpectrumAsType::Pcf );
+  addFormatItem( "ASC", SpecUtils::SaveSpectrumAsType::Asc );
   addFormatItem( "CNF", SpecUtils::SaveSpectrumAsType::Cnf );
   addFormatItem( "SPC (int)", SpecUtils::SaveSpectrumAsType::SpcBinaryInt );
   addFormatItem( "SPC (float)", SpecUtils::SaveSpectrumAsType::SpcBinaryFloat );

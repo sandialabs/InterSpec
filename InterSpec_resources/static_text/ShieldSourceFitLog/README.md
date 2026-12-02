@@ -520,6 +520,7 @@ only present if a background spectrum was loaded; `foreground` is always present
   "DerivedProcessedFurther":   false,
   "DerivedBackgroundSub":      false,
   "DerivedIsBackground":       false,
+  "DerivedSumOfOtherDetectors": false,
   "EnergyCal": { ... },          // §5.5
   "InstrumentModel": "...",
   "SerialNumber":    "...",
@@ -577,6 +578,7 @@ only present if a background spectrum was loaded; `foreground` is always present
 | `DerivedProcessedFurther`   | bool |  | Derived record was further processed. |
 | `DerivedBackgroundSub`      | bool |  | Derived record is background-subtracted. |
 | `DerivedIsBackground`       | bool |  | Derived record is itself the background. |
+| `DerivedSumOfOtherDetectors` | bool |  | Record is the channel-by-channel sum of other detectors in the same sample (e.g., an RSI "VD3" that is VD1 + VD2). |
 | `EnergyCal`           | object  |     | See §5.5. |
 | `InstrumentModel`     | string  |     | Always emitted when the spectrum's source file metadata is available (may be an empty string). |
 | `SerialNumber`        | string  |     | Always emitted when available; may be empty. |

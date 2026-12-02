@@ -69,7 +69,7 @@ SampleClass classify_sample( const SpecUtils::SpecFile &file, const int sample_n
 
   // Match `InterSpec::validForegroundSamples()`: derived data is only excluded when the file also
   //  holds non-derived data, so a file that is entirely derived data is still analyzable.
-  const bool check_derived = (file.contains_derived_data() && file.contains_non_derived_data());
+  const bool check_derived = (SpecMeas::contains_derived_sample_data( file ) && file.contains_non_derived_data());
 
   // Replicate the rule `SpecUtils::SpecFile::sum_measurements()` uses to assign the summed
   //  Measurement its source type: collect the types of every Measurement, and only commit to one
@@ -83,7 +83,7 @@ SampleClass classify_sample( const SpecUtils::SpecFile &file, const int sample_n
     if( !m )
       continue;
 
-    if( check_derived && m->derived_data_properties() )
+    if( check_derived && SpecMeas::is_derived_sample_data( *m ) )
       return SampleClass::Derived;
 
     source_types.insert( m->source_type() );

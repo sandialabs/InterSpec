@@ -301,8 +301,8 @@
   <message id="app-mi-view-lbl-nuc-en">Afficher énergies de nucléides</message>
 
   <!-- Le sous-menu Détecteurs sous Affichage -->
-  <message id="app-mi-det-no-name">Dét. {1} ({2})</message>
-  <message id="app-mi-det-with-name">Dét. {1}</message>
+  <message id="app-mi-det-no-name">Dét. {1}</message>
+  <message id="app-mi-det-with-name">Dét. {1} ({2})</message>
 
   
   <!-- Éléments dans le menu "Outils" -->

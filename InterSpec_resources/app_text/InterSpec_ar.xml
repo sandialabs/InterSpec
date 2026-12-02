@@ -292,8 +292,8 @@
   <message id="app-mi-view-lbl-nuc-en">إظهار طاقات النواة</message>
 
   <!-- The Detectors sub-menu under View -->
-  <message id="app-mi-det-no-name">الكاشف {1} ({2})</message>
-  <message id="app-mi-det-with-name">الكاشف {1}</message>
+  <message id="app-mi-det-no-name">الكاشف {1}</message>
+  <message id="app-mi-det-with-name">الكاشف {1} ({2})</message>
 
   
   <!-- Items in the "Tools" menu -->

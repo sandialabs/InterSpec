@@ -999,6 +999,7 @@ json Session::exportFile( const json &p )
     { "N42-2012", SpecUtils::SaveSpectrumAsType::N42_2012, true },
     { "N42-2006", SpecUtils::SaveSpectrumAsType::N42_2006, true },
     { "PCF",      SpecUtils::SaveSpectrumAsType::Pcf,      true },
+    { "ASC",      SpecUtils::SaveSpectrumAsType::Asc,      true },
     { "CSV",      SpecUtils::SaveSpectrumAsType::Csv,      false },
     { "TXT",      SpecUtils::SaveSpectrumAsType::Txt,      false },
     { "CHN",      SpecUtils::SaveSpectrumAsType::Chn,      false },

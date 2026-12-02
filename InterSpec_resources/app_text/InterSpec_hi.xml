@@ -301,8 +301,8 @@
   <message id="app-mi-view-lbl-nuc-en">न्यूक्लाइड ऊर्जा दिखाएं</message>
 
   <!-- The Detectors sub-menu under View -->
-  <message id="app-mi-det-no-name">डिटेक्टर {1} ({2})</message>
-  <message id="app-mi-det-with-name">डिटेक्टर {1}</message>
+  <message id="app-mi-det-no-name">डिटेक्टर {1}</message>
+  <message id="app-mi-det-with-name">डिटेक्टर {1} ({2})</message>
 
 
   <!-- Items in the "Tools" menu -->

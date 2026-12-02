@@ -366,7 +366,7 @@
     <p>
     Az <code>InterSpec</code> a következő formátumokba tud spektrumokat exportálni: <code>N42-2012</code>, 
     <code>N42-2006</code>, <code>CHN</code>, <code>IAEA</code>, <code>SPE</code>, <code>CSV</code>, 
-    <code>TXT</code>, <code>PCF</code>, <code>CNF</code>, <code>SPC</code> (lebegőpontos, egész és ascii),
+    <code>TXT</code>, <code>PCF</code>, <code>ASC</code> (GADRAS szöveges), <code>CNF</code>, <code>SPC</code> (lebegőpontos, egész és ascii),
      <code>TKA</code>, <code>EXPLORANIUM GR-130/135</code>, önálló HTML fájl, QR-kódok és 
      <code>raddata://</code> URI-k 
      (lásd <a target="_blank" href="https://sandialabs.github.io/InterSpec/tutorials/references/spectrum_in_a_qr_code_uur_latest.pdf">itt</a>).

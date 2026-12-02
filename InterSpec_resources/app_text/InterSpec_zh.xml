@@ -301,8 +301,8 @@
   <message id="app-mi-view-lbl-nuc-en">显示核素能量</message>
 
   <!-- The Detectors sub-menu under View -->
-  <message id="app-mi-det-no-name">探测器{1}（{2}）</message>
-  <message id="app-mi-det-with-name">探测器{1}</message>
+  <message id="app-mi-det-no-name">探测器{1}</message>
+  <message id="app-mi-det-with-name">探测器{1}（{2}）</message>
 
   
   <!-- Items in the "Tools" menu -->

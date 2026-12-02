@@ -29,6 +29,7 @@
 #include <string>
 #include <memory>
 #include <vector>
+#include <limits>
 #include <fstream>
 #include <sstream>
 #include <iostream>
@@ -979,6 +980,54 @@ BOOST_FIXTURE_TEST_CASE( restoreUrlWithNoSampleSelection, InterSpecTestFixture )
   BOOST_REQUIRE( result );
   BOOST_CHECK_EQUAL( static_cast<int>(result->num_measurements()), 13 );
 }//BOOST_FIXTURE_TEST_CASE( restoreUrlWithNoSampleSelection, ... )
+
+
+/** ASC (GADRAS text) is a multi-record format: exporting all samples keeps each as its own
+ record, the format round-trips through the tool's state URL, and the written file reads back
+ with the same spectra.
+ */
+BOOST_FIXTURE_TEST_CASE( exportAllSamplesToAsc, InterSpecTestFixture )
+{
+  const shared_ptr<SpecMeas> fore = loadForeground( "13samples_1det_peaks_on_8.n42" );
+  BOOST_REQUIRE_EQUAL( static_cast<int>(fore->sample_numbers().size()), 13 );
+
+  ExportSpecFileTool *tool = m_app->root()->addNew<ExportSpecFileTool>( m_interspec );
+  tool->handleAppUrl( "V=1&FORE=1&FORMAT=ASC&ALLSAMPLES=1" );
+  BOOST_REQUIRE( tool->currentSaveType() == SpecUtils::SaveSpectrumAsType::Asc );
+  BOOST_CHECK( tool->encodeStateToUrl().find( "&Format=ASC" ) != string::npos );
+  BOOST_CHECK_EQUAL( ExportSpecFileTool::maxRecordsInCurrentSaveType( SpecUtils::SaveSpectrumAsType::Asc, fore ),
+                     std::numeric_limits<uint16_t>::max() );
+
+  const shared_ptr<const SpecMeas> result = tool->generateFileToSave();
+  BOOST_REQUIRE( result );
+  BOOST_REQUIRE_EQUAL( result->num_measurements(), fore->num_measurements() );
+
+  stringstream asc;
+  BOOST_REQUIRE( result->write_asc( asc ) );
+
+  SpecUtils::SpecFile reread;
+  BOOST_REQUIRE( reread.load_from_asc( asc ) );
+  BOOST_REQUIRE_EQUAL( reread.num_measurements(), result->num_measurements() );
+
+  for( size_t i = 0; i < result->num_measurements(); ++i )
+  {
+    const shared_ptr<const SpecUtils::Measurement> orig = result->measurement_at_index( i );
+    const shared_ptr<const SpecUtils::Measurement> back = reread.measurement_at_index( i );
+    BOOST_REQUIRE( orig && back && orig->gamma_counts() && back->gamma_counts() );
+    BOOST_CHECK( back->source_type() == orig->source_type() );
+
+    // Values are written with enough digits to read back the same float, but some float parsing
+    //  methods SpecUtils can be built with (i.e., boost) can be off by a bit in the last place.
+    BOOST_CHECK_CLOSE_FRACTION( back->live_time(), orig->live_time(), 2.5E-7 );
+    BOOST_CHECK_CLOSE_FRACTION( back->real_time(), orig->real_time(), 2.5E-7 );
+
+    const vector<float> &orig_counts = *orig->gamma_counts();
+    const vector<float> &back_counts = *back->gamma_counts();
+    BOOST_REQUIRE_EQUAL( back_counts.size(), orig_counts.size() );
+    for( size_t channel = 0; channel < orig_counts.size(); ++channel )
+      BOOST_CHECK_SMALL( back_counts[channel] - orig_counts[channel], 2.5E-7f*std::max( 1.0f, fabs(orig_counts[channel]) ) );
+  }
+}//BOOST_FIXTURE_TEST_CASE( exportAllSamplesToAsc, ... )
 
 
 /** Summing all samples to a single record: peaks keyed on the full sample set must survive

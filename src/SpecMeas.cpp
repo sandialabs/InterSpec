@@ -3259,6 +3259,59 @@ void SpecMeas::set_energy_calibration( const std::shared_ptr<const SpecUtils::En
 }//set_energy_calibration(...)
 
 
+bool SpecMeas::is_derived_sample_data( const SpecUtils::Measurement &m )
+{
+  typedef SpecUtils::Measurement::DerivedDataProperties DerivedProps;
+  const uint32_t props = m.derived_data_properties();
+  return props && !(props & static_cast<uint32_t>(DerivedProps::SumOfOtherDetectors));
+}//bool is_derived_sample_data( const SpecUtils::Measurement &m )
+
+
+bool SpecMeas::contains_derived_sample_data( const SpecUtils::SpecFile &file )
+{
+  if( !file.contains_derived_data() )
+    return false;
+  
+  for( const shared_ptr<const SpecUtils::Measurement> &m : file.measurements() )
+  {
+    if( m && is_derived_sample_data( *m ) )
+      return true;
+  }
+  
+  return false;
+}//bool contains_derived_sample_data( const SpecUtils::SpecFile &file )
+
+
+map<string,string> SpecMeas::summed_detectors( const SpecUtils::SpecFile &file )
+{
+  typedef SpecUtils::Measurement::DerivedDataProperties DerivedProps;
+  
+  map<string,string> answer;
+  if( !file.contains_derived_data() )
+    return answer;
+  
+  for( const shared_ptr<const SpecUtils::Measurement> &m : file.measurements() )
+  {
+    if( !m || answer.count( m->detector_name() )
+       || !(m->derived_data_properties() & static_cast<uint32_t>(DerivedProps::SumOfOtherDetectors)) )
+      continue;
+    
+    // SpecUtils adds a remark like "Sum of VD1 + VD2 (determined from channel counts)."
+    string parts;
+    for( const string &remark : m->remarks() )
+    {
+      const string prefix = "Sum of ", postfix = " (determined from channel counts).";
+      if( SpecUtils::starts_with( remark, prefix.c_str() ) && SpecUtils::iends_with( remark, postfix ) )
+        parts = remark.substr( prefix.size(), remark.size() - prefix.size() - postfix.size() );
+    }
+    
+    answer[m->detector_name()] = parts;
+  }//for( loop over measurements )
+  
+  return answer;
+}//map<string,string> summed_detectors( const SpecUtils::SpecFile &file )
+
+
 SpecUtils::DetectorType SpecMeas::guessDetectorTypeFromFileName( std::string name )
 {
   SpecUtils::to_lower_ascii( name );

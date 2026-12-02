@@ -240,7 +240,7 @@ void SpectraHeader::init( const std::vector<std::shared_ptr<const SpecUtils::Mea
     detector_names.push_back( m->detector_name());
     detector_numbers_.push_back( m->detector_number());
     spectra_type = m->source_type();
-    if( m->derived_data_properties() )
+    if( SpecMeas::is_derived_sample_data( *m ) )
       is_derived_data = true;
 
     for( size_t i = 0; i < m->remarks().size(); ++i )
