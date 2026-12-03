@@ -2923,8 +2923,11 @@ struct RelActAutoSolution
     /** False when either fitted enrichment is pinned essentially at the 0 or 1 limit: a bound-pinned
      value carries an understated sigma (Ceres' covariance ignores active bounds), so its z can be
      wildly inflated - e.g. a trace isotope fit to ~1e-10 +- 3e-10 against a well-measured 0.2 %
-     produced z = 93 on data where the true compositions were identical.  Unreliable entries are
-     shown in the z table (annotated) but never drive `curves_detected_distinct()` or the verdict. */
+     produced z = 93 on data where the true compositions were identical.  Also false when either
+     value's 1-sigma band reaches 0 or 1: the Gaussian is then cut off by the limit (typically a curve
+     whose U238 fit to ~zero, leaving U235 at 97-100 %), which made homogeneous single disks read as
+     z = 3-8 detections.  Unreliable entries are shown in the z table (annotated) but never drive
+     `curves_detected_distinct()` or the verdict. */
     bool reliable = true;
   };//struct EnrichmentDiffZ
 
@@ -2933,7 +2936,8 @@ struct RelActAutoSolution
   /** Result of automatically re-fitting the same data/ROIs with all sources merged onto a single
    rel-eff curve, as a likelihood-ratio-style check of whether the data actually demands multiple
    curves: `delta_chi2 = merged_chi2_data - multi_chi2_data` gained by the multi-curve model's
-   `extra_dof_of_multi` additional effective parameters.  Rough reading: delta_chi2 >> extra_dof
+   `extra_dof_of_multi` additional free curve parameters (counted from the configurations, so a
+   parameter that ends at a limit still counts).  Rough reading: delta_chi2 >> extra_dof
    (e.g. by several times sqrt(2*extra_dof)) - the data clearly supports multiple curves;
    delta_chi2 ~ extra_dof or less - a single curve describes the data as well.
    Both chi2 are the data-only chi2 over identical fixed ROIs, so they are directly comparable. */
@@ -2947,7 +2951,7 @@ struct RelActAutoSolution
     int extra_dof_of_multi = 0;
 
     /** True when `delta_chi2` is within statistical expectation of the multi-curve model's extra
-     effective parameters, i.e. a single merged curve describes the data about as well.  The
+     free parameters, i.e. a single merged curve describes the data about as well.  The
      comparison threshold is scaled by max(1, multi chi2/dof) - the same model-error inflation the
      covariance rescale applies - so a fit sitting on an irreducible model-error floor is not
      misread as demanding multiple curves.  Set by `finalize_curve_separation_status()`; only
