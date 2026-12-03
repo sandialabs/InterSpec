@@ -122,6 +122,11 @@ inline QuantityCovarianceDiagnostic assess_quantity_covariance(
   // The live Ceres manifold is a SubsetManifold today, for which a row of B has
   // at most one nonzero entry.  Using its row norm nevertheless keeps this
   // diagnostic correct and scale-aware if another orthonormal manifold is used.
+  //
+  // A parameter held out of the tangent space at its bound (a mass-fraction carrier
+  // on its bound, or a not-present nuclide) has an all-zero row of B, so none of the
+  // quantity's sensitivity to it shows up in these sums; note that it was touched.
+  bool touches_held_out_bound = false;
   if( !ambient_parameter_at_bound.empty() )
   {
     for( size_t ambient = 0; ambient < num_ambient; ++ambient )
@@ -133,6 +138,7 @@ inline QuantityCovarianceDiagnostic assess_quantity_covariance(
         row_scale_squared += mapping*mapping;
       answer.active_bound_sensitivity_squared
           += ambient_gradient[ambient]*ambient_gradient[ambient]*row_scale_squared;
+      touches_held_out_bound |= ((row_scale_squared == 0.0) && (ambient_gradient[ambient] != 0.0));
     }
   }
 
@@ -144,7 +150,18 @@ inline QuantityCovarianceDiagnostic assess_quantity_covariance(
   answer.finite = true;
   if( !(answer.natural_sensitivity_squared
         > 64.0*std::numeric_limits<double>::min()) )
+  {
+    // None of the quantity's sensitivity is in the covariance's tangent space.  If it
+    // moves with a parameter held out at its bound, the covariance omits all of it - a
+    // U234 fraction that is its block's carrier, pinned at its constraint, came out as
+    // 1 +- 0 wt% - so that is a dependence on an active bound, not on nothing.
+    if( touches_held_out_bound )
+    {
+      answer.depends_on_active_bound = true;
+      answer.active_bound_fraction = 1.0;
+    }
     return answer;
+  }
 
   answer.dropped_fraction = std::clamp(
       answer.dropped_sensitivity_squared/answer.natural_sensitivity_squared,0.0,1.0);
