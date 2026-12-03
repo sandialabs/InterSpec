@@ -7644,30 +7644,9 @@ nlohmann::json ToolRegistry::executeGetSourcePhotons(const nlohmann::json& param
                && (particle.type != SandiaDecay::XrayParticle) )
               continue;
 
-            // X-ray duplicate detection: replicate logic from
-            //  SandiaDecay::NuclideMixture::decayParticle() to avoid double-counting x-rays
-            //  for isomeric transitions to same child element
-            if( particle.type == SandiaDecay::XrayParticle )
-            {
-              bool duplicate = false;
-              for( size_t prevDecay = 0; prevDecay < decayIndex; ++prevDecay )
-              {
-                const SandiaDecay::Transition *prevTrans = nuclide->decaysToChildren[prevDecay];
-                if( transition->parent && prevTrans->parent
-                   && transition->child && prevTrans->child
-                   && transition->parent->atomicNumber == prevTrans->parent->atomicNumber
-                   && transition->parent->massNumber == prevTrans->parent->massNumber
-                   && transition->parent->isomerNumber == prevTrans->parent->isomerNumber
-                   && transition->child->atomicNumber == prevTrans->child->atomicNumber )
-                {
-                  duplicate = true;
-                  break;
-                }
-              }//for( size_t prevDecay = 0; prevDecay < decayIndex; ++prevDecay )
-
-              if( duplicate )
-                continue;
-            }//if( XrayParticle )
+            // A verified pure-E0 transition emits no photon; decayParticle() skips it too.
+            if( (particle.type == SandiaDecay::GammaParticle) && particle.e0_verified )
+              continue;
 
             const double rate = activity * particle.intensity * transition->branchRatio;
 
