@@ -399,7 +399,7 @@ else
     # Patch bundled libpng 1.6.x: it #include's the Classic Mac OS <fp.h> when
     # TARGET_OS_MAC is defined, which fails on modern macOS.  Upstream libpng
     # dropped this branch in 1.6.40 -- do the equivalent fix in-place.
-    /usr/bin/sed -i '' 's|defined(__SC__) || defined(TARGET_OS_MAC)|defined(__SC__)|' src/png/pngpriv.h
+    /usr/bin/sed -i '' 's#defined(__SC__) || defined(TARGET_OS_MAC)#defined(__SC__)#' src/png/pngpriv.h
   fi
 
   cd "${working_directory}"
