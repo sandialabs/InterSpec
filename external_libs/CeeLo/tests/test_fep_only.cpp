@@ -170,8 +170,8 @@ BOOST_AUTO_TEST_CASE(fep_matches_full_mode_with_attenuator) {
 }
 
 BOOST_AUTO_TEST_CASE(fep_matches_full_mode_with_source_shield) {
-    // FEP-only with Pb source shielding at 200 keV.
-    // Stochastic Rayleigh in source shielding should match full mode.
+    // FEP-only with Pb source shielding at 200 keV (see also
+    // fep_matches_full_mode_scattering_in_the_source).
     Material nai = make_NaI();
     Material pb = make_Lead();
 
@@ -296,11 +296,8 @@ BOOST_AUTO_TEST_CASE(fep_only_low_energy) {
 // Near-field unbiasedness (stage-3 generation geometry): FEP-only must match
 // full mode with the source at a fraction of the detector radius, on-axis and
 // near-grazing, where solid angle is large and side/can crossings dominate.
-// NOTE bench_fep_only_stage3 (2026-07) measured a -5..-11% FEP-only bias for
-// BORE-HOLE detectors (hpge_coax): kill-on-scoring-exit kills photons that
-// cross the vacuum bore and would re-enter the crystal with full energy
-// (removing the bore removes the bias). fep_only therefore stays DISABLED in
-// the stage-3 generation loop; this case guards the non-bore domain.
+// This case guards the non-bore domain; fep_matches_full_mode_bore_hole below
+// guards coaxial crystals.
 BOOST_AUTO_TEST_CASE(fep_matches_full_mode_near_field) {
     Material nai = make_NaI();
     Material al = make_Aluminum();
@@ -356,6 +353,194 @@ BOOST_AUTO_TEST_CASE(fep_matches_full_mode_near_field) {
         log_result(msg.str());
 
         BOOST_CHECK_LT(diff, 5.0 * sigma + 1e-6);
+    }
+}
+
+// Coaxial (bore-hole) crystals.  A photon that leaves the active volume into
+// the bore crosses a void and re-enters the crystal on the far side with its
+// full energy: leaving the scoring volume is not, in itself, the end of a
+// full-energy history.  Ending it there cost 7-11% of the full-energy peak on
+// these detectors.  Covers a flat and a round-tipped bore, a dead layer with a
+// housing, a bulletized front edge, far and close in, and overlapping regions.
+// At 0.15% per run a 1% bias is about five sigma.
+BOOST_AUTO_TEST_CASE(fep_matches_full_mode_bore_hole) {
+    Material ge = make_HPGe();
+    Material al = make_Aluminum();
+
+    struct Coax {
+        const char* label;
+        bool rounded_tip, dressed, bulletized;
+        Eigen::Vector3d src;
+        double energy_keV;
+        double dead = 0.07;   // dead-layer thickness of the dressed variants
+    };
+    const Coax cases[] = {
+        {"bare coax, flat bore, 5 cm, 662 keV",   false, false, false, {0.0, 0.0, -5.0}, 662.0},
+        {"bare coax, flat bore, 5 cm, 1332 keV",  false, false, false, {0.0, 0.0, -5.0}, 1332.0},
+        {"dressed coax, round bore, 25 cm, 1332", true,  true,  false, {0.0, 0.0, -25.0}, 1332.0},
+        {"dressed bulletized coax, near, 1332",   true,  true,  true,  {2.0, 0.0, -2.0}, 1332.0},
+        {"dressed bulletized coax, oblique, 662", true,  true,  true,  {4.0, 0.0, -3.0}, 662.0},
+        // A NEGATIVE dead layer makes regions overlap -- the active volume
+        // reaches into the housing -- which FEP-only hands to full transport
+        // (it read 0.5% low with its own shortcuts there).
+        {"coax, negative dead layer, 5 cm, 662",  false, true,  false, {0.0, 0.0, -5.0}, 662.0, -0.02},
+    };
+
+    for (const Coax& c : cases) {
+        auto configure = [&](EfficiencyCalculator& calc, bool fep_only) {
+            calc.set_fep_window_keV(kTestFepWindowKeV);
+            calc.set_detector(&ge, CylinderDims{2.915, 6.89});
+            if (c.bulletized) calc.set_bullet_radius(0.8);
+            calc.set_bore_hole(0.495, 5.54, c.rounded_tip);
+            if (c.dressed) {
+                calc.set_dead_layer(c.dead, c.dead, 0.0);
+                calc.add_attenuator(&al, 0.1, 0.1, 0.0, 6.89);
+            }
+            calc.set_point_source(c.src);
+            calc.enable_fep_only_mode(fep_only);
+        };
+
+        EfficiencyCalculator calc_full, calc_fep;
+        configure(calc_full, false);
+        configure(calc_fep, true);
+        const auto res_full = calc_full.compute(precision_config(c.energy_keV, 0.0015));
+        const auto res_fep  = calc_fep.compute(precision_config(c.energy_keV, 0.0015));
+
+        const double sigma = std::sqrt(
+            res_full.fep_uncertainty * res_full.fep_uncertainty +
+            res_fep.fep_uncertainty * res_fep.fep_uncertainty);
+        const double diff = std::abs(res_full.full_energy_peak_efficiency -
+                                     res_fep.full_energy_peak_efficiency);
+        const double pct_diff = (res_full.full_energy_peak_efficiency > 0.0)
+            ? 100.0 * (res_fep.full_energy_peak_efficiency - res_full.full_energy_peak_efficiency)
+                  / res_full.full_energy_peak_efficiency
+            : 0.0;
+        const double n_sigma = (sigma > 0.0) ? diff / sigma : 0.0;
+
+        std::ostringstream msg;
+        msg << std::fixed << std::setprecision(6)
+            << "bore-hole HPGe, " << c.label
+            << ": full=" << res_full.full_energy_peak_efficiency
+            << " +/- " << res_full.fep_uncertainty
+            << "  fep=" << res_fep.full_energy_peak_efficiency
+            << " +/- " << res_fep.fep_uncertainty
+            << std::setprecision(2)
+            << "  diff=" << pct_diff << "%"
+            << "  (" << n_sigma << " sigma)";
+        BOOST_TEST_MESSAGE(msg.str());
+        log_result(msg.str());
+
+        BOOST_CHECK_GT(res_fep.full_energy_peak_efficiency, 0.0);
+        BOOST_CHECK_LT(diff, 5.0 * sigma + 1e-6);
+    }
+}
+
+// Scattering on the way in, at low energy, through a dead layer and an endcap.
+// FEP-only transport carries absorption out there as a weight and SAMPLES the
+// scatters (fep_only_entry), and two things have to be right for it to match
+// full transport:
+//
+//   * A photon that Rayleigh-scatters part-way through a layer is attenuated up
+//     to the scatter point and then, re-traced along its new direction, over the
+//     rest of the layer -- once.  Charging the whole layer before the scatter as
+//     well costs 1.3-1.6% of the peak at 60 keV behind 0.7 mm of dead germanium,
+//     where a tenth of the photons Rayleigh-scatter in a layer that absorbs half
+//     of them.  The NARROW window isolates this.
+//   * A Compton scatter out there is not automatically a loss: one that takes
+//     less than the full-energy window still lands in the peak, and full
+//     transport counts it.  Treating every such scatter as absorption costs
+//     0.2-0.5% at 60-122 keV with the default 0.75 keV window and ~2% at 3 keV.
+//     The WIDE window makes this the dominant effect.
+BOOST_AUTO_TEST_CASE(fep_matches_full_mode_low_energy_behind_dead_layer) {
+    Material ge = make_HPGe();
+    Material al = make_Aluminum();
+
+    for (const double window_keV : {0.05, 3.0}) {
+        EfficiencyResult res[2];   // [0] full, [1] FEP-only
+        for (int fep_only = 0; fep_only < 2; ++fep_only) {
+            EfficiencyCalculator calc;
+            calc.set_fep_window_keV(window_keV);
+            calc.set_detector(&ge, CylinderDims{2.915, 6.89});
+            calc.set_bore_hole(0.495, 5.54, /*rounded_tip=*/true);
+            calc.set_dead_layer(0.07, 0.07, 0.0);
+            calc.add_attenuator(&al, 0.1, 0.1, 0.0, 6.89);
+            calc.set_point_source(Eigen::Vector3d(0.0, 0.0, -25.0));
+            calc.enable_fep_only_mode(fep_only == 1);
+            res[fep_only] = calc.compute(precision_config(59.5, 0.001));
+        }
+
+        const double sigma = std::hypot(res[0].fep_uncertainty, res[1].fep_uncertainty);
+        const double diff = std::abs(res[0].full_energy_peak_efficiency -
+                                     res[1].full_energy_peak_efficiency);
+        const double pct_diff = 100.0 * (res[1].full_energy_peak_efficiency
+                                         - res[0].full_energy_peak_efficiency)
+                                / res[0].full_energy_peak_efficiency;
+
+        std::ostringstream msg;
+        msg << std::fixed << std::setprecision(7)
+            << "housed HPGe 59.5 keV, " << std::setprecision(2) << window_keV
+            << " keV window: full=" << std::setprecision(7)
+            << res[0].full_energy_peak_efficiency << " +/- " << res[0].fep_uncertainty
+            << "  fep=" << res[1].full_energy_peak_efficiency
+            << " +/- " << res[1].fep_uncertainty
+            << std::setprecision(2)
+            << "  diff=" << pct_diff << "%"
+            << "  (" << (sigma > 0.0 ? diff / sigma : 0.0) << " sigma)";
+        BOOST_TEST_MESSAGE(msg.str());
+        log_result(msg.str());
+
+        BOOST_CHECK_LT(diff, 5.0 * sigma + 1e-9);
+    }
+}
+
+// Scattering on the way out of the source.  A photon that Rayleigh-scatters, or
+// Compton-scatters for less than the window, in a source shield or the source's
+// own material still makes the peak, from a new direction and over a longer
+// path out.  FEP-only follows those photons (SourceGeometry::
+// fep_only_scattered_walk, emitting over the whole sphere so that photons
+// turned toward the detector count); treating them as carrying straight on read
+// 1.4% high at 59.5 keV behind 2 mm of iron and 2.5% behind 3 mm.  0.1% per run.
+BOOST_AUTO_TEST_CASE(fep_matches_full_mode_scattering_in_the_source) {
+    const Material nai = make_NaI();
+    const Material fe = make_Iron();
+    const Material water = make_Water();
+
+    for (int which = 0; which < 2; ++which) {
+        EfficiencyResult res[2];   // [0] full, [1] FEP-only
+        for (int fep_only = 0; fep_only < 2; ++fep_only) {
+            EfficiencyCalculator calc;
+            calc.set_fep_window_keV(kTestFepWindowKeV);
+            calc.set_detector(&nai, CylinderDims{3.81, 7.62});
+            if (which == 0) {
+                calc.set_point_source(Eigen::Vector3d(0.0, 0.0, -10.0));
+                calc.add_source_shield(&fe, 0.2);
+            } else {
+                calc.set_cylindrical_source(Eigen::Vector3d(0.0, 0.0, -6.0), 4.0, 4.0);
+                calc.set_source_material(&water);
+            }
+            calc.enable_fep_only_mode(fep_only == 1);
+            res[fep_only] = calc.compute(precision_config(59.5, 0.001));
+        }
+
+        const double sigma = std::hypot(res[0].fep_uncertainty, res[1].fep_uncertainty);
+        const double diff = std::abs(res[0].full_energy_peak_efficiency -
+                                     res[1].full_energy_peak_efficiency);
+        const double pct_diff = 100.0 * (res[1].full_energy_peak_efficiency
+                                         - res[0].full_energy_peak_efficiency)
+                                / res[0].full_energy_peak_efficiency;
+
+        std::ostringstream msg;
+        msg << (which == 0 ? "59.5 keV behind 2 mm Fe" : "59.5 keV, water cylinder")
+            << std::fixed << std::setprecision(7)
+            << ": full=" << res[0].full_energy_peak_efficiency << " +/- " << res[0].fep_uncertainty
+            << "  fep=" << res[1].full_energy_peak_efficiency << " +/- " << res[1].fep_uncertainty
+            << std::setprecision(2)
+            << "  diff=" << pct_diff << "%"
+            << "  (" << (sigma > 0.0 ? diff / sigma : 0.0) << " sigma)";
+        BOOST_TEST_MESSAGE(msg.str());
+        log_result(msg.str());
+
+        BOOST_CHECK_LT(diff, 5.0 * sigma + 1e-9);
     }
 }
 

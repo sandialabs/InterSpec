@@ -1355,13 +1355,13 @@ std::shared_ptr<DetectorPeakResponse> DrfSelect::parseInterSpecRelEffCsvFile( co
 
 
 
-void DrfSelect::updateLastUsedTimeOrAddToDb( std::shared_ptr<DetectorPeakResponse> drf,
+bool DrfSelect::updateLastUsedTimeOrAddToDb( std::shared_ptr<DetectorPeakResponse> drf,
                                                 long long db_user_id,
                                                 std::shared_ptr<DataBaseUtils::DbSession> sql,
                                                 const bool appearance_is_authoritative )
 {
   if( !drf || !sql )
-    return;
+    return false;
   
   try
   {
@@ -1387,6 +1387,12 @@ void DrfSelect::updateLastUsedTimeOrAddToDb( std::shared_ptr<DetectorPeakRespons
       if( !same_look && (new_look || appearance_is_authoritative) )
         (*iter).modify()->setAppearance( new_look );
 
+      // Nor the pile-up resolving time, which Make Detector Response or the detector editor may have
+      //  set - on the same terms as the appearance.
+      const optional<DetectorPeakResponse::PileupResolvingTime> &new_tau = drf->pileupResolvingTime();
+      if( ((*iter)->pileupResolvingTime() != new_tau) && (new_tau || appearance_is_authoritative) )
+        (*iter).modify()->setPileupResolvingTime( new_tau );
+
       (*iter).modify()->updateLastUsedTimeToNow();
       ++nupdated;
     }//
@@ -1408,8 +1414,11 @@ void DrfSelect::updateLastUsedTimeOrAddToDb( std::shared_ptr<DetectorPeakRespons
   }catch( std::exception &e )
   {
     passMessage( "Error writing DetectorPeakResponse to DB: " + std::string(e.what()), WarningWidget::WarningMsgHigh );
+    return false;
   }//try / catch
-}//void updateLastUsedTimeOrAddToDb(...)
+
+  return true;
+}//bool updateLastUsedTimeOrAddToDb(...)
 
 
 
@@ -3360,7 +3369,11 @@ void DrfSelect::startScan()
   m_scanLocations = make_shared<const vector<DrfLibrary::Location>>( request.locations );
   m_locationStatuses.reset();
   updateLocationsPage();
-  request.sql = m_sql;
+  // The scan (and the suggestions) run on a worker thread, so get a database session of their own: Dbo
+  //  sessions (and their pointers) are not thread safe.
+  const shared_ptr<DataBaseUtils::DbSession> worker_sql
+                     = m_sql ? make_shared<DataBaseUtils::DbSession>( *m_sql ) : nullptr;
+  request.sql = worker_sql;
   request.dbUserId = m_interspec->user() ? m_interspec->user().id() : -1;
   request.cancel = m_scanCancel;
 
@@ -3378,7 +3391,7 @@ void DrfSelect::startScan()
   }
   info.inUse = m_inUse ? make_shared<const DetectorPeakResponse>( *m_inUse ) : nullptr;
   info.gadrasPaths = gadrasDrfSearchPaths( m_interspec );
-  info.sql = m_sql;
+  info.sql = worker_sql;
   info.userId = request.dbUserId;
 
   const WidgetUtils::WidgetHandle self( this );
@@ -3570,7 +3583,9 @@ void DrfSelect::selectEntry( const std::string &entryId )
         //  session thread, keeping only the result for the detector still picked.
         const uint64_t generation = m_loadGeneration;
         const DrfLibrary::Entry entry_copy = *entry;
-        const shared_ptr<DataBaseUtils::DbSession> sql = m_sql;
+        // A database session of the worker's own: Dbo sessions (and their pointers) are not thread safe.
+        const shared_ptr<DataBaseUtils::DbSession> sql
+                                   = m_sql ? make_shared<DataBaseUtils::DbSession>( *m_sql ) : nullptr;
         const WidgetUtils::WidgetHandle self( this );
         struct Loaded
         {

@@ -28,6 +28,7 @@
 #include <regex>
 #include <deque>
 #include <limits>
+#include <cstdint>
 #include <fstream>
 #include <algorithm>
 
@@ -39,6 +40,7 @@
 #include <Wt/WLabel.h>
 #include <Wt/WTable.h>
 #include <Wt/WAnchor.h>
+#include <Wt/WTimer.h>
 #include <Wt/WServer.h>
 #include <Wt/WPainter.h>
 #include <Wt/WResource.h>
@@ -48,6 +50,7 @@
 #include <Wt/WSvgImage.h>
 
 #include <Wt/WTemplate.h>
+#include <Wt/WProgressBar.h>
 #include <Wt/WTextArea.h>
 #include <Wt/WTableCell.h>
 #include <Wt/WFormWidget.h>
@@ -61,6 +64,7 @@
 #include <Wt/WPopupWidget.h>
 #include <Wt/Http/Response.h>
 #include <Wt/WDoubleSpinBox.h>
+#include <Wt/WDoubleValidator.h>
 #include <Wt/WRegExpValidator.h>
 #include <Wt/WSuggestionPopup.h>
 
@@ -92,6 +96,7 @@
 #include "InterSpec/MakeDrfChart.h"
 #include "InterSpec/DrfChart.h"
 #include "InterSpec/CeeLoUtils.h"
+#include "InterSpec/SumPeakUtils.h"
 #include "InterSpec/MakeDrfCalc.h"
 #include "InterSpec/SimpleDialog.h"
 #include "InterSpec/SwitchCheckbox.h"
@@ -103,6 +108,7 @@
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/DataBaseUtils.h"
 #include "InterSpec/MakeDrfSrcDef.h"
+#include "InterSpec/MakeDrfPeakEditWindow.h"
 #include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/ShieldingSelect.h"
 #include "InterSpec/SpecMeasManager.h"
@@ -141,8 +147,9 @@ namespace
   struct BlockSourceUpdates
   {
     bool &m_flag;
-    BlockSourceUpdates( bool &flag ) : m_flag( flag ){ m_flag = true; }
-    ~BlockSourceUpdates(){ m_flag = false; }
+    const bool m_was;  //so one inside another leaves the outer one's block in place
+    BlockSourceUpdates( bool &flag ) : m_flag( flag ), m_was( flag ){ m_flag = true; }
+    ~BlockSourceUpdates(){ m_flag = m_was; }
   };//struct BlockSourceUpdates
 
 
@@ -234,76 +241,6 @@ namespace
   }//source_info_from_lib_file(...)
 
 
-  /** Returns the distance given after an '@' in a spectrum title, or -1.0 if the title doesnt
-   have one.
-
-   The spacing around the '@', and between the value and its units, is arbitrary, and any text
-   trailing the distance is ignored, so for example all of "U-232 @ 100 cm, H=100 cm",
-   "60Co,58.599uCi @ 100cm H=83.5cm", and "Cs137@1m 50cm" give their distance.
-   */
-  double distance_from_spectrum_title( const std::string &title )
-  {
-    // PhysicalUnits::sm_distanceRegex is anchored to match an entire string; strip the anchors so
-    //  we can search for the distance embedded in the title.
-    string dist_regex = PhysicalUnits::sm_distanceRegex;
-    SpecUtils::ireplace_all( dist_regex, "^", "" );
-    SpecUtils::ireplace_all( dist_regex, "$", "" );
-
-    try
-    {
-      const std::regex expr( "@\\s*(" + dist_regex + ")", std::regex::icase );
-
-      std::smatch mtch;
-      if( !std::regex_search( title, mtch, expr ) )
-        return -1.0;
-
-      const double distance = PhysicalUnits::stringToDistance( mtch[1].str() );
-      if( (distance > 0.0) && !IsNan(distance) && !IsInf(distance) )
-        return distance;
-    }catch( std::exception & )
-    {
-      //stringToDistance(...) can throw, though shouldnt, given the regex matched
-    }
-
-    return -1.0;
-  }//distance_from_spectrum_title(...)
-
-
-  //ToDo: this function is also implemented in SpecFileQueryWidget.cpp - should
-  //      put in the same place
-  void output_csv_field( std::ostream &out, std::string s)
-  {
-    //adapted from http://darrendev.blogspot.com/2009/11/escaping-csv-in-c.html 20160623
-    //There are two escaping rules for each field in a comma-separated value row:
-    //  1. Change each double quote to two double quotes.
-    //  2. Surround with double quotes if the field contains a comma or double quote.
-    
-    //ToDo: see if this agrees with boost::io::quoted(...)
-    
-    if( s.find('"') != std::string::npos ) //Escape double-quotes
-    {
-      std::string::size_type pos = 0;
-      while( 1 )
-      {
-        pos = s.find( '"', pos );
-        if( pos == std::string::npos )
-          break;
-        s.replace(pos,1,"\"\"");
-        pos += 2; //Need to skip over those two quotes, to avoid an infinite loop!
-      }
-      
-      out << '"' << s << '"';
-    }else if( s.find(',') != std::string::npos
-             || s.find('\n') != std::string::npos
-             || s.find('\r') != std::string::npos )  //Need to surround with "..."
-    {
-      out << '"' << s << '"';
-    }else
-      out << s;
-  }//output_csv_field
-  
-  
-  
   /** Class to download either a N42-2012, or PCF file. */
   class CalFileDownloadResource : public Wt::WResource
   {
@@ -391,55 +328,6 @@ namespace
         calfile->write_2012_N42( response.out() );
     }
   };//class CalFileDownloadResource
-  
-  
-  /** Uncertainty of the efficiency equation at `energy` (in the equation's units); negative if it
-   can not be computed.  With the coefficient covariance (row-major) this is linear propagation;
-   without it, only the individual uncertainties are combined - which greatly overstates it, since
-   the coefficients are strongly correlated. */
-  float effEqnUncert( const float energy, vector<float> coefs, const vector<float> &uncerts,
-                      const vector<float> &cov )
-  {
-    assert( coefs.size() == uncerts.size() );
-    
-    const float eff = DetectorPeakResponse::expOfLogPowerSeriesEfficiency( energy, coefs );
-
-    if( cov.size() == coefs.size()*coefs.size() )
-    {
-      const double uncert = DetectorPeakResponse::expOfLogPowerSeriesEfficiencyUncert( energy, coefs, cov );
-      return (uncert >= 0.0) ? static_cast<float>( uncert ) : -999.9f;
-    }
-    
-    double neguncert = 0.0, posuncert = 0.0;
-    
-    for( size_t i = 0; i < uncerts.size(); ++i )
-    {
-      const float orig = coefs[i];
-      coefs[i] = orig + uncerts[i];
-      const double plus = DetectorPeakResponse::expOfLogPowerSeriesEfficiency( energy, coefs ) - eff;
-      coefs[i] = orig - uncerts[i];
-      const double minus = DetectorPeakResponse::expOfLogPowerSeriesEfficiency( energy, coefs ) - eff;
-      coefs[i] = orig;
-      if( plus > 0.0 )
-        posuncert += plus*plus;
-      else
-        neguncert += plus*plus;
-      if( minus > 0.0 )
-        posuncert += minus*minus;
-      else
-        neguncert += minus*minus;
-    }//for( size_t i = 0; i < uncerts.size(); ++i )
-    
-    posuncert = sqrt(posuncert);
-    neguncert = sqrt(neguncert);
-    
-    if( IsNan(posuncert) || IsInf(posuncert)
-       || IsNan(neguncert) || IsInf(neguncert) )
-      return -999.9f;
-    
-    return 0.5f*(posuncert + neguncert);
-  }//float effEqnUncert(...)
-  
   
   
   /** Class to downlaod CSV that contains info fit for. */
@@ -737,6 +625,8 @@ namespace
           case PeakDef::SourceGammaType::XrayGamma:
             gammatype = " (x-ray)";
             break;
+          case PeakDef::SourceGammaType::SumPeak:   //has no nuclearTransition()
+            break;
         }//switch( m_peak->sourceGammaType() )
 
         snprintf( buffer, sizeof(buffer), "%s: %.2f keV peak with %.1f cps for %.2f keV gamma%s.",
@@ -786,12 +676,6 @@ namespace
       m_useForEffCb->setChecked( use );
       if( m_userBr )
         m_userBr->setHidden( !use || m_isBackground );
-   
-#ifndef _WIN32
-#warning "Use peak model (after modding it) to set whether to use intrinsic eff or not"
-#endif
-      //m_peakModel->setUseForDrfIntrinsicEffFit( use );
-      //m_peakModel->setData( )
     }
     
     void setIsBackground( const bool back )
@@ -944,7 +828,10 @@ namespace
     WCheckBox *m_background;
     WText *m_backgroundTxt;
     WCheckBox *m_allNoneSome;
+    WText *m_peakCountTxt;  ///< "(using N of M peaks)", in the title bar, after the title
     Wt::Signal<> m_srcInfoUpdated;
+    Wt::Signal<DrfPeak *> m_peakPreviewShown;
+    Wt::Signal<DrfSpecFileSample *> m_editPeaksRequested;
     DetectorPeakResponse::EffGeometryType m_geometry_type;
 
     /** The spectrum the peaks are of - the sum over the sample numbers and detectors, if more than one. */
@@ -967,10 +854,10 @@ namespace
             title = m->title();
         }//
       }//for( const int sample : samples )
-      
-      
-      string filename = m_meas->filename();
-      filename = SpecUtils::filename( filename );
+
+      // The title is XHTML: escape the spectrum title and file name, which could have '&', '<', etc.
+      title = Wt::Utils::htmlEncode( title );
+      const string filename = Wt::Utils::htmlEncode( SpecUtils::filename( m_meas->filename() ) );
       if( m_meas->sample_numbers().size()==1 && !title.empty() )
       {
         title = filename + (filename.empty() ? "" : ": ") + title;
@@ -1006,7 +893,11 @@ namespace
         npeaksused += ((p && p->useForEffFit()) ? 1 : 0);
       }
       
-      title += WString::tr("dsfs-using-num-peaks").arg(npeaksused).arg(npeaks).toUTF8();
+      const WString peakCount = WString::tr("dsfs-using-num-peaks").arg(npeaksused).arg(npeaks);
+      if( m_peakCountTxt )
+        m_peakCountTxt->setText( peakCount );
+      else
+        title += peakCount.toUTF8();
       
       if( m_allNoneSome )
       {
@@ -1019,6 +910,18 @@ namespace
       }//if( m_allNoneSome )
       
       setTitle( WString::fromUTF8(title) );
+
+      // A long title is cut short with an ellipsis (see MakeDrf.css), so give it the whole thing as
+      //  a tooltip.  WPanel doesnt expose its title widget, but it is the title bar's only other WText.
+      for( WWidget *w : titleBarWidget()->children() )
+      {
+        WText * const titleTxt = dynamic_cast<WText *>( w );
+        if( titleTxt && (titleTxt != m_peakCountTxt) )
+        {
+          titleTxt->addStyleClass( "DrfSpecFileSampleTitle" );
+          titleTxt->setToolTip( WString::fromUTF8( plainTitle() ) + peakCount, Wt::TextFormat::Plain );
+        }
+      }//for( WWidget *w : titleBarWidget()->children() )
     }//void updateTitle()
     
     
@@ -1053,6 +956,7 @@ namespace
       m_background( nullptr ),
       m_backgroundTxt( nullptr ),
       m_allNoneSome( nullptr ),
+      m_peakCountTxt( nullptr ),
       m_geometry_type( DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic )
     {
       const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
@@ -1092,20 +996,17 @@ namespace
       const vector<string> &detnames = meas->detector_names();
       for( const int sample : samples )
       {
-        double sample_realtime = 0.0;
         for( const string &detname : detnames )
         {
           shared_ptr<const SpecUtils::Measurement> m = meas->measurement( sample, detname );
           if( m && !m->title().empty() )
             title = m->title();
-          if( m && m->num_gamma_channels() > 5 )
-          {
-            m_livetime += m->live_time();
-            sample_realtime = std::max( sample_realtime, static_cast<double>(m->real_time()) );
-          }
-        }//
-        m_realtime += sample_realtime;
+        }//for( const string &detname : detnames )
       }//for( const int sample : samples )
+
+      const MakeDrfCalc::SampleTimes times = MakeDrfCalc::sampleTimes( *meas, samples, detnames );
+      m_livetime = times.liveTime;
+      m_realtime = times.realTime;
       
       std::shared_ptr<const SpecUtils::Measurement> summed_meas;
       if( samples.size()==1 && detnames.size()==1 )
@@ -1119,19 +1020,11 @@ namespace
       int npeaks = 0;
       for( auto peak : *peaks )
       {
-        // Wt4: the DrfPeak ctor ignores its (commented-out) parent arg, so `new DrfPeak(...)`
-        //  would be orphaned (leaked + never rendered).  addNew<> constructs and parents it to m_peaks.
-        DrfPeak *p = m_peaks->addNew<DrfPeak>( peak, m_livetime, summed_meas );
+        addPeakRow( peak, npeaks );
         ++npeaks;
-        p->m_useForEffCb->changed().connect( this, &DrfSpecFileSample::refreshSourcesVisible );
-        if( p->m_userBr )
-        {
-          p->m_userBr->changed().connect( this, &DrfSpecFileSample::refreshSourcesVisible );
-          p->m_userBr->enterPressed().connect( this, &DrfSpecFileSample::refreshSourcesVisible );
-        }
       }//for( auto peak : *peaks )
-      
-      
+
+
       if( npeaks > 1 )
       {
         m_allNoneSome = titleBarWidget()->addNew<WCheckBox>( WString::tr("dsfs-all-peaks-cb") );
@@ -1140,7 +1033,15 @@ namespace
         m_allNoneSome->checked().connect( this, &DrfSpecFileSample::handleUserToggleAllNoneSum );
         m_allNoneSome->unChecked().connect( this, &DrfSpecFileSample::handleUserToggleAllNoneSum );
       }
-      
+
+      WPushButton *editPeaksBtn = titleBarWidget()->addNew<WPushButton>( WString::tr("dsfs-edit-peaks-btn") );
+      editPeaksBtn->setStyleClass( "LinkBtn DrfSpecFileEditPeaksBtn" );
+      editPeaksBtn->clicked().preventPropagation();
+      editPeaksBtn->clicked().connect( this, [this](){ m_editPeaksRequested.emit( this ); } );
+
+      m_peakCountTxt = titleBarWidget()->addNew<WText>();
+      m_peakCountTxt->addStyleClass( "DrfSpecFileSampleCount" );
+
       
       refreshSourcesVisible();
       
@@ -1153,6 +1054,17 @@ namespace
         assert( srcdef );
         assert( srcdef->nuclide() );
         assert( !srcdef->nuclide()->isStable() );
+        
+        // A characterization file records everything about its sources (see
+        //  MakeDrfCalc::assembleCalFile); remarks and titles are for files that do not.
+        for( const MakeDrfCalc::CalFileSource &recorded : MakeDrfCalc::calFileSources( *meas, samples ) )
+        {
+          if( recorded.spec.nuclide == srcdef->nuclide() )
+          {
+            srcdef->setFromSourceSpec( recorded.spec );
+            return;
+          }
+        }//for( loop over the sources the file records for these samples )
         
         string shielding;
         boost::posix_time::ptime activityDate;
@@ -1184,7 +1096,7 @@ namespace
             //  "60Co,58.599uCi @ 100cm H=83.5cm"   (the H=... measurement height is not used)
             //  "Background, H=100 cm"              (no distance)
             if( title_distance <= 0.0 )
-              title_distance = distance_from_spectrum_title( spectitle );
+              title_distance = MakeDrfCalc::distanceFromSpectrumTitle( spectitle );
             
             //ToDo: make this more robust for finding end of the nuclide, like requiring both numbers and letters.
             
@@ -1453,6 +1365,7 @@ namespace
       }//for( auto w : m_peaks->children() )
       
       refreshSourcesVisible();
+      storeUseFlags();
     }//void handleUserToggleAllNoneSum()
     
     void setIsEffGeometryType( const DetectorPeakResponse::EffGeometryType type )
@@ -1489,7 +1402,21 @@ namespace
           nucToWidget[p->nuclide()] = p;
       }
       
-      for( auto n : selectedNucs )
+      // The sources the file records for this spectrum get a widget too, hidden while none of their
+      //  peaks are used: so a save keeps them (the spectrum may be one left out of the fit), and
+      //  using one of their peaks starts from what the file says, not a blank source
+      set<const SandiaDecay::Nuclide *> wantedNucs = selectedNucs;
+      map<const SandiaDecay::Nuclide *,MakeDrfCalc::SourceSpec> recorded;
+      for( const MakeDrfCalc::CalFileSource &source : MakeDrfCalc::calFileSources( *m_meas, m_samples ) )
+      {
+        if( source.spec.nuclide && !isBackground() )
+        {
+          recorded.emplace( source.spec.nuclide, source.spec );
+          wantedNucs.insert( source.spec.nuclide );
+        }
+      }//for( loop over the sources the file records )
+      
+      for( auto n : wantedNucs )
       {
         if( !nucToWidget.count(n) )
         {
@@ -1512,11 +1439,14 @@ namespace
           //  (leaked + never rendered).  addNew<> constructs and parents it to m_sources.
           MakeDrfSrcDef *src = m_sources->addNew<MakeDrfSrcDef>( n, measDate );
           src->setIsEffGeometryType( static_cast<int>(m_geometry_type) );
+          const auto pos = recorded.find( n );
+          if( pos != end(recorded) )
+            src->setFromSourceSpec( pos->second );
           src->updated().connect( this, [this](){ m_srcInfoUpdated.emit(); } );
           
           nucToWidget[n] = src;
         }//if( we dont have a source widget for a nuclide )
-      }//for( auto n : selectedNucs )
+      }//for( auto n : wantedNucs )
       
       for( auto &p : nucToWidget )
         p.second->setHidden( !selectedNucs.count(p.first) );
@@ -1623,6 +1553,140 @@ namespace
 
     std::shared_ptr<const SpecUtils::Measurement> summedMeasurement() const { return m_summedMeas; }
 
+    /** The file the peaks are of; non-const, as the peaks may be edited in it. */
+    std::shared_ptr<SpecMeas> fileMeasurement() { return m_meas; }
+
+    /** Emitted when the preview chart of one of the peaks is shown. */
+    Wt::Signal<DrfPeak *> &peakPreviewShown() { return m_peakPreviewShown; }
+
+    /** Emitted when the user clicks to edit this sample's peaks. */
+    Wt::Signal<DrfSpecFileSample *> &editPeaksRequested() { return m_editPeaksRequested; }
+
+
+    /** Adds a row for `peak`, at position `index` among the peak rows. */
+    DrfPeak *addPeakRow( const shared_ptr<const PeakDef> &peak, const int index )
+    {
+      // Wt4: the DrfPeak ctor ignores its (commented-out) parent arg; insertNew<> constructs and
+      //  parents it to m_peaks.
+      DrfPeak *p = m_peaks->insertNew<DrfPeak>( index, peak, m_livetime, m_summedMeas );
+      p->m_useForEffCb->changed().connect( this, &DrfSpecFileSample::refreshSourcesVisible );
+      p->m_useForEffCb->changed().connect( this, &DrfSpecFileSample::storeUseFlags );
+      if( p->m_userBr )
+      {
+        p->m_userBr->changed().connect( this, &DrfSpecFileSample::refreshSourcesVisible );
+        p->m_userBr->enterPressed().connect( this, &DrfSpecFileSample::refreshSourcesVisible );
+        p->setIsBackground( m_background->isChecked() );
+      }
+      p->m_peakPreviewShow.connect( this, [this]( DrfPeak *shown ){ m_peakPreviewShown.emit( shown ); } );
+
+      return p;
+    }//DrfPeak *addPeakRow(...)
+
+
+    /** Brings the peak rows up to date with the peaks in the file, after they were edited (see
+     MakeDrfPeakEditWindow), then re-fits.
+
+     Edits replace peaks (refits, ROI changes), so a row whose peak is gone takes the new peak it
+     became: one with the same source (down to the gamma line), within the row's old ROI - keeping
+     whether it is used, and any branching ratio entered.  Rows with no such peak are removed (e.g.,
+     the ROI was dragged to nothing, or narrowed so a peak was dropped from it).
+     */
+    void syncPeaksFromFile()
+    {
+      const shared_ptr<const SpecMeas> const_meas = m_meas;
+      const shared_ptr<const deque<shared_ptr<const PeakDef>>> file_peaks = const_meas->peaks( m_samples );
+      vector<shared_ptr<const PeakDef>> unclaimed;
+      if( file_peaks )
+        unclaimed.insert( end(unclaimed), begin(*file_peaks), end(*file_peaks) );
+
+      const vector<DrfPeak *> rows = peaks();
+      vector<DrfPeak *> unmatched_rows;
+      for( DrfPeak *row : rows )
+      {
+        const auto pos = std::find( begin(unclaimed), end(unclaimed), row->m_peak );
+        if( pos != end(unclaimed) )
+          unclaimed.erase( pos );
+        else
+          unmatched_rows.push_back( row );
+      }//for( DrfPeak *row : rows )
+
+      // The energy of the line a peak is assigned to; negative if none.
+      auto line_energy = []( const PeakDef &p ) -> double {
+        try
+        {
+          return p.hasSourceGammaAssigned() ? p.gammaParticleEnergy() : -1.0;
+        }catch( std::exception & )
+        {
+          return -1.0;
+        }
+      };
+
+      // Every (row, peak) pairing that could be right, closest first: a row cant then take the new
+      //  peak of a neighbor that is nearer to that neighbor than to it.
+      struct Pairing
+      {
+        double dist;
+        size_t row, peak;
+      };
+
+      vector<Pairing> pairings;
+      for( size_t row_index = 0; row_index < unmatched_rows.size(); ++row_index )
+      {
+        const PeakDef &old_peak = *unmatched_rows[row_index]->m_peak;
+        const double old_line = line_energy( old_peak );
+
+        for( size_t peak_index = 0; peak_index < unclaimed.size(); ++peak_index )
+        {
+          const PeakDef &p = *unclaimed[peak_index];
+          if( (p.parentNuclide() == old_peak.parentNuclide())
+             && (p.xrayElement() == old_peak.xrayElement())
+             && (p.reaction() == old_peak.reaction())
+             && (p.sourceGammaType() == old_peak.sourceGammaType())
+             && (fabs( line_energy(p) - old_line ) < 0.01)
+             && (p.mean() >= old_peak.lowerX()) && (p.mean() <= old_peak.upperX()) )
+          {
+            pairings.push_back( { fabs( p.mean() - old_peak.mean() ), row_index, peak_index } );
+          }
+        }//for( loop over unclaimed peaks )
+      }//for( loop over unmatched rows )
+
+      std::stable_sort( begin(pairings), end(pairings),
+                        []( const Pairing &lhs, const Pairing &rhs ){ return lhs.dist < rhs.dist; } );
+
+      vector<bool> row_matched( unmatched_rows.size(), false ), peak_taken( unclaimed.size(), false );
+      for( const Pairing &pairing : pairings )
+      {
+        if( row_matched[pairing.row] || peak_taken[pairing.peak] )
+          continue;
+
+        unmatched_rows[pairing.row]->setPeak( unclaimed[pairing.peak] );
+        row_matched[pairing.row] = peak_taken[pairing.peak] = true;
+      }//for( const Pairing &pairing : pairings )
+
+      for( size_t row_index = 0; row_index < unmatched_rows.size(); ++row_index )
+      {
+        if( !row_matched[row_index] )
+          m_peaks->removeWidget( unmatched_rows[row_index] );
+      }
+
+      // Peaks no row took - e.g., ones a Cancel put back after their rows were removed - get a row,
+      //  in order of energy
+      for( size_t peak_index = 0; peak_index < unclaimed.size(); ++peak_index )
+      {
+        if( peak_taken[peak_index] )
+          continue;
+
+        const shared_ptr<const PeakDef> &peak = unclaimed[peak_index];
+        const vector<DrfPeak *> current = peaks();
+        int index = 0;
+        while( (index < static_cast<int>(current.size())) && (current[index]->m_peak->mean() < peak->mean()) )
+          ++index;
+        addPeakRow( peak, index );
+      }//for( loop over unclaimed peaks )
+
+      refreshSourcesVisible(); //updates the title, and emits m_srcInfoUpdated, so the fit is redone
+    }//void syncPeaksFromFile()
+
 
     /** A plain-text title for the sample (no markup): #locationLabel, then the spectrum title, if any. */
     std::string plainTitle() const
@@ -1690,7 +1754,58 @@ namespace
 
       return true;
     }//bool replacePeaks(...)
-    
+
+
+    /** Records whether each peak of a source is used for the efficiency on the peak itself
+     (PeakDef::useForDrfIntrinsicEffFit), in the file, so the choice is there when Make Detector
+     Response is opened again, and in the saved session.  A peak with no nuclide is left as it is:
+     it needs a branching ratio entered here, which is not kept anyway.
+     */
+    void storeUseFlags()
+    {
+      map<shared_ptr<const PeakDef>,shared_ptr<const PeakDef>> old_to_new;
+      for( DrfPeak *peakw : peaks() )
+      {
+        const shared_ptr<const PeakDef> &peak = peakw->m_peak;
+        if( !peak || !peak->parentNuclide() || !peak->nuclearTransition()
+            || (peak->useForDrfIntrinsicEffFit() == peakw->useForEffFit()) )
+          continue;
+
+        const shared_ptr<PeakDef> changed = make_shared<PeakDef>( *peak );
+        changed->setUseForDrfIntrinsicEffFit( peakw->useForEffFit() );
+        old_to_new[peak] = changed;
+      }//for( DrfPeak *peakw : peaks() )
+
+      if( old_to_new.empty() )
+        return;
+
+      // The displayed foreground's peaks are changed in its PeakModel, in place: nothing displayed
+      //  shows the flag, so the chart, and an editor open on a peak, are left be
+      InterSpec * const viewer = InterSpec::instance();
+      const shared_ptr<PeakModel> peak_model = viewer ? viewer->peakModel() : nullptr;
+      const bool is_foreground = peak_model
+                  && (viewer->measurment( SpecUtils::SpectrumType::Foreground ) == m_meas)
+                  && (viewer->displayedSamples( SpecUtils::SpectrumType::Foreground ) == m_samples);
+      if( !is_foreground )
+      {
+        replacePeaks( old_to_new, nullptr );
+        return;
+      }
+
+      for( DrfPeak *peakw : peaks() )
+      {
+        if( !old_to_new.count( peakw->m_peak ) )
+          continue;
+        try
+        {
+          peakw->setPeak( peak_model->setPeakUseForDrfIntrinsicEff( peakw->m_peak, peakw->useForEffFit() ) );
+        }catch( std::exception &e )
+        {
+          cerr << "DrfSpecFileSample::storeUseFlags: " << e.what() << endl;
+        }
+      }//for( DrfPeak *peakw : peaks() )
+    }//void storeUseFlags()
+
   };//class DrfSpecFileSample
   
   
@@ -1732,9 +1847,9 @@ namespace
         addStyleClass( "SingleSample" );
       }else
       {
-        auto t = WString::fromUTF8( meas->filename() );
-        if( !t.empty() )
-          setTitle( t );
+        const string filename = meas->filename();
+        if( !filename.empty() )
+          setTitle( WString::fromUTF8( Wt::Utils::htmlEncode( filename ) ) ); //the title is XHTML
       }
     }//DrfSpecFile(...)
     
@@ -1857,6 +1972,29 @@ MakeDrf::MakeDrf( InterSpec *viewer )
   m_effEqnUnits( nullptr ),
   m_effOptionGroup( nullptr ),
   m_airAttenuate( nullptr ),
+  m_summingCb( nullptr ),
+  m_summingTauRow( nullptr ),
+  m_summingTauEdit( nullptr ),
+  m_summingTauFit( nullptr ),
+  m_summingTauEntered(),
+  m_summingStatus( nullptr ),
+  m_summingResult(),
+  m_summingError(),
+  m_summingPending( false ),
+  m_bgMcResponse(),
+  m_bgMcKey(),
+  m_bgMcRunKey(),
+  m_bgMcError(),
+  m_bgMcRunId( 0 ),
+  m_bgMcRunning( false ),
+  m_bgMcCancel(),
+  m_bgMcProgress(),
+  m_bgMcDelay( nullptr ),
+  m_bgMcRow( nullptr ),
+  m_bgMcProgressBar( nullptr ),
+  m_bgMcText( nullptr ),
+  m_mcCurveDrf(),
+  m_mcCurveKey(),
   m_fitNeedsDataTxt( nullptr ),
   m_pfpPanel( nullptr ),
   m_chartRangeSet( false ),
@@ -1870,6 +2008,7 @@ MakeDrf::MakeDrf( InterSpec *viewer )
   m_numPeaksUsed( 0 ),
   m_peaksResolutionType( PeakFitUtils::CoarseResolutionType::Unknown ),
   m_storeAfterGenerationId( -1 ),
+  m_storeAfterFit( false ),
   m_fwhmFitId( 0 ),
   m_effEqnFitId( 0 ),
   m_fwhmEqnChi2( -999.9 ),
@@ -2000,6 +2139,24 @@ MakeDrf::MakeDrf( InterSpec *viewer )
   m_detSectionBody->addWidget( std::move(mcToolOwned) );
   m_mcTool->hide();  //diameter mode to start
 
+  // The quick Monte Carlo of the geometry made in the background (see #m_bgMcResponse), and how it
+  //  is coming along
+  m_bgMcRow = m_detSectionBody->addNew<WContainerWidget>();
+  m_bgMcRow->addStyleClass( "MakeDrfBgMcRow" );
+  m_bgMcText = m_bgMcRow->addNew<WText>( WString(), TextFormat::Plain );
+  m_bgMcText->addStyleClass( "FainterTxt MakeDrfSectionNote" );
+  m_bgMcProgressBar = m_bgMcRow->addNew<WProgressBar>();
+  m_bgMcProgressBar->addStyleClass( "MakeDrfBgMcProgress" );
+  m_bgMcProgressBar->setRange( 0.0, 100.0 );
+  m_bgMcProgressBar->hide();
+  HelpSystem::attachToolTipOn( m_bgMcRow, WString::tr("md-tt-bgmc"), showToolTips );
+  m_bgMcRow->hide();
+
+  m_bgMcDelay = addChild( std::make_unique<WTimer>() );
+  m_bgMcDelay->setSingleShot( true );
+  m_bgMcDelay->setInterval( std::chrono::milliseconds( 1500 ) );
+  m_bgMcDelay->timeout().connect( this, &MakeDrf::startBackgroundMc );
+
   // A detector file's geometry can be imported from "Diameter only" mode too; doing so switches to
   //  the geometry form, since a full geometry is the point.
   WPushButton *importGeomBtn = m_diameterDiv->addNew<WPushButton>( WString::tr("mmr-import-geom-btn") );
@@ -2077,6 +2234,46 @@ MakeDrf::MakeDrf( InterSpec *viewer )
   HelpSystem::attachToolTipOn( m_airAttenuate, WString::tr("md-tt-atten-for-air"), showToolTips,
                               HelpSystem::ToolTipPrefOverride::AlwaysShow );
 
+  // Coincidence summing in the calibration spectra (MakeDrfSumming.h): off by default
+  m_summingCb = m_effOptionGroup->addNew<WCheckBox>( WString::tr("md-summing-cb") );
+  m_summingCb->setChecked( false );
+  m_summingCb->setInline( false );
+  m_summingCb->addStyleClass( "SummingCorrCb" );
+  m_summingCb->checked().connect( this, &MakeDrf::handleSummingOptionsChanged );
+  m_summingCb->unChecked().connect( this, &MakeDrf::handleSummingOptionsChanged );
+  HelpSystem::attachToolTipOn( m_summingCb, WString::tr("md-tt-summing"), showToolTips,
+                              HelpSystem::ToolTipPrefOverride::AlwaysShow );
+
+  // One pile-up resolving time for the detector, optional: entered, or - when the spectra have sum
+  //  peaks it can be fit to - fit to them
+  m_summingTauRow = m_effOptionGroup->addNew<WContainerWidget>();
+  m_summingTauRow->addStyleClass( "SummingTauRow" );
+  m_summingTauRow->addNew<WText>( WString::tr("md-summing-tau-label") )->addStyleClass( "SummingTauLabel" );
+  m_summingTauEdit = m_summingTauRow->addNew<WLineEdit>();
+  m_summingTauEdit->addStyleClass( "SummingTauEdit" );
+  m_summingTauEdit->setAutoComplete( false );
+  m_summingTauEdit->setPlaceholderText( WString::tr("md-summing-tau-placeholder") );
+  auto tau_validator = std::make_shared<WDoubleValidator>( 0.0, 50.0 );
+  tau_validator->setMandatory( false );
+  m_summingTauEdit->setValidator( tau_validator );
+  m_summingTauEdit->changed().connect( this, &MakeDrf::handleSummingTauEdited );
+  m_summingTauEdit->enterPressed().connect( this, &MakeDrf::handleSummingTauEdited );
+  m_summingTauRow->addNew<WText>( WString::tr("md-summing-tau-units") )->addStyleClass( "SummingTauUnits" );
+  m_summingTauFit = m_summingTauRow->addNew<WCheckBox>( WString::tr("md-summing-tau-fit-n").arg( 0 ) );
+  m_summingTauFit->addStyleClass( "SummingTauFit" );
+  m_summingTauFit->setChecked( true );  //as the Activity/Shielding fit: fit when there is something to fit to
+  m_summingTauFit->checked().connect( this, &MakeDrf::handleSummingOptionsChanged );
+  m_summingTauFit->unChecked().connect( this, &MakeDrf::handleSummingOptionsChanged );
+  m_summingTauFit->hide();  //until there are sum peaks to fit to
+  HelpSystem::attachToolTipOn( m_summingTauRow, WString::tr("md-tt-summing-tau"), showToolTips,
+                              HelpSystem::ToolTipPrefOverride::AlwaysShow );
+  m_summingTauRow->hide();
+
+  m_summingStatus = m_effOptionGroup->addNew<WText>( WString(), TextFormat::Plain );
+  m_summingStatus->addStyleClass( "FainterTxt MakeDrfSectionNote SummingStatus" );
+  m_summingStatus->setInline( false );
+  m_summingStatus->hide();
+
   m_fitNeedsDataTxt = m_effOptionGroup->addNew<WText>( WString::tr("md-fit-needs-data") );
   m_fitNeedsDataTxt->addStyleClass( "FainterTxt MakeDrfSectionNote" );
   m_fitNeedsDataTxt->setInline( false );
@@ -2147,6 +2344,7 @@ MakeDrf::MakeDrf( InterSpec *viewer )
   m_chart = chartOwned.get();
   m_chart->addStyleClass( "MakeDrfChart" );
   m_chart->setKeepZoomOnUpdate( true );
+  m_chart->setShowUnusedPoints( PLOT_UNUSED_EFF_POINTS );
   m_chart->setMinimumSize( WLength::Auto, WLength(160, WLength::Unit::Pixel) );
 
   auto statusOwned = std::make_unique<WContainerWidget>();
@@ -2211,7 +2409,7 @@ MakeDrf::MakeDrf( InterSpec *viewer )
     // The divider between the chart and what is below it can be dragged.  Set once: setting it
     //  again would throw away the height the user dragged to.
     const int wh = m_interspec->renderedHeight();
-    const double chart_height = (wh > 100) ? std::clamp( 0.45*(0.95*wh - 110.0), 200.0, 420.0 ) : 300.0;
+    const double chart_height = (wh > 100) ? std::clamp( 0.45*(0.95*wh - 110.0), 200.0, 300.0 ) : 300.0;
     rightLayout->setResizable( 0, true );
     // Wt 4.15's flex layout JS replaces the `initialSize` setResizable() would give an item of a
     //  vertical layout with the widgets own height, so set that instead.
@@ -2228,6 +2426,8 @@ MakeDrf::MakeDrf( InterSpec *viewer )
   SpectraFileModel *measmodel = manager->model();
   
   vector<DrfSpecFile *> added;
+  shared_ptr<const SpecMeas> characterization;  //the foreground, if it is one; else the first that is
+  const shared_ptr<const SpecMeas> foreground = viewer->measurment( SpecUtils::SpectrumType::Foreground );
   const int nLoadedFiles = measmodel->rowCount();
   for( int filenum = 0; filenum < nLoadedFiles; ++filenum )
   {
@@ -2243,6 +2443,9 @@ MakeDrf::MakeDrf( InterSpec *viewer )
     if( sampsWithPeaks.empty() )
       continue;
     
+    if( !meas->radItems().empty() && meas->detectorFromFile() && (!characterization || (meas == foreground)) )
+      characterization = meas;
+    
     //Make a widget representing each file
     DrfSpecFile *fileWidget = m_files->addNew<DrfSpecFile>( meas );
     fileWidget->updated().connect( this, &MakeDrf::handleSourcesUpdates );
@@ -2251,10 +2454,10 @@ MakeDrf::MakeDrf( InterSpec *viewer )
 
     for( DrfSpecFileSample *fs : fileWidget->fileSamples() )
     {
-      for( DrfPeak *p : fs->peaks() )
-        p->m_peakPreviewShow.connect( this, [this]( DrfPeak *a1 ){ peakPreviewShown( a1 ); } );
+      fs->peakPreviewShown().connect( this, &MakeDrf::peakPreviewShown );
+      fs->editPeaksRequested().connect( this, &MakeDrf::showSamplePeakEditor );
     }
-    
+
   }//for( loop over opened files )
   
   if( added.size() == 1 )
@@ -2263,6 +2466,11 @@ MakeDrf::MakeDrf( InterSpec *viewer )
     if( !added[0]->title().empty() )
       added[0]->setTitle( "" );
   }
+  
+  // A saved characterization is picked up where it was left: its sources were set as its file
+  //  widget was made, and the detector and fit options are those of the response it has.
+  if( characterization )
+    seedFromCharacterization( *characterization );
   
   handlePeakFitPrefsChanged();
   updateStatusDisplay();
@@ -2282,8 +2490,14 @@ MakeDrf::MakeDrf( InterSpec *viewer )
 
 MakeDrf::~MakeDrf()
 {
+  if( m_bgMcCancel )
+    m_bgMcCancel->store( true );  //the run would otherwise go on for nothing
+
   if( m_saveAsWindow )
     AuxWindow::deleteAuxWindow( m_saveAsWindow.get() );
+
+  if( m_peakEditWindow )
+    AuxWindow::deleteAuxWindow( m_peakEditWindow.get() );
 }//~MakeDrf()
 
 
@@ -2563,24 +2777,14 @@ void MakeDrf::startSaveAs()
     
     try
     {
-      auto sql = std::make_shared<DataBaseUtils::DbSession>( *m_interspec->sql() );
-      
-      //negladgeable chance we have another detector with same hash, so we'll
-      // skip checking for it.
-      
-      DataBaseUtils::DbTransaction transaction( *sql );
-      //Create a separate DetectorPeakResponse because shared_ptr and dbo::ptr don't work well together
-      auto tempDetectorOwned = std::make_unique<DetectorPeakResponse>( *drf );
-      tempDetectorOwned->m_user = static_cast<int>( m_interspec->user().id() );
-      auto newDbDet = sql->session()->add( std::move(tempDetectorOwned) );
-      
-      transaction.commit();
+      storeDrf( m_interspec, drf, true, false );
     }catch( std::exception &e )
     {
       passMessage( WString::tr("md-err-saving-to-db").arg(e.what()), WarningWidget::WarningMsgHigh );
       return;
     }//try / catch
     
+    // Not within the try above: what a listener of this does is not the saving
     m_interspec->detectorChanged().emit( drf );
     
     std::shared_ptr<DataBaseUtils::DbSession> sql = m_interspec->sql();
@@ -2629,6 +2833,22 @@ void MakeDrf::startSaveAs()
 }//void startSaveAs();
 
 
+void MakeDrf::storeDrf( InterSpec *interspec, std::shared_ptr<DetectorPeakResponse> drf,
+                        const bool addToLibrary, const bool makeActive )
+{
+  if( !interspec || !drf )
+    throw runtime_error( "No detector response to store." );
+
+  // As the Detector Response Select tool stores one: a DRF already there (the same hash) is not added
+  //  again, only marked as used now
+  if( addToLibrary && !DrfSelect::updateLastUsedTimeOrAddToDb( drf, interspec->user().id(), interspec->sql() ) )
+    throw runtime_error( "The detector response could not be written to the database." );
+
+  if( makeActive )
+    interspec->detectorChanged().emit( drf );
+}//storeDrf(...)
+
+
 Wt::Signal<bool> &MakeDrf::farFieldIntrinsicEfficiencyIsValid()
 {
   return m_intrinsicEfficiencyIsValid;
@@ -2641,9 +2861,417 @@ bool MakeDrf::isIntrinsicEfficiencyValid()
 }//bool MakeDrf::isDrfValid()
 
 
+/** How far the background Monte Carlo run has got; written by its worker, read on the session thread. */
+struct MakeDrf::BackgroundMcProgress
+{
+  std::atomic<int> nodesDone{ 0 };
+  std::atomic<int> nodesTotal{ 0 };
+
+  /** A progress update is posted to the session and not yet shown: no other is posted until it is,
+   so a run of many quick nodes does not queue an update for each. */
+  std::atomic<bool> updatePosted{ false };
+};//struct MakeDrf::BackgroundMcProgress
+
+
+std::string MakeDrf::mcGeometryKey( const MakeDrfCalc::GeometryChoice &geom )
+{
+  if( geom.fixedGeometry || !geom.geometry )
+    return string();
+  return geom.geometry->to_xml_string() + "|" + SpecUtils::printCompact( geom.efficiencyMultiple, 10 );
+}//mcGeometryKey(...)
+
+
+std::string MakeDrf::backgroundMcRunKey( const MakeDrfCalc::GeometryChoice &geom, double &eMin, double &eMax ) const
+{
+  ceelo::GenerationOptions range;
+  vector<double> energies;
+  for( const MeasuredEffPoint &p : m_measuredPoints.points() )
+    energies.push_back( p.energy );
+  CeeLoUtils::coverEnergiesInMonteCarlo( range, energies );
+  eMin = range.e_min_keV;
+  eMax = range.e_max_keV;
+
+  const string key = mcGeometryKey( geom );
+  if( key.empty() )
+    return key;
+  return key + "|" + SpecUtils::printCompact( eMin, 4 ) + "-" + SpecUtils::printCompact( eMax, 4 );
+}//backgroundMcRunKey(...)
+
+
+std::shared_ptr<const ceelo::DetectorResponse> MakeDrf::mcResponseFor( const MakeDrfCalc::GeometryChoice &geom ) const
+{
+  const string key = mcGeometryKey( geom );
+  if( key.empty() )
+    return nullptr;
+
+  // One generated with the geometry tool - whose result goes whenever the geometry changes - by any
+  //  Monte Carlo method
+  if( m_generatedMcResponse && (m_generatedMcResponse->provenance.method != ceelo::ProductionMethod::CurveTransfer) )
+    return m_generatedMcResponse;
+
+  if( m_bgMcResponse && (m_bgMcKey == key) )
+    return m_bgMcResponse;
+
+  return nullptr;
+}//mcResponseFor(...)
+
+
+void MakeDrf::updateBackgroundMc( const MakeDrfCalc::GeometryChoice &geom )
+{
+  const string key = mcGeometryKey( geom );
+  double e_min = 0.0, e_max = 0.0;
+  const string run_key = backgroundMcRunKey( geom, e_min, e_max );
+  const bool generated = m_generatedMcResponse
+                  && (m_generatedMcResponse->provenance.method != ceelo::ProductionMethod::CurveTransfer);
+  const bool tool_running = m_mcTool && m_mcTool->isGenerating();
+
+  // A response made for this geometry, over the energies of the points now there
+  const bool have_response = m_bgMcResponse && (m_bgMcKey == key)
+                    && (m_bgMcResponse->provenance.valid_e_min_keV <= 1.0001*e_min)
+                    && (m_bgMcResponse->provenance.valid_e_max_keV >= 0.9999*e_max);
+
+  if( key.empty() || generated || tool_running )
+  {
+    // Nothing to make one for, or the geometry tool's response (made, or being made) is the one
+    cancelBackgroundMc();
+  }else if( !have_response && (run_key != m_bgMcRunKey) )
+  {
+    // A geometry with no response yet (or points beyond the energies its response covers): wait for
+    //  it to stop changing, then make one.  A response of this geometry over fewer energies is used
+    //  meanwhile.
+    cancelBackgroundMc();
+    m_bgMcRunKey = run_key;
+    m_bgMcError.clear();
+    m_bgMcDelay->start();
+  }
+
+  updateBackgroundMcRow();
+  updateMcCurve( geom );
+}//updateBackgroundMc(...)
+
+
+void MakeDrf::startBackgroundMc()
+{
+  MakeDrfCalc::GeometryChoice geom;
+  try
+  {
+    geom = geometryChoice();
+  }catch( std::exception & )
+  {
+    return;
+  }
+
+  double e_min = 0.0, e_max = 0.0;
+  const string run_key = backgroundMcRunKey( geom, e_min, e_max );
+  if( run_key.empty() || (run_key != m_bgMcRunKey) || m_bgMcRunning )
+    return;
+
+  // Quick: the on-axis energy backbone only (the ray-traced kernel carries distance and angle), at
+  //  1% per node - enough for summing corrections, and to compare with the points
+  ceelo::GenerationOptions opts;
+  opts.transfer_mode = true;
+  opts.n_anchor_angles = 1;
+  opts.node_fep_precision = 0.01;
+  opts.num_threads = CeeLoUtils::monteCarloThreadCount();
+  opts.efficiency_scale = geom.efficiencyMultiple;
+  opts.detector_name = "Make Detector Response geometry";
+  opts.base_seed = 1;
+  opts.e_min_keV = e_min;  //over the energies of the points (backgroundMcRunKey)
+  opts.e_max_keV = e_max;
+
+  if( m_bgMcCancel )
+    m_bgMcCancel->store( true );
+  m_bgMcCancel = make_shared<std::atomic<bool>>( false );
+  opts.cancel = m_bgMcCancel;
+
+  m_bgMcProgress = make_shared<BackgroundMcProgress>();
+  const shared_ptr<BackgroundMcProgress> progress = m_bgMcProgress;
+  ++m_bgMcRunId;
+  const int run_id = m_bgMcRunId;
+  const string sessionId = wApp->sessionId();
+  const string widgetId = id();
+
+  opts.node_progress = [progress, sessionId, widgetId, run_id]( const ceelo::NodeProgress &p ){
+    progress->nodesDone = p.nodes_done;
+    progress->nodesTotal = p.nodes_total;
+    if( progress->updatePosted.exchange( true ) )
+      return;  //the one already posted will show this node too
+    WServer::instance()->post( sessionId, [progress, widgetId, run_id](){
+      progress->updatePosted = false;
+      MakeDrf * const tool = dynamic_cast<MakeDrf *>( wApp->domRoot()->findById( widgetId ) );
+      if( tool )
+        tool->backgroundMcProgressed( run_id );
+      wApp->triggerUpdate();
+    } );
+  };
+
+  const ceelo::GeometryDescriptor gd = *geom.geometry;
+  auto worker = [gd, opts, sessionId, widgetId, run_id](){
+    shared_ptr<ceelo::DetectorResponse> response;
+    string error;
+    try
+    {
+      response = ceelo::ResponseGenerator::generate( gd, opts );
+    }catch( ceelo::GenerationCancelled & )
+    {
+      error = "cancelled";
+    }catch( std::exception &e )
+    {
+      error = e.what();
+    }
+
+    WServer::instance()->post( sessionId, [widgetId, run_id, response, error](){
+      MakeDrf * const tool = dynamic_cast<MakeDrf *>( wApp->domRoot()->findById( widgetId ) );
+      if( tool )
+        tool->backgroundMcFinished( run_id, response, error );
+      wApp->enableUpdates( false );  //balances startBackgroundMc's enableUpdates(true)
+      wApp->triggerUpdate();
+    } );
+  };//worker
+
+  m_bgMcRunning = true;
+  wApp->enableUpdates( true );
+  boost::asio::post( WServer::instance()->ioService(), worker );
+  updateBackgroundMcRow();
+}//startBackgroundMc()
+
+
+void MakeDrf::backgroundMcProgressed( const int runId )
+{
+  if( runId == m_bgMcRunId )
+    updateBackgroundMcRow();
+}//backgroundMcProgressed(...)
+
+
+void MakeDrf::backgroundMcFinished( const int runId, std::shared_ptr<ceelo::DetectorResponse> response,
+                                    const std::string &error )
+{
+  if( runId != m_bgMcRunId )
+    return;  //cancelled, or superseded
+
+  m_bgMcRunning = false;
+  if( !response || !error.empty() )
+  {
+    m_bgMcError = error.empty() ? string("no response") : error;
+    updateBackgroundMcRow();
+    if( summingOptions().enabled )
+      handleSourcesUpdates();  //says why there is no correction
+    return;
+  }
+
+  m_bgMcResponse = response;
+  m_bgMcKey = m_bgMcRunKey.substr( 0, m_bgMcRunKey.rfind( '|' ) );  //the geometry part (backgroundMcRunKey)
+  m_bgMcRunKey.clear();
+  m_bgMcError.clear();
+
+  // The summing correction was waiting for it; the dashed curve can be drawn now either way
+  if( summingOptions().enabled )
+  {
+    handleSourcesUpdates();
+  }else
+  {
+    updateBackgroundMcRow();
+    try
+    {
+      updateMcCurve( geometryChoice() );
+    }catch( std::exception & )
+    {
+    }
+  }
+}//backgroundMcFinished(...)
+
+
+void MakeDrf::cancelBackgroundMc()
+{
+  if( m_bgMcDelay )
+    m_bgMcDelay->stop();
+  if( m_bgMcCancel )
+    m_bgMcCancel->store( true );
+  m_bgMcCancel.reset();
+  if( m_bgMcRunning )
+    ++m_bgMcRunId;  //its result, if it still comes, is not wanted
+  m_bgMcRunning = false;
+  m_bgMcRunKey.clear();
+}//cancelBackgroundMc()
+
+
+void MakeDrf::updateBackgroundMcRow()
+{
+  if( !m_bgMcRow )
+    return;
+
+  MakeDrfCalc::GeometryChoice geom;
+  try
+  {
+    geom = geometryChoice();
+  }catch( std::exception & )
+  {
+  }
+  const string key = mcGeometryKey( geom );
+  const bool generated = m_generatedMcResponse
+                  && (m_generatedMcResponse->provenance.method != ceelo::ProductionMethod::CurveTransfer);
+
+  // Only for a full geometry, and not once the geometry tool has made its own response
+  if( key.empty() || generated || (m_mcTool && m_mcTool->isGenerating()) )
+  {
+    m_bgMcRow->hide();
+    return;
+  }
+
+  m_bgMcRow->show();
+  if( m_bgMcRunning && m_bgMcProgress )
+  {
+    const int total = m_bgMcProgress->nodesTotal.load();
+    const int done = m_bgMcProgress->nodesDone.load();
+    m_bgMcProgressBar->setValue( (total > 0) ? (100.0 * done / total) : 0.0 );
+    m_bgMcProgressBar->show();
+    m_bgMcText->setText( WString::tr("md-bgmc-running") );
+  }else if( !m_bgMcRunKey.empty() && !m_bgMcError.empty() )
+  {
+    m_bgMcProgressBar->hide();
+    m_bgMcText->setText( WString::tr("md-bgmc-failed").arg( m_bgMcError ) );
+  }else if( !m_bgMcRunKey.empty() )
+  {
+    m_bgMcProgressBar->setValue( 0.0 );
+    m_bgMcProgressBar->show();
+    m_bgMcText->setText( WString::tr("md-bgmc-waiting") );
+  }else
+  {
+    // Done (the dashed curve says so), or nothing to do
+    m_bgMcRow->hide();
+  }
+}//updateBackgroundMcRow()
+
+
+void MakeDrf::updateMcCurve( const MakeDrfCalc::GeometryChoice &geom )
+{
+  if( !m_chart )
+    return;
+
+  const shared_ptr<const ceelo::DetectorResponse> response = mcResponseFor( geom );
+
+  // The curve is the response's absolute efficiency at the points' typical distance, through the
+  //  points' geometry, so it is redrawn when any of them changes
+  vector<float> distances;
+  for( const MeasuredEffPoint &p : m_measuredPoints.points() )
+  {
+    if( p.distance > 0.0f )
+      distances.push_back( p.distance );
+  }
+  std::sort( begin(distances), end(distances) );
+  const float distance = distances.empty() ? static_cast<float>( 25.0*PhysicalUnits::cm )
+                                           : distances[distances.size()/2];
+  const string curve_key = response
+              ? (std::to_string( reinterpret_cast<std::uintptr_t>(response.get()) ) + "|" + mcGeometryKey( geom )
+                 + "|" + SpecUtils::printCompact( distance, 8 ) + "|" + SpecUtils::printCompact( geom.diameter, 8 ))
+              : string();
+  if( response && (curve_key == m_mcCurveKey) && m_mcCurveDrf )
+    return;  //already drawn
+
+  shared_ptr<const DetectorPeakResponse> drf;
+  if( response )
+  {
+    try
+    {
+      // The simulation as it is: not corrected to the points
+      const shared_ptr<const ceelo::DetectorResponse> bare
+                  = response->grounding.empty() ? response : CeeLoUtils::withoutGrounding( *response );
+
+      // A DRF of it, to ask its efficiency at a distance; the curve is a placeholder, as the attached
+      //  response answers every efficiency query
+      MakeDrfCalc::FitResults fit;
+      fit.eff.coefs = m_effEqnCoefs.empty() ? vector<float>{ -2.0f } : m_effEqnCoefs;
+      fit.effInMeV = isEffEqnInMeV();
+      const double e_lo = (bare->provenance.valid_e_min_keV > 0.0) ? bare->provenance.valid_e_min_keV : 35.0;
+      const double e_hi = std::min( 3000.0, (bare->provenance.valid_e_max_keV > e_lo) ? bare->provenance.valid_e_max_keV : 3000.0 );
+      fit.lowerEnergy = static_cast<float>( e_lo );
+      fit.upperEnergy = static_cast<float>( e_hi );
+      fit.geometryType = DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic;
+      const shared_ptr<const DetectorPeakResponse> sim_drf
+            = MakeDrfCalc::assembleDrf( "simulation", "", MeasuredDrfPoints(), geom, fit,
+                                        std::const_pointer_cast<ceelo::DetectorResponse>( bare ) );  //only read
+
+      // The chart's curve is the stored efficiency (an attached response is not drawn), so the
+      //  simulation goes to it as energy/efficiency pairs - put on the footing the points are drawn
+      //  on, the same way they are: its absolute efficiency at the points' typical distance, through
+      //  MakeDrfCalc::intrinsicFitPoints, times the efficiency multiple (the chart is the whole
+      //  detector's).
+      const size_t num_energies = 150;
+      vector<MeasuredEffPoint> sim_points;
+      for( size_t i = 0; i < num_energies; ++i )
+      {
+        const double energy = e_lo * std::pow( e_hi / e_lo, double(i) / (num_energies - 1) );
+        MeasuredEffPoint p;
+        p.energy = static_cast<float>( energy );
+        p.efficiency = static_cast<float>( sim_drf->efficiency( static_cast<float>(energy), distance ) );
+        p.fracStatUncert = 0.01f;
+        p.distance = distance;
+        p.sourceKey = "simulation";
+        if( (p.efficiency > 0.0f) && std::isfinite( p.efficiency ) )
+          sim_points.push_back( p );
+      }//for( loop over energies )
+
+      MeasuredDrfPoints sim_measured;
+      sim_measured.setPoints( sim_points );
+      const vector<MakeDrfFit::EffFitPoint> intrinsic
+                        = MakeDrfCalc::intrinsicFitPoints( sim_measured, geom, /*inMeV=*/false );
+
+      vector<DetectorPeakResponse::EnergyEffPoint> pairs;
+      for( const MakeDrfFit::EffFitPoint &fp : intrinsic )
+      {
+        DetectorPeakResponse::EnergyEffPoint pair;
+        pair.energy = fp.energy;
+        pair.efficiency = static_cast<float>( geom.efficiencyMultiple * fp.efficiency );
+        pairs.push_back( pair );
+      }
+
+      if( pairs.size() < 2 )
+        throw runtime_error( "the simulation gave no efficiencies" );
+
+      auto curve = make_shared<DetectorPeakResponse>( WString::tr("md-mc-curve-label").toUTF8(), "" );
+      curve->setEfficiencyPoints( pairs, static_cast<float>( geom.diameter ), -1.0,
+                                  DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic );
+      drf = curve;
+    }catch( std::exception &e )
+    {
+      cerr << "MakeDrf::updateMcCurve: " << e.what() << endl;
+      drf.reset();
+    }
+  }//if( response )
+
+  if( !drf && !m_mcCurveDrf )
+    return;
+
+  m_mcCurveDrf = drf;
+  m_mcCurveKey = drf ? curve_key : string();
+  m_chart->setReferenceDetector( drf, drf ? WString::tr("md-mc-curve-label") : WString() );
+}//updateMcCurve(...)
+
+
 void MakeDrf::setGeneratedMcResponse( std::shared_ptr<ceelo::DetectorResponse> response )
 {
+  // The summing factors are computed with a Monte Carlo response's total efficiency
+  const bool refit_for_summing = summingOptions().enabled && (response != m_generatedMcResponse)
+       && ((response && (response->provenance.method != ceelo::ProductionMethod::CurveTransfer))
+           || (m_generatedMcResponse && (m_generatedMcResponse->provenance.method != ceelo::ProductionMethod::CurveTransfer)));
+
   m_generatedMcResponse = response;
+
+  // A response the geometry tool made is the one used: the background run is not needed (and the
+  //  dashed curve follows); without one, the background run may be wanted again
+  if( refit_for_summing )
+  {
+    handleSourcesUpdates();  //updates the background run and the curve too
+  }else
+  {
+    try
+    {
+      updateBackgroundMc( geometryChoice() );
+    }catch( std::exception & )
+    {
+      updateBackgroundMc( MakeDrfCalc::GeometryChoice() );
+    }
+  }
 
   // Only the run "Generate, then store" (or "Store when done") armed: a run the user started
   //  themselves, or the instant transfer rebuilding itself, must not pop up the dialog.
@@ -2651,13 +3279,20 @@ void MakeDrf::setGeneratedMcResponse( std::shared_ptr<ceelo::DetectorResponse> r
                      && (m_storeAfterGenerationId == m_mcTool->generationId());
   m_storeAfterGenerationId = -1;
   if( armed && response )
-    startSaveAs();
+  {
+    // The re-fit for summing just started has cleared the equation; store what it gives
+    if( refit_for_summing && m_summingPending )
+      m_storeAfterFit = true;
+    else
+      startSaveAs();
+  }
 }//setGeneratedMcResponse(...)
 
 
 void MakeDrf::requestStoreExport()
 {
   m_storeAfterGenerationId = -1;  //this request replaces any earlier one
+  m_storeAfterFit = false;
 
   // Only a Monte-Carlo method has to be generated first; the instant transfer from the measured
   //  curve (the default) is built as the DRF is assembled.
@@ -2728,6 +3363,44 @@ void MakeDrf::requestStoreExport()
   without->clicked().connect( this, &MakeDrf::startSaveAs );
   dialog->addButton( WString::tr("Cancel"), WidgetUtils::ButtonRole::Dismiss );
 }//void requestStoreExport()
+
+
+/** What #fitEffEqn needs to correct the points for coincidence summing; copies, so it can be done on
+ a worker thread. */
+struct MakeDrf::SummingJob
+{
+  MakeDrfCalc::SummingOptions options;
+  bool airAttenuation = true;
+  MakeDrfCalc::GeometryChoice geometry;
+
+  /** Everything the DRF the factors are computed with needs, but the efficiency fit. */
+  MakeDrfCalc::FitResults fitTemplate;
+  std::shared_ptr<const ceelo::DetectorResponse> mcResponse;
+
+  /** The points as measured (in the order made, not sorted), their sources, and for each point the
+   index of its spectrum in #spectra and of its peak in that spectrum's SampleInput::peaks. */
+  std::vector<MeasuredEffPoint> rawPoints;
+  std::vector<MeasuredSourceInfo> sources;
+  std::vector<std::pair<size_t,size_t>> rawKeys;
+  std::vector<MakeDrfCalc::SummingSpectrum> spectra;
+};//struct MakeDrf::SummingJob
+
+
+/** What the summing correction of a fit gave. */
+struct MakeDrf::SummingOutcome
+{
+  /** Empty if the correction was made; else why not (the fit is then to the points as measured). */
+  std::string error;
+
+  MakeDrfCalc::SummingResult result;
+
+  /** Parallel to SummingJob::rawPoints: each point's factor. */
+  std::vector<MakeDrfCalc::SummingFactor> pointFactors;
+
+  /** The corrected points (sorted, with their sources), and what the equation was fit to. */
+  MeasuredDrfPoints measured;
+  std::vector<MakeDrfFit::EffFitPoint> effPoints;
+};//struct MakeDrf::SummingOutcome
 
 
 void MakeDrf::handleSourcesUpdates()
@@ -2828,12 +3501,19 @@ void MakeDrf::handleSourcesUpdates()
     return item;
   };//source_item
 
-  //Go through and make MakeDrfChart::DataPoint points, and also make sure to
+  //Go through and make MakeDrfCalc::EffDataPoint points, and also make sure to
   //  indicate which peaks are being background subtracted.
   size_t num_peaks_selected = 0;
   float minenergy = 999999.0f, maxenergy = -9999999.0f;
-  vector<MakeDrfChart::DataPoint> datapoints;
+  vector<MakeDrfCalc::EffDataPoint> datapoints;
   vector<pair<string,float>> datapoint_fit_keys;  //source key and energy of a used point; parallel to `datapoints`
+  vector<int> datapoint_raw_index;  //index into `measured_points`, or -1; parallel to `datapoints`
+
+  // For the summing correction: each sample's sources, peaks, and spectrum, and for each of
+  //  `measured_points` the sample and peak it is of
+  const MakeDrfCalc::SummingOptions summing_options = summingOptions();
+  vector<MakeDrfCalc::SummingSpectrum> summing_spectra;
+  vector<pair<size_t,size_t>> raw_summing_keys;  //parallel to `measured_points`
   for( auto w : m_files->children()  )
   {
     auto fileWidget = dynamic_cast<DrfSpecFile *>( w );
@@ -2953,6 +3633,18 @@ void MakeDrf::handleSourcesUpdates()
 
       const MakeDrfCalc::SampleResult result = MakeDrfCalc::samplePoints( input, backgroundpeaks, doAirAtten );
 
+      const size_t summing_index = summing_spectra.size();
+      if( summing_options.enabled )
+      {
+        MakeDrfCalc::SummingSpectrum spec;
+        spec.input = input;
+        spec.spectrum = sample->summedMeasurement();
+        spec.label = sample->locationLabel();
+        if( spec.label.empty() )
+          spec.label = SpecUtils::filename( fileWidget->measurement()->filename() );
+        summing_spectra.push_back( std::move(spec) );
+      }//if( summing_options.enabled )
+
       for( const pair<size_t,string> &err : result.sourceErrors )
         problems.push_back( source_item( src_widgets[err.first], sample, WString::fromUTF8(err.second), nullptr, true ) );
 
@@ -2971,6 +3663,7 @@ void MakeDrf::handleSourcesUpdates()
         snprintf( energy_str, sizeof(energy_str), "%.1f", pt.energy );
 
         pair<string,float> fit_key;  //set for a peak that gives an efficiency point
+        int raw_index = -1;          //likewise, its index in `measured_points`
         switch( pt.status )
         {
           case MakeDrfCalc::PeakPoint::Status::NoUserBranchRatio:
@@ -3014,7 +3707,9 @@ void MakeDrf::handleSourcesUpdates()
             raw.fileName = SpecUtils::filename( fileWidget->measurement()->filename() );
             raw.sampleNumbers = SpecUtils::sequencesToBriefString( sample->samples() );
             fit_key = { raw.sourceKey, raw.energy };
+            raw_index = static_cast<int>( measured_points.size() );
             measured_points.push_back( std::move(raw) );
+            raw_summing_keys.push_back( { summing_index, pt.peak } );
             break;
           }
         }//switch( pt.status )
@@ -3022,26 +3717,7 @@ void MakeDrf::handleSourcesUpdates()
         const bool sub_back = (pt.bkgLiveTime > 0.0);
         drfPeak->setBackgroundBeingSubtractedInfo( sub_back, (sub_back ? (pt.bkgArea / pt.bkgLiveTime) : 0.0) );
 
-        MakeDrfChart::DataPoint point;
-        point.energy = static_cast<float>( pt.energy );
-        point.livetime = static_cast<float>( input.liveTime );
-        point.peak_area = static_cast<float>( pt.peakArea );
-        point.peak_area_uncertainty = static_cast<float>( pt.peakAreaUncert );
-        if( peak->type() == PeakDef::GaussianDefined )
-        {
-          point.peak_fwhm = peak->fwhm();
-          point.peak_fwhm_uncertainty = 2.35482*peak->uncertainty(PeakDef::CoefficientType::Sigma);
-        }else
-        {
-          point.peak_fwhm = point.peak_fwhm_uncertainty = 0.0f;
-        }
-        point.source_count_rate = static_cast<float>( pt.sourceRate );
-        point.source_count_rate_uncertainty = static_cast<float>( pt.sourceRate * pt.fracSourceUncert );
-        point.distance = static_cast<float>( input.sources[src_index].distance );
-        point.peak_color = peak->lineColor();
-        point.background_peak_area = static_cast<float>( pt.bkgArea );
-        point.background_peak_live_time = static_cast<float>( pt.bkgLiveTime );
-        point.use_for_fwhm_fit = pt.useForFwhm;
+        MakeDrfCalc::EffDataPoint point = MakeDrfCalc::effDataPoint( pt, input );
 
         char counts[32] = { '\0' };
         snprintf( counts, sizeof(counts), "%.1f", point.peak_area );
@@ -3065,6 +3741,7 @@ void MakeDrf::handleSourcesUpdates()
         peaks.push_back( peak );
         datapoints.push_back( point );
         datapoint_fit_keys.push_back( fit_key );
+        datapoint_raw_index.push_back( raw_index );
       }//for( const MakeDrfCalc::PeakPoint &pt : result.points )
 
       for( const auto &interfered : interfered_peaks )
@@ -3099,33 +3776,17 @@ void MakeDrf::handleSourcesUpdates()
   for( size_t i = 0; i < used_sources.size(); ++i )
   {
     const MakeDrfCalc::CalSource &cs = used_sources[i].second;
-    MeasuredSourceInfo info;
-    info.sourceKey = (cs.nuclide ? cs.nuclide->symbol : string("user")) + "#" + std::to_string( i );
-    info.nuclide = cs.nuclide ? cs.nuclide->symbol : string();
-    info.activity = cs.activity;
-    info.fracActivityUncert = static_cast<float>( cs.fracActivityUncert );
-    if( cs.nuclide )
-      info.age = cs.age;
-    info.distance = static_cast<float>( cs.distance );
-    info.distanceUncert = static_cast<float>( cs.distanceUncert );
-    if( cs.shieldMaterial )
-    {
-      info.shieldMaterial = cs.shieldMaterial->name;
-      info.shieldAtomicNumber = static_cast<float>( cs.shieldMaterial->massWeightedAtomicNumber() );
-      info.shieldArealDensity = static_cast<float>( cs.shieldMaterial->density * cs.shieldThickness );
-    }else
-    {
-      info.shieldAtomicNumber = static_cast<float>( cs.shieldAtomicNumber );
-      info.shieldArealDensity = static_cast<float>( cs.shieldArealDensity );
-    }
+    const string source_key = (cs.nuclide ? cs.nuclide->symbol : string("user")) + "#" + std::to_string( i );
 
+    string assay_info;
     try
     {
-      info.assayInfo = used_sources[i].first->assayInfoString();
+      assay_info = used_sources[i].first->assayInfoString();
     }catch( std::exception & )
     {
     }
-    sources.push_back( std::move(info) );
+
+    sources.push_back( MakeDrfCalc::measuredSourceInfo( cs, source_key, assay_info ) );
   }//for( size_t i = 0; i < used_sources.size(); ++i )
 
   MeasuredDrfPoints measured;
@@ -3188,53 +3849,106 @@ void MakeDrf::handleSourcesUpdates()
   m_dataPoints = datapoints;
   m_dataDiameter = diameter;
   m_dataEfficiencyMultiple = geom_choice.efficiencyMultiple;
+  m_dataFitKeys = datapoint_fit_keys;
+  m_dataRawPointIndex = datapoint_raw_index;
+  assert( m_dataFitKeys.size() == m_dataPoints.size() );
+  assert( m_dataRawPointIndex.size() == m_dataPoints.size() );
 
-  // Chart points: the intrinsic efficiency each peak gave, with the total 1-sigma as its error bar,
-  //  and the peaks FWHM.  A fit point is found by its source key and energy (converted exactly as
-  //  intrinsicFitPoints does); points sharing both keep their order through the fit.
+  // The fit point each peak gave (corrected for summing, later, if it is to be)
+  assignDataFitPoints( effpoints );
+
+  // The summing correction is made with the fit, on its worker thread; until then there is none
+  m_summingResult.reset();
+  m_summingError.clear();
+  m_summingPending = false;
+  shared_ptr<SummingJob> summing_job;
+  if( summing_options.enabled && !effpoints.empty() && (m_effEqnOrder->currentIndex() >= 0) )
   {
-    assert( datapoint_fit_keys.size() == datapoints.size() );
-    map<pair<string,float>,deque<const MakeDrfFit::EffFitPoint *>> fit_points;
-    for( const MakeDrfFit::EffFitPoint &fp : effpoints )
-      fit_points[{fp.sourceKey, fp.energy}].push_back( &fp );
-
-    vector<DrfChartPoint> chart_pts;
-    for( size_t index = 0; index < datapoints.size(); ++index )
+    if( is_fixed_geometry )
     {
-      const MakeDrfChart::DataPoint &d = datapoints[index];
-      DrfChartPoint cp;
-      cp.energy = d.energy;
-      cp.fwhm = d.use_for_fwhm_fit ? d.peak_fwhm : 0.0f;  //only the widths the FWHM fit uses
-      cp.fwhmUncert = d.use_for_fwhm_fit ? d.peak_fwhm_uncertainty : 0.0f;
-      cp.label = d.source_information;
-      cp.color = d.peak_color.isDefault() ? string() : d.peak_color.cssText();
+      m_summingError = WString::tr("md-summing-err-fixed-geom").toUTF8();
+    }else if( !geom_choice.geometry )
+    {
+      m_summingError = WString::tr("md-summing-err-need-geom").toUTF8();
+    }else if( !mcResponseFor( geom_choice ) )
+    {
+      // The background Monte Carlo of the geometry is on its way (updateBackgroundMc, below), and
+      //  this is all done again when it is in
+      m_summingError = m_bgMcError.empty() ? WString::tr("md-summing-err-mc-pending").toUTF8()
+                                           : WString::tr("md-summing-err-mc-failed").arg( m_bgMcError ).toUTF8();
+    }else
+    {
+      summing_job = make_shared<SummingJob>();
+      summing_job->options = summing_options;
+      summing_job->airAttenuation = doAirAtten;
+      summing_job->geometry = geom_choice;
+      summing_job->fitTemplate = currentFitResults();
+      summing_job->fitTemplate.pileupResolvingTime.reset();
+      summing_job->mcResponse = mcResponseFor( geom_choice );
+      summing_job->rawPoints = measured_points;
+      summing_job->sources = sources;
+      summing_job->rawKeys = raw_summing_keys;
+      summing_job->spectra = std::move( summing_spectra );
 
-      const pair<string,float> &key = datapoint_fit_keys[index];
-      const auto pos = key.first.empty() ? end(fit_points)
-                         : fit_points.find( {key.first, inMeV ? (key.second / 1000.0f) : key.second} );
-      if( (pos != end(fit_points)) && !pos->second.empty() )
+      // The random sum-in is a fraction of the area the point came from, after any background subtraction
+      for( size_t i = 0; (i < raw_summing_keys.size()) && (i < measured_points.size()); ++i )
       {
-        // The fit points are one element's, the chart's curve the whole detector's (as the DRF
-        //  reports it), so the points get the multiple back.
-        const MakeDrfFit::EffFitPoint &fp = *pos->second.front();
-        pos->second.pop_front();
-        cp.efficiency = static_cast<float>( geom_choice.efficiencyMultiple * fp.efficiency );
-        cp.efficiencyUncert = cp.efficiency * sqrt( fp.fracStatUncert*fp.fracStatUncert
-                                                    + fp.fracCertUncert*fp.fracCertUncert
-                                                    + fp.fracDistUncert*fp.fracDistUncert );
+        const pair<size_t,size_t> &key = raw_summing_keys[i];
+        if( key.first >= summing_job->spectra.size() )
+          continue;
+        MakeDrfCalc::SummingSpectrum &spec = summing_job->spectra[key.first];
+        spec.netAreas.resize( spec.input.peaks.size(), 0.0 );
+        if( key.second < spec.netAreas.size() )
+          spec.netAreas[key.second] = measured_points[i].peakArea;
       }
-      chart_pts.push_back( std::move(cp) );
-    }//for( size_t index = 0; index < datapoints.size(); ++index )
 
-    m_chart->setDataPoints( chart_pts );
-  }
+      m_summingPending = true;
+    }
+  }//if( the points are to be corrected for summing )
+
+  // The resolving time can be fit only to sum peaks of the spectra whose two peaks are there too (the
+  //  Activity/Shielding fit's first test of one); only then is the choice offered
+  size_t num_sum_peaks = 0;
+  for( const MakeDrfCalc::SummingSpectrum &spec : (summing_job ? summing_job->spectra : summing_spectra) )
+  {
+    vector<shared_ptr<const PeakDef>> spec_peaks;
+    bool has_source_peak = false;
+    for( const MakeDrfCalc::SamplePeak &sp : spec.input.peaks )
+    {
+      if( sp.peak )
+        spec_peaks.push_back( sp.peak );
+      has_source_peak = has_source_peak || (sp.peak && (sp.source >= 0));
+    }
+    if( !has_source_peak )
+      continue;
+    for( const shared_ptr<const PeakDef> &p : spec_peaks )
+    {
+      if( p->isSumPeak() && SumPeakUtils::resolve_constituents( *p, spec_peaks, spec.input.liveTime ) )
+        ++num_sum_peaks;
+    }
+  }//for( loop over the spectra )
+  m_summingTauFit->setText( WString::tr("md-summing-tau-fit-n").arg( static_cast<int>(num_sum_peaks) ) );
+  m_summingTauFit->setHidden( !num_sum_peaks );
+  updateSummingTauBox();
+
+  // With nothing to fit the resolving time to (the box is then hidden), the entered one is used
+  if( summing_job && !num_sum_peaks )
+    summing_job->options.fitResolvingTime = false;
+
+  updateSummingStatus();
+
+  // The quick Monte Carlo of the geometry, and the chart's dashed curve of it
+  updateBackgroundMc( (geomErrMsg.empty() && !is_fixed_geometry) ? geom_choice : MakeDrfCalc::GeometryChoice() );
+
+  // fitEffEqn() starts a fit (whose residuals follow) when there are points and terms to fit
+  updateChartPoints( !effpoints.empty() && (m_effEqnOrder->currentIndex() >= 0) );
   
   // The fit options stay where they are; only the choices that need data wait for it
   m_effEqnOrder->setDisabled( datapoints.empty() );
   m_sqrtEqnOrder->setDisabled( datapoints.empty() );
   m_fitNeedsDataTxt->setHidden( !datapoints.empty() );
   
-  fitEffEqn( effpoints );
+  fitEffEqn( effpoints, summing_job );
   fitFwhmEqn( fwhm_peaks );
 
   updateStatusDisplay();
@@ -3244,6 +3958,21 @@ void MakeDrf::handleSourcesUpdates()
 
 
 void MakeDrf::handleFwhmTypeChanged()
+{
+  applyFwhmTypeChoice();
+
+  //We could update *just* the FWHM equation like:
+  //size_t numchan = 0;
+  //vector< std::shared_ptr<const PeakDef> > peaks;
+  // ... get peaks and numchan ...
+  //fitFwhmEqn( peaks, numchan );
+  //But instead we'll be lazy and update everything
+
+  handleSourcesUpdates();
+}//void handleFwhmTypeChanged()
+
+
+void MakeDrf::applyFwhmTypeChoice()
 {
   const auto fwhm_form = DetectorPeakResponse::ResolutionFnctForm( m_fwhmEqnType->currentIndex() );
   
@@ -3267,16 +3996,7 @@ void MakeDrf::handleFwhmTypeChanged()
   }//switch( fwhm_form )
   
   assert( valid_fwhm_form );
-  
-  //We could update *just* the FWHM equation like:
-  //size_t numchan = 0;
-  //vector< std::shared_ptr<const PeakDef> > peaks;
-  // ... get peaks and numchan ...
-  //fitFwhmEqn( peaks, numchan );
-  //But instead we'll be lazy and update everything
-  
-  handleSourcesUpdates();
-}//void handleFwhmTypeChanged()
+}//void applyFwhmTypeChoice()
 
 
 void MakeDrf::handleEffEqnOrderChange()
@@ -3309,6 +4029,13 @@ void MakeDrf::handleShowFwhmPointsToggled()
 
 void MakeDrf::handleFixedGeometryChanged()
 {
+  applyFixedGeometryChoice();
+  handleSourcesUpdates();
+}//void handleFixedGeometryChanged()
+
+
+void MakeDrf::applyFixedGeometryChoice()
+{
   const bool is_fixed_geom = (m_geometry->currentIndex() != 0);
 
   // Fixed-geometry efficiencies dont use the detectors size or shape, nor the air between it and
@@ -3316,6 +4043,7 @@ void MakeDrf::handleFixedGeometryChanged()
   m_detSectionBody->setHidden( is_fixed_geom );
   m_detNotUsedTxt->setHidden( !is_fixed_geom );
   m_airAttenuate->setDisabled( is_fixed_geom );
+  m_summingCb->setDisabled( is_fixed_geom );  //only made for sources at a distance
   updateSidebarWidth();
   
   DetectorPeakResponse::EffGeometryType geom_type = DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic;
@@ -3332,7 +4060,7 @@ void MakeDrf::handleFixedGeometryChanged()
   // Go through all the sources and set distances visible/hidden.
   //  Each source emits "updated" as we change it, which would re-enter handleSourcesUpdates()
   //  while the sources we havent gotten to yet still show the previous geometrys inputs - so
-  //  block those updates, and do the single re-fit ourselves below.
+  //  block those updates; the caller does the single re-fit.
   {
     const BlockSourceUpdates block( m_blockSourceUpdates );
 
@@ -3343,12 +4071,17 @@ void MakeDrf::handleFixedGeometryChanged()
         fileWidget->setIsEffGeometryType( geom_type );
     }//for( auto w : m_files->children() )
   }
-
-  handleSourcesUpdates();
-}//void handleFixedGeometryChanged()
+}//void applyFixedGeometryChoice()
 
 
 void MakeDrf::handleGeometryModeChanged()
+{
+  applyGeometryModeChoice();
+  handleSourcesUpdates();
+}//handleGeometryModeChanged()
+
+
+void MakeDrf::applyGeometryModeChoice()
 {
   const bool full = m_geomMode->isChecked();
 
@@ -3361,10 +4094,31 @@ void MakeDrf::handleGeometryModeChanged()
     m_geomSeeded = true;
   }else if( !full )
   {
-    // ...and back-fill the diameter from the geometry
-    const double d = m_mcTool->geometryInput()->enteredDiameter();
+    // ...and back-fill the diameter and setback from the geometry: its active crystal face, which is
+    //  what a DRF fit to this geometry would state (see #geometryChoice) - else the entered crystal
+    //  diameter, for a form not yet complete enough to describe a detector.
+    double d = 0.0, setback = -1.0;
+    try
+    {
+      if( m_mcTool->geometryValid() )
+      {
+        const ceelo::GeometryDescriptor gd = m_mcTool->geometryDescriptor();
+        d = 2.0 * CeeLoUtils::activeFaceRadius( gd ) * PhysicalUnits::cm;
+        setback = CeeLoUtils::activeFaceSetback( gd ) * PhysicalUnits::cm;
+      }
+    }catch( std::exception & )
+    {
+      d = 0.0;
+      setback = -1.0;
+    }
+
+    if( !(d > 0.0) )
+      d = m_mcTool->geometryInput()->enteredDiameter();
     if( d > 0.0 )
       m_detDiameter->setText( WString::fromUTF8( PhysicalUnits::printToBestLengthUnits(d) ) );
+    if( setback >= 0.0 )
+      m_detSetback->setText( (setback > 0.0)
+                  ? WString::fromUTF8( PhysicalUnits::printToBestLengthUnitsCompact( setback, 4 ) ) : WString() );
   }
 
   m_diameterDiv->setHidden( full );
@@ -3373,9 +4127,106 @@ void MakeDrf::handleGeometryModeChanged()
 
   // The geometry form needs a wider sidebar; the chart keeps whatever height the user gave it.
   updateSidebarWidth();
+}//applyGeometryModeChoice()
 
-  handleSourcesUpdates();
-}//handleGeometryModeChanged()
+
+void MakeDrf::seedFromCharacterization( const SpecMeas &file )
+{
+  // The response the file itself has - not one chosen for it since
+  const shared_ptr<const DetectorPeakResponse> drf = file.detectorFromFile();
+  if( !drf || !drf->isValid() || file.radItems().empty() )
+    return;
+
+  // Only a response that was made from the file's own spectra and sources: not, say, the default
+  //  response of the detector model, on a file whose items are something else
+  const shared_ptr<const MeasuredDrfPoints> measured_points = drf->measuredPoints();
+  const MakeDrfCalc::CalFileContents contents = MakeDrfCalc::parseCalFile( file );
+  if( !contents.sourcesFromItems || !measured_points || measured_points->empty() )
+    return;
+
+  // Nothing is fit until everything is set; the caller re-fits
+  const BlockSourceUpdates block( m_blockSourceUpdates );
+
+  try
+  {
+    int geom_index = 0;
+    switch( drf->geometryType() )
+    {
+      case DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic:
+      case DetectorPeakResponse::EffGeometryType::FarFieldAbsolute:
+        geom_index = 0;
+        break;
+      case DetectorPeakResponse::EffGeometryType::FixedGeomTotalAct:   geom_index = 1; break;
+      case DetectorPeakResponse::EffGeometryType::FixedGeomActPerCm2:  geom_index = 2; break;
+      case DetectorPeakResponse::EffGeometryType::FixedGeomActPerM2:   geom_index = 3; break;
+      case DetectorPeakResponse::EffGeometryType::FixedGeomActPerGram: geom_index = 4; break;
+    }//switch( drf->geometryType() )
+
+    m_geometry->setCurrentIndex( geom_index );
+    applyFixedGeometryChoice();
+
+    if( geom_index == 0 )
+    {
+      const bool full = (m_mcTool && drf->monteCarloGeometry());
+      if( full )
+      {
+        m_mcTool->geometryInput()->seedFromDrf( drf );
+        m_geomSeeded = true;
+      }
+
+      m_geomMode->setChecked( full );
+      applyGeometryModeChoice();
+
+      if( !full )
+      {
+        m_detDiameter->setText( WString::fromUTF8( PhysicalUnits::printToBestLengthUnitsCompact( drf->detectorDiameter(), 7 ) ) );
+        const double setback = drf->detectorSetback();
+        m_detSetback->setText( (setback > 0.0)
+                    ? WString::fromUTF8( PhysicalUnits::printToBestLengthUnitsCompact( setback, 7 ) ) : WString() );
+      }
+    }//if( a far-field response )
+
+    const double multiple = drf->efficiencyMultiple();
+    m_efficiencyMultiple->setText( (multiple != 1.0) ? WString::fromUTF8( SpecUtils::printCompact( multiple, 8 ) )
+                                                     : WString() );
+
+    if( drf->efficiencyFcnType() == DetectorPeakResponse::kExpOfLogPowerSeries )
+    {
+      const bool in_mev = (drf->efficiencyEnergyUnits() > 10.0f*static_cast<float>(PhysicalUnits::keV));
+      m_effEqnUnits->setCurrentIndex( in_mev ? 1 : 0 );
+      m_effEqnUserTerms = static_cast<int>( drf->efficiencyExpOfLogsCoeffs().size() );
+    }
+
+    if( drf->hasResolutionInfo()
+        && (drf->resolutionFcnType() != DetectorPeakResponse::kNumResolutionFnctForm) )
+    {
+      m_fwhmEqnType->setCurrentIndex( static_cast<int>( drf->resolutionFcnType() ) );
+      if( drf->resolutionFcnType() == DetectorPeakResponse::kSqrtPolynomial )
+        m_sqrtEqnUserTerms = static_cast<int>( drf->resolutionFcnCoefficients().size() );
+      applyFwhmTypeChoice();
+    }
+
+    // (the records say only when the air was not corrected for)
+    m_airAttenuate->setChecked( contents.airAttenuation.value_or( true ) );
+
+    // The coincidence-summing correction, if its points had one, with its resolving time
+    const bool summing = std::any_of( begin(measured_points->points()), end(measured_points->points()),
+                                      []( const MeasuredEffPoint &p ){ return p.summingCorrected(); } );
+    m_summingCb->setChecked( summing );
+    if( summing )
+    {
+      const optional<DetectorPeakResponse::PileupResolvingTime> &tau = drf->pileupResolvingTime();
+      m_summingTauFit->setChecked( !tau || tau->fromSumPeaks );
+      m_summingTauEntered = (tau && !tau->fromSumPeaks)
+                             ? SpecUtils::printCompact( tau->value / (1.0E-6*PhysicalUnits::second), 4 ) : string();
+      updateSummingTauBox();
+    }
+    m_summingTauRow->setHidden( !summing );
+  }catch( std::exception &e )
+  {
+    cerr << "MakeDrf::seedFromCharacterization: " << e.what() << endl;
+  }//try / catch
+}//seedFromCharacterization(...)
 
 
 void MakeDrf::updateSidebarWidth()
@@ -3435,9 +4286,12 @@ MakeDrfCalc::GeometryChoice MakeDrf::geometryChoice() const
     if( !m_mcTool->geometryValid() )
       throw runtime_error( WString::tr("md-err-geometry-invalid").toUTF8() );
 
+    // The DRF is quoted against the active crystal face - less the side dead layer (the equal-area
+    //  circle for a box), the endcap layers and front dead layer in front of it - as everything
+    //  else that reads an intrinsic efficiency off a geometry does (CeeLoUtils::activeFaceRadius).
     const ceelo::GeometryDescriptor gd = m_mcTool->geometryDescriptor();
-    choice.diameter = 2.0 * gd.transverse_half_extent() * PhysicalUnits::cm;
-    choice.setback = gd.endcap_front_offset_cm() * PhysicalUnits::cm;
+    choice.diameter = 2.0 * CeeLoUtils::activeFaceRadius( gd ) * PhysicalUnits::cm;
+    choice.setback = CeeLoUtils::activeFaceSetback( gd ) * PhysicalUnits::cm;
 
     // The full geometry counts only once it is more than the fabricated diameter guess (see
     //  DetectorGeometryInput::generationReady); until then it is a flat disk like diameter mode.
@@ -3712,6 +4566,51 @@ void MakeDrf::peakPreviewShown( DrfPeak *peak )
 }//void peakPreviewShown( DrfPeak *peak )
 
 
+void MakeDrf::showSamplePeakEditor( DrfSpecFileSample *sample )
+{
+  assert( sample );
+  if( !sample || !sample->fileMeasurement() || !sample->summedMeasurement() )
+    return;
+
+  if( m_peakEditWindow )
+    AuxWindow::deleteAuxWindow( m_peakEditWindow.get() );
+
+  MakeDrfPeakEditWindow * const window
+             = AuxWindow::make<MakeDrfPeakEditWindow>( m_interspec, sample->fileMeasurement(),
+                                                        sample->samples(), sample->summedMeasurement(),
+                                                        WString::fromUTF8( sample->plainTitle() ) );
+  m_peakEditWindow = window;
+
+  const Wt::Core::observing_ptr<DrfSpecFileSample> samplePtr( sample );
+  window->peaksEdited().connect( this, [this,samplePtr](){
+    if( samplePtr )
+      handleSamplePeaksEdited( samplePtr.get() );
+  } );
+}//void showSamplePeakEditor( DrfSpecFileSample *sample )
+
+
+void MakeDrf::handleSamplePeaksEdited( DrfSpecFileSample *sample )
+{
+  const shared_ptr<SpecMeas> meas = sample->fileMeasurement();
+  const shared_ptr<PeakModel> peakModel = m_interspec->peakModel();
+
+  // The displayed foreground was edited through the main PeakModel already; if this spectrum is shown
+  //  as the background or secondary, the main PeakModel has to be told its peaks changed, so the main
+  //  chart redraws them.
+  for( const SpecUtils::SpectrumType type : { SpecUtils::SpectrumType::Background,
+                                              SpecUtils::SpectrumType::SecondForeground } )
+  {
+    if( peakModel && (m_interspec->measurment( type ) == meas)
+        && (m_interspec->displayedSamples( type ) == sample->samples()) )
+    {
+      peakModel->setPeakFromSpecMeas( meas, sample->samples(), type );
+    }
+  }//for( Background and SecondForeground )
+
+  sample->syncPeaksFromFile();
+}//void handleSamplePeaksEdited( DrfSpecFileSample *sample )
+
+
 void MakeDrf::fitFwhmEqn( std::vector< std::shared_ptr<const PeakDef> > peaks )
 {
   ++m_fwhmFitId;
@@ -3783,7 +4682,7 @@ void MakeDrf::fitFwhmEqn( std::vector< std::shared_ptr<const PeakDef> > peaks )
     }//try / catch fit FWHM
   };
   
-  WServer::instance()->ioService().boost::asio::io_service::post( worker );
+  boost::asio::post( WServer::instance()->ioService(), worker );
 }//void fitFwhmEqn( std::vector< std::shared_ptr<const PeakDef> > peaks )
 
 
@@ -3813,7 +4712,9 @@ void MakeDrf::updateFwhmEqn( std::vector<float> coefs,
 }//void updateFwhmEqn(...)
 
 
-void MakeDrf::fitEffEqn( std::vector<MakeDrfFit::EffFitPoint> data )
+
+
+void MakeDrf::fitEffEqn( std::vector<MakeDrfFit::EffFitPoint> data, std::shared_ptr<const SummingJob> summing )
 {
   ++m_effEqnFitId;
   
@@ -3831,6 +4732,10 @@ void MakeDrf::fitEffEqn( std::vector<MakeDrfFit::EffFitPoint> data )
   m_intrinsicEffAnswer->hide();
   m_fitProblems.clear();
 
+  // Residuals against the old curve mean nothing for the new one; updateEffEqn() sets new ones
+  for( MakeDrfCalc::EffDataPoint &d : m_dataPoints )
+    d.residual = MakeDrfCalc::EffResidual();
+
   // With nothing to fit, the data range is gone too (else the chart keeps shading the old one)
   if( data.empty() )
   {
@@ -3842,7 +4747,14 @@ void MakeDrf::fitEffEqn( std::vector<MakeDrfFit::EffFitPoint> data )
   
   const int eqnOrderIndex = m_effEqnOrder->currentIndex();
   if( data.empty() || (eqnOrderIndex < 0) )
+  {
+    if( m_storeAfterFit )  //no fit to wait for; the dialog says what is missing
+    {
+      m_storeAfterFit = false;
+      startSaveAs();
+    }
     return;
+  }
   
   const int nfitpars = std::min( eqnOrderIndex+1, 8 );
   const bool inMeV = isEffEqnInMeV();
@@ -3850,13 +4762,31 @@ void MakeDrf::fitEffEqn( std::vector<MakeDrfFit::EffFitPoint> data )
   // Re-resolve by DOM id rather than capturing `this`: the fit runs on a worker thread and the
   //  user may have closed the window before it finishes.
   auto updater = [this, fitid]( MakeDrfFit::EffFitResult result, float lowestEnergy,
-                                float highestEnergy, std::string errmsg ){
+                                float highestEnergy, std::string errmsg,
+                                std::shared_ptr<const SummingOutcome> outcome ){
+    if( fitid != m_effEqnFitId )
+      return;
+    if( outcome )
+    {
+      applySummingOutcome( *outcome );
+    }else if( m_summingPending )
+    {
+      m_summingPending = false;  //the fit to the points as measured failed, so there was none
+      updateSummingStatus();
+    }
     updateEffEqn( result, lowestEnergy, highestEnergy, fitid, errmsg );
+
+    // A "Generate, then store" waiting on this fit (see setGeneratedMcResponse)
+    if( m_storeAfterFit )
+    {
+      m_storeAfterFit = false;
+      startSaveAs();
+    }
   };
   const string thisid = id();
   MakeDrf * const self = this;
   
-  auto worker = [sessionId,thisid,data,nfitpars,updater,inMeV,self]() {
+  auto worker = [sessionId,thisid,data,nfitpars,updater,inMeV,self,summing]() {
     MakeDrfFit::EffFitResult result;
     string errmsg;
     try
@@ -3873,18 +4803,260 @@ void MakeDrf::fitEffEqn( std::vector<MakeDrfFit::EffFitPoint> data )
       lowestEnergy = std::min( lowestEnergy, (inMeV ? 1000.0f : 1.0f) * p.energy );
       highestEnergy = std::max( highestEnergy, (inMeV ? 1000.0f : 1.0f) * p.energy );
     }
+
+    // The summing correction: the factors from the DRF of this fit, then the fit again to the points
+    //  with them divided out
+    shared_ptr<SummingOutcome> outcome;
+    if( summing && errmsg.empty() )
+    {
+      outcome = make_shared<SummingOutcome>();
+      try
+      {
+        MakeDrfCalc::FitResults fit_results = summing->fitTemplate;
+        fit_results.eff = result;
+        fit_results.lowerEnergy = lowestEnergy;
+        fit_results.upperEnergy = highestEnergy;
+
+        MeasuredDrfPoints measured;
+        measured.setPoints( summing->rawPoints );
+        measured.setSources( summing->sources );
+
+        // The factors from the DRF of the fit to the points as measured - and, when the correction
+        //  is large enough to change the efficiency they go by, once more from the corrected fit's
+        for( int pass = 0; pass < 2; ++pass )
+        {
+          const shared_ptr<const DetectorPeakResponse> drf
+                 = MakeDrfCalc::summingDrf( (pass ? outcome->measured : measured), summing->geometry,
+                                            fit_results, summing->mcResponse );
+
+          outcome->result = MakeDrfCalc::summingFactors( summing->spectra, drf, summing->options,
+                                                         summing->airAttenuation );
+
+          vector<MeasuredEffPoint> corrected = summing->rawPoints;
+          outcome->pointFactors.assign( corrected.size(), MakeDrfCalc::SummingFactor() );
+          assert( summing->rawKeys.size() == corrected.size() );
+          for( size_t i = 0; (i < corrected.size()) && (i < summing->rawKeys.size()); ++i )
+          {
+            const pair<size_t,size_t> &key = summing->rawKeys[i];
+            if( (key.first < outcome->result.factors.size()) && (key.second < outcome->result.factors[key.first].size()) )
+            {
+              outcome->pointFactors[i] = outcome->result.factors[key.first][key.second];
+              MakeDrfCalc::applySummingFactor( corrected[i], outcome->pointFactors[i] );
+            }
+          }//for( size_t i = 0; i < corrected.size(); ++i )
+
+          outcome->measured.setPoints( corrected );
+          outcome->measured.setSources( summing->sources );
+          outcome->effPoints = MakeDrfCalc::intrinsicFitPoints( outcome->measured, summing->geometry, inMeV );
+          fit_results.eff = MakeDrfFit::performEfficiencyFit( outcome->effPoints, nfitpars );
+
+          if( !MakeDrfCalc::summingSecondPassWanted( outcome->result ) )
+            break;
+        }//for( int pass = 0; pass < 2; ++pass )
+
+        result = fit_results.eff;
+      }catch( std::exception &e )
+      {
+        outcome->error = e.what();  //the fit is then to the points as measured (`result`, unchanged)
+      }
+    }//if( summing && errmsg.empty() )
     
-    WServer::instance()->post( sessionId, std::bind( [updater,thisid,result,lowestEnergy,highestEnergy,errmsg,self](){
+    WServer::instance()->post( sessionId, std::bind( [updater,thisid,result,lowestEnergy,highestEnergy,errmsg,self,outcome](){
       //Make sure *this is still in the widget tree (incase user closed window while computation was being done)
       if( wApp->domRoot() && (dynamic_cast<MakeDrf *>(wApp->domRoot()->findById(thisid)) == self) )
-        updater( result, lowestEnergy, highestEnergy, errmsg );
+        updater( result, lowestEnergy, highestEnergy, errmsg, outcome );
       else
         cerr << "MakeDrf widget was deleted while efficiency was being calculated" << endl;
     } ) );
   };
   
-  WServer::instance()->ioService().boost::asio::io_service::post( worker );
+  boost::asio::post( WServer::instance()->ioService(), worker );
 }//void fitEffEqn(...)
+
+
+void MakeDrf::applySummingOutcome( const SummingOutcome &outcome )
+{
+  m_summingPending = false;
+  if( !outcome.error.empty() )
+  {
+    m_summingResult.reset();
+    m_summingError = outcome.error;
+    updateSummingStatus();
+    return;
+  }
+
+  m_summingError.clear();
+  m_summingResult = outcome.result;
+  m_measuredPoints = outcome.measured;
+
+  // Each peak's point now has its factor: the chart divides it out, and its tooltip says what it was
+  assert( m_dataRawPointIndex.size() == m_dataPoints.size() );
+  for( size_t i = 0; (i < m_dataPoints.size()) && (i < m_dataRawPointIndex.size()); ++i )
+  {
+    const int raw_index = m_dataRawPointIndex[i];
+    if( (raw_index < 0) || (static_cast<size_t>(raw_index) >= outcome.pointFactors.size()) )
+      continue;
+
+    const MakeDrfCalc::SummingFactor &f = outcome.pointFactors[static_cast<size_t>(raw_index)];
+    if( !f.computed )
+      continue;
+
+    MakeDrfCalc::EffDataPoint &d = m_dataPoints[i];
+    d.summing_factor = f.factor;
+    d.cascade_factor = f.cascadeFactor();
+    d.pileup_loss = f.pileupLoss;
+    d.source_information += " " + WString::tr( f.cascadeComputed ? "md-summing-point-tt" : "md-summing-point-tt-no-cascade" )
+                                    .arg( SpecUtils::printCompact( f.factor, 5 ) )
+                                    .arg( SpecUtils::printCompact( f.cascadeFactor(), 5 ) )
+                                    .arg( SpecUtils::printCompact( f.pileupLoss, 5 ) ).toUTF8();
+  }//for( loop over data points )
+
+  assignDataFitPoints( outcome.effPoints );
+  updateSummingStatus();
+  updateSummingTauBox();  //the time fit, if it was
+}//applySummingOutcome(...)
+
+
+void MakeDrf::assignDataFitPoints( const std::vector<MakeDrfFit::EffFitPoint> &effpoints )
+{
+  // Found by source key and energy (converted exactly as intrinsicFitPoints does); points sharing
+  //  both keep their order through the fit.
+  const bool inMeV = isEffEqnInMeV();
+  m_dataFitPoints.assign( m_dataPoints.size(), std::nullopt );
+  assert( m_dataFitKeys.size() == m_dataPoints.size() );
+
+  map<pair<string,float>,deque<const MakeDrfFit::EffFitPoint *>> fit_points;
+  for( const MakeDrfFit::EffFitPoint &fp : effpoints )
+    fit_points[{fp.sourceKey, fp.energy}].push_back( &fp );
+
+  for( size_t index = 0; (index < m_dataPoints.size()) && (index < m_dataFitKeys.size()); ++index )
+  {
+    const pair<string,float> &key = m_dataFitKeys[index];
+    const auto pos = key.first.empty() ? end(fit_points)
+                       : fit_points.find( {key.first, inMeV ? (key.second / 1000.0f) : key.second} );
+    if( (pos != end(fit_points)) && !pos->second.empty() )
+    {
+      m_dataFitPoints[index] = *pos->second.front();
+      pos->second.pop_front();
+    }
+  }//for( size_t index = 0; index < m_dataPoints.size(); ++index )
+}//assignDataFitPoints(...)
+
+
+MakeDrfCalc::SummingOptions MakeDrf::summingOptions() const
+{
+  MakeDrfCalc::SummingOptions options;
+  if( !m_summingCb || !m_summingTauFit || !m_summingTauEdit )
+    return options;
+
+  options.enabled = m_summingCb->isChecked() && !m_summingCb->isDisabled();
+  // Fit when asked to - which, with no sum peaks that can be fit to (the box is then hidden), the
+  //  correction does not (see handleSourcesUpdates)
+  options.fitResolvingTime = m_summingTauFit->isChecked();
+
+  double value_us = 0.0;
+  const string txt = SpecUtils::trim_copy( m_summingTauEntered );
+  if( !txt.empty() && SpecUtils::parse_double( txt.c_str(), txt.size(), value_us )
+      && (value_us > 0.0) && (value_us <= 50.0) )
+    options.resolvingTime = value_us * 1.0E-6 * PhysicalUnits::second;
+
+  return options;
+}//summingOptions()
+
+
+void MakeDrf::handleSummingOptionsChanged()
+{
+  m_summingTauRow->setHidden( !m_summingCb->isChecked() );
+  updateSummingTauBox();
+  handleSourcesUpdates();
+}//handleSummingOptionsChanged()
+
+
+void MakeDrf::handleSummingTauEdited()
+{
+  if( !summingTauIsFit() )  //(the box can not be edited while the time is fit)
+    m_summingTauEntered = m_summingTauEdit->text().toUTF8();
+  handleSummingOptionsChanged();
+}//handleSummingTauEdited()
+
+
+bool MakeDrf::summingTauIsFit() const
+{
+  return m_summingTauFit && !m_summingTauFit->isHidden() && m_summingTauFit->isChecked();
+}//summingTauIsFit()
+
+
+void MakeDrf::updateSummingTauBox()
+{
+  if( !m_summingTauEdit )
+    return;
+
+  const bool fit = summingTauIsFit();
+  m_summingTauEdit->setDisabled( fit );
+  if( fit )
+  {
+    const bool have_fit = m_summingResult && m_summingResult->resolvingTimeFit && (m_summingResult->resolvingTime > 0.0);
+    m_summingTauEdit->setText( have_fit
+                  ? WString::fromUTF8( SpecUtils::printCompact( m_summingResult->resolvingTime / (1.0E-6*PhysicalUnits::second), 3 ) )
+                  : WString() );
+    m_summingTauEdit->setPlaceholderText( WString::tr("md-summing-tau-fit-placeholder") );
+  }else
+  {
+    m_summingTauEdit->setText( WString::fromUTF8( m_summingTauEntered ) );
+    m_summingTauEdit->setPlaceholderText( WString::tr("md-summing-tau-placeholder") );
+  }
+}//updateSummingTauBox()
+
+
+void MakeDrf::updateSummingStatus()
+{
+  if( !m_summingStatus || !m_summingCb )
+    return;
+
+  const MakeDrfCalc::SummingOptions options = summingOptions();
+  m_summingTauRow->setHidden( !m_summingCb->isChecked() );
+
+  WString status;
+  WString tooltip;
+  if( !options.enabled )
+  {
+    status = WString();
+  }else if( !m_summingError.empty() )
+  {
+    status = WString::tr("md-summing-status-error").arg( m_summingError );
+  }else if( !m_summingResult )
+  {
+    status = m_summingPending ? WString::tr("md-summing-status-pending") : WString();
+  }else
+  {
+    const MakeDrfCalc::SummingResult &r = *m_summingResult;
+    const double us = 1.0E-6 * PhysicalUnits::second;
+    const string range = SpecUtils::printCompact( r.minFactor, 4 ) + " - " + SpecUtils::printCompact( r.maxFactor, 4 );
+    if( !(r.resolvingTime > 0.0) )
+      status = WString::tr("md-summing-status-no-tau").arg( range );
+    else if( r.resolvingTimeFit )
+      status = WString::tr("md-summing-status-fit")
+                  .arg( PhysicalUnits::printValueWithUncertainty( r.resolvingTime / us, r.resolvingTimeUncert / us, 3 ) )
+                  .arg( static_cast<int>(r.numSumPeaks) )
+                  .arg( static_cast<int>(r.numSumPeakSpectra) )
+                  .arg( range );
+    else
+      status = WString::tr("md-summing-status-entered").arg( SpecUtils::printCompact( r.resolvingTime / us, 4 ) ).arg( range );
+
+    if( !r.warnings.empty() )
+    {
+      string notes;
+      for( const string &w : r.warnings )
+        notes += (notes.empty() ? "" : "\n") + w;
+      tooltip = WString::fromUTF8( notes );
+      status = WString::tr("md-summing-status-with-notes").arg( status ).arg( static_cast<int>(r.warnings.size()) );
+    }
+  }//if( off ) / else if( error ) / ...
+
+  m_summingStatus->setText( status );
+  m_summingStatus->setToolTip( tooltip );
+  m_summingStatus->setHidden( status.empty() );
+}//updateSummingStatus()
 
 
 void MakeDrf::updateEffEqn( MakeDrfFit::EffFitResult result,
@@ -3903,6 +5075,38 @@ void MakeDrf::updateEffEqn( MakeDrfFit::EffFitResult result,
   m_effEqnCov = errmsg.empty() ? result.covRowMajor : vector<float>{};
   m_effBirgeScale = result.birgeScale;
   m_intrinsicEfficiencyIsValid.emit( !m_effEqnCoefs.empty() );
+
+  // How each point compares with the new curve - computed once, here, so the chart and the reference
+  //  sheet show the same numbers
+  {
+    if( !errmsg.empty() )
+      result.coefs.clear();
+
+    vector<MakeDrfFit::EffFitPoint> fit_points;
+    vector<size_t> point_index;
+    for( size_t i = 0; i < m_dataFitPoints.size(); ++i )
+    {
+      if( m_dataFitPoints[i] )
+      {
+        fit_points.push_back( *m_dataFitPoints[i] );
+        point_index.push_back( i );
+      }
+    }//for( size_t i = 0; i < m_dataFitPoints.size(); ++i )
+
+    vector<bool> used( fit_points.size() );
+    for( size_t i = 0; i < point_index.size(); ++i )
+      used[i] = m_dataPoints[point_index[i]].used_in_fit;
+
+    const vector<MakeDrfCalc::EffResidual> residuals
+                                = MakeDrfCalc::efficiencyResiduals( fit_points, result, used );
+    assert( residuals.size() == point_index.size() );
+    for( MakeDrfCalc::EffDataPoint &d : m_dataPoints )
+      d.residual = MakeDrfCalc::EffResidual();
+    for( size_t i = 0; i < point_index.size(); ++i )
+      m_dataPoints[point_index[i]].residual = residuals[i];
+
+    updateChartPoints( false );
+  }
   
   // Fit problems go below the source/geometry ones handleSourcesUpdates() found
   m_fitProblems.clear();
@@ -3958,6 +5162,49 @@ void MakeDrf::updateEffEqn( MakeDrfFit::EffFitResult result,
 }//void updateEffEqn(...)
 
 
+void MakeDrf::updateChartPoints( const bool fitPending )
+{
+  assert( m_dataFitPoints.size() == m_dataPoints.size() );
+
+  // The intrinsic efficiency each peak gave, with the total 1-sigma as its error bar, and the peak's
+  //  FWHM; and, once there is a curve, how the point compares with it.
+  vector<DrfChartPoint> chart_pts;
+  for( size_t index = 0; index < m_dataPoints.size(); ++index )
+  {
+    const MakeDrfCalc::EffDataPoint &d = m_dataPoints[index];
+    DrfChartPoint cp;
+    cp.energy = d.energy;
+    cp.fwhm = d.use_for_fwhm_fit ? d.peak_fwhm : 0.0f;  //only the widths the FWHM fit uses
+    cp.fwhmUncert = d.use_for_fwhm_fit ? d.peak_fwhm_uncertainty : 0.0f;
+    cp.label = d.source_information;
+    cp.color = d.peak_color;
+    cp.usedInFit = d.used_in_fit;
+
+    if( (index < m_dataFitPoints.size()) && m_dataFitPoints[index] )
+    {
+      // The fit points are one element's, the chart's curve the whole detector's (as the DRF
+      //  reports it), so the points get the multiple back.
+      const MakeDrfFit::EffFitPoint &fp = *m_dataFitPoints[index];
+      cp.efficiency = static_cast<float>( m_dataEfficiencyMultiple * fp.efficiency );
+      cp.efficiencyUncert = cp.efficiency * sqrt( fp.fracStatUncert*fp.fracStatUncert
+                                                  + fp.fracCertUncert*fp.fracCertUncert
+                                                  + fp.fracDistUncert*fp.fracDistUncert );
+    }//if( the peak gave a fit point )
+
+    if( d.residual.valid() )
+    {
+      cp.residual = d.residual.relative;
+      cp.residualUncert = d.residual.relativeUncert;
+      cp.pull = d.residual.pull;
+    }
+
+    chart_pts.push_back( std::move(cp) );
+  }//for( size_t index = 0; index < m_dataPoints.size(); ++index )
+
+  m_chart->setDataPoints( chart_pts, fitPending );
+}//void updateChartPoints()
+
+
 void MakeDrf::updateChartDetector()
 {
   shared_ptr<DetectorPeakResponse> preview;
@@ -3993,6 +5240,7 @@ MakeDrfCalc::FitResults MakeDrf::currentFitResults() const
   fit.eff.uncerts = m_effEqnCoefUncerts;
   fit.eff.covRowMajor = m_effEqnCov;
   fit.eff.chi2 = m_effEqnChi2;
+  fit.eff.dof = m_effEqnDof;
   fit.eff.birgeScale = m_effBirgeScale;
   fit.effInMeV = isEffEqnInMeV();
   fit.lowerEnergy = m_effLowerEnergy;
@@ -4016,6 +5264,21 @@ MakeDrfCalc::FitResults MakeDrf::currentFitResults() const
   if( m_peakFitDetPrefsGui )
     fit.peakFitPrefs = m_peakFitDetPrefsGui->currentPrefs();
 
+  // The resolving time the points were corrected for summing with travels with the DRF
+  if( m_summingResult && (m_summingResult->resolvingTime > 0.0) && summingOptions().enabled )
+  {
+    DetectorPeakResponse::PileupResolvingTime tau;
+    tau.value = m_summingResult->resolvingTime;
+    tau.uncert = m_summingResult->resolvingTimeUncert;
+    tau.fromSumPeaks = m_summingResult->resolvingTimeFit;
+    if( tau.fromSumPeaks )
+    {
+      tau.fitValue = tau.value;
+      tau.fitUncert = tau.uncert;
+    }
+    fit.pileupResolvingTime = tau;
+  }
+
   return fit;
 }//currentFitResults()
 
@@ -4031,212 +5294,140 @@ std::shared_ptr<DetectorPeakResponse> MakeDrf::assembleLegacyDrf() const
 std::shared_ptr<SpecMeas> MakeDrf::assembleCalFile( const std::string &drfname,
                                                     const std::string &drfdescrip )
 {
-  auto answer = std::make_shared<SpecMeas>();
-  
-  const bool is_fixed_geometry = (m_geometry->currentIndex() != 0);
-  
   try
   {
-    //Go through and and grab background peaks
-    map<std::shared_ptr<SpecUtils::Measurement>,vector<shared_ptr<PeakDef>>> meas_to_peaks;
-    
+    MakeDrfCalc::CalFileInput input;
+    input.fixedGeometry = (m_geometry->currentIndex() != 0);
+    input.airAttenuation = m_airAttenuate->isChecked();
+
     for( auto w : m_files->children() )
     {
       auto fileWidget = dynamic_cast<DrfSpecFile *>( w );
       if( !fileWidget )
         continue;
-      
+
       for( DrfSpecFileSample *sample : fileWidget->fileSamples() )
       {
-        auto meas = sample->measurement();
-        set<int> samplenums = sample->samples();
+        const shared_ptr<const SpecMeas> meas = sample->measurement();
+        const set<int> samplenums = sample->samples();
         if( !meas )
           continue;  //shouldnt happen
-        
-        vector<shared_ptr<PeakDef>> newpeaks;
-        
+
+        MakeDrfCalc::CalFileSample cal_sample;
+
         bool beingUsed = false;
-        for( auto peak : sample->peaks() )
+        for( DrfPeak * const peak : sample->peaks() )
         {
-          shared_ptr<PeakDef> newpeak = make_shared<PeakDef>( *peak->m_peak );
-#ifndef _WIN32
-#warning "newpeak->setUseForDrfIntrinsicEffFit not needed anymore"
-#endif
-          newpeak->setUseForDrfIntrinsicEffFit( peak->useForEffFit() );
-          //blah blah blah I dont think this will be needed after we add UseForDrfIntrinsicEffFit as a peak model, assuming m_peak is same as the peak model has...
-          newpeaks.push_back( newpeak );
+          cal_sample.peaks.emplace_back( peak->m_peak, peak->useForEffFit() );
           beingUsed = (beingUsed || peak->useForEffFit());
         }
-        
-        if( !beingUsed )
+
+        // A spectrum none of whose peaks are used is kept if the file recorded its sources: one left
+        //  out of the fit (another distance, to compare the curve with, say), not one that is no
+        //  calibration spectrum at all
+        bool recorded = false;
+        for( const int sample_num : samplenums )
+          recorded = (recorded || !meas->radItemStates( sample_num ).empty());
+        if( !beingUsed && !recorded )
           continue;
-        
-        auto detnames = meas->detector_names();
-        std::shared_ptr<SpecUtils::Measurement> m;
+        cal_sample.inFit = beingUsed;
+
+        const vector<string> detnames = meas->detector_names();
         if( detnames.size() == 1 && samplenums.size()==1 )
         {
-          auto origm = meas->measurement( *samplenums.begin(), detnames[0] );
-          if( origm )
-            m = make_shared<SpecUtils::Measurement>( *origm );
+          cal_sample.spectrum = meas->measurement( *samplenums.begin(), detnames[0] );
         }
-        
-        if( !m )
-          m = meas->sum_measurements( samplenums, detnames, nullptr );
-        if( !m )
+
+        if( !cal_sample.spectrum )
+          cal_sample.spectrum = meas->sum_measurements( samplenums, detnames, nullptr );
+        if( !cal_sample.spectrum )
           continue;  //shouldnt happen
-        
-        answer->add_measurement( m, false );
-        
-        const auto srctype = sample->isBackground() ? SpecUtils::SourceType::Background : SpecUtils::SourceType::Foreground;
-        answer->set_source_type( srctype, m );
-        
-        //ToDo: look through remarks for something like "Source:" and remove it.
-        //ToDo: Add a remark starting with "Source:" and put source information in (or properly deal with storing source info).
-        
-        meas_to_peaks[m] = newpeaks;
-        
-        //These next values will just end up with whatever the last measurement
-        //  used had; usually all files used will have the same info.
-        answer->set_manufacturer( meas->manufacturer() );
-        answer->set_detector_type( meas->detector_type() );
-        answer->set_instrument_id( meas->instrument_id() );
-        answer->set_instrument_type( meas->instrument_type() );
-        answer->set_instrument_model( meas->instrument_model() );
-        
-        double distance = -1.0;
-        vector<string> newremarks;
-        for( MakeDrfSrcDef *source : sample->sources() )
+
+        cal_sample.isBackground = sample->isBackground();
+        cal_sample.manufacturer = meas->manufacturer();
+        cal_sample.detectorType = meas->detector_type();
+        cal_sample.instrumentId = meas->instrument_id();
+        cal_sample.instrumentType = meas->instrument_type();
+        cal_sample.instrumentModel = meas->instrument_model();
+
+        for( MakeDrfSrcDef *source : (sample->isBackground() ? vector<MakeDrfSrcDef *>{} : sample->sources()) )
         {
           try
           {
-            newremarks.push_back( "Source: " + source->toGadrasLikeSourceString() );
+            cal_sample.sourceRemarks.push_back( "Source: " + source->toGadrasLikeSourceString() );
           }catch( std::exception &e )
           {
             //ToDo: Do we need to handle the error better here?
             cerr << "Caught exception calling MakeDrfSrcDef::toGadrasLikeSourceString(): " << e.what() << endl;
           }
 
-          // Everything about the source, in a form this tool can read back (the GADRAS form above
-          //  cannot carry the uncertainties or assay details)
+          // Everything about the source, as it was entered - recorded as an item of the file,
+          //  which this tool reads back (the GADRAS form above cannot carry the uncertainties or
+          //  assay details)
           try
           {
-            const SandiaDecay::Nuclide * const nuc = source->nuclide();
-            string remark = "InterSpec-Source: nuc=" + (nuc ? nuc->symbol : string("none"))
-                            + "; act=" + PhysicalUnits::printToBestActivityUnits( source->activityAtSpectrumTime(), 6, true )
-                            + "; actSig=" + std::to_string( 100.0*source->fractionalActivityUncertainty() ) + "%";
-            if( nuc )
-              remark += "; age=" + PhysicalUnits::printToBestTimeUnits( source->ageAtSpectrumTime(), 6 );
-            if( !is_fixed_geometry )
+            MakeDrfCalc::CalFileSource recorded;
+            recorded.spec = source->toSourceSpec();
+            recorded.activityAtMeasurement = source->activityAtSpectrumTime();
+
+            // Its peaks the curve is not fit to, so a reader can still compare them with the curve
+            for( DrfPeak * const peak : sample->peaks() )
             {
-              remark += "; dist=" + PhysicalUnits::printToBestLengthUnits( source->distance(), 6 );
-              if( source->distanceUncertainty() > 0.0 )
-                remark += "; distSig=" + PhysicalUnits::printToBestLengthUnits( source->distanceUncertainty(), 6 );
+              if( peak->m_peak && !peak->useForEffFit() && peak->m_peak->nuclearTransition()
+                  && (peak->m_peak->parentNuclide() == source->nuclide()) )
+                recorded.peaksNotFitTo.push_back( MakeDrfCalc::peakGammaEnergy( *peak->m_peak ) );
             }
-            ShieldingSelect * const shield = source->shielding();
-            if( shield && shield->isGenericMaterial() )
-              remark += "; shieldAN=" + std::to_string( shield->atomicNumber() )
-                        + "; shieldAD=" + std::to_string( shield->arealDensity() / (PhysicalUnits::g/PhysicalUnits::cm2) ) + " g/cm2";
-            else if( shield && shield->material() )
-              remark += "; shield=" + shield->material()->name
-                        + "; shieldThickness=" + PhysicalUnits::printToBestLengthUnits( shield->thickness(), 6 );
-            const string assay = source->assayInfoString();
-            if( !assay.empty() )
-              remark += "; assay=" + assay;
-            newremarks.push_back( remark );
+
+            cal_sample.sources.push_back( std::move(recorded) );
           }catch( std::exception & )
           {
           }
-          if( !is_fixed_geometry )
+
+          //If we have a distance, it goes in the title
+          if( !input.fixedGeometry )
           {
             try
             {
-              distance = source->distance();
+              cal_sample.titleDistance = source->distance();
             }catch(...){}
-          }//if( !is_fixed_geometry )
-        }//for( MakeDrfSrcDef *source : sample->sources() )
-        
-        for( const string &remark : m->remarks() )
-        {
-          if( !SpecUtils::icontains(remark, "Source:") )
-            newremarks.push_back( remark );
-        }//for( MakeDrfSrcDef *source : sample->sources() )
-        
-        answer->set_remarks( newremarks, m );
-        
-        //If we have a distance, put it in the title
-        if( distance > 0.0 )
-        {
-          string title = m->title();
-          std::smatch mtch;
-          
-          string regexstr = PhysicalUnits::sm_distanceRegex;
-          if( regexstr.size()>1 && regexstr[0]=='^')
-            regexstr = regexstr.substr(1);
-          if( regexstr.size()>1 && regexstr[regexstr.size()-1]=='$')
-            regexstr = regexstr.substr(0,regexstr.size()-1);
-          regexstr = string(".+(@\\s*") + regexstr + ").*?";
-          
-          std::regex expr( regexstr, std::regex::icase );
-          
-          if( std::regex_match( title, mtch, expr ) )
+          }//if( !input.fixedGeometry )
+
+          // A spectrum with no start time is given the date its source was decayed to, which the
+          //  user entered: the file then says when it was taken, as its sources need it to
+          const string meas_date = source->measurementDateIso();
+          if( !meas_date.empty() && SpecUtils::is_special( cal_sample.spectrum->start_time() ) )
           {
-            size_t distpos = title.find( mtch[1].str() );
-            title = SpecUtils::trim_copy( title.substr(0,distpos) )
-                    + " @ " + PhysicalUnits::printToBestLengthUnits(distance)
-                    + " " + SpecUtils::trim_copy( title.substr(distpos+mtch[1].str().size()) );
-            //the last space we added is sometimes a waste, and results in something like 'U232 @ 33.33 cm , H=100 cm'
-          }else if( title.find('@') == string::npos )
-          {
-            //maybe the regex isnt complete; we'll just skip distance if there is a '@' symbol
-            //  anywhere in the title
-            
-            title = SpecUtils::trim_copy(title)
-                    + " @ " + PhysicalUnits::printToBestLengthUnits(distance);
-          }
-          
-          SpecUtils::trim( title );
-          answer->set_title( title, m );
-        }else if( is_fixed_geometry )
-        {
-          string title = SpecUtils::trim_copy(m->title());
-          if( !SpecUtils::icontains(title, "Fixed") )
-            title += " Fixed Geometry";
-          answer->set_title( title, m );
-        }//if( distance > 0.0 ) / else if( is_fixed_geometry )
+            const SpecUtils::time_point_t start = SpecUtils::time_from_string( meas_date.c_str() );
+            if( !SpecUtils::is_special( start ) )
+            {
+              const shared_ptr<SpecUtils::Measurement> dated = make_shared<SpecUtils::Measurement>( *cal_sample.spectrum );
+              dated->set_start_time( start );
+              cal_sample.spectrum = dated;
+            }
+          }//if( the spectrum has no start time, but its source has a measurement date )
+        }//for( MakeDrfSrcDef *source : sample->sources() )
+
+        input.samples.push_back( std::move(cal_sample) );
       }//for( DrfSpecFileSample *sample : sampleWidgets )
     }//for( auto w : m_files->children()  )
-    
-    answer->cleanup_after_load( 0x0 /*SpecUtils::SpecFile::CleanupAfterLoadFlags::DontChangeOrReorderSamples*/ );
-    
-    auto newmeasvec = answer->measurements();
-    
-    for( const auto &measpeak : meas_to_peaks )
-    {
-      set<int> samples;
-      samples.insert( measpeak.first->sample_number() );
-      deque<shared_ptr<const PeakDef>> newpeakdeque( begin(measpeak.second), end(measpeak.second) );
-      answer->setPeaks( newpeakdeque, samples );
-    }
 
     // The DRF itself - equation, covariance, measured points with their sources, geometry and
     //  response - so the N42 file is the complete record of the characterization.
     try
     {
-      answer->setDetector( assembleDrf( drfname.empty() ? string("Created DRF") : drfname, drfdescrip ) );
+      input.drf = assembleDrf( drfname.empty() ? string("Created DRF") : drfname, drfdescrip );
     }catch( std::exception &e )
     {
       cerr << "assembleCalFile: not embedding DRF: " << e.what() << endl;
     }
+
+    return MakeDrfCalc::assembleCalFile( input );
   }catch( std::exception &e )
   {
     cerr << "Caught exception in assembleCalFile(): " << e.what();
-    return nullptr;
   }//try / catch
-  
-  if( answer->measurements().empty() )
-    return nullptr;
-  
-  return answer;
+
+  return nullptr;
 }//std::shared_ptr<SpecMeas> assembleCalFile()
 
 
@@ -4256,446 +5447,54 @@ shared_ptr<DetectorPeakResponse> MakeDrf::assembleDrf( const string &name, const
 void MakeDrf::writeCsvSummary( std::ostream &out,
                                std::string drfname, std::string drfdescription )
 {
-  const char * const endline = "\r\n";
-  
-  //ToDo: implement proper reading in of escaped fields, including new lines in
-  //      DrfSelect, then get rid of the below.
+  // Line endings in the name and description are not read back (see MakeDrfCalc::writeCsvSummary);
+  //  taken out here too, so the DRF assembled below is named as the file says.
   SpecUtils::ireplace_all( drfname, "\r", " ");
   SpecUtils::ireplace_all( drfname, "\n", " ");
   SpecUtils::ireplace_all( drfdescription, "\r", " ");
   SpecUtils::ireplace_all( drfdescription, "\n", " ");
-  
-  const double effChi2 = m_effEqnChi2;
-  const double fwhmChi2 = m_fwhmEqnChi2;
-  const vector<float> fwhmCoefs = m_fwhmCoefs;
-  const vector<float> fwhmCoefUncert = m_fwhmCoefUncerts;
-  // This CSV has no field for an efficiency multiple, so the equation is written for the whole
-  //  detector - the multiple folded into the constant term - for the file to read back correctly.
-  vector<float> effEqnCoefs = m_effEqnCoefs;
-  if( !effEqnCoefs.empty() && (m_dataEfficiencyMultiple != 1.0) )
-    effEqnCoefs[0] += static_cast<float>( std::log( m_dataEfficiencyMultiple ) );
-  const vector<float> effEqnCoefsUncerts = m_effEqnCoefUncerts;
-  
-  const vector<MakeDrfChart::DataPoint> data = m_dataPoints;
-  
-  const int effDof = m_effEqnDof;
-  const int numFwhmPoints = static_cast<int>( std::count_if( begin(data), end(data),
-                                      []( const MakeDrfChart::DataPoint &d ){ return d.use_for_fwhm_fit; } ) );
-  const int fwhmDof = numFwhmPoints - static_cast<int>(fwhmCoefs.size());
-  
-  const bool effInMeV = isEffEqnInMeV();
-  const auto resFcnForm = DetectorPeakResponse::ResolutionFnctForm( m_fwhmEqnType->currentIndex() );
-  
-  DetectorPeakResponse::EffGeometryType geom_type = DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic;
-  switch( m_geometry->currentIndex() )
-  {
-    case 0: geom_type = DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic;   break;
-    case 1: geom_type = DetectorPeakResponse::EffGeometryType::FixedGeomTotalAct;   break;
-    case 2: geom_type = DetectorPeakResponse::EffGeometryType::FixedGeomActPerCm2;  break;
-    case 3: geom_type = DetectorPeakResponse::EffGeometryType::FixedGeomActPerM2;   break;
-    case 4: geom_type = DetectorPeakResponse::EffGeometryType::FixedGeomActPerGram; break;
-    default: assert( 0 ); break;
-  }//switch( m_geometry->currentIndex() )
-  
-  
-  double diam = 0.0;
-  const double setback = detectorSetback();
+
+  MakeDrfCalc::CsvSummaryInput input;
+  input.name = drfname;
+  input.description = drfdescription;
+  input.fit = currentFitResults();
+  input.dataPoints = m_dataPoints;
+  input.measured = m_measuredPoints;
+  input.efficiencyMultiple = m_dataEfficiencyMultiple;
+
+  input.setback = detectorSetback();
   try
   {
-    diam = detectorDiameter();
+    input.diameter = detectorDiameter();
   }catch( std::exception &e )
   {
-    if( geom_type == DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic )
-    {
-      out << "Invalid detector diameter: " << e.what() << endline;
-      return;
-    }
+    input.diameterError = e.what();
   }//try / catch
 
-  if( effEqnCoefs.empty() )
-  {
-    out << "Detector response function not valid" << endline;
-    
-    for( const StatusItem &item : m_inputProblems )
-      out << item.plain << endline;
-    for( const StatusItem &item : m_fitProblems )
-      out << item.plain << endline;
-    return;
-  }//if( effEqnCoefs.empty() )
-  
-  //Okay, we've got all the variables we need for this function I think, lets
-  //  write stuff
-  
-  // The "Relative Eff" column: IEEE 325, of the DRF being saved (so a full geometry's response is
-  //  used), with its uncertainty; empty where it has no meaning (fixed geometry, or a fit not
-  //  reaching 1332 keV).
-  string rel_eff_field, rel_eff_uncert_field;
-  bool rel_eff_flat_disk = false;
+  for( const StatusItem &item : m_inputProblems )
+    input.problems.push_back( item.plain );
+  for( const StatusItem &item : m_fitProblems )
+    input.problems.push_back( item.plain );
+
   try
   {
-    const shared_ptr<const DetectorPeakResponse> drf = assembleDrf( drfname, drfdescription );
-    const double rel_eff = drf->relativeEfficiencyIeee325();
-    if( rel_eff > 0.0 )
-    {
-      rel_eff_flat_disk = !drf->ceeloResponse();
-      rel_eff_field = SpecUtils::printCompact( rel_eff, 4 ) + "%";
-      const DetectorPeakResponse::EffEval eval = drf->efficiencyEval( 1332.49f, 25.0*PhysicalUnits::cm );
-      if( (eval.value > 0.0) && (eval.sigma > 0.0) )
-        rel_eff_uncert_field = SpecUtils::printCompact( rel_eff * eval.sigma / eval.value, 3 ) + "%";
-    }
+    input.geometry = geometryChoice().geometry;
   }catch( std::exception & )
   {
   }
 
-  std::chrono::minutes tzOffset( 0 );
+  // For the IEEE 325 relative efficiency of the DRF being saved
+  try
+  {
+    input.drf = assembleDrf( drfname, drfdescription );
+  }catch( std::exception & )
+  {
+  }
+
   if( wApp )
-    tzOffset = wApp->environment().timeZoneOffset();
-  auto localtime = chrono::time_point_cast<chrono::microseconds>( chrono::system_clock::now() );
-  localtime += tzOffset;
+    input.tzOffset = wApp->environment().timeZoneOffset();
 
-  out << "# Detector Response Function generated by InterSpec "
-  << SpecUtils::to_iso_string( localtime ) << (tzOffset.count() ? "" : " UTC")
-  << endline << endline;
-  
-  out << "# Name,";
-  output_csv_field( out, drfname );
-  out << endline;
-  out << "# Description,";
-  output_csv_field( out, drfdescription );
-
-  // The coefficients are floats: nine significant digits read back as the same float, where six
-  //  could move a many-term keV equation by tenths of a percent, and leave the covariance matrix
-  //  not positive definite.
-  const std::streamsize prev_precision = out.precision( std::numeric_limits<float>::max_digits10 );
-
-  out << endline << endline;
-  if( m_dataEfficiencyMultiple != 1.0 )
-    out << "# Efficiency scalar multiple " << SpecUtils::printCompact( m_dataEfficiencyMultiple, 6 )
-        << " (identical detector elements summed) is folded into c0 below: these equations are the whole detector's."
-        << endline;
-  out << "# Intrinsic Efficiency Coefficients for equation of form"
-  " Eff(x) = exp( C_0 + C_1*log(x) + C_2*log(x)^2 + ...) where x is energy in "
-  << (effInMeV ? "MeV" : "keV") << endline
-  << "#  i.e. equation for probability of gamma that hits the face of the detector being detected in the full energy photopeak." << endline
-  << "#  Relative Eff is by IEEE 325: Co-60 1332 keV FEP efficiency 25 cm from the face, relative to 1.2E-3 for a 3x3 NaI"
-  << (rel_eff_flat_disk ? " (estimated with the flat-disk model, which ignores the interaction depth)." : ".") << endline
-  << "# Name,Relative Eff,eff.c name,c0,c1,c2,c3,c4,c5,c6,c7,p0,p1,p2,Calib Distance,Radius (cm),G factor,GeometryType" << endline
-  << drfname << " Intrinsic," << rel_eff_field << ",";
-  for( size_t i = 0; i < effEqnCoefs.size(); ++i )
-    out << "," << effEqnCoefs[i];
-  for( size_t i = effEqnCoefs.size(); i < 12; ++i )
-    out << ",";
-  out << "0.0," << (0.5*diam/PhysicalUnits::cm) << ",0.5,";
-  switch( geom_type )
-  {
-    case DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic:
-      out << "FarField";
-      break;
-      
-    case DetectorPeakResponse::EffGeometryType::FarFieldAbsolute:
-      out << "FarFieldAbsolute";
-      break;
-      
-    case DetectorPeakResponse::EffGeometryType::FixedGeomTotalAct:
-      out << "FixedTotalAct";
-      break;
-      
-    case DetectorPeakResponse::EffGeometryType::FixedGeomActPerCm2:
-      out << "FixedPerCm2";
-      break;
-      
-    case DetectorPeakResponse::EffGeometryType::FixedGeomActPerM2:
-      out << "FixedPerM2";
-      break;
-      
-    case DetectorPeakResponse::EffGeometryType::FixedGeomActPerGram:
-      out << "FixedPerGram";
-      break;
-  }//switch( geom_type )
-  out << endline;
-  
-  out << "# 1 sigma Uncertainties," << rel_eff_uncert_field << ",";
-  for( size_t i = 0; i < effEqnCoefsUncerts.size(); ++i )
-    out << "," << effEqnCoefsUncerts[i];
-  if( effChi2 > 0 )
-    out << endline << "# Chi2 / DOF = " << effChi2 << " / " << effDof
-        << " = " << (effDof >= 1 ? (effChi2/effDof) : 0.0);
-  out << endline;
-
-  // The full coefficient covariance (the diagonal above is its square root)
-  const size_t ncoef = effEqnCoefs.size();
-  if( m_effEqnCov.size() == ncoef*ncoef )
-  {
-    out << "# Coefficient covariance matrix (row-major, c0..c" << (ncoef-1) << ")";
-    if( m_effBirgeScale > 1.0 )
-      out << ", inflated by chi2/dof = " << m_effBirgeScale;
-    out << endline;
-    for( size_t i = 0; i < ncoef; ++i )
-    {
-      out << "# Cov row " << i;
-      for( size_t j = 0; j < ncoef; ++j )
-        out << "," << m_effEqnCov[i*ncoef + j];
-      out << endline;
-    }
-  }//if( have covariance )
-  out << endline;
-  
-  if( (geom_type != DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic)
-     && (geom_type != DetectorPeakResponse::EffGeometryType::FarFieldAbsolute) )
-  {
-    out << "# This is a DRF for a fixed geometry." << endline << endline;
-  }else
-  {
-    //Convert equation into an absolute efficiency at 25 cm, and output those equations
-    const double solidAngleAt25cm = DetectorPeakResponse::fractionalSolidAngle( diam, 25*PhysicalUnits::cm + setback );
-    out << "# Absolute Efficiency Coefficients (i.e. probability of gamma emitted from source at 25cm being detected in the full energy photopeak) for equation of form"
-    " Eff(x) = exp( C_0 + C_1*log(x) + C_2*log(x)^2 + ...) where x is energy in "
-    << (effInMeV ? "MeV" : "keV") << " and at distance of 25 cm" << endline
-    << "#  i.e. equation for probability of gamma emitted from source at 25cm being detected in the full energy photopeak." << endline
-    << "# Name,Relative Eff,eff.c name,c0,c1,c2,c3,c4,c5,c6,c7,p0,p1,p2,Calib Distance,Radius (cm),G factor" << endline
-    << drfname << " Absolute," << rel_eff_field << ",";
-    for( size_t i = 0; i < effEqnCoefs.size(); ++i )
-      out << "," << ( (i==0 ? log(solidAngleAt25cm) : 0.0) + effEqnCoefs[i]);  //todo: make sure its not
-    for( size_t i = effEqnCoefs.size(); i < 12; ++i )
-      out << ",";
-    out << "25," << (0.5*diam/PhysicalUnits::cm) << "," << solidAngleAt25cm << endline;
-    out << "# 1 sigma Uncertainties," << rel_eff_uncert_field << ",";
-    for( size_t i = 0; i < effEqnCoefsUncerts.size(); ++i )
-      out << "," << effEqnCoefsUncerts[i];
-    if( effChi2 > 0 )
-      out << endline << "# Chi2 / DOF = " << effChi2 << " / " << effDof
-      << " = " << (effDof >= 1 ? (effChi2/effDof) : 0.0);
-    out << endline << endline;
-  }//if( !is_fixed_geometry )
-  
-  
-  //Then need to give FWHM equation form and coefficient, if available.
-  if( fwhmCoefs.size() )
-  {
-    out << "# Full width half maximum (FWHM) follows equation: ";
-    switch( resFcnForm )
-    {
-      case DetectorPeakResponse::kGadrasResolutionFcn:
-      {
-        out << "GadrasEqn" << endline
-            << "# P6 -> resolution offset: FWHM @ E=0 (keV) when positive; when negative, bends the low-energy power law" << endline
-            << "# P7 -> % FWHM @ 661 keV" << endline
-            << "# P8 -> resolution power" << endline
-            << "# if( energy > 661 or P6 = 0 ) FWHM = 6.61*P7*(energy/661)^P8" << endline
-            << "# else if( P6 > 0 ) FWHM = sqrt( (P6*(661 - energy)/661)^2 + (6.61*P7*(energy/661)^P8)^2 )" << endline
-            << "# else FWHM = 6.61*P7*(max(energy,30)/661)^(P8^(1/ln(1 - P6)))" << endline
-            << "# Energy in keV"<< endline
-            << "# ,P6,P7,P8" << endline;
-        break;
-      }//case DetectorPeakResponse::kGadrasResolutionFcn:
-        
-      case DetectorPeakResponse::kSqrtPolynomial:
-      {
-        out << "FWHM = sqrt( A0 + A1*(energy/1000) + A2*(energy/1000)^2 + A3*(energy/1000)^3 + ...)" << endline
-            << "# Energy in keV" << endline
-            << "# ";
-        for( size_t i = 0; i < fwhmCoefs.size(); ++i )
-          out << ",A" << i;
-        out << endline;
-        break;
-      }//case DetectorPeakResponse::kSqrtPolynomial:
-        
-      case DetectorPeakResponse::kSqrtEnergyPlusInverse:
-      {
-        out << "FWHM = sqrt( A0 + A1*energy + A2/energy )" << endline
-        << "# Energy in keV" << endline
-        << "# ";
-        for( size_t i = 0; i < fwhmCoefs.size(); ++i )
-          out << ",A" << i;
-        out << endline;
-        
-        break;
-      }//case DetectorPeakResponse::kSqrtEnergyPlusInverse:
-        
-      case DetectorPeakResponse::kConstantPlusSqrtEnergy:
-      {
-        out << "FWHM = A0 + A1*sqrt( energy )" << endline
-        << "# Energy in keV" << endline
-        << "# ";
-        for( size_t i = 0; i < fwhmCoefs.size(); ++i )
-          out << ",A" << i;
-        out << endline;
-        
-        break;
-      }//case DetectorPeakResponse::kConstantPlusSqrtEnergy:
-        
-      case DetectorPeakResponse::kNumResolutionFnctForm:
-        assert( 0 );
-        break;
-    }//switch( resFcnForm )
-    
-    out << "Values";
-    for( size_t i = 0; i < fwhmCoefs.size(); ++i )
-      out << "," << fwhmCoefs[i];
-    out << endline;
-    if( fwhmCoefUncert.size() == fwhmCoefs.size() )
-    {
-      out << "Uncertainties";
-      for( size_t i = 0; i < fwhmCoefUncert.size(); ++i )
-        out << "," << fwhmCoefUncert[i];
-    }
-    if( fwhmChi2 > 0 )
-      out << endline << "# Chi2 / DOF = " << fwhmChi2 << " / " << fwhmDof
-          << " = " << (fwhmDof >= 1 ? (fwhmChi2/fwhmDof) : 0.0);
-  }//if( fwhmCoefs.size() )
-  
-  out.precision( prev_precision );
-
-  // The energy range of the points the efficiency was fit to - what the DRF itself stores (`data`
-  //  also holds peaks that gave no efficiency).
-  const float lowerEnergy = m_effLowerEnergy, upperEnergy = m_effUpperEnergy;
-  
-  out << endline << endline;
-  switch( geom_type )
-  {
-    case DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic:
-    case DetectorPeakResponse::EffGeometryType::FarFieldAbsolute:
-    {
-      out << "Detector diameter = " << (diam/PhysicalUnits::cm) << " cm." << endline;
-      if( setback > 0.0 )
-        out << "Detector setback = " << (setback/PhysicalUnits::cm) << " cm." << endline;
-      try
-      {
-        const MakeDrfCalc::GeometryChoice geom = geometryChoice();
-        if( geom.geometry )
-        {
-          string xml = geom.geometry->to_xml_string();
-          SpecUtils::ireplace_all( xml, "\r", "" );
-          SpecUtils::ireplace_all( xml, "\n", "" );
-          out << "# Detector geometry (CeeLo XML): " << xml << endline;
-        }
-      }catch( std::exception & )
-      {
-      }
-      break;
-    }
-      
-    case DetectorPeakResponse::EffGeometryType::FixedGeomTotalAct:
-      out << "Fixed Geometry DRF - total activity, # No detector dimensions or source distances recorded." << endline;
-      break;
-    case DetectorPeakResponse::EffGeometryType::FixedGeomActPerCm2:
-      out << "Fixed Geometry DRF - activity per cm2, # No detector dimensions or source distances recorded." << endline;
-      break;
-    case DetectorPeakResponse::EffGeometryType::FixedGeomActPerM2:
-      out << "Fixed Geometry DRF - activity per m2, # No detector dimensions or source distances recorded." << endline;
-      break;
-    case DetectorPeakResponse::EffGeometryType::FixedGeomActPerGram:
-      out << "Fixed Geometry DRF - activity per gram, # No detector dimensions or source distances recorded." << endline;
-      break;
-  }//switch( geom_type )
-  
-  out << "Valid energy range: " << lowerEnergy
-      << " keV to " << upperEnergy << " keV." << endline
-      << endline;
-  
-  //Give infomation on the peaks and sources used to do the fit
-  out << "# Peaks used to create DRF" << endline;
-  
-  out << "# Energy (keV),LiveTime (s),PeakArea,PeakArea Uncert,FWHM (keV),FWHM Uncert (keV),"
-         "Source CPS,Source CPS Uncert,Distance (cm),SourceInfo,BackgroundPeakCounts,BackgroundLiveTime"
-         ",DetectionEfficiency,DetectionEfficiencyUncert,FlatDiskGeometryFactor"
-         ",DistanceUncert (cm),SourceKey,StatUncert (frac),CertUncert (frac),File,Samples" << endline;
-  const vector<MeasuredEffPoint> &meas_pts = m_measuredPoints.points();
-  for( MakeDrfChart::DataPoint d: data )
-  {
-    SpecUtils::ireplace_all( d.source_information, ",", " ");
-    
-    const double peakCps = d.peak_area / d.livetime;
-    const double deteff = peakCps / d.source_count_rate;
-    const double deteffUncert = deteff * sqrt( pow(d.peak_area_uncertainty/d.peak_area,2)
-                                               + pow(d.source_count_rate_uncertainty/d.source_count_rate,2) );
-    const double geomFactor = (d.distance < 0.0) ? 1.0 : DetectorPeakResponse::fractionalSolidAngle( diam, d.distance + setback );
-
-    // The raw point this row came from (same energy and peak area)
-    const MeasuredEffPoint *raw = nullptr;
-    for( const MeasuredEffPoint &p : meas_pts )
-    {
-      if( (fabs(p.energy - d.energy) < 0.01f) && (fabs(p.peakArea - d.peak_area) < 0.01f*fabs(d.peak_area) + 1.0E-3f) )
-      {
-        raw = &p;
-        break;
-      }
-    }
-
-    out << d.energy << "," << d.livetime
-        << "," << d.peak_area << "," << d.peak_area_uncertainty
-        << "," << d.peak_fwhm << "," << d.peak_fwhm_uncertainty
-        << "," << d.source_count_rate << "," << d.source_count_rate_uncertainty
-        << "," << ((d.distance < 0.0) ? 0.0 : (d.distance / PhysicalUnits::cm))
-        << "," << d.source_information
-        << "," << (d.background_peak_area > 0.0 ? std::to_string(d.background_peak_area) : string("") )
-        << "," << (d.background_peak_live_time > 0.0 ? std::to_string(d.background_peak_live_time) : string("") )
-        << "," << deteff
-        << "," << deteffUncert
-        << "," << geomFactor
-        << "," << (raw ? (raw->distanceUncert / PhysicalUnits::cm) : 0.0)
-        << ",";
-    if( raw )
-      output_csv_field( out, raw->sourceKey );
-    out << "," << (raw ? raw->fracStatUncert : 0.0f)
-        << "," << (raw ? raw->fracCertUncert : 0.0f)
-        << ",";
-    if( raw )
-      output_csv_field( out, raw->fileName );
-    out << ",";
-    if( raw )
-      output_csv_field( out, raw->sampleNumbers );  //e.g. "1-3,5"
-    out << endline;
-  }//for( MakeDrfChart::DataPoint d: data )
-  
-  out << endline << endline;
-
-  // The calibration sources the points came from
-  if( !m_measuredPoints.sources().empty() )
-  {
-    out << "# Sources used to create DRF" << endline;
-    out << "# SourceKey,Nuclide,Activity (Bq),ActivityUncert (%),Age (s),Distance (cm),DistanceUncert (cm)"
-           ",ShieldAtomicNumber,ShieldArealDensity (g/cm2),ShieldMaterial,AssayInfo" << endline;
-    for( const MeasuredSourceInfo &s : m_measuredPoints.sources() )
-    {
-      out << s.sourceKey << "," << s.nuclide
-          << "," << (s.activity / PhysicalUnits::bq)
-          << "," << (100.0f * s.fracActivityUncert)
-          << "," << ((s.age >= 0.0) ? std::to_string( s.age / PhysicalUnits::second ) : string())
-          << "," << ((s.distance >= 0.0f) ? std::to_string( s.distance / PhysicalUnits::cm ) : string())
-          << "," << ((s.distanceUncert > 0.0f) ? std::to_string( s.distanceUncert / PhysicalUnits::cm ) : string())
-          << "," << s.shieldAtomicNumber
-          << "," << (s.shieldArealDensity / (PhysicalUnits::g/PhysicalUnits::cm2))
-          << ",";
-      output_csv_field( out, s.shieldMaterial );
-      out << ",";
-      output_csv_field( out, s.assayInfo );
-      out << endline;
-    }//for( const MeasuredSourceInfo &s : m_measuredPoints.sources() )
-    out << endline << endline;
-  }//if( !m_measuredPoints.sources().empty() )
-  
-  //Then should give GADRAS Efficiency.csv style efficiecny and FWHM every 50 keV
-  out << "# Energy (keV),IntrinsicEfficiency,IntrinsicEfficiency Uncert,FWHM" << endline;
-  for( int i = 25; i <= 3000; i += 25 )
-  {
-    const float energy = i / (effInMeV ? 1000.0f : 1.0f);
-    const float eff = DetectorPeakResponse::expOfLogPowerSeriesEfficiency( energy, effEqnCoefs );
-    const float effUncert = (effEqnCoefs.size() == effEqnCoefsUncerts.size())
-                            ? effEqnUncert( energy, effEqnCoefs, effEqnCoefsUncerts, m_effEqnCov )
-                            : -1.0f;
-    
-    out << i << "," << 100.0*eff << ",";
-    
-    if( effUncert >= 0.0f )
-      out << 100.0*effUncert;
-    out << ",";
-    
-    if( !fwhmCoefs.empty() )
-      out << DetectorPeakResponse::peakResolutionFWHM( i, resFcnForm, fwhmCoefs );
-    out << endline;
-  }//for( int i = 25; i <= 3000; i += 25 )
-  
+  MakeDrfCalc::writeCsvSummary( out, input );
 }//void writeCsvSummary( std::ostream & )
 
 
@@ -5039,81 +5838,23 @@ void MakeDrf::writeRefSheet( std::ostream &output, std::string drfname, std::str
   Wt::WSvgImage eff_chart( chart_width, chart_height, false );
 
   {// begin make DRF chart
-    MakeDrfChart chart;
-    chart.resize( chart_width, chart_height );
-    std::vector<MakeDrfChart::DataPoint> data = m_dataPoints;
-
-    // With a full geometry, the curve was fit to points divided by the geometry kernel's factor
-    //  (MakeDrfCalc::intrinsicFitPoints), not the flat disk; draw them the same way, or near-field
-    //  points sit off the curve they were fit to.
+    MakeDrfChart::FitImageInput input;
+    input.fit = currentFitResults();
     try
     {
-      const MakeDrfCalc::GeometryChoice choice = geometryChoice();
-      if( !choice.fixedGeometry && choice.geometry )
-      {
-        CeeLoUtils::GeometryKernel kernel( *choice.geometry, 2048, choice.diameter / PhysicalUnits::cm );
-        for( MakeDrfChart::DataPoint &d : data )
-        {
-          if( (d.distance >= 0.0f) && (d.energy > 0.0f) )
-            d.geometric_factor = kernel.intrinsicFactor( d.energy, d.distance / PhysicalUnits::cm );
-        }
-      }//if( a full geometry )
+      input.geometry = geometryChoice();
     }catch( std::exception & )
     {
-      //Fall back to the flat disk for any point not done
+      //An unusable geometry: the points are drawn on the flat disk
     }
+    input.geometry.diameter = m_dataDiameter;
+    input.geometry.setback = setback;
+    input.geometry.efficiencyMultiple = m_dataEfficiencyMultiple;
+    input.points = m_dataPoints;
+    input.showUnusedPoints = PLOT_UNUSED_EFF_POINTS;
+    input.theme = nullptr;  //A printable page: the default (light) colors, whatever the app's theme
 
-    const float detDiam = ((geom_type != DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic)
-                           && (geom_type != DetectorPeakResponse::EffGeometryType::FarFieldAbsolute))
-                          ? -1.0f : static_cast<float>( m_dataDiameter );
-    const float chartLower = 10.0f * std::round( 0.1f*(m_effLowerEnergy - 6.0f) );
-    const float chartUpper = 10.0f * std::round( 0.1f*(m_effUpperEnergy + 6.0f) );
-    
-    chart.setDataPoints( data, detDiam, static_cast<float>( setback ), chartLower, chartUpper );
-    
-    const auto units = effInMeV ? MakeDrfChart::EqnEnergyUnits::MeV
-                                : MakeDrfChart::EqnEnergyUnits::keV;
-    
-    MakeDrfChart::FwhmCoefType fwhmEqnType = MakeDrfChart::FwhmCoefType::Gadras;
-    
-    switch( DetectorPeakResponse::ResolutionFnctForm(m_fwhmEqnType->currentIndex()) )
-    {
-      case DetectorPeakResponse::kGadrasResolutionFcn:
-        fwhmEqnType = MakeDrfChart::FwhmCoefType::Gadras;
-        break;
-        
-      case DetectorPeakResponse::kSqrtEnergyPlusInverse:
-        fwhmEqnType = MakeDrfChart::FwhmCoefType::SqrtEnergyPlusInverse;
-        break;
-      
-      case DetectorPeakResponse::kConstantPlusSqrtEnergy:
-        fwhmEqnType = MakeDrfChart::FwhmCoefType::ConstantPlusSqrtEnergy;
-        break;
-        
-      case DetectorPeakResponse::kSqrtPolynomial:
-        fwhmEqnType = MakeDrfChart::FwhmCoefType::SqrtEqn;
-        break;
-      
-      case DetectorPeakResponse::kNumResolutionFnctForm:
-        assert( 0 );
-        break;
-    }//switch( m_fwhmEqnType->currentIndex() )
-    
-    chart.setFwhmCoefficients( m_fwhmCoefs, m_fwhmCoefUncerts, fwhmEqnType, units );
-
-    // The equation is one element's; drawn for the whole detector, like the points above, by
-    //  folding the multiple into the constant term of exp( sum c_i ln(E)^i ) - which leaves the
-    //  coefficient covariance as it is.
-    vector<float> eqn_coefs = m_effEqnCoefs;
-    if( !eqn_coefs.empty() && (m_dataEfficiencyMultiple != 1.0) )
-      eqn_coefs[0] += static_cast<float>( std::log( m_dataEfficiencyMultiple ) );
-    chart.setEfficiencyCoefficients( eqn_coefs, m_effEqnCoefUncerts, m_effEqnCov, units );
-    
-    chart.update();
-    
-    WPainter p( &eff_chart );
-    chart.paint( p );
-    p.end();
+    MakeDrfChart::paintFitImage( eff_chart, input );
   }// end make DRF chart
   
   stringstream eff_chart_svg;

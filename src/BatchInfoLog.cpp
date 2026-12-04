@@ -993,6 +993,69 @@ void add_basic_src_details( const GammaInteractionCalc::SourceDetails &src,
   }//void add_back_decay_src_details(...)
 
 
+  /** Adds the top-level "RandomSumming" object: the resolving time, the loss, and the sum peaks used;
+   see the ShieldSourceFitLog README. */
+  static void add_random_sum_info( const ShieldingSourceFitCalc::RandomSumResults &rs,
+                                   nlohmann::basic_json<> &data )
+  {
+    const double us = 1.0E-6 * PhysicalUnits::second;
+    nlohmann::json &rsj = data["RandomSumming"];
+
+    rsj["TimeWasFit"] = rs.time_was_fit;
+    rsj["Time_us"] = rs.resolving_time / us;
+    rsj["TimeUncert_us"] = rs.resolving_time_uncert / us;
+    rsj["HasTimeUncert"] = (rs.resolving_time_uncert > 0.0);
+    rsj["TimeStr"] = (rs.resolving_time_uncert > 0.0)
+               ? (PhysicalUnits::printValueWithUncertainty( rs.resolving_time / us, rs.resolving_time_uncert / us, 3 ) + " us")
+               : (SpecUtils::printCompact( rs.resolving_time / us, 4 ) + " us");
+    rsj["TimeUpperBound_us"] = rs.resolving_time_upper / us;
+    rsj["TotalRate_cps"] = rs.total_rate * PhysicalUnits::second;
+    rsj["TotalRateStr"] = SpecUtils::printCompact( rs.total_rate * PhysicalUnits::second, 5 );
+    rsj["LossFraction"] = rs.loss_fraction;
+    rsj["LossFractionUncert"] = rs.loss_fraction_uncert;
+    rsj["LossPercentStr"] = (rs.loss_fraction_uncert > 0.0)
+               ? PhysicalUnits::printValueWithUncertainty( 100.0*rs.loss_fraction, 100.0*rs.loss_fraction_uncert, 3 )
+               : SpecUtils::printCompact( 100.0*rs.loss_fraction, 3 );
+    rsj["NumSumPeaks"] = rs.sum_peaks.size();
+    rsj["HasSumPeaks"] = !rs.sum_peaks.empty();
+    rsj["Notes"] = rs.notes;
+    rsj["HasNotes"] = !rs.notes.empty();
+
+    rsj["SumPeaks"] = nlohmann::json::array();
+    for( const ShieldingSourceFitCalc::RandomSumResults::SumPeak &sp : rs.sum_peaks )
+    {
+      nlohmann::json p;
+      p["Energy"] = sp.mean;
+      p["EnergyStr"] = SpecUtils::printCompact( sp.mean, 6 );
+      p["SumEnergies"] = { sp.energies[0], sp.energies[1] };
+      p["SumEnergiesStr"] = SpecUtils::printCompact( sp.energies[0], 6 ) + " + "
+                            + SpecUtils::printCompact( sp.energies[1], 6 );
+      p["Label"] = sp.label;
+      p["ObservedCounts"] = sp.observed_counts;
+      p["ObservedUncert"] = sp.observed_uncert;
+      p["ObservedCountsStr"] = SpecUtils::printCompact( sp.observed_counts, 5 );
+      p["ObservedUncertStr"] = SpecUtils::printCompact( sp.observed_uncert, 3 );
+      p["PredictedCounts"] = sp.expected_counts;
+      p["PredictedCountsStr"] = SpecUtils::printCompact( sp.expected_counts, 5 );
+      p["RandomCounts"] = sp.random_counts;
+      p["RandomCountsStr"] = SpecUtils::printCompact( sp.random_counts, 5 );
+      p["CascadeCounts"] = sp.cascade_counts;
+      p["CascadeCountsStr"] = SpecUtils::printCompact( sp.cascade_counts, 5 );
+      p["LineCounts"] = sp.line_counts;
+      p["LineCountsStr"] = SpecUtils::printCompact( sp.line_counts, 5 );
+      p["NumSigmaOff"] = sp.num_sigma_off;
+      char sigma_buf[32];
+      snprintf( sigma_buf, sizeof(sigma_buf), "%.2f", (fabs(sp.num_sigma_off) < 0.005) ? 0.0 : sp.num_sigma_off );
+      p["NumSigmaOffStr"] = sigma_buf;
+      p["HasImpliedTime"] = (sp.implied_resolving_time >= 0.0);
+      p["ImpliedTime_us"] = sp.implied_resolving_time / us;
+      p["ImpliedTimeStr"] = (sp.implied_resolving_time >= 0.0)
+                            ? SpecUtils::printCompact( sp.implied_resolving_time / us, 3 ) : string();
+      rsj["SumPeaks"].push_back( p );
+    }//for( loop over sum peaks )
+  }//add_random_sum_info(...)
+
+
   /** Adds the top-level "BackDecay" object describing the reference time; see the ShieldSourceFitLog
    README for the fields. */
   static void add_back_decay_info( const ShieldingSourceFitCalc::BackDecayResults &back_decay,
@@ -1111,6 +1174,12 @@ void add_basic_src_details( const GammaInteractionCalc::SourceDetails &src,
       fit_options["DrfUncertIncludeAssumed"]  = options.drf_uncert_include_assumed;
     }
     fit_options["CorrectForCascadeSumming"] = options.correct_for_cascade_summing;
+    fit_options["CorrectForRandomSumming"] = options.random_sum.enabled;
+    if( options.random_sum.enabled )
+    {
+      fit_options["FitRandomSumTime"] = options.random_sum.fit_time;
+      fit_options["RandomSumTime_us"] = options.random_sum.resolving_time / (1.0E-6*PhysicalUnits::second);
+    }
 
     // Only when used, so setups without back-decay give exactly the JSON they did before.
     if( options.back_decay.enabled )
@@ -1217,6 +1286,26 @@ void add_basic_src_details( const GammaInteractionCalc::SourceDetails &src,
       cascade["SummingIn"] = peak.cascadeSummingIn;
       cascade["SummingInStr"] = SpecUtils::printCompact( peak.cascadeSummingIn, 5 );
     }//if( peak.cascadeCorrApplied )
+
+    // Random-summing (pile-up) correction; present only when the `random_sum` option was on.
+    if( peak.randomSumCorrApplied )
+    {
+      auto &rs = peak_json["RandomSumCorrection"];
+      rs["LossMult"] = peak.randomSumLossMult;
+      rs["LossMultStr"] = SpecUtils::printCompact( peak.randomSumLossMult, 5 );
+      rs["SumInCounts"] = peak.randomSumInCounts;
+      rs["SumInCountsStr"] = SpecUtils::printCompact( peak.randomSumInCounts, 4 );
+    }//if( peak.randomSumCorrApplied )
+
+    peak_json["IsSumPeak"] = peak.isSumPeak;
+    if( peak.isSumPeak )
+    {
+      peak_json["SumEnergies"] = { peak.sumEnergies[0], peak.sumEnergies[1] };
+      peak_json["SumEnergiesStr"] = SpecUtils::printCompact( peak.sumEnergies[0], 6 ) + " + "
+                                    + SpecUtils::printCompact( peak.sumEnergies[1], 6 );
+      peak_json["SumCascadeCounts"] = peak.sumCascadeCounts;
+      peak_json["SumLineCounts"] = peak.sumLineCounts;
+    }//if( peak.isSumPeak )
   }//add_basic_peak_info( const PeakDetail &peak, nlohmann::basic_json<> &peak_json )
    
   
@@ -1464,6 +1553,11 @@ void add_basic_src_details( const GammaInteractionCalc::SourceDetails &src,
     // The activities at the back-decay reference time; only present when that option was used.
     if( results.back_decay.has_value() && results.options.back_decay.enabled )
       add_back_decay_info( *results.back_decay, data );
+
+    // The random-summing correction; only present when that option was used.
+    data["HasRandomSumming"] = results.random_sum.has_value();
+    if( results.random_sum.has_value() )
+      add_random_sum_info( *results.random_sum, data );
     
     auto &shieldings_json = data["Shieldings"];
     shieldings_json["Geometry"] = GammaInteractionCalc::to_str(results.geometry);
@@ -2007,6 +2101,8 @@ void add_basic_src_details( const GammaInteractionCalc::SourceDetails &src,
                                                          & static_cast<uint32_t>(SpecUtils::Measurement::DerivedDataProperties::BackgroundSubtracted));
     spec_obj["DerivedIsBackground"] = static_cast<bool>(spec.derived_data_properties()
                                                         & static_cast<uint32_t>(SpecUtils::Measurement::DerivedDataProperties::IsBackground));
+    spec_obj["DerivedSumOfOtherDetectors"] = static_cast<bool>(spec.derived_data_properties()
+                                                        & static_cast<uint32_t>(SpecUtils::Measurement::DerivedDataProperties::SumOfOtherDetectors));
     
     add_energy_cal_json( spec_obj["EnergyCal"], spec.energy_calibration() );
     
@@ -2191,11 +2287,20 @@ void add_basic_src_details( const GammaInteractionCalc::SourceDetails &src,
     {
       peak_json["SourceType"] = "Reaction";
       peak_json["SourceName"] = peak.reaction()->name();
+    }else if( peak.isSumPeak() )
+    {
+      const std::array<float,2> energies = peak.sumPeakEnergies();
+      peak_json["SourceType"] = "SumPeak";
+      peak_json["SourceName"] = peak.sourceName();
+      peak_json["SumEnergies"] = { energies[0], energies[1] };
+      peak_json["SumEnergiesStr"] = SpecUtils::printCompact( energies[0], 6 ) + " + "
+                                    + SpecUtils::printCompact( energies[1], 6 ) + " keV";
     }else
     {
       peak_json["SourceType"] = "";
       peak_json["SourceName"] = "";
     }
+    peak_json["IsSumPeak"] = peak.isSumPeak();
   }//void add_peak_source_info_to_json(...)
 
   void add_peak_identity_to_json( const PeakDef &peak, nlohmann::basic_json<> &peak_json )

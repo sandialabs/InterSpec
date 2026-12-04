@@ -740,7 +740,7 @@ SimpleActivityCalc::SimpleActivityCalc( InterSpec *specViewer )
     throw logic_error( "SimpleActivityCalc requires a valid MaterialDB." );
  
   // Start loading the scatter table if it isnt already loaded
-  WServer::instance()->ioService().boost::asio::io_service::post( [](){
+  boost::asio::post( WServer::instance()->ioService(), [](){
     get_scatter_table();  //Takes about 2 or 3 milliseconds on M1 macbook pro; this beats time until `render()` function is called
   } );
   
@@ -1612,7 +1612,8 @@ void SimpleActivityCalc::handleBackgroundSubtractChanged()
           ? m_viewer->measurment( SpecUtils::SpectrumType::Foreground )->peakFitDetPrefs() : nullptr;
         assert( sacFitPrefs );
         const PeakFitUtils::CoarseResolutionType sacDetType
-          = sacFitPrefs ? sacFitPrefs->m_det_type : PeakFitUtils::coarse_det_type( background, nullptr );
+          = PeakFitUtils::effective_det_type( sacFitPrefs, background,
+                                              m_viewer->measurment( SpecUtils::SpectrumType::Background ) );
 
         const vector<PeakDef> fit_peaks = fitPeaksInRange( lower_x, upper_x,
                                              ncausalitysigma, stat_threshold, hypothesis_threshold, updated_back_roi_peaks,

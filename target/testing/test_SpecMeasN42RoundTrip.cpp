@@ -470,6 +470,32 @@ string read_file( const string &path )
   strm << input.rdbuf();
   return strm.str();
 }
+/** A stand-in tool state: a document whose root node is named `name`, with value `tag`. */
+unique_ptr<rapidxml::xml_document<char>> make_tool_doc( const string &tag, const char *name = "ShieldingSourceFit" )
+{
+  auto doc = make_unique<rapidxml::xml_document<char>>();
+  rapidxml::xml_node<char> *node = doc->allocate_node( rapidxml::node_element, name, doc->allocate_string( tag.c_str() ) );
+  doc->append_node( node );
+  return doc;
+}
+
+
+/** The tag `make_tool_doc` gave the document, or "" if none. */
+string tool_doc_tag( const SampleKeyedToolStates::DocPtr &doc )
+{
+  return (doc && doc->first_node()) ? SpecUtils::xml_value_str( doc->first_node() ) : string();
+}
+
+
+/** The keys of the tool states, most recently used first. */
+vector<set<int>> tool_state_keys( const SampleKeyedToolStates &states )
+{
+  vector<set<int>> keys;
+  for( const SampleKeyedToolStates::Entry &entry : states.entries() )
+    keys.push_back( entry.samples );
+  return keys;
+}
+
 }//namespace
 
 
@@ -776,3 +802,205 @@ BOOST_AUTO_TEST_CASE( RealFilesRoundTrip )
     check_round_trip( meas, SpecUtils::filename(path) );
   }//for( const string &path : files )
 }//BOOST_AUTO_TEST_CASE( RealFilesRoundTrip )
+
+
+/* Tool states (Activity/Shielding, Isotopics) are kept per foreground sample-number set, most
+ recently used first; samples without one of their own inherit the most recently used one.
+ */
+BOOST_AUTO_TEST_CASE( ToolStateContainerSemantics )
+{
+  SampleKeyedToolStates states;
+  BOOST_CHECK( !states.mostRecent() );
+
+  // The legacy un-keyed state is only there to inherit from...
+  BOOST_CHECK( states.set( {}, make_tool_doc( "legacy" ) ) );
+  bool is_exact = true;
+  BOOST_CHECK_EQUAL( tool_doc_tag( states.forSamples( {3}, &is_exact ) ), "legacy" );
+  BOOST_CHECK( !is_exact );
+
+  // ...and goes away as soon as a state is saved for actual sample numbers.
+  BOOST_CHECK( states.set( {1}, make_tool_doc( "one" ) ) );
+  BOOST_CHECK( tool_state_keys( states ) == vector<set<int>>( { {1} } ) );
+
+  BOOST_CHECK( states.set( {2,3}, make_tool_doc( "two-three" ) ) );
+  BOOST_CHECK( tool_state_keys( states ) == vector<set<int>>( { {2,3}, {1} } ) );
+  BOOST_CHECK_EQUAL( tool_doc_tag( states.exact( {1} ) ), "one" );
+  BOOST_CHECK( !states.exact( {2} ) );
+  BOOST_CHECK_EQUAL( tool_doc_tag( states.forSamples( {2,3}, &is_exact ) ), "two-three" );
+  BOOST_CHECK( is_exact );
+  BOOST_CHECK_EQUAL( tool_doc_tag( states.forSamples( {4}, &is_exact ) ), "two-three" );
+  BOOST_CHECK( !is_exact );
+
+  // Using a state makes it the one others inherit, without changing any content.
+  states.markUsed( {1} );
+  BOOST_CHECK( tool_state_keys( states ) == vector<set<int>>( { {1}, {2,3} } ) );
+  BOOST_CHECK_EQUAL( tool_doc_tag( states.forSamples( {4} ) ), "one" );
+
+  // Re-saving identical content is not a change; saving different content is.
+  BOOST_CHECK( !states.set( {2,3}, make_tool_doc( "two-three" ) ) );
+  BOOST_CHECK( tool_state_keys( states ) == vector<set<int>>( { {2,3}, {1} } ) );
+  BOOST_CHECK( states.set( {1}, make_tool_doc( "one-b" ) ) );
+
+  // When re-keying merges keys, the more recently used state wins.
+  states.transformKeys( []( const set<int> & ) -> std::optional<set<int>> { return set<int>{9}; } );
+  BOOST_CHECK( tool_state_keys( states ) == vector<set<int>>( { {9} } ) );
+  BOOST_CHECK_EQUAL( tool_doc_tag( states.mostRecent() ), "one-b" );
+
+  BOOST_CHECK( states.remove( {9} ) );
+  BOOST_CHECK( states.empty() );
+
+  // If re-keying drops the most recently used state (e.g., its samples werent exported), it is kept as
+  //  the un-keyed state, so samples without a state of their own still get it.
+  states.set( {1}, make_tool_doc( "one" ) );
+  states.set( {}, make_tool_doc( "old-legacy" ) );
+  states.set( {2}, make_tool_doc( "two" ) );
+  states.set( {}, make_tool_doc( "legacy" ) );
+  states.set( {3}, make_tool_doc( "three" ) );
+  BOOST_CHECK( tool_state_keys( states ) == vector<set<int>>( { {3}, {2}, {1} } ) );
+  states.transformKeys( []( const set<int> &key ) -> std::optional<set<int>> {
+    return key.count( 3 ) ? std::nullopt : std::optional<set<int>>( key );
+  } );
+  BOOST_CHECK( tool_state_keys( states ) == vector<set<int>>( { {}, {2}, {1} } ) );
+  BOOST_CHECK_EQUAL( tool_doc_tag( states.forSamples( {5} ) ), "three" );
+
+  // Dropping a state that isnt the most recently used one just drops it.
+  states.transformKeys( []( const set<int> &key ) -> std::optional<set<int>> {
+    return key.count( 1 ) ? std::nullopt : std::optional<set<int>>( key );
+  } );
+  BOOST_CHECK( tool_state_keys( states ) == vector<set<int>>( { {}, {2} } ) );
+}//BOOST_AUTO_TEST_CASE( ToolStateContainerSemantics )
+
+
+BOOST_AUTO_TEST_CASE( ToolStatesMultiSampleRoundTrip )
+{
+  set_data_dir();
+
+  const SpecMeas::ToolState act_shield = SpecMeas::ToolState::ShieldingSourceFit;
+  const SpecMeas::ToolState rel_manual = SpecMeas::ToolState::RelActManual;
+
+  const shared_ptr<SpecMeas> meas = create_file( search_mode_layout( range_inclusive( 1, 11 ) ) );
+  meas->setToolState( act_shield, {2}, make_tool_doc( "two" ) );
+  meas->setToolState( act_shield, {3,4}, make_tool_doc( "three-four" ) );
+  meas->setToolState( rel_manual, {5}, make_tool_doc( "five", "RelActManualGui" ) );
+  meas->markToolStateUsed( act_shield, {2} );
+
+  const string xml = write_n42( *meas );
+
+  // Most recently used first, so older InterSpec versions - which only read the first - get it.
+  const size_t first_pos = xml.find( "<ShieldingSourceFit samples=\"2\"" );
+  const size_t second_pos = xml.find( "<ShieldingSourceFit samples=\"3 4\"" );
+  BOOST_REQUIRE( (first_pos != string::npos) && (second_pos != string::npos) );
+  BOOST_CHECK( first_pos < second_pos );
+
+  const shared_ptr<SpecMeas> reloaded = load_n42( xml );
+  BOOST_CHECK( tool_state_keys( reloaded->toolStates( act_shield ) ) == vector<set<int>>( { {2}, {3,4} } ) );
+  BOOST_CHECK_EQUAL( tool_doc_tag( reloaded->toolState( act_shield, {3,4} ) ), "three-four" );
+  BOOST_CHECK_EQUAL( tool_doc_tag( reloaded->toolState( act_shield, {7} ) ), "two" );
+  BOOST_CHECK_EQUAL( tool_doc_tag( reloaded->toolState( rel_manual, {5} ) ), "five" );
+  BOOST_CHECK( reloaded->toolStates( SpecMeas::ToolState::RelActAuto ).empty() );
+
+  // The `samples` key lives in memory, not in the stored document.
+  const SampleKeyedToolStates::DocPtr doc = reloaded->toolState( act_shield, {2} );
+  BOOST_REQUIRE( doc && doc->first_node() );
+  BOOST_CHECK( !doc->first_node()->first_attribute( "samples" ) );
+
+  // Changing sample numbers moves the keys along.
+  vector<pair<int,int>> from_to;
+  for( const int sample : reloaded->sample_numbers() )
+    from_to.emplace_back( sample, sample + 10 );
+  reloaded->change_sample_numbers( from_to );
+  BOOST_CHECK( tool_state_keys( reloaded->toolStates( act_shield ) ) == vector<set<int>>( { {12}, {13,14} } ) );
+  BOOST_CHECK( tool_state_keys( reloaded->toolStates( rel_manual ) ) == vector<set<int>>( { {15} } ) );
+
+  // States for samples that are no longer in the file are dropped (as are peaks, etc).
+  vector<shared_ptr<const SpecUtils::Measurement>> to_remove = reloaded->sample_measurements( 14 );
+  reloaded->remove_measurements( to_remove );
+  reloaded->cleanup_orphaned_info();
+  BOOST_CHECK( tool_state_keys( reloaded->toolStates( act_shield ) ) == vector<set<int>>( { {12} } ) );
+}//BOOST_AUTO_TEST_CASE( ToolStatesMultiSampleRoundTrip )
+
+
+/* A file with a single sample is written as before tool states were keyed by sample number. */
+BOOST_AUTO_TEST_CASE( ToolStatesSingleSampleFile )
+{
+  set_data_dir();
+
+  const shared_ptr<SpecMeas> meas = create_file( { SynthSample{ 1, sm_fore, 300.0f } } );
+  meas->setToolState( SpecMeas::ToolState::ShieldingSourceFit, {1}, make_tool_doc( "only" ) );
+
+  const string xml = write_n42( *meas );
+  BOOST_CHECK( xml.find( "<ShieldingSourceFit>" ) != string::npos );
+  BOOST_CHECK( xml.find( "<ShieldingSourceFit samples" ) == string::npos );
+
+  // Read back, the un-keyed state belongs to the files only sample.
+  const shared_ptr<SpecMeas> reloaded = load_n42( xml );
+  bool is_exact = false;
+  BOOST_CHECK_EQUAL( tool_doc_tag( reloaded->toolState( SpecMeas::ToolState::ShieldingSourceFit, {1}, &is_exact ) ), "only" );
+  BOOST_CHECK( is_exact );
+
+  // When the sample has a state of its own, that is the one written - even if an un-keyed (inherited)
+  //  state was used more recently.
+  meas->setToolState( SpecMeas::ToolState::ShieldingSourceFit, {}, make_tool_doc( "inherited" ) );
+  BOOST_REQUIRE( tool_state_keys( meas->toolStates( SpecMeas::ToolState::ShieldingSourceFit ) )
+                 == vector<set<int>>( { {}, {1} } ) );
+  const string xml2 = write_n42( *meas );
+  BOOST_CHECK( xml2.find( ">only</ShieldingSourceFit>" ) != string::npos );
+  BOOST_CHECK( xml2.find( ">inherited</ShieldingSourceFit>" ) == string::npos );
+}//BOOST_AUTO_TEST_CASE( ToolStatesSingleSampleFile )
+
+
+/* A multi-sample file from before tool states were keyed by sample number: its one state is
+ inherited by every sample, until a state is saved for actual sample numbers.
+ */
+BOOST_AUTO_TEST_CASE( ToolStatesLegacyMultiSampleFile )
+{
+  set_data_dir();
+
+  const shared_ptr<SpecMeas> meas = create_file( search_mode_layout( range_inclusive( 1, 11 ) ) );
+  meas->setToolState( SpecMeas::ToolState::ShieldingSourceFit, {6}, make_tool_doc( "old" ) );
+
+  string xml = write_n42( *meas );
+  SpecUtils::ireplace_all( xml, "<ShieldingSourceFit samples=\"6\">", "<ShieldingSourceFit>" );
+  BOOST_REQUIRE( xml.find( "<ShieldingSourceFit>" ) != string::npos );
+
+  const shared_ptr<SpecMeas> reloaded = load_n42( xml );
+  const SpecMeas::ToolState type = SpecMeas::ToolState::ShieldingSourceFit;
+  BOOST_CHECK( tool_state_keys( reloaded->toolStates( type ) ) == vector<set<int>>( { {} } ) );
+
+  bool is_exact = true;
+  BOOST_CHECK_EQUAL( tool_doc_tag( reloaded->toolState( type, {6}, &is_exact ) ), "old" );
+  BOOST_CHECK( !is_exact );
+
+  reloaded->setToolState( type, {3}, make_tool_doc( "new" ) );
+  BOOST_CHECK( tool_state_keys( reloaded->toolStates( type ) ) == vector<set<int>>( { {3} } ) );
+  BOOST_CHECK_EQUAL( tool_doc_tag( reloaded->toolState( type, {6} ) ), "new" );
+}//BOOST_AUTO_TEST_CASE( ToolStatesLegacyMultiSampleFile )
+
+
+/* Replacing some samples by their sum: what was for exactly those samples goes with the sum, what was
+ for only some of them doesnt apply anymore, and everything else is left alone.
+ */
+BOOST_AUTO_TEST_CASE( RekeySampleKeyedInfoForSum )
+{
+  set_data_dir();
+
+  const SpecMeas::ToolState type = SpecMeas::ToolState::ShieldingSourceFit;
+  const shared_ptr<SpecMeas> meas = create_file( search_mode_layout( range_inclusive( 1, 11 ) ) );
+  meas->setPeaks( make_peaks( 661.7, 1000.0 ), {3,4,5} );
+  meas->setPeaks( make_peaks( 661.7, 2000.0 ), {3} );
+  meas->setPeaks( make_peaks( 661.7, 3000.0 ), {7} );
+  meas->setToolState( type, {3,4,5}, make_tool_doc( "summed" ) );
+  meas->setToolState( type, {4}, make_tool_doc( "partial" ) );
+  meas->setToolState( type, {7}, make_tool_doc( "other" ) );
+  meas->displayedSpectrumChangedCallback( SpecUtils::SpectrumType::Foreground, meas, {3,4,5}, meas->detector_names() );
+
+  meas->rekeySampleKeyedInfoForSum( {3,4,5}, 3 );
+
+  BOOST_CHECK( meas->sampleNumsWithPeaks() == set<set<int>>( { {3}, {7} } ) );
+  const SpecMeas &const_meas = *meas;
+  BOOST_REQUIRE( const_meas.peaks( {3} ) && (const_meas.peaks( {3} )->size() == 1) );
+  BOOST_CHECK_CLOSE( const_meas.peaks( {3} )->front()->amplitude(), 1000.0, 1.0E-6 );
+  BOOST_CHECK( tool_state_keys( meas->toolStates( type ) ) == vector<set<int>>( { {7}, {3} } ) );
+  BOOST_CHECK_EQUAL( tool_doc_tag( meas->toolState( type, {3} ) ), "summed" );
+  BOOST_CHECK( meas->displayedSampleNumbers() == set<int>( {3} ) );
+}//BOOST_AUTO_TEST_CASE( RekeySampleKeyedInfoForSum )

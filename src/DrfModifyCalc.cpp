@@ -31,14 +31,15 @@
 #include <stdexcept>
 #include <algorithm>
 
-#include <boost/functional/hash.hpp>
-
+#include "io/ContentHasher.h"
 #include "io/DetectorResponse.h"
 
 #include "InterSpec/CeeLoUtils.h"
 #include "InterSpec/MakeDrfCalc.h"
 #include "InterSpec/DrfModifyCalc.h"
 #include "InterSpec/PhysicalUnits.h"
+#include "InterSpec/MakeDrfSumming.h"
+#include "InterSpec/DetectorEffG2kPar.h"
 #include "InterSpec/DetectorEfficiency.h"
 #include "InterSpec/DetectorPeakResponse.h"
 
@@ -561,6 +562,118 @@ bool applyPointRows( DetectorPeakResponse &working,
 }//applyPointRows(...)
 
 
+bool applyResolvingTimeChange( DetectorPeakResponse &working, const double origTime,
+                               const bool refit, std::vector<Problem> &problems )
+{
+  const shared_ptr<const MeasuredDrfPoints> measured = working.measuredPoints();
+  if( !measured )
+    return true;
+
+  const vector<MeasuredEffPoint> &orig_points = measured->points();
+  if( std::none_of( begin(orig_points), end(orig_points),
+                    []( const MeasuredEffPoint &p ){ return p.summingCorrected(); } ) )
+    return true;
+
+  const optional<DetectorPeakResponse::PileupResolvingTime> &tau = working.pileupResolvingTime();
+  const double new_time = tau ? tau->value : 0.0;
+  if( new_time == std::max( 0.0, origTime ) )
+    return true;
+
+  auto new_measured = make_shared<MeasuredDrfPoints>( *measured );
+  try
+  {
+    vector<MeasuredEffPoint> points = orig_points;
+    MakeDrfCalc::recorrectForResolvingTime( points, new_time );
+    new_measured->setPoints( std::move(points) );
+  }catch( std::exception &e )
+  {
+    problems.push_back( Problem( "dmw-err-pileup-recorrect", e.what() ) );
+    return false;
+  }
+
+  if( !refit )
+  {
+    // The curve is not from the points (e.g., the bare Monte Carlo), which stay as its record
+    working.setMeasuredPoints( new_measured );
+    return true;
+  }
+
+  if( editorForDrf( working ) != AnchorEditor::RefitPoints )
+  {
+    problems.push_back( Problem( "dmw-err-pileup-no-refit" ) );
+    return false;
+  }
+
+  string warnings;
+  try
+  {
+    MakeDrfCalc::refitEfficiencyFromPoints( working, *new_measured, 0, warnings );
+  }catch( std::exception &e )
+  {
+    problems.push_back( Problem( "dmw-err-refit-failed", e.what() ) );
+    return false;
+  }
+
+  if( !warnings.empty() )
+    problems.push_back( Problem( "dmw-note-refit-warning", warnings, false ) );
+
+  const shared_ptr<const ceelo::DetectorResponse> resp = working.ceeloResponse();
+  if( !resp )
+    return true;
+
+  // A curve-transfer response (what Make Detector Response attaches without a Monte Carlo one) is
+  //  the equation carried to every position, and answers every efficiency query: rebuilt from the
+  //  re-fit equation, as Make Detector Response builds it.
+  if( resp->provenance.method == ceelo::ProductionMethod::CurveTransfer )
+  {
+    try
+    {
+      const ceelo::GeometryDescriptor geometry = resp->descriptor;
+      working.setCeeloResponse( nullptr );
+      const shared_ptr<const DetectorPeakResponse> drf_ptr( shared_ptr<const void>(), &working );  //not owning
+      working.setCeeloResponse( MakeDrfCalc::curveTransferResponse( drf_ptr, geometry ) );
+
+      // A detector saved stating another disk (Make Detector Response used to state the end-cap's)
+      //  is put on the active crystal face its response quotes the intrinsic against.
+      CeeLoUtils::restateOnActiveFace( working );
+    }catch( std::exception &e )
+    {
+      problems.push_back( Problem( "dmw-err-pileup-reground", e.what() ) );
+      return false;
+    }
+    return true;
+  }//if( a curve-transfer response )
+
+  // A Monte Carlo response grounded to the measured points (as Make Detector Response leaves it) is
+  //  re-grounded to them; any other kind does not follow the points, and is left as it is.
+  if( resp->grounding.empty() || resp->grounding.curve_derived || DetEffG2kPar::isGridResponse( resp ) )
+  {
+    problems.push_back( Problem( "dmw-note-pileup-response-not-regrounded", string(), false ) );
+    return true;
+  }
+
+  try
+  {
+    // A copy: the response may be shared with the DRF the editor was opened on
+    const shared_ptr<ceelo::DetectorResponse> copy
+                               = ceelo::DetectorResponse::from_xml_string( resp->to_xml_string() );
+    if( !copy )
+      throw runtime_error( "could not copy the response" );
+
+    CeeLoUtils::groundResponseToFacePoints( *copy, CeeLoUtils::groundingPoints( new_measured->points() ),
+                                            /*curve_derived=*/false, CeeLoUtils::measuredPointGroundingOptions() );
+    working.setCeeloResponse( copy );
+    CeeLoUtils::restateOnActiveFace( working );   //as for the curve transfer, above
+  }catch( std::exception &e )
+  {
+    problems.push_back( Problem( "dmw-err-pileup-reground", e.what() ) );
+    return false;
+  }
+
+  return true;
+}//applyResolvingTimeChange(...)
+
+
 bool applyCoefficients( DetectorPeakResponse &working,
                         const std::vector<float> &coefficients,
                         const std::vector<double> &sigmas,
@@ -841,46 +954,58 @@ bool sigmaRhoFromLegacyUncerts( const DetectorPeakResponse &drf,
 }//sigmaRhoFromLegacyUncerts(...)
 
 
+namespace
+{
+  /** Feeds the efficiency itself - the curve, both covariances and the measured points. */
+  void add_efficiency( ceelo::ContentHasher &hasher, const DetectorPeakResponse &drf )
+  {
+    const shared_ptr<const DetectorEfficiencyCurve> curve = drf.efficiencyCurve();
+    hasher.flag( !!curve );
+    if( curve )
+      curve->appendToHash( hasher );  //covers the representation AND its uncertainty, both covariances
+
+    const shared_ptr<const MeasuredDrfPoints> points = drf.measuredPoints();
+    hasher.flag( points && !points->empty() );
+    if( points && !points->empty() )
+      points->appendToHash( hasher );
+  }//add_efficiency(...)
+}//namespace
+
+
 std::size_t efficiencyFingerprint( const DetectorPeakResponse &drf )
 {
-  std::size_t seed = 0;
-
-  const shared_ptr<const DetectorEfficiencyCurve> curve = drf.efficiencyCurve();
-  if( curve )
-    curve->appendToHash( seed );  //covers the representation AND its uncertainty, both covariances
-
-  const shared_ptr<const MeasuredDrfPoints> points = drf.measuredPoints();
-  if( points && !points->empty() )
-    points->appendToHash( seed );
-
-  return seed;
+  ceelo::ContentHasher hasher;
+  add_efficiency( hasher, drf );
+  return static_cast<std::size_t>( hasher.value() );
 }//efficiencyFingerprint(...)
 
 
 std::size_t seedFingerprint( const DetectorPeakResponse &drf )
 {
-  std::size_t seed = efficiencyFingerprint( drf );
+  ceelo::ContentHasher hasher;
+  add_efficiency( hasher, drf );
 
   // The geometry a response is ray-traced for.  Read the member-or-response geometry, so that
   //  attaching a response generated for the same geometry does not by itself look like a change.
   const shared_ptr<const ceelo::GeometryDescriptor> geom = drf.geometry();
+  hasher.flag( !!geom );
   if( geom )
-    boost::hash_combine( seed, geom->to_xml_string() );
+    hasher.text( geom->to_xml_string() );
 
   // Things a transfer or grounding anchor depends on beyond the curve itself.  The energy range and
   //  the air-attenuation flag are in here because the anchor builders read them: the range picks the
   //  energies a curve-derived anchor is sampled at (CeeLoUtils::transferAnchorForDrf,
   //  curveAnchorWithCovarianceForDrf, MakeMcResponseForDrf::groundingPointsForDrf), and the flag
   //  changes what `farFieldIntrinsicEfficiency` returns for an absolute curve, which is what they sample.
-  boost::hash_combine( seed, drf.detectorDiameter() );
-  boost::hash_combine( seed, drf.detectorSetback() );
-  boost::hash_combine( seed, static_cast<int>(drf.geometryType()) );
-  boost::hash_combine( seed, drf.absoluteEfficiencyDistance() );
-  boost::hash_combine( seed, drf.absEffCorrectForAirAtten() );
-  boost::hash_combine( seed, drf.lowerEnergy() );
-  boost::hash_combine( seed, drf.upperEnergy() );
+  hasher.number( drf.detectorDiameter() );
+  hasher.number( drf.detectorSetback() );
+  hasher.integer( static_cast<int64_t>(drf.geometryType()) );
+  hasher.number( drf.absoluteEfficiencyDistance() );
+  hasher.flag( drf.absEffCorrectForAirAtten() );
+  hasher.number( drf.lowerEnergy() );
+  hasher.number( drf.upperEnergy() );
 
-  return seed;
+  return static_cast<std::size_t>( hasher.value() );
 }//seedFingerprint(...)
 
 

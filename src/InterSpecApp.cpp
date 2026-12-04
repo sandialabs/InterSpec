@@ -103,9 +103,11 @@ using namespace Wt;
 static_assert( !PERFORM_DEVELOPER_CHECKS, "PERFORM_DEVELOPER_CHECKS should not be on for iOS or Android builds" );
 #endif//IOS || ANDROID
 
-// We rely on Wt >= 4.15 fixes and features (e.g., the grid-layout resize-handle spacing fix, so no
-//  compensation for it, and WEnvironment::preferredColorScheme()/positionAnchorSupported()).
-static_assert( WT_VERSION >= 0x040F0000, "InterSpec requires Wt 4.15.0 or newer" );
+// InterSpec is developed and tested against Wt 4.15; it builds against Wt 4.12.2 or newer (e.g., a
+//  distribution's Wt), with `#if( WT_VERSION ... )` fallbacks for the newer APIs it uses.  Older
+//  Wt also lacks some fixes (e.g., 4.13.3's grid-layout resize-handle spacing - see
+//  WidgetUtils::compensateRowHandleLeak()), so prefer 4.15 for releases.
+static_assert( WT_VERSION >= 0x040C0200, "InterSpec requires Wt 4.12.2 or newer" );
 
 // data/config/wt_config_*.xml turn <cache-form-data> off to work around a Wt race that can drop
 //  edits (see the comment there); 4.13.3 (#14513) and 4.13.4 (#14630) narrowed it, and 4.15.0
@@ -363,10 +365,40 @@ void InterSpecApp::setupDomEnvironment()
   if (isPrimaryWindowInstance())
   {
 #if(  BUILD_AS_WX_WIDGETS_APP )
+    // Called on a left-button mousedown in the title bar; asks the wx app to move the window.
+#if( !defined(_WIN32) && !defined(__APPLE__) )
+    // GTK: hands the move to the window manager, which then owns the pointer until the button is
+    //  released; so, like a native GTK title bar, only ask once the pointer has moved a few pixels
+    //  with the button down, leaving clicks and double-clicks (maximize) to the page.
+    declareJavaScriptFunction("StartWindowDrag",
+      "function(evt){"
+        "if(!window.wx) return;"
+        "const x0 = evt.screenX, y0 = evt.screenY;"
+        "const done = function(){"
+          "document.removeEventListener('mousemove', move, true);"
+          "document.removeEventListener('mouseup', done, true);"
+        "};"
+        "const move = function(e){"
+          "if( !(e.buttons & 1) ){ done(); return; }"
+          "if( Math.abs(e.screenX - x0) + Math.abs(e.screenY - y0) > 3 ){"
+            "done();"
+            "window.wx.postMessage('MouseDownInTitleBar');"
+          "}"
+        "};"
+        "document.addEventListener('mousemove', move, true);"
+        "document.addEventListener('mouseup', done, true);"
+      "}"
+    );
+#else
+    declareJavaScriptFunction("StartWindowDrag",
+      "function(evt){ if(window.wx) window.wx.postMessage('MouseDownInTitleBar'); }"
+    );
+#endif
+
     declareJavaScriptFunction("MouseDownOnDialogCover",
       "function(el, evt) {"
         "if( (evt.button!==0) || (el.id !== evt.target.id) || evt.pageY > 30) return;"
-        "if(window.wx) window.wx.postMessage('MouseDownInTitleBar');"
+        + javaScriptClass() + ".StartWindowDrag(evt);"
         "evt.stopPropagation();"
         "evt.preventDefault();"
       "}"
@@ -690,6 +722,12 @@ void InterSpecApp::setupWidgets( const bool attemptStateLoad  )
   // Windows puts the affirming button first in a dialog footer; see the `.DialogFooter` rules.
   if( isWindows() )
     domRoot()->addStyleClass( "IsWindows" );
+
+#if( WT_VERSION < 0x040D0300 )
+  // Wt < 4.13.3 grid layouts leak 5px at resize handles; see WidgetUtils::compensateRowHandleLeak()
+  //  and the `.WtGridHandleLeak` rule in LlmToolGui.css.
+  domRoot()->addStyleClass( "WtGridHandleLeak" );
+#endif
   
   if( !m_miscSignal )
   {
@@ -1064,9 +1102,12 @@ void InterSpecApp::setupWidgets( const bool attemptStateLoad  )
     << m_viewer->user()->userName() << ".";
   
 #if( BUILD_AS_ELECTRON_APP || BUILD_AS_OSX_APP || ANDROID || BUILD_AS_WX_WIDGETS_APP  )
-  // TODO 20220405: in macOS app I see the error "Wt: decodeSignal(): signal 'of7g69f.SucessfullyLoadedConf' not exposed"
-  //                Not sure how to fix this, atm
-  m_sucessfullyLoadedSignal.reset( new Wt::JSignal<>( m_viewer, "SucessfullyLoadedConf", false ) );
+  // Owned by the application, not a widget: Wt drops events from widgets outside a modal dialog
+  //  ("decodeSignal(): signal ... not exposed"), and the Welcome dialog is often up by the time
+  //  this fires - so the parent process was never told the session loaded.  The old signal goes
+  //  first, since the new one has the same name and destroying the old would unregister it.
+  m_sucessfullyLoadedSignal.reset();
+  m_sucessfullyLoadedSignal.reset( new Wt::JSignal<>( this, "SucessfullyLoadedConf", false ) );
   m_sucessfullyLoadedSignal->connect( this, &InterSpecApp::loadSuccesfullCallback );
   doJavaScript( "setTimeout(function(){" + m_sucessfullyLoadedSignal->createCall({}) + "}, 250);" );
 #endif
@@ -1263,6 +1304,17 @@ bool InterSpecApp::isPrimaryWindowInstance()
   return (((status == 1) || (status == 2))
            && (session_type.first && session_type.second == InterSpecServer::SessionType::PrimaryAppInstance));
 }//bool isPrimaryWindowInstance()
+
+
+bool InterSpecApp::clientWindowClosed() const
+{
+  if( m_externalToken.empty() )
+    return false;
+
+  // 3: NoLongerAuthorized, 4: Dead; 0 (an unknown token) and the "authorized" states are live.
+  const int status = InterSpecServer::session_status( m_externalToken.c_str() );
+  return (status == 3) || (status == 4);
+}//bool clientWindowClosed() const
 
 
 InterSpecApp *InterSpecApp::instanceFromExtenalToken( const std::string &idstr )

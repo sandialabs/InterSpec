@@ -40,6 +40,11 @@ namespace rapidxml
   template<class Ch> class xml_document;
 }//namespace rapidxml
 
+namespace ceelo
+{
+  class ContentHasher;
+}//namespace ceelo
+
 
 /** Optional uncertainty description for a detector efficiency curve.
 
@@ -257,8 +262,8 @@ public:
                               const std::map<std::string,std::string> &parts,
                               const std::string &prefix );
 
-  /** Combines all defined content into `seed` via boost::hash_combine. */
-  void appendToHash( std::size_t &seed ) const;
+  /** Feeds all defined content to `hasher` (for the hash of a detector with content newer than v1.0.14). */
+  void appendToHash( ceelo::ContentHasher &hasher ) const;
 
   /** Exact (bitwise) comparison of all members. */
   bool operator==( const DetectorEfficiencyUncert &rhs ) const;
@@ -397,6 +402,33 @@ struct MeasuredEffPoint
   std::string fileName;
   std::string sampleNumbers;
 
+  /** The coincidence-summing correction #efficiency has had divided out (Make Detector Response's
+   optional summing correction): the measured efficiency over the true one, F = cascadeFactor x
+   pileupLoss + (random sum-in counts over the counts the line alone would give).  So the efficiency
+   as measured, peakArea over the gammas emitted, is efficiency x F.  All three at their defaults
+   (1) when the point was not corrected. */
+  float summingFactor = 1.0f;
+
+  /** Of #summingFactor: the true-coincidence (cascade) part - summing out plus summing in - and the
+   fraction of the line's events not lost to random summing (pile-up). */
+  float cascadeFactor = 1.0f;
+  float pileupLoss = 1.0f;
+
+  /** What the random-summing parts of #summingFactor were computed from, so they can be redone for
+   another resolving time tau (MakeDrfCalc::recorrectForResolvingTime): the recorded count rate R of
+   the spectrum (counts per live second), and the random sum-in counts per unit tau over the peak's
+   area (K/A, per second; K from SumPeakUtils::random_sum_k).  With x = tau n
+   (SumPeakUtils::pileup_tau_true_rate of tau R), #pileupLoss is exp(-2x) and #summingFactor =
+   #cascadeFactor x #pileupLoss / (1 - tau x SumPeakUtils::pileup_sum_in_factor(x) x
+   #randomSumInPerTau).  Both 0 for a point not corrected for summing; R is recorded for every point
+   of a corrected set, even with no resolving time. */
+  float pileupRate = 0.0f;
+  float randomSumInPerTau = 0.0f;
+
+  /** True if the point is of a set corrected for summing (see #summingFactor), even if its factor
+   came out as 1. */
+  bool summingCorrected() const;
+
   /** True if any of the optional provenance fields is set. */
   bool hasProvenance() const;
 
@@ -482,7 +514,9 @@ public:
   /** Builds the rich efficiency uncertainty implied by these points: node
    covariance C[i][j] = delta_ij*stat_i^2 + cert_i*cert_j*[same sourceKey].
    Points with (nearly) duplicate energies are merged (inverse-variance
-   weighted stat part; largest cert kept).
+   weighted stat part; largest cert kept) - as are, when there are more
+   energies than DetectorEfficiencyUncert::sm_maxCovarianceNodes, those nearest
+   each other, until there are not.
 
    Returns nullptr if there are fewer than two distinct energies.
    */
@@ -494,8 +528,8 @@ public:
   /** Parses a "MeasuredEffPoints" node; throws std::runtime_error on error. */
   void fromXml( const ::rapidxml::xml_node<char> *node );
 
-  /** Combines all content into `seed` via boost::hash_combine. */
-  void appendToHash( std::size_t &seed ) const;
+  /** Feeds all content to `hasher` (for the hash of a detector with content newer than v1.0.14). */
+  void appendToHash( ceelo::ContentHasher &hasher ) const;
 
   bool operator==( const MeasuredDrfPoints &rhs ) const;
 
@@ -671,8 +705,8 @@ public:
                               const std::map<std::string,std::string> &parts,
                               const std::string &prefix );
 
-  /** Combines all defined content into `seed` via boost::hash_combine. */
-  void appendToHash( std::size_t &seed ) const;
+  /** Feeds all defined content to `hasher` (for the hash of a detector with content newer than v1.0.14). */
+  void appendToHash( ceelo::ContentHasher &hasher ) const;
 
   /** Exact (bitwise) comparison of all members (availability-only for the
    parsed formula function).

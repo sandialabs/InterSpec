@@ -367,7 +367,7 @@
     <p>
     <code>InterSpec</code> может экспортировать спектры в следующие форматы: <code>N42-2012</code>, 
     <code>N42-2006</code>, <code>CHN</code>, <code>IAEA</code>, <code>SPE</code>, <code>CSV</code>, 
-    <code>TXT</code>, <code>PCF</code>, <code>CNF</code>, <code>SPC</code> (с плавающей запятой, целочисленный и ascii),
+    <code>TXT</code>, <code>PCF</code>, <code>ASC</code> (текстовый GADRAS), <code>CNF</code>, <code>SPC</code> (с плавающей запятой, целочисленный и ascii),
      <code>TKA</code>, <code>EXPLORANIUM GR-130/135</code>, автономный HTML-файл, QR-коды и 
      URI <code>raddata://</code> 
      (см. <a target="_blank" href="https://sandialabs.github.io/InterSpec/tutorials/references/spectrum_in_a_qr_code_uur_latest.pdf">здесь</a>).

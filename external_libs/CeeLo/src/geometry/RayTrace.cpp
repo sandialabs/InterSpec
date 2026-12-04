@@ -26,20 +26,14 @@
 #include "geometry/Cylinder.h"
 #include "geometry/Box.h"
 #include "materials/Material.h"
-#include "transport/ComptonScatter.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cassert>
 #include <limits>
 #include <optional>
-#include <random>
 
 namespace ceelo {
-
-namespace {
-constexpr double kTwoPi = 2.0 * 3.14159265358979323846;
-} // anonymous namespace
 
 // ---- Geometry member implementations for ray tracing ----
 
@@ -64,6 +58,7 @@ void Geometry::set_detector(const Material* material, const CylinderDims& dims) 
     shape_ = DetectorShape::Cylinder;
     radius_ = dims.radius_cm;
     length_ = dims.full_length_cm;
+    rebuild_safety_surfaces();
 }
 
 void Geometry::set_detector(const Material* material, const BoxDims& dims) {
@@ -72,6 +67,7 @@ void Geometry::set_detector(const Material* material, const BoxDims& dims) {
     half_x_ = dims.half_x_cm;
     half_y_ = dims.half_y_cm;
     length_ = dims.full_length_cm;
+    rebuild_safety_surfaces();
 }
 
 void Geometry::set_detector_from_dimensions_vector(
@@ -96,6 +92,7 @@ void Geometry::set_bore_hole(double bore_radius, double bore_depth,
     assert(bore_fits(bore_radius, bore_depth, radius_, length_, bullet_radius_)
            && "Bore is wider than the crystal where it ends");
     bore_hole_ = BoreHoleConfig{bore_radius, bore_depth, rounded_tip};
+    rebuild_safety_surfaces();
 }
 
 void Geometry::set_bullet_radius(double bullet_radius) {
@@ -111,21 +108,25 @@ void Geometry::set_bullet_radius(double bullet_radius) {
                                      radius_, length_, bullet_radius))
            && "Fillet would narrow the crystal past the existing bore");
     bullet_radius_ = bullet_radius;
+    rebuild_safety_surfaces();
 }
 
 void Geometry::set_dead_layer(double front, double side, double back) {
     dead_layer_ = DeadLayerConfig{front, side, back};
+    rebuild_safety_surfaces();
 }
 
 void Geometry::add_attenuator(const Material* material,
                               double front_thickness, double side_thickness,
                               double z_start, double z_end) {
     attenuators_.push_back({material, front_thickness, side_thickness, z_start, z_end, false});
+    rebuild_safety_surfaces();
 }
 
 void Geometry::add_collimator(const Material* material, double side_thickness,
                               double z_start, double z_end) {
     attenuators_.push_back({material, 0.0, side_thickness, z_start, z_end, true});
+    rebuild_safety_surfaces();
 }
 
 double Geometry::detector_radius() const {
@@ -340,41 +341,66 @@ void Geometry::trace_cylinder_geometry(
                 || bore_z_start       >= active_fillet.z_c);
     }
 
-    // Active crystal (innermost)
-    if (bore_hole_) {
-        RayHit bore_segments[2];
-        int n_seg = (bulletized || bore_hole_->rounded_tip)
-            ? intersect_shaped_bored_cylinder(
-                  origin, direction,
-                  dl_r, bore_hole_->radius,
-                  dl_z_min, dl_z_max,
-                  bore_z_start, crystal_z_max,
-                  active_fillet, bore_hole_->rounded_tip,
-                  bore_segments)
-            : intersect_bored_cylinder(
-                  origin, direction,
-                  dl_r, bore_hole_->radius,
-                  dl_z_min, dl_z_max,
-                  bore_z_start, crystal_z_max,
-                  bore_segments);
+    // Every distinct solid is intersected ONCE per trace and the interval
+    // reused wherever the code below needs it again -- the active solid is also
+    // the hole cut out of the dead layer, the bore is cut from both, and each
+    // cup's outer cylinder is the next cup's inner one.  Reuse is of whole
+    // intervals from the same calls with the same arguments, so the segments
+    // are the ones separate calls would give, bit for bit.
 
-        for (int i = 0; i < n_seg; ++i) {
-            if (bore_segments[i].valid()) {
-                double t0 = std::max(bore_segments[i].t_enter, 0.0);
-                double t1 = bore_segments[i].t_exit;
-                segments.push_back({t0, t1, detector_material_, true});
-            }
+    // Active solid before the bore is cut out (forward_only: every use below
+    // clamps t_enter to 0).  A dead layer as thick as the fillet leaves the
+    // active volume a sharp corner (r_b == 0): no fillet to apply.
+    const bool active_filleted = bulletized && active_fillet.r_b > 0.0;
+    const std::optional<RayHit> active_solid = active_filleted
+        ? intersect_bulletized_cylinder(origin, direction,
+                                        dl_r, dl_z_min, dl_z_max, active_fillet,
+                                        /*forward_only=*/true)
+        : intersect_cylinder(origin, direction, dl_r, dl_z_min, dl_z_max);
+
+    // The bore, computed on first use.
+    std::optional<RayHit> bore_hit;
+    bool bore_traced = false;
+    const auto bore = [&]() -> const std::optional<RayHit>& {
+        if (!bore_traced) {
+            bore_hit = intersect_bore(origin, direction, bore_hole_->radius,
+                                      bore_z_start, crystal_z_max,
+                                      bore_hole_->rounded_tip);
+            bore_traced = true;
         }
-    } else {
-        auto hit = bulletized
-            ? intersect_bulletized_cylinder(origin, direction,
-                                            dl_r, dl_z_min, dl_z_max, active_fillet)
-            : intersect_cylinder(origin, direction, dl_r, dl_z_min, dl_z_max);
-        if (hit && hit->valid()) {
-            double t0 = std::max(hit->t_enter, 0.0);
-            segments.push_back({t0, hit->t_exit, detector_material_, true});
+        return bore_hit;
+    };
+
+    // Active crystal (innermost)
+    if (active_solid && active_solid->valid()) {
+        if (bore_hole_) {
+            RayHit bore_segments[2];
+            const int n_seg = subtract_bore_interval(*active_solid, bore(), bore_segments);
+            for (int i = 0; i < n_seg; ++i) {
+                if (bore_segments[i].valid()) {
+                    double t0 = std::max(bore_segments[i].t_enter, 0.0);
+                    double t1 = bore_segments[i].t_exit;
+                    segments.push_back({t0, t1, detector_material_, true});
+                }
+            }
+        } else {
+            double t0 = std::max(active_solid->t_enter, 0.0);
+            segments.push_back({t0, active_solid->t_exit, detector_material_, true});
         }
     }
+
+    // The sharp crystal cylinder: the dead layer's outer surface (before the
+    // fillet is applied) and the first cup's inner one.  Computed on first use.
+    std::optional<RayHit> crystal_sharp;
+    bool crystal_traced = false;
+    const auto sharp_crystal = [&]() -> const std::optional<RayHit>& {
+        if (!crystal_traced) {
+            crystal_sharp = intersect_cylinder(origin, direction, crystal_r,
+                                               crystal_z_min, crystal_z_max);
+            crystal_traced = true;
+        }
+        return crystal_sharp;
+    };
 
     // Dead layer.
     //
@@ -403,15 +429,17 @@ void Geometry::trace_cylinder_geometry(
     // both pieces would have to span the active gap between them, so it trims a
     // suffix from one and a prefix from the other rather than splitting either.
     if (dead_layer_) {
-        auto outer_hit = bulletized
-            ? intersect_bulletized_cylinder(origin, direction, crystal_r,
-                                            crystal_z_min, crystal_z_max, outer_fillet)
-            : intersect_cylinder(origin, direction,
-                                 crystal_r, crystal_z_min, crystal_z_max);
-        auto inner_hit = bulletized
-            ? intersect_bulletized_cylinder(origin, direction, dl_r,
-                                            dl_z_min, dl_z_max, active_fillet)
-            : intersect_cylinder(origin, direction, dl_r, dl_z_min, dl_z_max);
+        // The crystal solid: the sharp cylinder, with the fillet applied exactly
+        // as intersect_bulletized_cylinder() applies it.
+        std::optional<RayHit> outer_hit = sharp_crystal();
+        if (bulletized && outer_hit) {
+            if (!correct_hit_for_front_fillet(origin, direction, outer_fillet,
+                                              *outer_hit, /*forward_only=*/true)
+                || outer_hit->t_exit <= 0.0) {
+                outer_hit.reset();
+            }
+        }
+        const std::optional<RayHit>& inner_hit = active_solid;
 
         if (outer_hit && outer_hit->valid()) {
             double t0_out = std::max(outer_hit->t_enter, 0.0);
@@ -448,15 +476,12 @@ void Geometry::trace_cylinder_geometry(
                 dead[n_dead++] = RayHit{t0_out, t1_out};
             }
 
-            std::optional<RayHit> bore_hit;
-            if (bore_hole_ && !bore_inside_active_volume) {
-                bore_hit = intersect_bore(origin, direction, bore_hole_->radius,
-                                          bore_z_start, crystal_z_max,
-                                          bore_hole_->rounded_tip);
-            }
+            // Null when the bore cannot touch the dead layer.
+            const std::optional<RayHit>* dead_bore =
+                (bore_hole_ && !bore_inside_active_volume) ? &bore() : nullptr;
 
             for (int i = 0; i < n_dead; ++i) {
-                if (!bore_hit) {
+                if (!dead_bore || !*dead_bore) {
                     segments.push_back({dead[i].t_enter, dead[i].t_exit,
                                         detector_material_, false});
                     continue;
@@ -464,7 +489,7 @@ void Geometry::trace_cylinder_geometry(
                 // dead[i] is already clamped to t >= 0, so subtract_bore_interval's
                 // unclamped t_enter passthrough gives the same value either way.
                 RayHit pieces[2];
-                const int n = subtract_bore_interval(dead[i], bore_hit, pieces);
+                const int n = subtract_bore_interval(dead[i], *dead_bore, pieces);
                 for (int j = 0; j < n; ++j) {
                     segments.push_back({pieces[j].t_enter, pieces[j].t_exit,
                                         detector_material_, false});
@@ -478,6 +503,11 @@ void Geometry::trace_cylinder_geometry(
     double inner_z_min = crystal_z_min;
     double inner_z_max = crystal_z_max;
 
+    // Interval of the cylinder (inner_r, inner_z_min, inner_z_max): the sharp
+    // crystal for the first shell, then each shell's own outer cylinder.
+    std::optional<RayHit> prev_outer;
+    bool have_prev_outer = false;
+
     for (const auto& att : attenuators_) {
         double shell_r = inner_r + att.side_thickness;
         double front_z_min = inner_z_min - att.front_thickness;
@@ -490,11 +520,15 @@ void Geometry::trace_cylinder_geometry(
         // For side_only (collimator/tube) attenuators, the inner bore extends
         // the full z range of the outer shell, creating an open tube.
         // For regular (cup) attenuators, the inner subtraction matches the
-        // previous shell extent.
-        double sub_z_min = att.side_only ? shell_z_min : inner_z_min;
-        double sub_z_max = att.side_only ? shell_z_max : inner_z_max;
-        auto inner_hit = intersect_cylinder(origin, direction,
-                                            inner_r, sub_z_min, sub_z_max);
+        // previous shell extent -- the cylinder already intersected as that
+        // shell's outer surface.
+        std::optional<RayHit> inner_hit;
+        if (att.side_only) {
+            inner_hit = intersect_cylinder(origin, direction,
+                                           inner_r, shell_z_min, shell_z_max);
+        } else {
+            inner_hit = have_prev_outer ? prev_outer : sharp_crystal();
+        }
 
         if (outer_hit && outer_hit->valid()) {
             double t0_out = std::max(outer_hit->t_enter, 0.0);
@@ -519,6 +553,8 @@ void Geometry::trace_cylinder_geometry(
         inner_r = shell_r;
         inner_z_min = shell_z_min;
         inner_z_max = shell_z_max;
+        prev_outer = outer_hit;
+        have_prev_outer = true;
     }
 
     // Sort segments by t_start
@@ -644,10 +680,12 @@ void Geometry::trace_box_geometry(
 }
 
 
-double Geometry::safety_distance(const Eigen::Vector3d& p) const {
-    double d = std::numeric_limits<double>::infinity();
-    auto plane_z = [&](double z0) { d = std::min(d, std::abs(p.z() - z0)); };
-    const double rho = std::hypot(p.x(), p.y());
+void Geometry::rebuild_safety_surfaces() {
+    SafetySurfaces s;
+    auto plane_z = [&](double z0) {
+        if (std::find(s.z_planes.begin(), s.z_planes.end(), z0) == s.z_planes.end())
+            s.z_planes.push_back(z0);
+    };
 
     const double t_front = dead_layer_ ? dead_layer_->front : 0.0;
     const double t_side  = dead_layer_ ? dead_layer_->side  : 0.0;
@@ -659,43 +697,43 @@ double Geometry::safety_distance(const Eigen::Vector3d& p) const {
         plane_z(length_ - t_back);
     }
 
+    // The shells' z extents, by the recurrence trace_ray() stacks them with.
     double inner_z_min = 0.0, inner_z_max = length_;
     if (shape_ == DetectorShape::Box) {
-        auto box = [&](double hx, double hy) {
-            d = std::min({d, std::abs(std::abs(p.x()) - hx), std::abs(std::abs(p.y()) - hy)});
-        };
-        box(half_x_, half_y_);
-        if (dead_layer_) box(half_x_ - t_side, half_y_ - t_side);
+        s.boxes.push_back({half_x_, half_y_});
+        if (dead_layer_) s.boxes.push_back({half_x_ - t_side, half_y_ - t_side});
         double hx = half_x_, hy = half_y_;
         for (const auto& att : attenuators_) {
             hx += att.side_thickness;
             hy += att.side_thickness;
             inner_z_min = std::min(inner_z_min - att.front_thickness, att.z_start);
             inner_z_max = std::max(inner_z_max, att.z_end);
-            box(hx, hy);
+            s.boxes.push_back({hx, hy});
             plane_z(inner_z_min);
             plane_z(inner_z_max);
         }
-        return d;
+        safety_ = std::move(s);
+        return;
     }
 
-    auto cylinder = [&](double r) { d = std::min(d, std::abs(rho - r)); };
+    auto cylinder = [&](double r) {
+        if (std::find(s.radii.begin(), s.radii.end(), r) == s.radii.end())
+            s.radii.push_back(r);
+    };
     cylinder(radius_);
     if (dead_layer_) cylinder(radius_ - t_side);
     if (bore_hole_) {
-        const double r_b = bore_hole_->radius;
         const double z_apex = length_ - bore_hole_->depth;
-        cylinder(r_b);
+        cylinder(bore_hole_->radius);
         plane_z(z_apex);
         if (bore_hole_->rounded_tip) {
-            const Eigen::Vector3d c(0.0, 0.0, z_apex + r_b);
-            d = std::min(d, std::abs((p - c).norm() - r_b));
+            s.has_tip = true;
+            s.tip_z = z_apex + bore_hole_->radius;
+            s.tip_r = bore_hole_->radius;
         }
     }
     if (bullet_radius_ > 0.0) {
-        auto torus = [&](const FrontFillet& f) {
-            d = std::min(d, std::abs(std::hypot(rho - f.rho_c, p.z() - f.z_c) - f.r_b));
-        };
+        auto torus = [&](const FrontFillet& f) { s.tori.push_back({f.rho_c, f.z_c, f.r_b}); };
         torus(make_front_fillet(radius_, 0.0, bullet_radius_));
         if (dead_layer_) {
             const double r_b_active = std::max(
@@ -703,7 +741,7 @@ double Geometry::safety_distance(const Eigen::Vector3d& p) const {
             if (r_b_active > 0.0)
                 torus(make_front_fillet(radius_ - t_side, t_front, r_b_active));
             else
-                d = 0.0;  // degenerate active corner: no claim
+                s.no_claim = true;  // degenerate active corner: no claim
         }
     }
     double r = radius_;
@@ -714,6 +752,33 @@ double Geometry::safety_distance(const Eigen::Vector3d& p) const {
         cylinder(r);
         plane_z(inner_z_min);
         plane_z(inner_z_max);
+    }
+    safety_ = std::move(s);
+}
+
+double Geometry::safety_distance(const Eigen::Vector3d& p) const {
+    if (safety_.no_claim) return 0.0;
+
+    double d = std::numeric_limits<double>::infinity();
+    for (double z0 : safety_.z_planes) d = std::min(d, std::abs(p.z() - z0));
+
+    if (shape_ == DetectorShape::Box) {
+        const double ax = std::abs(p.x()), ay = std::abs(p.y());
+        for (const auto& b : safety_.boxes)
+            d = std::min({d, std::abs(ax - b[0]), std::abs(ay - b[1])});
+        return d;
+    }
+
+    const double rho_sq = p.x() * p.x() + p.y() * p.y();
+    const double rho = std::sqrt(rho_sq);
+    for (double r : safety_.radii) d = std::min(d, std::abs(rho - r));
+    if (safety_.has_tip) {
+        const double dz = p.z() - safety_.tip_z;
+        d = std::min(d, std::abs(std::sqrt(rho_sq + dz * dz) - safety_.tip_r));
+    }
+    for (const auto& t : safety_.tori) {
+        const double dr = rho - t.rho_c, dz = p.z() - t.z_c;
+        d = std::min(d, std::abs(std::sqrt(dr * dr + dz * dz) - t.r_b));
     }
     return d;
 }
@@ -758,101 +823,6 @@ double compute_transmission_no_rayleigh(const std::vector<PathSegment>& segments
     }
 
     return std::exp(-total_mu_L);
-}
-
-RayleighTransmissionResult compute_transmission_stochastic_rayleigh(
-    const Eigen::Vector3d& start_position,
-    const Eigen::Vector3d& start_direction,
-    double energy_keV,
-    const Geometry& geometry,
-    std::mt19937_64& rng)
-{
-    std::uniform_real_distribution<double> uniform(0.0, 1.0);
-    std::poisson_distribution<int> poisson; // parameterized per-segment
-
-    double energy_MeV = energy_keV * 1e-3;
-    Eigen::Vector3d position = start_position;
-    Eigen::Vector3d direction = start_direction;
-    double weight = 1.0;
-
-    constexpr int kMaxRetraces = 10;
-    std::vector<PathSegment> segments;
-
-    for (int retrace = 0; retrace <= kMaxRetraces; ++retrace) {
-        geometry.trace_ray(position, direction, segments);
-
-        if (segments.empty()) {
-            return {weight, position, direction, false};
-        }
-
-        bool did_scatter = false;
-
-        for (const auto& seg : segments) {
-            if (seg.is_scoring && seg.material) {
-                // Reached scoring volume — return entry point
-                Eigen::Vector3d entry = position + direction * std::max(seg.t_start, 0.0);
-                return {weight, entry, direction, true};
-            }
-
-            if (!seg.material) continue;
-
-            double L = seg.length();
-            if (L <= 0.0) continue;
-
-            MacroscopicXS xs = seg.material->macroscopic_xs(energy_MeV);
-            double mu_no_rs = xs.mu_pe + xs.mu_cs + xs.mu_pp;
-            double mu_rs = xs.mu_rs;
-
-            // Analytical weight for energy-changing processes
-            weight *= std::exp(-mu_no_rs * L);
-
-            if (weight < 1e-30) {
-                return {0.0, position, direction, false};
-            }
-
-            // Stochastic Rayleigh scattering
-            double lambda_rs = mu_rs * L;
-            int n_scatter = 0;
-
-            if (lambda_rs > 0.01) {
-                poisson = std::poisson_distribution<int>(lambda_rs);
-                n_scatter = poisson(rng);
-            } else if (lambda_rs > 1e-10) {
-                // Bernoulli shortcut for thin layers
-                n_scatter = (uniform(rng) < lambda_rs) ? 1 : 0;
-            }
-
-            if (n_scatter > 0) {
-                // Sample scatter position: uniform within the segment
-                double frac = uniform(rng);
-                double t_scatter = std::max(seg.t_start, 0.0) + frac * L;
-                position = position + direction * t_scatter;
-
-                // Select element for Rayleigh scattering (use first element by
-                // XS weight — for compounds, select proportionally)
-                int Z_rs = seg.material->select_element(energy_MeV, 2 /*RS*/, uniform(rng));
-
-                // Apply all n_scatter Rayleigh deflections
-                for (int i = 0; i < n_scatter; ++i) {
-                    double cos_theta = sample_rayleigh_cos_theta(Z_rs, energy_keV, rng);
-                    double phi = kTwoPi * uniform(rng);
-                    direction = rotate_direction(direction, cos_theta, phi);
-                }
-
-                // Must re-trace from new position/direction
-                did_scatter = true;
-                break;
-            }
-        }
-
-        if (!did_scatter) {
-            // Traversed all segments without Rayleigh scatter, no scoring hit
-            return {weight, position, direction, false};
-        }
-    }
-
-    // Exceeded max retraces — treat as miss
-    return {weight, position, direction, false};
 }
 
 } // namespace ceelo

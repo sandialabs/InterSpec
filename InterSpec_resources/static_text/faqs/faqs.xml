@@ -177,10 +177,14 @@
       the option to background-subtract your background peaks from the foreground peaks.
     </p>
     <p>
-      The &quot;Activity/Shielding Fit&quot;, detector response function, &quot;Isotopics from peaks&quot;, 
-      &quot;Isotopics by nuclides&quot;, and a few other tools states are associated with the foreground spectrum 
-      file in memory.  That is, if you change which sample numbers are displayed as foreground in a spectrum
-      file, these tools states will not be changed.
+      The detector response function is associated with the foreground spectrum file, so it does not change if
+      you change which sample numbers are displayed as foreground.<br />
+      The setups of the &quot;Activity/Shielding Fit&quot;, &quot;Isotopics from peaks&quot;, and
+      &quot;Isotopics by nuclides&quot; tools are associated with the foreground <em>sample numbers</em>, similar
+      to peaks: when you change or fit a setup, it is saved for the displayed foreground sample numbers.
+      Sample numbers you have not yet worked on start from the setup you most recently used in that file, and
+      only get a setup of their own once you change something, or perform a fit, for them - so going back to the
+      original sample numbers brings back the original setup.
     </p>
     <p>These peak associations with <em>sample numbers</em>, as well as energy calibrations, will be preserved
       if you export a spectrum file in the <code>N42-2012</code> format; the various tool states will also be
@@ -431,6 +435,10 @@
         <td></td>
       </tr>
       <tr>
+        <td>ASC - GADRAS</td>
+        <td>The text equivalent of PCF files.</td>
+      </tr>
+      <tr>
         <td>CNF - Mirion</td>
         <td></td>
       </tr>
@@ -491,7 +499,7 @@
   <p>
     <code>InterSpec</code> can export spectra to the following formats: <code>N42-2012</code>, 
     <code>N42-2006</code>, <code>CHN</code>, <code>IAEA</code>, <code>SPE</code>, <code>CSV</code>, 
-    <code>TXT</code>, <code>PCF</code>, <code>CNF</code>, <code>SPC</code> (floating-point, integer, and ascii),
+    <code>TXT</code>, <code>PCF</code>, <code>ASC</code> (GADRAS text), <code>CNF</code>, <code>SPC</code> (floating-point, integer, and ascii),
      <code>TKA</code>, <code>EXPLORANIUM GR-130/135</code>, self-contained HTML file, QR-codes, and 
      <code>raddata://</code> URIs 
      (see <a target="_blank" href="https://sandialabs.github.io/InterSpec/tutorials/references/spectrum_in_a_qr_code_uur_latest.pdf">here</a>).
@@ -769,9 +777,11 @@
 
   <message id="how-sum-peaks-handled" title="How are sum-peaks handled?">
     <p>
-    When fitting for activity, random sum peaks are not accounted for; true-coincidence (a.k.a. cascade)
-    summing is corrected for when the &quot;Cascade summing corr.&quot; option of the Activity/Shielding fit
-    is checked (see the &quot;Cascade summing&quot; FAQ).
+    When fitting for activity, true-coincidence (a.k.a. cascade) summing is corrected for when the
+    &quot;Cascade summing corr.&quot; option of the Activity/Shielding fit is checked (see the
+    &quot;Cascade summing&quot; FAQ), and random (pile-up) summing when the &quot;Random summing corr.&quot;
+    option is; the resolving time random summing needs is fit from peaks marked as sum peaks in the
+    Peak Manager (e.g., &quot;Cs137 661.66+661.66 keV&quot;), or entered.
     </p>
     <p> If summing might be a problem, moving the sample 10 cm or greater from the detector makes
       cascade summing negligible, and reducing dead-time reduces random summing.

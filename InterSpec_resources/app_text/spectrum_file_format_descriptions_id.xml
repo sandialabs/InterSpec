@@ -67,6 +67,14 @@
     Format ini paling umum digunakan untuk mengimpor data ke GADRAS.
   </message>
 
+  <message id="ASC">
+    Format ASC adalah padanan teks dari format PCF GADRAS, dan ditulis dengan cara yang sama seperti GADRAS menulisnya.
+
+    Beberapa spektrum dapat ditulis ke dalam satu file.  Kalibrasi energi (tanpa pasangan deviasi), latar depan/latar belakang, waktu hidup dan waktu nyata, waktu mulai, judul (hingga 128 karakter), hitungan neutron, dan hitungan kanal akan dipertahankan, bersama dengan informasi instrumen yang disimpan GADRAS.  Semua informasi lainnya, termasuk pasangan deviasi, GPS, dan informasi khusus InterSpec (DRF, puncak yang dicocokkan, aktivitas yang dicocokkan, dll.), akan hilang.
+
+    Format ini paling umum digunakan untuk mengimpor data ke GADRAS.
+  </message>
+
   <message id="CNF">
     File CNF Mirion/Canberra adalah file spektrum tunggal biner.
 

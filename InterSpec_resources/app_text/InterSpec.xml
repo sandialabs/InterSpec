@@ -86,6 +86,7 @@
   <message id="x-ray">x-ray</message>
   <message id="Live Time">Live Time</message>
   <message id="Real Time">Real Time</message>
+  <message id="Speed">Speed</message>
   <message id="Geometry">Geometry</message>
   <message id="Load">Load</message>
   <message id="Mass">Mass</message>
@@ -163,7 +164,7 @@
   <message id="window-title-mc-response">Characterize Detector Response by Monte Carlo</message>
   <message id="window-title-modify-drf">Modify Detector Response</message>
   <message id="window-title-create-drf">Create Detector Response Function</message>
-  <message id="window-title-file-parameters">File Parameters</message>
+  <message id="window-title-file-meta-info">File Meta-Info</message>
   <message id="window-title-energy-range-sum">Energy Range Sum</message>
   <message id="window-title-external-rid">External RID</message>
   <message id="window-title-license-credit">Disclaimers, Licenses, Credit, and Contact</message>
@@ -292,6 +293,8 @@
   <message id="app-mi-tt-view-rid">Shows the detectors ID analysis results included in the spectrum file.</message>
   <message id="app-mi-view-img">Show Images</message>
   <message id="app-mi-tt-view-img">Shows images included in the spectrum file.</message>
+  <message id="app-mi-view-file-meta">File Meta-Info</message>
+  <message id="app-mi-tt-view-file-meta">View the meta-information of the spectrum file - instrument, measurement times, positions, remarks, parse warnings, and instrument RID results - and, optionally, edit it.</message>
   <message id="app-mi-view-feature-markers">Feature Markers...</message>
   <message id="app-mi-view-hide-feature-markers">Hide Feature Markers</message>
   <message id="app-mi-view-enable-dynamic-ref-lines">Show Dynamic Reference Lines</message>
@@ -312,8 +315,8 @@
   <message id="app-mi-view-lbl-nuc-en">Show Nuclide Energies</message>
 
   <!-- The Detectors sub-menu under View -->
-  <message id="app-mi-det-no-name">Det. {1} ({2})</message>
-  <message id="app-mi-det-with-name">Det. {1}</message>
+  <message id="app-mi-det-no-name">Det. {1}</message>
+  <message id="app-mi-det-with-name">Det. {1} ({2})</message>
 
   
   <!-- Items in the "Tools" menu -->
@@ -355,8 +358,6 @@
   <message id="app-mi-tt-tools-select-drf">Allows user to change the detector response function.</message>
   <message id="app-mi-tools-make-drf">Make Detector Response</message>
   <message id="app-mi-tt-tools-make-drf">Create detector response function from characterization data.</message>
-  <message id="app-mi-tools-file-par">File Parameters</message>
-  <message id="app-mi-tt-tools-file-par">Allows user to view/edit the file parameters. If ever the application is unable to render activity calculation, use this tool to provide parameters the original file did not provide; <code>InterSpec</code> needs all parameters for activity calculation.</message>
   <message id="app-mi-tools-en-sum">Energy Range Sum</message>
   <message id="app-mi-tt-tools-llm">Open the Large Language Model assistant for spectrum analysis help.</message>
   <message id="app-mi-tt-tools-en-sum">Sums the number of gammas in region of interest (ROI). Can also be accessed by left-click dragging over the ROI while holding both the <kbd><b>ALT</b></kbd> and <kbd><b>SHIFT</b></kbd> keys.</message>
@@ -472,6 +473,7 @@
     <p style="font-size: x-small;">{1}</p>
   </message>
   <message id="err-save-to-large-for-db">File is larger than allowed to be saved to database (is {1} kb, allowed {2} kb).</message>
+  <message id="err-save-file-to-large-for-db">The file '{1}' is larger than allowed to be saved to database (is {2} kb, allowed {3} kb).</message>
   <message id="err-no-roi-to-add-peak">There was no ROI to add peak to.</message>
   <message id="err-no-add-peak-to-data-roi">Sorry, cant add peaks to a ROI with a data defined peak.</message>
   <message id="err-add-peak-no-improve">Adding a peak did not improve overall ROI fit - not adding one.</message>
@@ -497,6 +499,14 @@
     as a separate file, use the &quot;Export File&quot; menu option
   </message>
   <message id="db-Tag">Tag</message>
+  <message id="db-save-other-files-cb">Also save other open files ({1})</message>
+  <message id="db-save-other-files-tt">Saves the selected spectrum files, that are open but not displayed, with the state too; loading the state brings them back as open (but not displayed) files.</message>
+  <message id="db-other-files-all">All</message>
+  <message id="db-other-files-none">None</message>
+  <message id="db-other-file-label">{1} ({2} samples)</message>
+  <message id="db-err-other-file-unreadable">Could not read the file '{1}' to save it with the state.</message>
+  <message id="db-err-too-many-other-files">A state can hold at most {1} spectrum files.</message>
+  <message id="db-err-loading-other-files">Could not load these files of the state: {1}</message>
   <message id="db-saved-state-msg">Saved state '{1}'</message>
 
 

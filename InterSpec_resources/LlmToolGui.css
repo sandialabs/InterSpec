@@ -1165,6 +1165,14 @@
   border-left: 1px solid var(--interspec-border-color);
 }
 
+/* Wt < 4.13.3 (class set by InterSpecApp) leaves a 5px gap right of the panel (its layout reserves
+   10px for the splitter, but uses 5px); the gap shows the app background, same as the panel, so only
+   the header bar needs extending - with a shadow, as changing the panels size or position would
+   upset Wt's measuring of it. */
+.WtGridHandleLeak .LlmSidePanelHeader {
+  box-shadow: 5px 0 0 0 var(--interspec-titlebar-background);
+}
+
 /* Title, then the move-out-of-the-panel button, the conversation menu icon (desktop), and the close icon. */
 .LlmSidePanelHeader {
   display: flex;

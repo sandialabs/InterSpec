@@ -195,6 +195,15 @@ jobs:
     # For LEAFLET_KEY, which the called workflow declares required.
     secrets: inherit
 
+  # The wxWidgets Linux app (to replace the Electron one there): tar.gz/AppImage/DEB/RPM for x86_64
+  #  and aarch64, plus a build from Fedora's packages.  Its packages are run artifacts only, not yet
+  #  published by the release job below, which therefore doesn't wait on it.
+  linux-wx-build:
+    name: Linux wxWidgets app
+    needs: guard
+    uses: ./.github/workflows/build_linux_wx.yml
+    secrets: inherit
+
   mcp-stdio:
     name: stdio MCP server
     needs: guard
@@ -362,7 +371,7 @@ jobs:
   # third-party actions run, holds a token that can delete caches.  Best effort: never fails a run.
   prune-caches:
     name: Prune superseded compiler caches
-    needs: [guard, macos-build, windows-build, linux-build, mcp-stdio]
+    needs: [guard, macos-build, windows-build, linux-build, linux-wx-build, mcp-stdio]
     if: ${{ always() && needs.guard.result == 'success' }}
     runs-on: ubuntu-latest
     continue-on-error: true
@@ -377,9 +386,13 @@ jobs:
           set -uo pipefail
           # The keys as stored: ccache-action prefixes its `key` with the variant (`ccache-` or
           # `sccache-`).  No family may be a string prefix of another.
+          # The linux-wx-deps-* families are the Linux wx app's dependency prefixes (one per flavor
+          # and arch), which are re-keyed whenever dep_build_linux.sh or a containerfile changes.
           for family in ccache-wt4-macos-app- ccache-wt4-macos-stdio- \
                         sccache-wt4-win-app- sccache-wt4-win-stdio- \
-                        linux-ccache-wt4-app- linux-ccache-wt4-stdio- ; do
+                        linux-ccache-wt4-app- linux-ccache-wt4-stdio- \
+                        linux-wx-deps-v1-modern-x86_64- linux-wx-deps-v1-modern-aarch64- \
+                        linux-wx-deps-v1-el8-x86_64- linux-wx-deps-v1-el8-aarch64- ; do
             ids=$(gh cache list -R "${GITHUB_REPOSITORY}" --ref "${GITHUB_REF}" --key "${family}" \
                     --sort created_at --order desc --limit 100 --json id,key --jq '.[] | "\(.id) \(.key)"')
             first=1
@@ -394,9 +407,3 @@ jobs:
               fi
             done <<< "${ids}"
           done
-
-# ------------------------------------------------------------------------------------------------
-# Unrelated wart worth fixing sometime, but not here: git contains BOTH `target/wxWidgets/sbom/`
-# and `target/wxwidgets/`.  It only works because Windows and macOS checkouts are case-insensitive
-# and collapse them into one directory; on a case-sensitive Linux checkout they are two.
-# ------------------------------------------------------------------------------------------------

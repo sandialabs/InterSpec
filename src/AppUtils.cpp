@@ -62,7 +62,16 @@
 #include <boost/filesystem.hpp>  //for boost::filesystem::is_symlink and read_symlink
 
 #if( !ANDROID && !IOS && !BUILD_FOR_WEB_DEPLOYMENT )
-#include <boost/process.hpp>     //for boost::process::child in showFileInOsFileBrowser
+//for boost::process::child in showFileInOsFileBrowser
+#include <boost/version.hpp>
+#if( BOOST_VERSION >= 108800 )
+// Boost 1.88 made Process v2 the default; this code uses the v1 API, which this define puts back
+//  into the boost::process namespace.
+#define BOOST_PROCESS_VERSION 1
+#include <boost/process/v1.hpp>
+#else
+#include <boost/process.hpp>
+#endif
 #endif
 
 #include <Wt/WLocale.h>
@@ -631,13 +640,13 @@ std::vector<std::string> candidate_user_data_dirs()
     ? std::string( xdg_config )
     : (home_dir.empty() ? std::string() : SpecUtils::append_path( home_dir, ".config" ));
 
-  if( !data_base.empty() )
-    dirs.push_back( SpecUtils::append_path( data_base, "InterSpec" ) );        // wxWidgets (XDG)
+  // The wxWidgets app uses the directory the packaged Electron app did (InterSpecWxUtils::linux_user_data_dir).
   if( !config_base.empty() )
-  {
-    dirs.push_back( SpecUtils::append_path( config_base, "InterSpec" ) );      // Electron, packaged
+    dirs.push_back( SpecUtils::append_path( config_base, "InterSpec" ) );      // wxWidgets, Electron packaged
+  if( !data_base.empty() )
+    dirs.push_back( SpecUtils::append_path( data_base, "InterSpec" ) );        // plain XDG data dir
+  if( !config_base.empty() )
     dirs.push_back( SpecUtils::append_path( config_base, "InterSpecAddOn" ) ); // Electron, development
-  }
   if( !data_base.empty() )
     dirs.push_back( SpecUtils::append_path( data_base, "sandia.InterSpec" ) );
 #endif
@@ -768,7 +777,7 @@ void run_on_ioservice( std::function<void()> work,
 
   // Qualified call bypasses WIOService::post()'s internal strand (which would
   // otherwise serialize all background work).  See WIOService::schedule().
-  Wt::WServer::instance()->ioService().boost::asio::io_service::post(
+  boost::asio::post( Wt::WServer::instance()->ioService(),
     [work = std::move(work),
      done = std::move(on_session_complete),
      sessionId]() mutable

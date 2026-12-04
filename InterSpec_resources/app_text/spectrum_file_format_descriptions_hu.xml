@@ -67,6 +67,14 @@
     Ez a formátum leggyakrabban adatok GADRAS-ba történő importálására használatos.
   </message>
 
+  <message id="ASC">
+    Az ASC formátum a GADRAS PCF formátumának szöveges megfelelője, és ugyanúgy íródik, ahogyan a GADRAS írja.
+
+    Egy fájlba több spektrum is írható.  Az energiakalibráció (az eltérési párok nélkül), az előtér/háttér, az élő és valós idő, a kezdési idő, a cím (legfeljebb 128 karakter), a neutronszámlálások és a csatornaszámlálások megmaradnak, a GADRAS által tárolt műszerinformációkkal együtt.  Minden más információ elveszik, beleértve az eltérési párokat, a GPS-t és az InterSpec-specifikus információkat (DRF-ek, illesztett csúcsok, illesztett aktivitások stb.).
+
+    Ez a formátum leggyakrabban adatok GADRAS-ba történő importálására használatos.
+  </message>
+
   <message id="CNF">
     A Mirion/Canberra CNF fájlok bináris egyspektrumú fájlok.
 

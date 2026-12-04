@@ -14,7 +14,15 @@
 #include <algorithm>
 #include <stdexcept>
 
+#include <boost/version.hpp>
+#if( BOOST_VERSION >= 108800 )
+// Boost 1.88 made Process v2 the default; this code uses the v1 API, which this define puts back
+//  into the boost::process namespace.
+#define BOOST_PROCESS_VERSION 1
+#include <boost/process/v1.hpp>
+#else
 #include <boost/process.hpp>
+#endif
 
 #include "SpecUtils/Filesystem.h"
 #include "SpecUtils/StringAlgo.h"

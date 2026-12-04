@@ -135,6 +135,7 @@ namespace
       case SpecUtils::SaveSpectrumAsType::Txt:
       case SpecUtils::SaveSpectrumAsType::Csv:
       case SpecUtils::SaveSpectrumAsType::Pcf:
+      case SpecUtils::SaveSpectrumAsType::Asc:
       case SpecUtils::SaveSpectrumAsType::N42_2006:
       case SpecUtils::SaveSpectrumAsType::N42_2012:
       case SpecUtils::SaveSpectrumAsType::ExploraniumGr130v0:
@@ -1658,7 +1659,8 @@ pair<bool,Wt::WString> BatchGuiActShieldAnaWidget::canDoAnalysis() const
   if( !peaks || peaks->empty() )
     return {false, WString::tr("bgw-no-ana-act-shield-no-peaks-in-exemplar")};
 
-  const rapidxml::xml_document<char> *shielding_source_model = exemplar->shieldingSourceModel();
+  const shared_ptr<const rapidxml::xml_document<char>> shielding_source_model
+                                                      = exemplar->shieldingSourceModel( exemplar_samples );
   if( !shielding_source_model )
     return {false, WString::tr("bgw-no-ana-act-shield-no-act-fit-model")};
 
@@ -2335,7 +2337,8 @@ std::pair<bool,Wt::WString> BatchGuiIsotopicsByNuclidesWidget::canDoAnalysis() c
     if( !exemplar )
       return { false, WString::tr("bgw-no-ana-iso-no-state-or-exemplar") };
 
-    unique_ptr<RelActCalcAuto::RelActAutoGuiState> state = exemplar->getRelActAutoGuiState();
+    unique_ptr<RelActCalcAuto::RelActAutoGuiState> state
+                                    = exemplar->getRelActAutoGuiState( std::get<2>( exemplar_info ) );
     if( !state )
       return { false, WString::tr("bgw-no-ana-iso-no-state-in-exemplar") };
 
@@ -2572,9 +2575,11 @@ FileConvertOpts::FileConvertOpts()
 
     if( !isMobile )
     {
-      string description;
-      if( descrip_bundle.resolveKey(label, description) )
+      // Note: with Wt 4, `resolveKey(...)` takes the locale, and returns the result
+      const Wt::LocalizedString resolved = descrip_bundle.resolveKey( Wt::WLocale::currentLocale(), label );
+      if( resolved.success )
       {
+        string description = resolved.value;
         SpecUtils::trim( description );
 
         description = Wt::Utils::htmlEncode( description, Wt::Utils::HtmlEncodingFlag::EncodeNewLines );
@@ -2599,6 +2604,7 @@ FileConvertOpts::FileConvertOpts()
   addFormatItem( "CSV", SpecUtils::SaveSpectrumAsType::Csv );
   addFormatItem( "TXT", SpecUtils::SaveSpectrumAsType::Txt );
   addFormatItem( "PCF", SpecUtils::SaveSpectrumAsType::Pcf );
+  addFormatItem( "ASC", SpecUtils::SaveSpectrumAsType::Asc );
   addFormatItem( "CNF", SpecUtils::SaveSpectrumAsType::Cnf );
   addFormatItem( "SPC (int)", SpecUtils::SaveSpectrumAsType::SpcBinaryInt );
   addFormatItem( "SPC (float)", SpecUtils::SaveSpectrumAsType::SpcBinaryFloat );

@@ -102,7 +102,7 @@ int sample_capped_poisson(
         return std::min(poisson(rng), cap);
     }
 
-    thread_local std::uniform_real_distribution<double> uniform(0.0, 1.0);
+    std::uniform_real_distribution<double> uniform(0.0, 1.0);
     const double target = uniform(rng);
     double probability = std::exp(-mean);
     double cumulative = probability;
@@ -192,7 +192,7 @@ double sample_delta_energy_keV(double primary_KE_keV,
     const double gamma = 1.0 + primary_KE_keV / kMeC2_keV;
     const double gamma2 = gamma * gamma;
     const double beta2 = 1.0 - 1.0 / gamma2;
-    thread_local std::uniform_real_distribution<double> uniform(0.0, 1.0);
+    std::uniform_real_distribution<double> uniform(0.0, 1.0);
 
     double x = 0.0;
     if (!primary_is_positron) {
@@ -266,7 +266,7 @@ Eigen::Vector3d sample_delta_direction(
     cosine = std::clamp(cosine, -1.0, 1.0);
     const double sine =
         std::sqrt(std::max(0.0, 1.0 - cosine * cosine));
-    thread_local std::uniform_real_distribution<double> uniform(0.0, 1.0);
+    std::uniform_real_distribution<double> uniform(0.0, 1.0);
     const double phi = kTwoPi * uniform(rng);
     Eigen::Vector3d u, v;
     build_perp_basis(primary_direction, u, v);
@@ -667,7 +667,7 @@ SampledBremsstrahlung sample_single_bremsstrahlung(
     if (!(available_keV > kPhotonCut_keV))
         return {};
 
-    thread_local std::uniform_real_distribution<double> uniform(0.0, 1.0);
+    std::uniform_real_distribution<double> uniform(0.0, 1.0);
     const auto& xs_data = CrossSectionData::instance();
     const double kappa_min = kPhotonCut_keV / available_keV;
     CompoundBremsChi compound_chi(
@@ -716,15 +716,17 @@ double sample_step_bremsstrahlung(
     double step_gcm2,
     bool is_positron,
     std::mt19937_64& rng,
-    PhotonSink&& photon_sink)
+    PhotonSink&& photon_sink,
+    const ElectronCsda::GridPoint* at = nullptr)   // grid_point(KE), if the caller has it
 {
     constexpr double kPhotonCut_keV = 10.0;
     if (!(electron_kinetic_energy_keV > kPhotonCut_keV)
         || !(step_gcm2 > 0.0))
         return 0.0;
 
-    const double macro_xs = csda.brems_emission_rate_per_gcm2(
-        mat, electron_kinetic_energy_keV, is_positron);
+    const double macro_xs = at
+        ? csda.brems_emission_rate_per_gcm2(mat, electron_kinetic_energy_keV, is_positron, *at)
+        : csda.brems_emission_rate_per_gcm2(mat, electron_kinetic_energy_keV, is_positron);
     const double mean_multiplicity = macro_xs * step_gcm2;
     if (!(mean_multiplicity > 0.0))
         return 0.0;
@@ -1038,6 +1040,24 @@ double ElectronCsda::interpolate_log_grid(const std::array<double, kNGrid>& tbl,
     return tbl[lo] + t * (tbl[lo + 1] - tbl[lo]);
 }
 
+// The same arithmetic as interpolate_log_grid(), split so the std::log is paid
+// once per energy: interpolate(tbl, grid_point(KE)) == interpolate_log_grid(tbl, KE)
+// bit for bit (t == 0 at the clamped ends returns the node itself, as there).
+ElectronCsda::GridPoint ElectronCsda::grid_point(double KE_keV) const
+{
+    if (KE_keV <= kEMin_keV) return {0, 0.0};
+    if (KE_keV >= kEMax_keV) return {kNGrid - 1, 0.0};
+
+    double lE       = std::log(KE_keV);
+    double log_min  = log_energy_grid_[0];
+    double log_step = log_energy_grid_[1] - log_energy_grid_[0];
+    double frac     = (lE - log_min) / log_step;
+    int lo = static_cast<int>(frac);
+    if (lo < 0) lo = 0;
+    if (lo >= kNGrid - 1) lo = kNGrid - 2;
+    return {lo, frac - lo};
+}
+
 double ElectronCsda::brems_pemit_corr(const Material& mat, double KE_keV) const
 {
     constexpr double k_min = 10.0;  // kBremsThreshold_keV (matches build above)
@@ -1071,6 +1091,15 @@ double ElectronCsda::brems_emission_rate_per_gcm2(
     constexpr double kPhotonCut_keV = 10.0;
     if (!(KE_keV > kPhotonCut_keV))
         return 0.0;
+    return brems_emission_rate_per_gcm2(mat, KE_keV, is_positron, grid_point(KE_keV));
+}
+
+double ElectronCsda::brems_emission_rate_per_gcm2(
+    const Material& mat, double KE_keV, bool is_positron, const GridPoint& at) const
+{
+    constexpr double kPhotonCut_keV = 10.0;
+    if (!(KE_keV > kPhotonCut_keV))
+        return 0.0;
 
     // G4LivermoreBremsstrahlungModel:
     //   sigma_atom = Z² millibarn / beta²
@@ -1092,8 +1121,7 @@ double ElectronCsda::brems_emission_rate_per_gcm2(
         const auto& integral_table =
             is_positron ? sb_Jchiok_pos_[electron_row(Z)]
                         : sb_Jchiok_[electron_row(Z)];
-        const double integral =
-            interpolate_log_grid(integral_table, KE_keV);
+        const double integral = interpolate(integral_table, at);
         rate += comp.mass_fraction * kBremsAvogadro / A
               * static_cast<double>(Z * Z) * kMillibarn_cm2
               * inverse_beta_squared * integral;
@@ -1351,7 +1379,14 @@ double ElectronCsda::residual_energy_keV(const Material& mat,
     // the former 50-iteration bisection that re-evaluated the compound range (and a
     // std::log per element) each step.
     const std::array<double, kNGrid>& Rtab = compound_range_table(mat, is_positron);
-    double R0 = interpolate_log_grid(Rtab, KE_keV);
+    return residual_energy_keV(Rtab, KE_keV, interpolate_log_grid(Rtab, KE_keV), path_gcm2);
+}
+
+double ElectronCsda::residual_energy_keV(const std::array<double, kNGrid>& Rtab,
+                                         double KE_keV, double R0,
+                                         double path_gcm2) const
+{
+    if (path_gcm2 <= 0.0) return KE_keV;
     double R_remaining = R0 - path_gcm2;
     if (R_remaining <= 0.0) return 0.0;
     if (R_remaining <= Rtab[0]) return kEMin_keV;
@@ -1692,6 +1727,14 @@ double ElectronCsda::source_escape_survival_exit(double exit_KE_keV,
 // CSDA energy deposition in scoring volume
 // ============================================================
 
+/// The Fast walk's ray-trace buffer: one per thread, fetched only by a walk that
+/// traces (most low-energy walks never do).  Nothing inside a walk re-enters it:
+/// its brems photons are transported by the caller, after it returns.
+static std::vector<PathSegment>& fast_walk_segments() {
+    thread_local std::vector<PathSegment> segments;
+    return segments;
+}
+
 ElectronDepositResult ElectronCsda::deposited_in_scoring(
                                            const Eigen::Vector3d& position,
                                            const Eigen::Vector3d& direction,
@@ -1700,12 +1743,23 @@ ElectronDepositResult ElectronCsda::deposited_in_scoring(
                                            std::mt19937_64& rng,
                                            bool disable_moliere,
                                            bool disable_brems,
-                                           bool is_positron) const
+                                           bool is_positron,
+                                           const ElectronStartRegion& start_region) const
 {
     ElectronDepositResult result;
     result.stop_position = position;   // default: no walk → annihilate at vertex
     if (KE_keV < 0.01) return result;  // < 10 eV: negligible
-    std::vector<PathSegment> segments;
+
+    // Region shortcuts.  A ray trace here only answers "which region is the
+    // particle in, and how far along its direction is the boundary".  When the
+    // caller supplied the region and the particle's reach is shorter than
+    // Geometry::safety_distance() -- the distance to the NEAREST surface in any
+    // direction -- the trace could only report that same region with a segment
+    // longer than the reach, so it is skipped: same arithmetic, same random
+    // draws, same result.  The margin keeps the particle clear of the traces'
+    // own 1e-8 cm boundary tolerance, where "the region it is in" is ambiguous.
+    const bool region_shortcuts = start_region.material != nullptr
+                                  && geometry.regions_disjoint();
 
     // ----------------------------------------------------------------
     // Low energy (KE ≤ 200 keV): straight-line CSDA.
@@ -1715,6 +1769,22 @@ ElectronDepositResult ElectronCsda::deposited_in_scoring(
     // ----------------------------------------------------------------
     // Also use straight-line path for all energies if Molière is disabled.
     if (KE_keV <= kMoliereBremsThreshold_keV || disable_moliere) {
+        if (region_shortcuts) {
+            // Stops inside the region it was born in: deposits there, at the end
+            // of its CSDA range -- what the segment loop below does when its
+            // first segment is longer than the range.
+            const Material& mat = *start_region.material;
+            const double density = mat.density();
+            const double range_g = range_gcm2_material(mat, KE_keV, is_positron);
+            if (range_g / density
+                    < geometry.safety_distance(position) - kRegionShortcutMargin_cm) {
+                if (start_region.is_scoring) result.deposited_scoring_keV += KE_keV;
+                result.stop_position = position + direction * (range_g / density);
+                return result;
+            }
+        }
+
+        std::vector<PathSegment>& segments = fast_walk_segments();
         geometry.trace_ray(position, direction, segments);
         if (segments.empty()) return result;
 
@@ -1785,46 +1855,109 @@ ElectronDepositResult ElectronCsda::deposited_in_scoring(
     const Material* straggle_mat = nullptr;   // per-walk Z/A cache
     double straggle_ZoverA = 0.0;
     std::normal_distribution<double> gauss(0.0, 1.0);
-    thread_local std::uniform_real_distribution<double> uniform(0.0, 1.0);
+    std::uniform_real_distribution<double> uniform(0.0, 1.0);
+
+    // The region the particle is in (null: unknown, the next sub-step traces),
+    // and a lower bound on the distance from `pos` to the nearest surface: a
+    // step of length d can bring the nearest surface at most d closer, so the
+    // bound is carried from sub-step to sub-step and Geometry::safety_distance()
+    // is only re-evaluated when it runs out.
+    const Material* region_mat = region_shortcuts ? start_region.material : nullptr;
+    bool region_scoring = start_region.is_scoring;
+    double safety_cm = 0.0;
+
+    // Per-material lookups, refreshed only when the material changes: its range
+    // table and radiation length.
+    const Material* table_mat = nullptr;
+    const std::array<double, kNGrid>* range_tbl = nullptr;
+    double X0 = 0.0;
+    auto use_material = [&](const Material* m) {
+        if (m != table_mat) {
+            range_tbl = &compound_range_table(*m, is_positron);
+            X0 = radiation_length_gcm2(*m);
+            table_mat = m;
+        }
+    };
 
     int iter_guard = 20 * n_steps;  // hard cap: degenerate-geometry backstop
     bool left_geometry = false;
     while (steps_remaining > 0 && KE > 0.01 && iter_guard-- > 0) {
-        geometry.trace_ray(pos, dir, segments);
-        if (segments.empty()) { left_geometry = true; break; }
+        const Material* cur_mat = nullptr;
+        bool cur_scoring = false;
+        double seg_len = 0.0;
+        double range_g = 0.0;
 
-        // Find the segment we are currently in (t_start ≤ 0 < t_end)
-        const PathSegment* cur = nullptr;
-        for (const auto& seg : segments) {
-            if (seg.t_start < 1e-8 || (seg.t_end > 1e-8 && seg.t_start <= 1e-8)) {
-                cur = &seg;
-                break;
-            }
+        // A planned sub-step shorter than the safety distance cannot reach a
+        // boundary: the trace would report this same region with a segment
+        // longer than the step, so the step is the planned one.
+        // One grid lookup of KE serves the range, the brems rate and the
+        // residual energy of this sub-step.
+        const GridPoint at_KE = grid_point(KE);
+        bool stays_in_region = false;
+        if (region_mat) {
+            use_material(region_mat);
+            range_g = interpolate(*range_tbl, at_KE);
+            const double planned_cm = range_g / static_cast<double>(steps_remaining)
+                                      / region_mat->density();
+            if (!(planned_cm < safety_cm - kRegionShortcutMargin_cm))
+                safety_cm = geometry.safety_distance(pos);
+            stays_in_region = planned_cm < safety_cm - kRegionShortcutMargin_cm;
+            // The carried budget never exceeds a fresh evaluation (safety_distance
+            // is 1-Lipschitz).
+            assert(!stays_in_region
+                   || planned_cm < geometry.safety_distance(pos) - kRegionShortcutMargin_cm + 1e-12);
         }
-        if (!cur) {
-            // Not inside any material — advance to the next segment start
-            bool advanced = false;
+
+        if (stays_in_region) {
+            cur_mat = region_mat;
+            cur_scoring = region_scoring;
+            seg_len = std::numeric_limits<double>::infinity();
+        } else {
+            const Material* const range_mat = region_mat;   // range_g is for this one
+            region_mat = nullptr;   // re-established below once the step is taken
+
+            std::vector<PathSegment>& segments = fast_walk_segments();
+            geometry.trace_ray(pos, dir, segments);
+            if (segments.empty()) { left_geometry = true; break; }
+
+            // Find the segment we are currently in (t_start ≤ 0 < t_end)
+            const PathSegment* cur = nullptr;
             for (const auto& seg : segments) {
-                if (seg.t_start > 1e-8) {
-                    pos += dir * (seg.t_start + 1e-9);
-                    advanced = true;
+                if (seg.t_start < 1e-8 || (seg.t_end > 1e-8 && seg.t_start <= 1e-8)) {
+                    cur = &seg;
                     break;
                 }
             }
-            if (!advanced) { left_geometry = true; break; }
-            continue;
+            if (!cur) {
+                // Not inside any material — advance to the next segment start
+                bool advanced = false;
+                for (const auto& seg : segments) {
+                    if (seg.t_start > 1e-8) {
+                        pos += dir * (seg.t_start + 1e-9);
+                        advanced = true;
+                        break;
+                    }
+                }
+                if (!advanced) { left_geometry = true; break; }
+                continue;
+            }
+
+            if (!cur->material) { left_geometry = true; break; }
+
+            cur_mat     = cur->material;
+            cur_scoring = cur->is_scoring;
+            double t_start_eff = std::max(0.0, cur->t_start);
+            seg_len     = cur->t_end - t_start_eff;
+            if (seg_len <= 0.0) { steps_remaining--; continue; }
+            if (cur_mat != range_mat) {
+                use_material(cur_mat);
+                range_g = interpolate(*range_tbl, at_KE);
+            }
         }
 
-        if (!cur->material) { left_geometry = true; break; }
-
-        const Material& mat  = *cur->material;
+        const Material& mat  = *cur_mat;
         double density       = mat.density();
-        double t_start_eff   = std::max(0.0, cur->t_start);
-        double seg_len       = cur->t_end - t_start_eff;
-        if (seg_len <= 0.0) { steps_remaining--; continue; }
-
         double seg_gcm2 = density * seg_len;
-        double range_g  = range_gcm2_material(mat, KE, is_positron);
 
         // Step size: fraction of remaining range, or full segment if we reach boundary
         double planned_step_gcm2 = range_g / static_cast<double>(steps_remaining);
@@ -1872,8 +2005,16 @@ ElectronDepositResult ElectronCsda::deposited_in_scoring(
             pos += dir * 1e-6;
         }
 
-        // Radiation length for this material (needed for brems and scattering)
-        double X0 = radiation_length_gcm2(mat);
+        // Where the particle is now: still in this region unless it reached the
+        // boundary, and `step_cm` nearer (at most) to the nearest surface.
+        if (region_shortcuts && !reach_boundary) {
+            region_mat = cur_mat;
+            region_scoring = cur_scoring;
+            safety_cm = stays_in_region ? safety_cm - step_cm : 0.0;
+        }
+
+        // Radiation length for this material (needed for brems and scattering):
+        // X0, from use_material().
 
         // --- Bremsstrahlung emission (absolute Seltzer-Berger rate) ---
         double brems_keV = 0.0;
@@ -1895,12 +2036,13 @@ ElectronDepositResult ElectronCsda::deposited_in_scoring(
                     result.brems_photons.push_back(
                         {emission_position, photon_direction,
                          photon_energy_keV});
-                });
+                },
+                &at_KE);
         }
 
         // CSDA collision loss (computed from current KE, which includes collision
         // stopping only — brems is a separate radiative process).
-        double KE_exit  = residual_energy_keV(mat, KE, step_gcm2, is_positron);
+        double KE_exit  = residual_energy_keV(*range_tbl, KE, range_g, step_gcm2);
         double delta_KE = KE - KE_exit;
         if (delta_KE < 0.0) delta_KE = 0.0;
 
@@ -1954,7 +2096,7 @@ ElectronDepositResult ElectronCsda::deposited_in_scoring(
                 deposit = std::max(0.0, KE - brems_keV);
             }
         }
-        if (cur->is_scoring) {
+        if (cur_scoring) {
             result.deposited_scoring_keV += deposit;
         }
         KE = std::max(0.0, KE - deposit - brems_keV);
@@ -2144,7 +2286,14 @@ ElasticStep elastic_step(const ElasticTable& t, double KE_keV, double range_g,
     // First transport moment of the hard part: 2 sigma_W int_{mu_c}^1 mu' p(mu').
     const double G1_hard = 2.0 * sigma_W * A * (1.0 + A)
         * (std::log((1.0 + A) / (A + mu_c)) + A / (1.0 + A) - A / (A + mu_c));
-    e.G1_soft = std::max(0.0, G1 - G1_hard);
+    // With every collision hard (P_hard == 1, mu_c == 0) the hard part IS the
+    // whole of G1 and there is no soft part.  G1 - G1_hard is then zero only
+    // mathematically: computed, it is rounding noise of either sign (up to
+    // ~2e-14 of G1 in Ge and NaI, ~4e-10 in CZT, where A is large), and a
+    // positive speck of it (a hinge deflection of ~1e-7 rad, ~1e-5 in CZT) made
+    // the walk draw two random numbers it otherwise would not -- so the random
+    // stream of every slow electron hung on the last bit of its energy.
+    e.G1_soft = (e.P_hard < 1.0) ? std::max(0.0, G1 - G1_hard) : 0.0;
     return e;
 }
 
@@ -2409,7 +2558,8 @@ ElectronDepositResult ElectronCsda::deposited_in_scoring_detailed(
                                            std::mt19937_64& rng,
                                            bool disable_brems,
                                            bool is_positron,
-                                           double impact_max_keV) const
+                                           double impact_max_keV,
+                                           const ElectronStartRegion& start_region) const
 {
     ElectronDepositResult result;
     result.stop_position = position;
@@ -2483,6 +2633,8 @@ ElectronDepositResult ElectronCsda::deposited_in_scoring_detailed(
     ElasticStep step;
     const Material* last_mat = nullptr;
     const ElasticTable* elastic = nullptr;
+    const std::array<double, kNGrid>* range_tbl = nullptr;   // of last_mat, for...
+    bool range_tbl_positron = false;                         // ...this particle kind
     double ZoverA = 0.0;
     bool left_geometry = false;
 
@@ -2503,6 +2655,33 @@ ElectronDepositResult ElectronCsda::deposited_in_scoring_detailed(
         return nullptr;
     };
 
+    // A lower bound on the distance from `pos` to the nearest surface, carried
+    // from flight to flight (a flight of length d brings the nearest surface at
+    // most d closer) so Geometry::safety_distance() is re-evaluated only when
+    // the bound no longer covers what is asked of it.  0 = nothing known.
+    double safety_bound_cm = 0.0;
+    auto farther_than = [&](double reach_cm) -> bool {
+        if (reach_cm < safety_bound_cm) {
+            // safety_distance() is 1-Lipschitz, so a correctly carried bound
+            // never exceeds a fresh evaluation.
+            assert(reach_cm < geometry.safety_distance(pos) + 1e-12);
+            return true;
+        }
+        safety_bound_cm = geometry.safety_distance(pos);
+        return reach_cm < safety_bound_cm;
+    };
+
+    // A caller that knows the start region spares the first trace: the particle
+    // starts as a delta ray does, region known and boundary distance not.  Only
+    // when it is clear of the traces' boundary tolerance, where they would
+    // agree with the caller about which region this is.
+    if (start_region.material != nullptr && geometry.regions_disjoint()
+        && farther_than(kRegionShortcutMargin_cm)) {
+        need_region = false;
+        region_mat = start_region.material;
+        region_scoring = start_region.is_scoring;
+    }
+
     for (;;) {   // the primary, then its delta rays
     for (int guard = 0; guard < 200000; ++guard) {
         if (need_region) {
@@ -2514,6 +2693,7 @@ ElectronDepositResult ElectronCsda::deposited_in_scoring_detailed(
                 for (const auto& seg : segments) {
                     if (seg.t_start > 1e-8) {
                         pos += dir * (seg.t_start + 1e-9);
+                        safety_bound_cm = 0.0;
                         advanced = true;
                         break;
                     }
@@ -2544,14 +2724,20 @@ ElectronDepositResult ElectronCsda::deposited_in_scoring_detailed(
             }
             elastic = &compound_elastic_table(mat);
             last_mat = &mat;
+            range_tbl = nullptr;
         }
-        const double range_g = range_gcm2_material(mat, KE, positron);
-        double safety_cm = -1.0;   // computed on demand at this position
+        if (range_tbl == nullptr || positron != range_tbl_positron) {
+            range_tbl = &compound_range_table(mat, positron);
+            range_tbl_positron = positron;
+        }
+        // One grid lookup of KE serves the range, the brems rate and the
+        // residual energy of this flight.
+        const GridPoint at_KE = grid_point(KE);
+        const double range_g = interpolate(*range_tbl, at_KE);
 
         if (phase == 0) {
             // Contained: cannot reach any boundary, so no walk is needed.
-            if (!positron && !kNoFastPath
-                && range_g / rho < (safety_cm = geometry.safety_distance(pos))) {
+            if (!positron && !kNoFastPath && farther_than(range_g / rho)) {
                 double brems_E = 0.0;
                 if (!disable_brems && KE > 10.0) {
                     for (const auto& bp : sample_brems_in_material(mat, pos, dir, KE, rng)) {
@@ -2585,8 +2771,7 @@ ElectronDepositResult ElectronCsda::deposited_in_scoring_detailed(
         // Distance to the region boundary along this flight: from a trace,
         // unless the flight provably stays inside.
         if (!d_bound_valid) {
-            if (safety_cm < 0.0) safety_cm = geometry.safety_distance(pos);
-            if (flight_left_g / rho < safety_cm) {
+            if (farther_than(flight_left_g / rho)) {
                 d_bound_cm = std::numeric_limits<double>::infinity();
             } else {
                 const PathSegment* cur = locate();
@@ -2632,7 +2817,8 @@ ElectronDepositResult ElectronCsda::deposited_in_scoring_detailed(
                     result.brems_photons.push_back(
                         {flight_start + flight_dir * (uniform(rng) * loss_path_cm),
                          photon_direction, photon_energy_keV});
-                });
+                },
+                &at_KE);
         }
 
         // Impact ionization over the flight: the CSDA yield of the rest of the
@@ -2663,7 +2849,13 @@ ElectronDepositResult ElectronCsda::deposited_in_scoring_detailed(
         // PENELOPE's artificial distribution. Otherwise: the CSDA mean,
         // straggled above 500 keV (Bohr; capped at the mean loss, where the
         // Gaussian form stops meaning anything).
-        double dE = KE - residual_energy_keV(mat, KE, path_g, positron);
+        double dE = KE - residual_energy_keV(*range_tbl, KE, range_g, path_g);
+        // A loss below 1e-12 of the energy is not a loss but the rounding of the
+        // range-table inversion: across a 1e-25 g/cm3 "vacuum" layer it comes out
+        // as exactly 0 or as ~1e-14 keV by the last bit of KE, and whether it is
+        // zero decides if the samplers below draw random numbers at all.  It is
+        // none.
+        if (dE < 1.0e-12 * KE) dE = 0.0;
         double hard_keV = 0.0;
         if (kMollerWcc > 0.0 && dE > 0.0) {
             const MollerHard h = moller_hard(KE, kMollerWcc, 6.02214076e23 * ZoverA);
@@ -2698,9 +2890,11 @@ ElectronDepositResult ElectronCsda::deposited_in_scoring_detailed(
         if (region_scoring) result.deposited_scoring_keV += deposit;
         KE = std::max(0.0, KE - hard_keV - deposit - brems_keV);
         pos = flight_start + flight_dir * path_cm;
+        safety_bound_cm -= path_cm;
 
         if (hit_boundary) {
             pos += flight_dir * 1e-9;   // into the next region
+            safety_bound_cm = 0.0;
             phase = 0;
             need_region = true;
             continue;
@@ -2750,6 +2944,7 @@ ElectronDepositResult ElectronCsda::deposited_in_scoring_detailed(
     region_mat = d.mat;
     region_scoring = d.scoring;
     d_bound_valid = false;
+    safety_bound_cm = 0.0;
     }
     if (impact_debt > 0.0) {
         const double pay = std::min(impact_debt, result.deposited_scoring_keV);
@@ -2900,18 +3095,18 @@ std::vector<BremsEmission> ElectronCsda::sample_brems_emissions_in_material(
         if (!(interaction_KE > kBremsThreshold_keV))
             break;
 
+        const double range_at_KE = interpolate_log_grid(range_table, KE);
         const double path_gcm2 =
             std::max(
                 0.0,
-                interpolate_log_grid(range_table, KE)
+                range_at_KE
                 - interpolate_log_grid(range_table, interaction_KE));
 
         // Direction only affects emitted photons for a contained track. Apply
         // the same adaptive Highland diffusion as the old stepper, but only
         // over path intervals preceding an interaction.
         if (path_gcm2 > 0.0) {
-            const double starting_range =
-                interpolate_log_grid(range_table, KE);
+            const double starting_range = range_at_KE;
             const int full_track_steps =
                 std::max(
                     20,
@@ -2940,9 +3135,10 @@ std::vector<BremsEmission> ElectronCsda::sample_brems_emissions_in_material(
                 const double exit_KE =
                     interval + 1 == scatter_intervals
                         ? interaction_KE
-                        : residual_energy_keV(
-                              mat, interval_KE, interval_gcm2,
-                              is_positron);
+                        : residual_energy_keV(   // what residual_energy_keV(mat, ...) computes
+                              range_table, interval_KE,
+                              interpolate_log_grid(range_table, interval_KE),
+                              interval_gcm2);
                 const double bcp =
                     std::sqrt(
                         std::max(
@@ -3122,7 +3318,7 @@ ElectronSourceWalkResult ElectronCsda::walk_in_source_geometry(
         double s = source_escape_survival_exit(exit_KE, Z_exit, tau);
         if (s >= 1.0) return true;
         if (s <= 0.0) return false;
-        thread_local std::uniform_real_distribution<double> u01(0.0, 1.0);
+        std::uniform_real_distribution<double> u01(0.0, 1.0);
         return u01(rng) <= s;
     };
 
@@ -3195,7 +3391,7 @@ ElectronSourceWalkResult ElectronCsda::walk_in_source_geometry(
         result.brems_photons.push_back(photon);
     };
     std::normal_distribution<double> gauss(0.0, 1.0);
-    thread_local std::uniform_real_distribution<double> uniform(0.0, 1.0);
+    std::uniform_real_distribution<double> uniform(0.0, 1.0);
 
     // Material the particle is currently traversing — the EXIT-Z source for the
     // skin-escape gate when the trace empties (the boundary it reflects off).
@@ -3244,8 +3440,10 @@ ElectronSourceWalkResult ElectronCsda::walk_in_source_geometry(
         last_material = &mat;
         double density   = mat.density();
         double seg_gcm2  = seg_buf[0].length * density;
-        double range_g =
-            range_gcm2_material(mat, KE, is_positron);
+        // The range table serves this substep's range and, below, its residual
+        // energy (KE does not change in between).
+        const std::array<double, kNGrid>& range_tbl = compound_range_table(mat, is_positron);
+        double range_g = interpolate_log_grid(range_tbl, KE);   // = range_gcm2_material()
 
         double planned_step_gcm2 = range_g / static_cast<double>(steps_remaining);
         double step_gcm2 = planned_step_gcm2;
@@ -3411,7 +3609,7 @@ ElectronSourceWalkResult ElectronCsda::walk_in_source_geometry(
 
         // CSDA collision loss; conserve energy with the emitted brems photon.
         double KE_exit =
-            residual_energy_keV(mat, KE, step_gcm2, is_positron);
+            residual_energy_keV(range_tbl, KE, range_g, step_gcm2);
         double delta_KE = KE - KE_exit;
         if (delta_KE < 0.0) delta_KE = 0.0;
         // Phase D1: per-step Gaussian energy-loss straggling (Bohr variance
@@ -3542,7 +3740,7 @@ Eigen::Vector3d sample_photoelectron_direction(
     // The Sauter algorithm still works but can be slow due to low acceptance.
     // Below 10 keV all electrons deposit locally (range < 1 μm), so direction
     // doesn't affect efficiency; sample isotropically for speed.
-    thread_local std::uniform_real_distribution<double> uniform(0.0, 1.0);
+    std::uniform_real_distribution<double> uniform(0.0, 1.0);
     double cos_theta;
 
     if (beta_e < 0.01) {

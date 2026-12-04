@@ -917,7 +917,7 @@ void MakeFwhmForDrf::startAutomatedPeakSearch()
   std::shared_ptr<const std::atomic<bool>> cancel_flag
     = foreground_meas ? foreground_meas->peak_search_cancel_flag() : nullptr;
 
-  server->ioService().boost::asio::io_service::post( std::bind( [=](){
+  boost::asio::post( server->ioService(), std::bind( [=](){
     // The callback MUST be posted on every path out of here (see `search_error`) - if it isnt,
     //  `m_currently_searching` never gets cleared, and the tool is stuck showing the "searching"
     //  message for the rest of the session.
@@ -1193,7 +1193,7 @@ void MakeFwhmForDrf::setEquationToChart()
     point.source_count_rate_uncertainty = 0;
     point.distance = 1.0*PhysicalUnits::meter;
     point.source_information = "";
-    point.peak_color = peak->lineColor();
+    point.peak_color = peak->lineColor().isDefault() ? std::string() : peak->lineColor().cssText( true );
     point.background_peak_area = 0;
     point.background_peak_live_time = 0;
     

@@ -43,6 +43,7 @@
 #include "cascade/CascadeSummingProgram.h"
 
 #include "InterSpec/InterSpec.h"
+#include "InterSpec/CeeLoUtils.h"
 #include "InterSpec/MaterialDB.h"
 #include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/CascadeSummingCalc.h"
@@ -59,6 +60,14 @@ namespace
    from the same decay data, so they agree exactly - this only allows for round-off.
    */
   const double ns_line_match_kev = 1.0E-3;
+
+  /** A decay x-ray line is matched to the nearest of CeeLo's relaxation lines of its element within this (keV).
+   The two line lists come from different data: SandiaDecay's from the decay data, CeeLo's from EADL binding
+   energies, which agree to 0.02 keV for the lines both have; a weak line only the decay data lists (a K-L1
+   "K alpha 3") is up to ~0.8 keV from its nearest CeeLo line, which is of the same shell - and every K line of
+   an element has the same summing factor, as they share their vacancies.
+   */
+  const double ns_xray_match_kev = 1.0;
 
   /** Sums of photon pairs closer than this (keV) are one sum peak. */
   const double ns_sum_merge_kev = 0.2;
@@ -210,6 +219,101 @@ namespace
       s_models.clear();
     return s_models.emplace( key, model ).first->second;
   }//cascade_model(...)
+
+
+  /** The energy to give the summing-out program for each of a source's lines.
+
+   A gamma (or annihilation) line is a cascade member, found at its own energy.  A decay x-ray is not: the
+   cascade expands each capture or conversion vacancy into CeeLo's relaxation lines of the daughter element
+   (`PreparedBranch::kl` / `ll`), which are not the decay data's x-ray list - their energies differ a little, and
+   the decay data lists lines CeeLo does not.  So a line that is not a member, but is an x-ray of a decay in the
+   source's chain, is given the energy of the nearest of CeeLo's lines of the same element (within
+   #ns_xray_match_kev): it has that line's vacancy sources, so its summing-out.  Any other line keeps its energy
+   (and is found among the members, or not at all).
+   */
+  vector<double> program_line_energies( const ceelo::AnalyticCascadeModel &model,
+                                        const RelActCalcCascade::SourceInput &input )
+  {
+    vector<double> answer = input.line_energies;
+
+    // The element (atomic number) of each decay x-ray energy of the chain, as the source's lines were made.
+    map<double,vector<int>> xray_elements;
+    {
+      SandiaDecay::NuclideMixture mix;
+      mix.addAgedNuclideByActivity( input.nuclide, 1.0, input.age );
+      for( const SandiaDecay::NuclideActivityPair &nap : mix.activity( 0.0 ) )
+      {
+        if( !nap.nuclide || !(nap.activity > 0.0) )
+          continue;
+        for( const SandiaDecay::Transition *transition : nap.nuclide->decaysToChildren )
+        {
+          if( !transition || !transition->child )
+            continue;
+          for( const SandiaDecay::RadParticle &particle : transition->products )
+          {
+            if( particle.type != SandiaDecay::ProductType::XrayParticle )
+              continue;
+            vector<int> &elements = xray_elements[particle.energy];
+            if( std::find( begin(elements), end(elements), transition->child->atomicNumber ) == end(elements) )
+              elements.push_back( transition->child->atomicNumber );
+          }//for( loop over the transition's products )
+        }//for( loop over the nuclide's decays )
+      }//for( loop over the chain's nuclides )
+    }
+
+    const vector<ceelo::detail::PreparedBranch> &branches = model.branches();
+    for( size_t line = 0; line < answer.size(); ++line )
+    {
+      const double energy = input.line_energies[line];
+
+      bool is_member = false;
+      for( size_t b = 0; !is_member && (b < branches.size()); ++b )
+      {
+        for( const ceelo::CascadeMember &member : branches[b].dc->members )
+          is_member = (is_member || (fabs( member.energy_keV - energy ) <= ns_line_match_kev));
+      }
+      if( is_member )
+        continue;
+
+      const vector<int> *elements_ptr = nullptr;
+      double closest = ns_line_match_kev;
+      for( auto pos = xray_elements.lower_bound( energy - ns_line_match_kev );
+           (pos != end(xray_elements)) && (pos->first <= (energy + ns_line_match_kev)); ++pos )
+      {
+        if( fabs( pos->first - energy ) <= closest )
+        {
+          closest = fabs( pos->first - energy );
+          elements_ptr = &pos->second;
+        }
+      }
+      if( !elements_ptr )
+        continue;  //not a decay x-ray of the chain
+      const vector<int> &elements = *elements_ptr;
+
+      double nearest = ns_xray_match_kev, nearest_energy = energy;
+      for( const ceelo::detail::PreparedBranch &branch : branches )
+      {
+        if( std::find( begin(elements), end(elements), branch.Z ) == end(elements) )
+          continue;
+        for( const vector<ceelo::detail::XrayLine> *lines : { &branch.kl, &branch.ll[0], &branch.ll[1], &branch.ll[2] } )
+        {
+          for( const ceelo::detail::XrayLine &xray : *lines )
+          {
+            const double diff = fabs( xray.energy - energy );
+            if( diff < nearest )
+            {
+              nearest = diff;
+              nearest_energy = xray.energy;
+            }
+          }//for( loop over the shell's lines )
+        }//for( loop over shells )
+      }//for( loop over the cascade's branches )
+
+      answer[line] = nearest_energy;
+    }//for( loop over lines )
+
+    return answer;
+  }//program_line_energies(...)
 
 
   /** The energies (keV) the per-response tables are made at, for interpolating to a model's own energies:
@@ -510,21 +614,26 @@ struct SummingModel::MaterialMuCache
 SummingModel::SummingModel( const std::vector<SourceInput> &sources,
                             const std::shared_ptr<const DetectorPeakResponse> &drf,
                             const bool shield_scatter )
-  : m_drf( drf ),
+  : m_drf( CeeLoUtils::geometryModeledDrf( drf ) ),
     m_material_mu( make_shared<MaterialMuCache>() )
 {
   // The detector's face geometry and validity (throws if unusable), before any real work.
-  m_detector = detector_efficiencies( drf, {} );
+  m_detector = detector_efficiencies( m_drf, {} );
 
-  // A geometry-aware response knows its own near-field efficiency; take distances from it.
-  if( drf->ceeloResponse() )
+  // A geometry-aware response knows its own near-field efficiency; take distances from it - from the total
+  //  when the detector has one of its own (the response's, or its total curve on the response's full-energy
+  //  efficiency - see DetectorPeakResponse::totalEfficiencyEval), else from the full-energy efficiency (the
+  //  total is then a reference total-to-peak ratio on that, with no near-field behaviour of its own).
+  if( m_drf->ceeloResponse() )
   {
-    const double ref_energy = std::max( ns_solid_angle_ref_energy, drf->lowerEnergy() );
-    const DetectorEfficiencies ref = detector_efficiencies( drf, { ref_energy } );
-    if( (ref.total_source == TotalEffSource::DetectorResponse) && (ref.total[0] > 0.0) )
+    const double ref_energy = std::max( ns_solid_angle_ref_energy, m_drf->lowerEnergy() );
+    const DetectorEfficiencies ref = detector_efficiencies( m_drf, { ref_energy } );
+    m_ref_from_total = (ref.total_source == TotalEffSource::DetectorResponse);
+    const double ref_intrinsic = m_ref_from_total ? ref.total[0] : ref.fep[0];
+    if( ref_intrinsic > 0.0 )
     {
       m_ref_energy = ref_energy;
-      m_ref_total_intrinsic = ref.total[0];
+      m_ref_intrinsic = ref_intrinsic;
     }
   }//if( geometry-aware response )
 
@@ -598,7 +707,7 @@ SummingModel::SummingModel( const std::vector<SourceInput> &sources,
         pair_energies.push_back( pair.energy_b );
       }
       sort_unique( pair_energies );
-      const DetectorEfficiencies pair_effs = detector_efficiencies( drf, pair_energies );
+      const DetectorEfficiencies pair_effs = detector_efficiencies( m_drf, pair_energies );
 
       vector<PendingPair> candidates;
       for( const ceelo::CoincidenceSumPair &pair : found )
@@ -607,7 +716,9 @@ SummingModel::SummingModel( const std::vector<SourceInput> &sources,
         const double fep_b = pair_effs.fep[index_of_energy( pair_energies, pair.energy_b )];
         PendingPair cand;
         cand.pair = pair;
-        cand.pair.weight *= per_current_decay;
+        // The pair's angular factor depends on the geometry, so is applied when the model is evaluated: the
+        //  weight is the isotropic one (the bound below is then the one at contact, where the factor is one).
+        cand.pair.weight = pair.joint * per_current_decay;
         cand.pair.joint *= per_current_decay;
         cand.pair.emission_a *= per_current_decay;
         cand.pair.emission_b *= per_current_decay;
@@ -694,10 +805,11 @@ SummingModel::SummingModel( const std::vector<SourceInput> &sources,
       }//for( loop over groups of pairs with (nearly) the same sum )
     }//for( loop over sum ranges )
 
-    // The summing-out program: the modeled lines, then the gamma members of the sum pairs whose coincident
-    //  survival is estimated from their members' own summing-out (those not of two level-scheme transitions).
+    // The summing-out program: the modeled lines (a decay x-ray at the energy of the cascade's line of it), then
+    //  the gamma members of the sum pairs whose coincident survival is estimated from their members' own
+    //  summing-out (those not of two level-scheme transitions).
     vector<ceelo::SummingOutProgram::Line> program_lines;
-    for( const double energy : input.line_energies )
+    for( const double energy : program_line_energies( *pend.model, input ) )
       program_lines.push_back( { energy, ns_line_match_kev } );
 
     for( const vector<PendingPair> &peak : pend.peaks )
@@ -764,7 +876,7 @@ SummingModel::SummingModel( const std::vector<SourceInput> &sources,
   {
     const ceelo::SummingOutProgram &program = *m_sources[src].program;
     const vector<double> &prog_energies = program.energies();
-    const DetectorEfficiencies effs = detector_efficiencies( drf, prog_energies );
+    const DetectorEfficiencies effs = detector_efficiencies( m_drf, prog_energies );
     const vector<vector<double>> coefs = program.first_order_coefficients();
 
     energy_matters[src].assign( prog_energies.size(), 0 );
@@ -795,7 +907,7 @@ SummingModel::SummingModel( const std::vector<SourceInput> &sources,
 
   sort_unique( all_energies );
   m_energies = all_energies;
-  m_detector = detector_efficiencies( drf, m_energies );
+  m_detector = detector_efficiencies( m_drf, m_energies );
   build_near_field_tables();
   if( shield_scatter )
     build_scatter_table();
@@ -842,8 +954,10 @@ SummingModel::SummingModel( const std::vector<SourceInput> &sources,
         pair.energy_a = index_of_energy( m_energies, cp.energy_a );
         pair.energy_b = index_of_energy( m_energies, cp.energy_b );
         pair.weight = cp.weight;
-        // `weight` carries the angular factor of a both-full-energy pair; a partner's any-deposit does not.
-        //  These are expected numbers of the partner per photon, so can pass one: an annihilation gives two.
+        pair.a2 = cp.a2;
+        pair.a4 = cp.a4;
+        // These are expected numbers of the partner per photon (no angular factor: a partner's any-deposit is
+        //  only used to estimate survival), so can pass one: an annihilation gives two.
         pair.prob_b_given_a = (cp.emission_a > 0.0) ? std::min( 2.0, cp.joint / cp.emission_a ) : 0.0;
         pair.prob_a_given_b = (cp.emission_b > 0.0) ? std::min( 2.0, cp.joint / cp.emission_b ) : 0.0;
         for( size_t i = 0; (pair.program_pair < 0) && (i < pend.program_pairs.size()); ++i )
@@ -946,11 +1060,15 @@ std::shared_ptr<const SummingModel::NearFieldGrid> SummingModel::near_field_grid
           const DetectorPeakResponse::EffEval eval = m_drf->fepEfficiencyEval( energy, 0.0, 0.0, distance, quadrature );
           fep_ratio = eval.value / (solid_angle * detector.fep[i]);
         }
-        // A total that is not the response's own has no near-field behaviour of the response's to follow.
+        // A total that is not the response's own is a reference total-to-peak ratio on the response's
+        //  full-energy efficiency, so it follows that efficiency's near-field behaviour.
         if( (detector.total[i] > 0.0) && (detector.total_source == TotalEffSource::DetectorResponse) )
         {
           const DetectorPeakResponse::EffEval eval = m_drf->totalEfficiencyEval( energy, 0.0, 0.0, distance );
           tot_ratio = eval.value / (solid_angle * detector.total[i]);
+        }else
+        {
+          tot_ratio = fep_ratio;
         }
       }catch( std::exception & )
       {
@@ -978,7 +1096,7 @@ void SummingModel::build_near_field_tables()
   m_near_tot_ratio.clear();
   m_near_tot_slope.clear();
 
-  if( !(m_ref_total_intrinsic > 0.0) || m_energies.empty() )
+  if( !(m_ref_intrinsic > 0.0) || m_energies.empty() )
     return;   //not a geometry-aware response, or nothing to evaluate
 
   const shared_ptr<const NearFieldGrid> response = near_field_grid();
@@ -1099,14 +1217,16 @@ bool SummingModel::models_shield_scatter() const
 double SummingModel::axis_solid_angle( const double distance ) const
 {
   const double dist = std::max( 0.0, distance );
-  if( m_ref_total_intrinsic > 0.0 )
+  if( m_ref_intrinsic > 0.0 )
   {
     try
     {
-      const DetectorPeakResponse::EffEval eval
-                    = m_drf->totalEfficiencyEval( static_cast<float>(m_ref_energy), 0.0, 0.0, dist );
+      const float energy = static_cast<float>( m_ref_energy );
+      const DetectorPeakResponse::EffEval eval = m_ref_from_total
+                                                   ? m_drf->totalEfficiencyEval( energy, 0.0, 0.0, dist )
+                                                   : m_drf->fepEfficiencyEval( energy, 0.0, 0.0, dist );
       if( std::isfinite( eval.value ) && (eval.value > 0.0) )
-        return std::min( 1.0, eval.value / m_ref_total_intrinsic );
+        return std::min( 1.0, eval.value / m_ref_intrinsic );
     }catch( std::exception & )
     {
       // Fall through to the flat disk.

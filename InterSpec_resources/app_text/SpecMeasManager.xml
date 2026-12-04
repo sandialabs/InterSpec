@@ -193,6 +193,20 @@
   </message>
   <message id="smm-vd-all-btn">All</message>
 
+  <!-- Detectors that are the sum of other detectors (e.g., RSI "VD3" = VD1 + VD2) -->
+  <message id="smm-det-sums-title">Summed Detectors</message>
+  <message id="smm-det-sums-msg">
+    <div>Some detectors in this file are the sum of other detectors:</div>
+    {1}
+    <div style="margin-top: 10px;">Using them all together would double-count.</div>
+    <div>You can change this later in the <b>View</b>→<b>Detectors</b> menu.</div>
+    <div style="margin-top: 20px; margin-bottom: 5px; white-space: nowrap; font-weight: bold;">
+      Which detectors would you like to use?
+    </div>
+  </message>
+  <message id="smm-det-sums-individual-btn">Individual</message>
+  <message id="smm-det-sums-sums-btn">Sums</message>
+
   <!-- Derived data related text-->
   <message id="smm-derived-window-title">Use Derived Data?</message>
   <message id="smm-derived-window-txt">
@@ -370,4 +384,15 @@
   <message id="sfm-col-n-dets">N-Dets.</message>
   <message id="sfm-col-loaded">Loaded</message>
   <message id="sfm-col-file-rid">File RID</message>
+  <message id="sfm-col-title">Title</message>
+  <message id="sfm-col-gam-cps">Gam. CPS</message>
+  <message id="sfm-col-neut-cps">Neut. CPS</message>
+  <message id="sfm-col-src-type">Spec. Type</message>
+  <message id="sfm-col-n-channels">Channels</message>
+  <message id="sfm-col-instrument">Instrument</message>
+  <message id="sfm-col-serial-num">Serial #</message>
+  <message id="sfm-col-location">Location</message>
+  <message id="smm-tt-columns-menu">Choose which columns the table shows.</message>
+  <message id="smm-undo-rename-file">Rename spectrum file</message>
+  <message id="smm-undo-set-title">Set spectrum title</message>
 </messages>

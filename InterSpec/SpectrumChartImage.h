@@ -34,6 +34,8 @@
 #include <optional>
 #include <functional>
 
+#include <Wt/WColor.h>
+
 // Forward declarations
 class PeakDef;
 class SpecMeas;
@@ -47,13 +49,34 @@ namespace SpecUtils
 
 namespace Wt
 {
+  class WFont;
+  class WString;
+  class WPainter;
   class WPaintDevice;
 }
 
 
 /** Draws spectrum and time-history charts with `Wt::WPainter`, onto any `Wt::WPaintDevice`, with no
  browser or `WApplication` needed: for the macOS Quick Look extension (CoreGraphics), and for chart
- images where no browser is attached (the stdio MCP server, plutovg).
+ images made on the server (see `InterSpec::renderPaintedImage(...)`).
+
+ Turning a painter into PNG/JPEG: a "raster renderer" (`setDefaultRasterRenderer()`) does it
+ synchronously where the build has one (CMake `INTERSPEC_RASTER_BACKEND`: CoreGraphics on Apple,
+ Direct2D `WRasterImage` on Windows, plutovg in the stdio MCP server); elsewhere the painter is drawn
+ to SVG, and the connected browser rasterizes it (`ClientImageRasterizer`).
+
+ Rules for painters, so they look right through every backend:
+ - Text widths: use `textWidth(...)`.  It measures with the device when the device can, and
+   otherwise (`WSvgImage`, whose text the browser later draws with its own fonts) returns a slightly
+   generous estimate; so leave a few pixels of slack beside right-aligned or clipped labels, and
+   compare layouts using SVG output, which is the same for every backend.
+ - Fonts: give an explicit generic family (e.g. `Wt::FontFamily::SansSerif`) - an SVG with no
+   font-family is drawn in the browser's default font, usually a serif one.  (The browser path adds a
+   sans-serif default to the root `<svg>` as a backstop.)
+ - Images drawn into a painter must be data URIs, not files or URLs, to survive the browser path, and
+   nothing may use `foreignObject` (Safari would refuse to rasterize it).
+ - Use one `WPainter` per device (or at least no clipping in any but the last): Wt's Direct2D
+   `WRasterImage` mishandles a clip left from an earlier painter on the same device.
  */
 namespace SpectrumChartImage
 {
@@ -126,23 +149,72 @@ namespace SpectrumChartImage
   bool paintTimeSeries( Wt::WPaintDevice &device, const TimeSeriesOptions &options );
 
 
-  /** Renders `paint` (which paints onto the device it is given, of the given size) to an encoded
-   raster image of `format` ("png" or "jpeg").  Set by programs that can (the stdio MCP server).
+  /** An encoded image, or why there is none, as given to an `ImageCallback`. */
+  struct ImageResult
+  {
+    /** The encoded image, base64 (no "data:" prefix); empty on failure. */
+    std::string base64;
+
+    /** E.g. "image/png"; empty on failure. */
+    std::string mime_type;
+
+    int width = 0;
+    int height = 0;
+
+    /** Why there is no image (shown to users and LLMs); empty on success. */
+    std::string error;
+
+    bool ok() const { return !base64.empty() && (width > 0) && (height > 0); }
+  };//struct ImageResult
+
+  /** Called once with an image made asynchronously (e.g., in the browser). */
+  using ImageCallback = std::function<void( ImageResult )>;
+
+
+  /** Renders `paint` (which paints onto the device it is given, of the given size) onto a
+   `background`-filled image, and returns it encoded as `format` ("png" or "jpeg").
+   Must be safe to call from any thread, as sessions render on their own threads.  (Direct2D's
+   `WRasterImage` initializes COM multithreaded, so must not be used on a UI thread, e.g. wxWidgets'
+   or a WebView2 callback's; Wt's session threads are fine.)
    */
   using RasterRenderer = std::function<std::string( int width, int height, const std::string &format,
+                                                    const Wt::WColor &background,
                                                     const std::function<void( Wt::WPaintDevice & )> &paint )>;
 
   void setRasterRenderer( RasterRenderer renderer );
 
+  /** Sets the `RasterRenderer` of this build's `INTERSPEC_RASTER_BACKEND`: CoreGraphics or Direct2D
+   (Native), or plutovg; with the Browser backend, there is none.  Called once at startup (by
+   `InterSpecServer` and the stdio MCP server).
+   */
+  void setDefaultRasterRenderer();
+
   /** If a `RasterRenderer` has been set. */
   bool canRenderRaster();
 
-  /** Renders `paint` to an image of `format`: "svg" (with `Wt::WSvgImage`), or "png"/"jpeg" (with the
-   `RasterRenderer`).  Returns the encoded image.
+  /** Renders `paint` to an image of `format`: "svg" (with `Wt::WSvgImage`; `background` is not drawn),
+   or "png"/"jpeg" (with the `RasterRenderer`; a default `WColor` background is white).  Returns the
+   encoded image.
    @throws std::exception if the format can not be rendered.
    */
   std::string renderImage( int width, int height, const std::string &format,
-                           const std::function<void( Wt::WPaintDevice & )> &paint );
+                           const std::function<void( Wt::WPaintDevice & )> &paint,
+                           const Wt::WColor &background = Wt::WColor( 255, 255, 255 ) );
+
+
+  /** The width, in pixels, of `text` drawn with the painter's current font: measured by the paint
+   device if it can measure text that it also draws itself, or else `estimatedTextWidth(...)`.
+   */
+  double textWidth( Wt::WPainter &painter, const Wt::WString &text );
+
+  /** As above, for `text` drawn with `font`. */
+  double textWidth( Wt::WPainter &painter, const Wt::WString &text, const Wt::WFont &font );
+
+  /** A slightly generous estimate of the width of `text` in a font `font_px` pixels tall, for when it
+   can not be measured: 0.65 em per character (digits are 0.56 em in Helvetica/Arial, 0.64 em in
+   DejaVu Sans, a common Linux sans-serif).
+   */
+  double estimatedTextWidth( const Wt::WString &text, double font_px );
 }//namespace SpectrumChartImage
 
 #endif //SpectrumChartImage_h

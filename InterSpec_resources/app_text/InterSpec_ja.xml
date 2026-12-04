@@ -83,6 +83,7 @@
   <message id="x-ray">x線</message>
   <message id="Live Time">実測時間</message>
   <message id="Real Time">計時時間</message>
+  <message id="Speed">速度</message>
   <message id="Geometry">ジオメトリ</message>
   <message id="Load">読込</message>
   <message id="Mass">質量</message>
@@ -157,7 +158,7 @@
   <message id="window-title-select-det-eff-fcn">検出器応答関数選択</message>
   <message id="window-title-add-fwhm">検出器応答関数に半値幅追加</message>
   <message id="window-title-create-drf">検出器応答関数作成</message>
-  <message id="window-title-file-parameters">ファイルパラメータ</message>
+  <message id="window-title-file-meta-info">ファイルのメタ情報</message>
   <message id="window-title-energy-range-sum">エネルギー範囲和</message>
   <message id="window-title-external-rid">外部RID</message>
   <message id="window-title-license-credit">免責事項、ライセンス、クレジット、お問い合わせ</message>
@@ -277,6 +278,8 @@
   <message id="app-mi-tt-view-rid">スペクトルファイルに含まれる検出器のID分析結果を表示。</message>
   <message id="app-mi-view-img">画像表示</message>
   <message id="app-mi-tt-view-img">スペクトルファイルに含まれる画像を表示。</message>
+  <message id="app-mi-view-file-meta">ファイルのメタ情報</message>
+  <message id="app-mi-tt-view-file-meta">スペクトルファイルのメタ情報（装置、測定時間、位置、備考、読み込み時の警告、装置のRID結果）を表示し、必要に応じて編集します。</message>
   <message id="app-mi-view-feature-markers">特徴マーカー...</message>
   <message id="app-mi-view-hide-feature-markers">特徴マーカー非表示</message>
   <message id="app-mi-view-enable-dynamic-ref-lines">動的参照線表示</message>
@@ -297,8 +300,8 @@
   <message id="app-mi-view-lbl-nuc-en">核種エネルギー表示</message>
 
   <!-- The Detectors sub-menu under View -->
-  <message id="app-mi-det-no-name">検出器{1} ({2})</message>
-  <message id="app-mi-det-with-name">検出器{1}</message>
+  <message id="app-mi-det-no-name">検出器{1}</message>
+  <message id="app-mi-det-with-name">検出器{1} ({2})</message>
 
   
   <!-- Items in the "Tools" menu -->
@@ -335,8 +338,6 @@
   <message id="app-mi-tt-tools-select-drf">検出器応答関数を変更できます。</message>
   <message id="app-mi-tools-make-drf">検出器応答作成</message>
   <message id="app-mi-tt-tools-make-drf">特性評価データから検出器応答関数を作成。</message>
-  <message id="app-mi-tools-file-par">ファイルパラメータ</message>
-  <message id="app-mi-tt-tools-file-par">ファイルパラメータの表示/編集ができます。アプリケーションが放射能計算をレンダリングできない場合は、このツールを使用して元のファイルが提供しなかったパラメータを提供してください。<code>InterSpec</code>は放射能計算にすべてのパラメータが必要です。</message>
   <message id="app-mi-tools-en-sum">エネルギー範囲和</message>
   <message id="app-mi-tt-tools-en-sum">関心領域（ROI）内のガンマ数を合計。<kbd><b>ALT</b></kbd>と<kbd><b>SHIFT</b></kbd>キーを両方押しながらROI上で左クリックドラッグすることでもアクセス可能。</message>
   <message id="app-mi-tools-query">ファイル検索ツール</message>

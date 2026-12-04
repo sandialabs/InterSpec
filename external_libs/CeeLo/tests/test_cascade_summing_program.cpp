@@ -152,18 +152,378 @@ BOOST_AUTO_TEST_CASE(summing_out_matches_engine) {
 }
 
 
+// Vacancy x-ray lines (the K and L lines of electron captures and internal conversions): not cascade members,
+// so a line at one is found among the summing-in occurrences, by the program as by the engine.
+BOOST_AUTO_TEST_CASE(xray_summing_out_matches_engine) {
+    for (const Case& c : kCases) {
+        const std::shared_ptr<const AnalyticCascadeModel> model = make_model(c);
+
+        // The distinct x-ray line energies emitted above 1e-6 per parent decay: the vacancy occurrences of
+        // branches with a level graph, and the capture / conversion vacancies of those without one.
+        std::map<double, double> emission;
+        for (int b = 0; b < static_cast<int>(model->branches().size()); ++b) {
+            const detail::PreparedBranch& pb = model->branches()[static_cast<std::size_t>(b)];
+            if (!pb.dag.valid) {
+                for (const detail::PreparedBranch::FallbackVacancy& v : pb.fallback_vac) {
+                    for (const detail::XrayLine& ln : pb.kl) emission[ln.energy] += pb.dc->branch_weight * v.pK * ln.weight;
+                    for (int x = 0; x < 3; ++x)
+                        for (const detail::XrayLine& ln : pb.ll[x])
+                            emission[ln.energy] += pb.dc->branch_weight * v.pL[x] * ln.weight;
+                }
+                continue;
+            }
+            for (const detail::Occ& o : pb.occ)
+                if (o.member < 0 && !o.is_annih)
+                    emission[o.energy] += pb.dc->branch_weight * detail::occurrence_marginal(*model, b, o);
+        }
+        const double tol = 1.0e-4;
+        std::vector<PeakWindow> windows;
+        std::vector<SummingOutProgram::Line> lines;
+        for (const auto& e : emission) {
+            if (e.second < 1.0e-6 || e.first < 5.0) continue;
+            PeakWindow w;
+            w.energy_keV = e.first;
+            w.tolerance_keV = tol;
+            windows.push_back(w);
+            lines.push_back({e.first, tol});
+        }
+        if (lines.empty()) {
+            BOOST_TEST_MESSAGE(c.nuclide << ": no x-ray lines");
+            continue;
+        }
+
+        const SummingOutProgram program(model, lines);
+        SummingOutProgram::Workspace<double> ws;
+        std::vector<double> tot(program.energies().size()), out(lines.size());
+        for (const double scale : {0.0, 0.1, 1.0}) {
+            Provider prov;
+            prov.tot_scale = scale;
+            const std::vector<AnalyticPeakResult> ref = compute_cascade_analytic(*model, windows, prov);
+            for (std::size_t k = 0; k < tot.size(); ++k) tot[k] = prov.total(program.energies()[k]);
+            program.evaluate(tot.data(), out.data(), ws);
+
+            double worst = 0.0, largest_loss = 0.0;
+            std::size_t nincomplete = 0;
+            for (std::size_t i = 0; i < lines.size(); ++i) {
+                BOOST_REQUIRE_MESSAGE(ref[i].found, c.nuclide << " " << lines[i].energy_keV << " keV");
+                nincomplete += program.line_complete(i) ? 0 : 1;
+                BOOST_CHECK_GT(program.line_xray_emission(i), 0.0);
+                BOOST_CHECK_LE(program.line_xray_emission(i), program.line_emission(i));
+                // The program does not look for summing-in from a rejected branch, so it can only be more
+                //  complete than the engine says.
+                if (!program.line_complete(i)) BOOST_CHECK(!ref[i].summing_model_complete);
+                const double diff = std::abs(out[i] - ref[i].c_out);
+                worst = std::max(worst, diff);
+                largest_loss = std::max(largest_loss, 1.0 - out[i]);
+                BOOST_CHECK_MESSAGE(diff < 1.0e-12, c.nuclide << " " << lines[i].energy_keV << " keV, scale " << scale
+                                    << ": program " << out[i] << " engine " << ref[i].c_out);
+                // (A line can have hundreds of sources, whose shares sum to one only to round-off.)
+                if (scale == 0.0) BOOST_CHECK_SMALL(out[i] - 1.0, 1.0e-14);
+            }
+            BOOST_TEST_MESSAGE(c.nuclide << " scale " << scale << ": " << lines.size() << " x-ray lines ("
+                               << nincomplete << " with a branch without a level graph), largest loss "
+                               << largest_loss << ", worst |diff| " << worst);
+            if (scale == 1.0) BOOST_CHECK_GT(largest_loss, 1.0e-3);
+        }
+    }
+}
+
+
+// The same on a hand-made scheme that takes every x-ray path: capture vacancies at three levels (one the ground
+// state, fed outside the level scheme), conversions in K and L shells, a residual conversion, an annihilation
+// member - with the level scheme's legacy capture fields, where a conversion x-ray takes the capture vacancy
+// above its transition as a separate mean factor (the engine's pair survival), and with a weak-outcome law.
+BOOST_AUTO_TEST_CASE(xray_summing_out_matches_engine_legacy_and_weak) {
+    const int Z = 82;  // lead: K lines, and L lines above the 10 keV cut
+    std::vector<double> xray_energies;
+    for (const detail::XrayLine& ln : detail::k_lines(Z)) xray_energies.push_back(ln.energy);
+    for (int s = 0; s < 3; ++s)
+        for (const detail::XrayLine& ln : detail::l_lines(Z, s)) xray_energies.push_back(ln.energy);
+    std::sort(xray_energies.begin(), xray_energies.end());
+    xray_energies.erase(std::unique(xray_energies.begin(), xray_energies.end()), xray_energies.end());
+    BOOST_REQUIRE_GT(xray_energies.size(), 4u);
+
+    for (const bool weak_law : {false, true}) {
+        DecayCascade dc;
+        dc.branch_weight = 0.9;
+        dc.daughter_Z = Z;
+        dc.members = {{200.0, CascadeParticleType::Gamma, 0.42}, {100.0, CascadeParticleType::Gamma, 0.3},
+                      {150.0, CascadeParticleType::Gamma, 0.1}, {50.0, CascadeParticleType::Gamma, 0.5},
+                      {400.0, CascadeParticleType::Gamma, 0.3}};
+        if (!weak_law) dc.members.push_back({detail::kAnnih511, CascadeParticleType::Annih511, 0.2});
+        LevelScheme& ls = dc.level_scheme;
+        ls.daughter_Z = Z;
+        ls.levels.resize(4);
+        ls.levels[3].feeding = 0.6;
+        ls.levels[2].feeding = 0.4;
+        ls.levels[3].out.push_back({2, 0, 200.0, 1.0, /*pg*/0.7, /*icK*/0.3, 0, 0, 0});
+        ls.levels[2].out.push_back({1, 1, 100.0, 0.8, /*pg*/0.5, /*icK*/0.3, /*icL1*/0.1, /*icL2*/0.05, /*icL3*/0.05});
+        ls.levels[2].out.push_back({0, 2, 150.0, 0.2, /*pg*/1.0, 0, 0, 0, 0});
+        ls.levels[1].out.push_back({0, 3, 50.0, 1.0, /*pg*/0.9, /*icK*/0.0, 0, 0, /*icL3*/0.1});
+        ls.entry_probability = 0.9;
+        ls.valid = true;
+        ResidualTransition res;
+        res.gamma_member = 4;
+        res.transition_energy_keV = 400.0;
+        res.p_gamma = 0.3;
+        res.p_icK = 0.2;
+        res.p_none = 0.5;
+        dc.residual_transitions.push_back(res);
+        if (weak_law) {
+            dc.weak_outcome_law.outcomes = {
+                {WeakOutcomeKind::ElectronCapture, 3, 0.5, 0.5, 0.9, 0.05, 0.0},
+                {WeakOutcomeKind::ElectronCapture, 2, 0.3, 0.3, 0.2, 0.1, 0.0},
+                {WeakOutcomeKind::Positron, 2, 0.15, 0.15, 0.0, 0.0, 500.0},
+                {WeakOutcomeKind::ElectronCapture, -1, 0.05, 0.05, 0.7, 0.2, 0.0}};
+        } else {
+            ls.levels[3].feed_ecK = 0.9;
+            ls.levels[3].feed_ecL = 0.05;
+            ls.levels[2].feed_ecK = 0.2;
+            ls.levels[0].feed_ecK = 0.5;  // the ground-state-fed decays, outside the level scheme
+        }
+
+        const auto model = std::make_shared<const AnalyticCascadeModel>(std::vector<DecayCascade>{dc});
+        BOOST_REQUIRE(model->branches()[0].dag.valid);
+
+        std::vector<PeakWindow> windows;
+        std::vector<SummingOutProgram::Line> lines;
+        for (const double e : xray_energies) {
+            windows.push_back({e, 1.0e-4});
+            lines.push_back({e, 1.0e-4});
+        }
+        for (const double e : {200.0, 100.0, 150.0, 50.0, 400.0}) {
+            windows.push_back({e, 1.0e-4});
+            lines.push_back({e, 1.0e-4});
+        }
+        // Lines that overlap each share the emissions in them, as windows do: a repeated line, a gamma.
+        windows.push_back({xray_energies[0] + 5.0e-5, 1.0e-4});
+        lines.push_back({xray_energies[0] + 5.0e-5, 1.0e-4});
+        windows.push_back({100.0 - 5.0e-5, 1.0e-4});
+        lines.push_back({100.0 - 5.0e-5, 1.0e-4});
+
+        const SummingOutProgram program(model, lines);
+        SummingOutProgram::Workspace<double> ws;
+        std::vector<double> tot(program.energies().size()), out(lines.size());
+        for (const double scale : {0.3, 1.0}) {
+            Provider prov;
+            prov.tot_scale = scale;
+            const std::vector<AnalyticPeakResult> ref = compute_cascade_analytic(*model, windows, prov);
+            for (std::size_t k = 0; k < tot.size(); ++k) tot[k] = prov.total(program.energies()[k]);
+            program.evaluate(tot.data(), out.data(), ws);
+            std::size_t nfound = 0;
+            for (std::size_t i = 0; i < lines.size(); ++i) {
+                if (!ref[i].found) {
+                    BOOST_CHECK_EQUAL(program.line_emission(i), 0.0);
+                    continue;
+                }
+                ++nfound;
+                BOOST_CHECK_LT(out[i], 1.0);
+                BOOST_CHECK_MESSAGE(std::abs(out[i] - ref[i].c_out) < 1.0e-12,
+                                    (weak_law ? "weak law " : "legacy ") << lines[i].energy_keV << " keV, scale "
+                                    << scale << ": program " << out[i] << " engine " << ref[i].c_out);
+            }
+            BOOST_CHECK_GE(nfound, xray_energies.size());
+            BOOST_CHECK_EQUAL(out[lines.size() - 2], out[0]);
+            BOOST_CHECK_EQUAL(program.line_emission(lines.size() - 2), program.line_emission(0));
+            BOOST_CHECK_EQUAL(out[lines.size() - 1], out[xray_energies.size() + 1]);
+        }
+    }
+}
+
+
+// A branch whose level scheme is rejected has no x-ray occurrences, but its capture and conversion vacancies
+// (PreparedBranch::fallback_vac: the weak law's capture, a conversion group, host k_vacancies) emit the line
+// all the same, and sum out pairwise with its members and other vacancies; here alongside an accepted branch
+// converting into the same element, so a window mixes both kinds of source.
+BOOST_AUTO_TEST_CASE(xray_summing_out_matches_engine_rejected_branch) {
+    const int Z = 82;
+    std::vector<double> xray_energies;
+    for (const detail::XrayLine& ln : detail::k_lines(Z)) xray_energies.push_back(ln.energy);
+    for (int s = 0; s < 3; ++s)
+        for (const detail::XrayLine& ln : detail::l_lines(Z, s)) xray_energies.push_back(ln.energy);
+    std::sort(xray_energies.begin(), xray_energies.end());
+    xray_energies.erase(std::unique(xray_energies.begin(), xray_energies.end()), xray_energies.end());
+
+    DecayCascade rejected;
+    rejected.branch_weight = 0.4;
+    rejected.daughter_Z = Z;
+    rejected.members = {{300.0, CascadeParticleType::Gamma, 0.6}, {150.0, CascadeParticleType::Gamma, 0.5},
+                        {detail::kAnnih511, CascadeParticleType::Annih511, 0.3}};
+    CoincidenceLink link;
+    link.partner = 1;
+    link.prob = 0.45;
+    rejected.members[0].coincident.push_back(link);
+    rejected.weak_outcome_law.outcomes = {{WeakOutcomeKind::ElectronCapture, -1, 0.7, 0.7, 0.8, 0.15, 0.0},
+                                          {WeakOutcomeKind::Positron, -1, 0.3, 0.3, 0.0, 0.0, 800.0}};
+    VacancyGroup ic;
+    ic.gamma_member = 0;
+    ic.transition_energy_keV = 300.0;
+    ic.p_K = 0.05;
+    ic.p_L1 = 0.01;
+    ic.p_L2 = 0.005;
+    ic.p_L3 = 0.005;
+    rejected.vacancy_groups.push_back(ic);
+    KVacancySource kv;
+    kv.prob = 0.02;
+    kv.gamma_member = 1;
+    rejected.k_vacancies.push_back(kv);
+    KVacancySource lv;
+    lv.prob = 0.01;
+    lv.is_L = true;
+    rejected.k_vacancies.push_back(lv);
+    rejected.level_scheme.valid = false;
+
+    DecayCascade accepted;
+    accepted.branch_weight = 0.6;
+    accepted.daughter_Z = Z;
+    accepted.members = {{100.0, CascadeParticleType::Gamma, 0.7}};
+    accepted.level_scheme.daughter_Z = Z;
+    accepted.level_scheme.levels.resize(2);
+    accepted.level_scheme.levels[1].feeding = 1.0;
+    accepted.level_scheme.levels[1].out.push_back({0, 0, 100.0, 1.0, /*pg*/0.7, /*icK*/0.25, 0.05, 0, 0});
+    accepted.level_scheme.entry_probability = 1.0;
+    accepted.level_scheme.valid = true;
+
+    const auto model = std::make_shared<const AnalyticCascadeModel>(std::vector<DecayCascade>{rejected, accepted});
+    BOOST_REQUIRE(!model->branches()[0].dag.valid);
+    BOOST_REQUIRE(model->branches()[1].dag.valid);
+    BOOST_REQUIRE_EQUAL(model->branches()[0].fallback_vac.size(), 4u);
+
+    std::vector<PeakWindow> windows;
+    std::vector<SummingOutProgram::Line> lines;
+    for (const double e : xray_energies) {
+        windows.push_back({e, 1.0e-4});
+        lines.push_back({e, 1.0e-4});
+    }
+    for (const double e : {300.0, 150.0, 100.0}) {
+        windows.push_back({e, 1.0e-4});
+        lines.push_back({e, 1.0e-4});
+    }
+
+    const SummingOutProgram program(model, lines);
+    SummingOutProgram::Workspace<double> ws;
+    std::vector<double> tot(program.energies().size()), out(lines.size());
+    for (const double scale : {0.3, 1.0}) {
+        Provider prov;
+        prov.tot_scale = scale;
+        const std::vector<AnalyticPeakResult> ref = compute_cascade_analytic(*model, windows, prov);
+        for (std::size_t k = 0; k < tot.size(); ++k) tot[k] = prov.total(program.energies()[k]);
+        program.evaluate(tot.data(), out.data(), ws);
+        for (std::size_t i = 0; i < lines.size(); ++i) {
+            BOOST_REQUIRE_MESSAGE(ref[i].found, lines[i].energy_keV << " keV");
+            BOOST_CHECK_GT(program.line_emission(i), 0.0);
+            // (The accepted branch's 100 keV gamma is alone in its branch, so has a factor of exactly one.)
+            if (lines[i].energy_keV != 100.0) BOOST_CHECK_LT(out[i], 1.0);
+            if (i < xray_energies.size()) {
+                BOOST_CHECK(!program.line_complete(i));  // every Pb line has a source in the rejected branch
+                BOOST_CHECK_GT(program.line_xray_emission(i), 0.0);
+            }
+            BOOST_CHECK_MESSAGE(std::abs(out[i] - ref[i].c_out) < 1.0e-12, lines[i].energy_keV << " keV, scale " << scale
+                                << ": program " << out[i] << " engine " << ref[i].c_out);
+        }
+    }
+
+    // A line emitted less than min_line_emission per decay is no line, for the program as for the engine.
+    DecayCascade faint = accepted;
+    faint.branch_weight = 1.0e-12;
+    const auto faint_model = std::make_shared<const AnalyticCascadeModel>(std::vector<DecayCascade>{faint});
+    const SummingOutProgram faint_program(faint_model, {{100.0, 1.0e-4}});
+    BOOST_CHECK_EQUAL(faint_program.line_emission(0), 0.0);
+    Provider prov;
+    const std::vector<AnalyticPeakResult> faint_ref = compute_cascade_analytic(*faint_model, {{100.0, 1.0e-4}}, prov);
+    BOOST_CHECK(!faint_ref[0].found);
+}
+
+
 BOOST_AUTO_TEST_CASE(first_order_coefficients_are_the_derivative) {
     const std::shared_ptr<const AnalyticCascadeModel> model = make_model({"Co60", 1.0});
-    const SummingOutProgram program(model, {{1173.228, 0.01}, {1332.492, 0.01}});
-    // Emission is per decay of the parent at age zero: after a year, 0.877 of Co-60's initial activity is left.
-    BOOST_CHECK_CLOSE(program.line_emission(0), 0.9985 * std::exp(-std::log(2.0) / 5.2711), 0.1);
-    BOOST_CHECK_CLOSE(program.line_emission(1), 0.9998 * std::exp(-std::log(2.0) / 5.2711), 0.1);
-    const std::vector<std::vector<double>> coef = program.first_order_coefficients();
-    // Each Co-60 line's partner is the other one, emitted in (nearly) every decay that emits it.
-    const std::vector<double>& energies = program.energies();
-    for (std::size_t k = 0; k < energies.size(); ++k) {
-        if (std::abs(energies[k] - 1332.492) < 0.01) BOOST_CHECK_CLOSE(coef[0][k], 1.0, 0.5);
-        if (std::abs(energies[k] - 1173.228) < 0.01) BOOST_CHECK_CLOSE(coef[1][k], 1.0, 0.5);
+    // Each Co-60 line's partner is the other one, emitted in (nearly) every decay that emits it: a coefficient of
+    // one, times the pair's angular factor - collinear, W(0) = 1 + a2 + a4, when no geometry is given.
+    double w0 = 1.0;
+    for (const DecayCascade& dc : model->cascades())
+        for (int m = 0; m < static_cast<int>(dc.members.size()); ++m)
+            for (int mm = 0; mm < static_cast<int>(dc.members.size()); ++mm) {
+                const std::pair<double, double> a = detail::member_link_a2a4(dc, m, mm);
+                if ((a.first != 0.0 || a.second != 0.0)
+                    && std::abs(dc.members[static_cast<std::size_t>(m)].energy_keV - 1173.228) < 0.01
+                    && std::abs(dc.members[static_cast<std::size_t>(mm)].energy_keV - 1332.492) < 0.01)
+                    w0 = angular_correlation_factor_w0(a.first, a.second);
+            }
+    BOOST_TEST_MESSAGE("Co-60 1173/1332 keV W(0) = " << w0);
+    BOOST_CHECK_GT(w0, 1.05);
+
+    for (const bool angular : {false, true}) {
+        const SummingOutProgram program(model, {{1173.228, 0.01}, {1332.492, 0.01}}, {}, angular);
+        // Emission is per decay of the parent at age zero: after a year, 0.877 of Co-60's initial activity is left.
+        BOOST_CHECK_CLOSE(program.line_emission(0), 0.9985 * std::exp(-std::log(2.0) / 5.2711), 0.1);
+        BOOST_CHECK_CLOSE(program.line_emission(1), 0.9998 * std::exp(-std::log(2.0) / 5.2711), 0.1);
+        const std::vector<std::vector<double>> coef = program.first_order_coefficients();
+        const std::vector<double>& energies = program.energies();
+        const double expected = angular ? w0 : 1.0;
+        for (std::size_t k = 0; k < energies.size(); ++k) {
+            if (std::abs(energies[k] - 1332.492) < 0.01) BOOST_CHECK_CLOSE(coef[0][k], expected, 0.5);
+            if (std::abs(energies[k] - 1173.228) < 0.01) BOOST_CHECK_CLOSE(coef[1][k], expected, 0.5);
+        }
+    }
+}
+
+
+// With direction moments - the uniform cone a source sees a flat detector face in, from far away (collinear,
+// W(0)) to touching it (a hemisphere, where the correlation averages out) - the program, given the cone's
+// Legendre moments, matches the engine given the same cone's DirectionMoments.
+BOOST_AUTO_TEST_CASE(angular_factor_with_a_cone_matches_engine) {
+    struct ConeProvider final : EfficiencyProvider {
+        double tot_scale = 1.0, cos_half_angle = 1.0;
+        double fep(double) const override { return 0.05; }
+        double total(double e) const override { return tot_scale * total_eff(e); }
+        bool direction_moments(double, bool, DirectionMoments& m) const override {
+            m = DirectionMoments::cone(cos_half_angle);
+            return true;
+        }
+    };
+    for (const Case& c : {Case{"Co60", 1.0}, Case{"Eu152", 1.0}, Case{"U232", 20.0}, Case{"Th232", 20.0},
+                          Case{"Ba133", 1.0}, Case{"U238", 20.0}}) {
+        const std::shared_ptr<const AnalyticCascadeModel> model = make_model(c);
+        const std::vector<double> energies = line_energies(*model, 1.0e-7);
+        std::vector<PeakWindow> windows;
+        std::vector<SummingOutProgram::Line> lines;
+        for (const double e : energies) {
+            windows.push_back({e, 1.0e-4});
+            lines.push_back({e, 1.0e-4});
+        }
+        const SummingOutProgram program(model, lines);
+        SummingOutProgram::Workspace<double> ws;
+        std::vector<double> tot(program.energies().size()), out(lines.size());
+        double largest_angular_effect = 0.0;
+        for (const double solid_angle : {0.0, 0.01, 0.1, 0.3, 0.5}) {
+            ConeProvider prov;
+            prov.cos_half_angle = 1.0 - 2.0 * solid_angle;
+            const std::vector<AnalyticPeakResult> ref = compute_cascade_analytic(*model, windows, prov);
+            for (std::size_t k = 0; k < tot.size(); ++k) tot[k] = prov.total(program.energies()[k]);
+            const double cq = prov.cos_half_angle;
+            const std::vector<double> q2(tot.size(), 0.5 * cq * (1.0 + cq));
+            const std::vector<double> q4(tot.size(), 0.125 * cq * (1.0 + cq) * (7.0 * cq * cq - 3.0));
+            AxialMoments<double> moments;
+            moments.fep_q2 = moments.tot_q2 = q2.data();
+            moments.fep_q4 = moments.tot_q4 = q4.data();
+            program.evaluate<double>(tot.data(), out.data(), ws, nullptr, &moments);
+
+            std::vector<double> collinear(lines.size());
+            program.evaluate(tot.data(), collinear.data(), ws);
+
+            double worst = 0.0;
+            for (std::size_t i = 0; i < lines.size(); ++i) {
+                if (!ref[i].found) continue;
+                worst = std::max(worst, std::abs(out[i] - ref[i].c_out));
+                largest_angular_effect = std::max(largest_angular_effect, std::abs(out[i] - collinear[i]));
+                BOOST_CHECK_MESSAGE(std::abs(out[i] - ref[i].c_out) < 1.0e-12, c.nuclide << " " << lines[i].energy_keV
+                                    << " keV, solid angle " << solid_angle << ": program " << out[i] << " engine "
+                                    << ref[i].c_out);
+                if (solid_angle == 0.0) BOOST_CHECK_SMALL(out[i] - collinear[i], 1.0e-15);
+            }
+            BOOST_TEST_MESSAGE(c.nuclide << " solid angle " << solid_angle << ": worst |diff| " << worst);
+        }
+        BOOST_TEST_MESSAGE(c.nuclide << ": largest change from the collinear factor " << largest_angular_effect);
     }
 }
 

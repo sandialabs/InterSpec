@@ -34,6 +34,8 @@
 #include <limits>
 #include <vector>
 #include <string>
+#include <fstream>
+#include <sstream>
 #include <algorithm>
 #include <functional>
 #include <stdexcept>
@@ -54,12 +56,14 @@
 #include "SpecUtils/SpecUtilsAsync.h"
 #include "SpecUtils/RapidXmlUtils.hpp"
 
+#include "io/DetectorResponse.h"
 #include "cascade/AnalyticCascade.h"
 #include "cascade/SandiaDecayCascade.h"
 
 #include "InterSpec/PeakDef.h"
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/MaterialDB.h"
+#include "InterSpec/SumPeakUtils.h"
 #include "InterSpec/ReactionGamma.h"
 #include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/UserLibrary.h"
@@ -1128,6 +1132,11 @@ ReferenceLineInfo::RefLine make_sum_ref_line( const SandiaDecay::Nuclide * const
   line.m_parent_nuclide = nuc;
   line.m_particle_type = ReferenceLineInfo::RefLine::Particle::Gamma;
   line.m_source_type = ReferenceLineInfo::RefLine::RefGammaType::CoincidenceSumPeak;
+  if( e_c <= 0.0 )
+  {
+    line.m_sum_energies[0] = static_cast<float>( std::min( e_a, e_b ) );
+    line.m_sum_energies[1] = static_cast<float>( std::max( e_a, e_b ) );
+  }
 
   char buffer[128] = { '\0' };
   if( e_c > 0.0 )
@@ -1307,6 +1316,39 @@ void compute_cascade_summing_for_nuclide(
   const double shield_an = input.m_summing_shield_an;
   const double shield_ad = input.m_summing_shield_ad;
   auto eps_fep_sh = [&cached_fep,&trans]( const double e ) -> double { return cached_fep(e) * trans(e); };
+
+  // Direction moments for the gamma-gamma angular correlation - the same detector and distance as
+  //  the efficiencies (collinear, i.e. the W(0) limit, where the geometry is unknown) - memoized by
+  //  0.1 keV bucket like them.  The engine (summing-out) gets them through its provider below, so
+  //  the coincidence sums here and the engine's corrections use one correlation model.
+  const std::function<bool(double,bool,ceelo::DirectionMoments &)> &momentsFcn = input.m_summing_direction_moments;
+  std::map<std::pair<long long,bool>,std::pair<bool,ceelo::DirectionMoments>> moments_cache;
+  auto cached_moments = [&momentsFcn,&moments_cache]( const double e, const bool fep,
+                                                      ceelo::DirectionMoments &out ) -> bool {
+    const std::pair<long long,bool> key( static_cast<long long>( std::llround( e * 10.0 ) ), fep );
+    const auto pos = moments_cache.find( key );
+    if( pos != end(moments_cache) )
+    {
+      out = pos->second.second;
+      return pos->second.first;
+    }
+    const bool ok = momentsFcn && momentsFcn( e, fep, out );
+    if( !ok )
+      out = ceelo::DirectionMoments::collinear();
+    moments_cache.emplace( key, std::make_pair( ok, out ) );
+    return ok;
+  };
+
+  //The angular-correlation factor of two coincident photons, both full-energy detected.
+  auto pair_angular_g = [&cached_moments]( const ceelo::CoincidenceLink &lnk, const double ea,
+                                           const double eb ) -> double {
+    if( !lnk.has_correlation )
+      return 1.0;
+    ceelo::DirectionMoments ma, mb;
+    cached_moments( ea, true, ma );
+    cached_moments( eb, true, mb );
+    return ceelo::angular_correlation_factor( lnk.a2, lnk.a4, ma, mb );
+  };
   auto eps_tot_sh = [&cached_tot,&trans,&scatter,shield_an,shield_ad]( const double e ) -> double {
     double shield = trans(e);
     if( scatter.valid() )
@@ -1407,7 +1449,7 @@ void compute_cascade_summing_for_nuclide(
     //Coincident partners of each member, kept only for the pairs strong enough to
     //  seed a triple (the full link set of a decay chain is far too dense to walk).
     std::map<uint16_t,std::set<uint16_t>> links;
-    struct TripleSeed { uint16_t a = 0, b = 0; double pair_gain = 0.0; };
+    struct TripleSeed { uint16_t a = 0, b = 0; double pair_gain = 0.0, pair_g = 1.0; };
     std::vector<TripleSeed> triple_seeds;
     std::set<std::pair<uint16_t,uint16_t>> seen_pairs;
 
@@ -1454,15 +1496,12 @@ void compute_cascade_summing_for_nuclide(
         if( !seen_pairs.insert( std::make_pair( std::min(ai,bi), std::max(ai,bi) ) ).second )
           continue;
 
-        // Both photons must go into the detector to both be full-energy detected,
-        //  so they are near-collinear: weight by the gamma-gamma angular
-        //  correlation in the collinear limit W(0) = 1 + a2 + a4 (the same factor
-        //  the engine applies; ~1.16 for Co-60).  Isotropic pairs carry
-        //  a2 = a4 = 0 -> W(0) = 1.
+        // Weighted by the gamma-gamma angular correlation averaged over the detector's solid
+        //  angle, 1 + a2 <P2> + a4 <P4> (ceelo::angular_correlation_factor, as the engine does);
+        //  x-ray and uncorrelated links are isotropic.
+        const double pair_g = pair_angular_g( lnk, ea, eb );
         double gain = dc.branch_weight * dc.members[a].intensity * lnk.prob
-                      * eps_fep_sh(ea) * eps_fep_sh(eb);
-        if( lnk.has_correlation )
-          gain *= std::max( 0.0, 1.0 + lnk.a2 + lnk.a4 );
+                      * eps_fep_sh(ea) * eps_fep_sh(eb) * pair_g;
 
         //Survival of the summed pair against every other coincident photon.
         gain *= branch_survival / (member_survival[a] * member_survival[bi]);
@@ -1486,6 +1525,7 @@ void compute_cascade_summing_for_nuclide(
           seed.a = ai;
           seed.b = bi;
           seed.pair_gain = gain;
+          seed.pair_g = pair_g;
           triple_seeds.push_back( seed );
         }
       }//for( coincidence links )
@@ -1577,7 +1617,28 @@ void compute_cascade_summing_for_nuclide(
           if( p_c <= 0.0 )
             continue;
 
-          const double gain = pr.pair_gain * p_c * eps_fep_sh(e2) / member_survival[ci];
+          //The angular correlation to first order in a2/a4, as the engine's triples: the three
+          //  pair terms add, replacing the seed pair's own factor.
+          double g3 = 1.0 + (pr.pair_g - 1.0);
+          for( const uint16_t other : { pr.a, pr.b } )
+          {
+            for( const std::pair<uint16_t,uint16_t> &ends : { std::make_pair(other, ci), std::make_pair(ci, other) } )
+            {
+              const auto &links_from = dc.members[ends.first].coincident;
+              const auto lpos = std::find_if( begin(links_from), end(links_from),
+                  [&ends]( const ceelo::CoincidenceLink &l ){ return (l.partner == ends.second) && l.has_correlation; } );
+              if( lpos != end(links_from) )
+              {
+                g3 += pair_angular_g( *lpos, dc.members[other].energy_keV, e2 ) - 1.0;
+                break;
+              }
+            }
+          }//for( the third photon's two pairs )
+          g3 = std::max( 0.0, g3 );
+          if( pr.pair_g <= 0.0 )
+            continue;
+
+          const double gain = (pr.pair_gain / pr.pair_g) * g3 * p_c * eps_fep_sh(e2) / member_survival[ci];
           add_cand( e0 + e1 + e2, gain, e0, e1, e2 );
         }//for( third member )
       }//for( pairs )
@@ -1715,16 +1776,22 @@ void compute_cascade_summing_for_nuclide(
     struct Provider : public ceelo::EfficiencyProvider
     {
       std::function<double(double)> fep_fn, tot_fn;
+      std::function<bool(double,bool,ceelo::DirectionMoments &)> moments_fn;
       double fep( double e ) const override { return fep_fn ? std::max(0.0, fep_fn(e)) : 0.0; }
       double total( double e ) const override { return tot_fn ? std::max(0.0, tot_fn(e)) : 0.0; }
       bool has( double ) const override { return true; }
+      bool direction_moments( double e, bool fep, ceelo::DirectionMoments &out ) const override
+      {
+        return moments_fn && moments_fn( e, fep, out );
+      }
     } provider;
     provider.fep_fn = [&eps_fep_sh]( double e ){ return eps_fep_sh(e); };
     provider.tot_fn = [&eps_tot_sh]( double e ){ return eps_tot_sh(e); };
+    provider.moments_fn = cached_moments;
 
     try
     {
-      const ceelo::AnalyticCascadeOptions opts;  //defaults: triples + W(0) angular on
+      const ceelo::AnalyticCascadeOptions opts;  //defaults: triples + finite-solid-angle angular correlation on
       results = ceelo::compute_cascade_analytic( cascades, windows, provider, opts );
     }catch( std::exception & )
     {
@@ -1796,6 +1863,188 @@ void compute_cascade_summing_for_nuclide(
     sum_peaks.push_back( make_sum_ref_line( nuc, sc.e_a, sc.e_b, sc.e_c, br.first*weight ) );
   }//for( kept sum peaks )
 }//compute_cascade_summing_for_nuclide(...)
+
+
+/** Appends the random (pile-up) sums of `nuc`'s strongest displayed photon lines that its decays
+ never emit together, so only pile-up can make them: no decay cascade has that pair, and no
+ cascade pair of the strongest lines sums to the same energy.  E.g., Eu-152's 121.8 + 344.3 keV
+ (one line from its EC branch, one from its beta- branch), or Cs-137's 661.7 + 661.7 keV.
+
+ A pair's pile-up rate is proportional to the product of the two lines' detected rates (twice that
+ for two different lines), so the already-normalized line amplitudes give the sums' relative sizes.
+ Their size relative to the real lines depends on the resolving time and count rate, which are not
+ known here, so the largest sum is drawn at a fixed fraction of the tallest line.
+
+ `extra_eff`, if set, multiplies each line's amplitude: an efficiency for lines that carry none.
+ */
+void add_random_sum_lines( const SandiaDecay::Nuclide * const nuc, const double age,
+                           std::vector<ReferenceLineInfo::RefLine> &lines,
+                           const std::function<double(double)> &extra_eff )
+{
+  using RefLine = ReferenceLineInfo::RefLine;
+
+  const size_t max_constituents = 16;       //strongest lines that pair up
+  const size_t max_sums = 30;               //sums drawn at most
+  const double min_rel_size = 0.01;         //of the largest sum
+  const double drawn_height = 0.1;          //of the tallest line, for the largest sum
+  const double energy_tol = 0.5;            //keV, matching lines to cascade members
+  // How far (keV) a random sum must be from a cascade sum to count as pile-up only, or from a real
+  //  line to not be noted as on it: about an HPGe FWHM, so the peaks could be told apart.
+  const auto clearance = []( const double energy ) -> double { return std::max( 1.5, 0.0015*energy ); };
+  const double merge_tol = 0.3;             //keV; sums closer than this are drawn as one
+
+  if( !nuc )
+    return;
+
+  // The strongest photon lines; the same energy from several transitions counts once
+  struct Constituent { double energy, amplitude, intensity; };  //intensity: photons per decay
+  vector<Constituent> constituents;
+  for( const RefLine &line : lines )
+  {
+    if( ((line.m_particle_type != RefLine::Particle::Gamma) && (line.m_particle_type != RefLine::Particle::Xray))
+       || ((line.m_source_type != RefLine::RefGammaType::Normal)
+           && (line.m_source_type != RefLine::RefGammaType::Annihilation))
+       || !(line.m_normalized_intensity > 0.0) )
+      continue;
+
+    const double amp = line.m_normalized_intensity * (extra_eff ? std::max( 0.0, extra_eff( line.m_energy ) ) : 1.0);
+    if( !(amp > 0.0) )
+      continue;
+
+    bool merged = false;
+    for( Constituent &c : constituents )
+    {
+      if( fabs( c.energy - line.m_energy ) < 0.1 )
+      {
+        c.amplitude += amp;
+        c.intensity += std::max( 0.0, line.m_decay_intensity );
+        merged = true;
+        break;
+      }
+    }
+    if( !merged )
+      constituents.push_back( { line.m_energy, amp, std::max( 0.0, line.m_decay_intensity ) } );
+  }//for( const RefLine &line : lines )
+
+  if( constituents.empty() )
+    return;
+
+  std::sort( begin(constituents), end(constituents),
+             []( const Constituent &a, const Constituent &b ){ return a.amplitude > b.amplitude; } );
+  if( constituents.size() > max_constituents )
+    constituents.resize( max_constituents );
+
+  SumPeakUtils::NuclideCascades cascades;
+  try
+  {
+    cascades = SumPeakUtils::nuclide_cascades( nuc, age / PhysicalUnits::second );
+  }catch( std::exception & )
+  {
+  }
+
+  // A pair emitted together with a probability per decay under this fraction of the product of the
+  //  two lines' intensities is counted as random: at any count rate where pile-up matters (resolving
+  //  time times activity of 0.01 or more), its pile-up sum is the larger.  (E.g., Am-241's 59.5 keV
+  //  with itself, which a rare 98.97 keV + L x-ray cascade would otherwise rule out.)
+  const double negligible_cascade_frac = 0.01;
+
+  struct RandomSum { double energy, size, e_a, e_b, i_a, i_b; };
+  vector<RandomSum> sums;
+  vector<pair<double,double>> cascade_sums;  //{energy, probability per decay}
+  for( size_t i = 0; i < constituents.size(); ++i )
+  {
+    for( size_t j = i; j < constituents.size(); ++j )
+    {
+      const Constituent &a = constituents[i], &b = constituents[j];
+      const double prob = SumPeakUtils::cascade_pair_probability( cascades, a.energy, energy_tol, b.energy, energy_tol );
+      if( prob > 0.0 )
+        cascade_sums.emplace_back( a.energy + b.energy, prob );
+      if( prob > negligible_cascade_frac * a.intensity * b.intensity )
+        continue;
+
+      const double size = ((i == j) ? 1.0 : 2.0) * a.amplitude * b.amplitude;
+      sums.push_back( { a.energy + b.energy, size, std::min(a.energy, b.energy), std::max(a.energy, b.energy),
+                        a.intensity, b.intensity } );
+    }//for( size_t j = i; j < constituents.size(); ++j )
+  }//for( size_t i = 0; i < constituents.size(); ++i )
+
+  // Drop sums a (non-negligible) cascade pair also lands on: those peaks are not pile-up only
+  sums.erase( std::remove_if( begin(sums), end(sums), [&]( const RandomSum &rs ){
+    for( const pair<double,double> &cs : cascade_sums )
+    {
+      if( (fabs( cs.first - rs.energy ) < clearance( rs.energy ))
+          && (cs.second > negligible_cascade_frac * rs.i_a * rs.i_b) )
+        return true;
+    }
+    return false;
+  } ), end(sums) );
+
+  // Largest first, merging sums too close to tell apart into the larger one
+  std::sort( begin(sums), end(sums), []( const RandomSum &a, const RandomSum &b ){ return a.size > b.size; } );
+  vector<RandomSum> kept;
+  for( const RandomSum &rs : sums )
+  {
+    bool merged = false;
+    for( RandomSum &k : kept )
+    {
+      if( fabs( k.energy - rs.energy ) < merge_tol )
+      {
+        k.size += rs.size;
+        merged = true;
+        break;
+      }
+    }
+    if( !merged )
+      kept.push_back( rs );
+  }//for( const RandomSum &rs : sums )
+
+  // A sum on one of the nuclide's real lines is left out: that peak is mostly the line (at
+  //  ordinary count rates), so it can not tell the resolving time, and drawing it would invite
+  //  labelling the line's peak a sum peak.
+  kept.erase( std::remove_if( begin(kept), end(kept), [&]( const RandomSum &rs ){
+    for( const RefLine &line : lines )
+    {
+      if( ((line.m_particle_type == RefLine::Particle::Gamma) || (line.m_particle_type == RefLine::Particle::Xray))
+         && (line.m_source_type == RefLine::RefGammaType::Normal)
+         && (line.m_normalized_intensity > 1.0E-4)
+         && (fabs( line.m_energy - rs.energy ) < clearance( rs.energy )) )
+        return true;
+    }
+    return false;
+  } ), end(kept) );
+
+  if( kept.empty() || !(kept.front().size > 0.0) )
+    return;
+
+  const double max_size = kept.front().size;
+  for( size_t i = 0; (i < kept.size()) && (i < max_sums); ++i )
+  {
+    const RandomSum &rs = kept[i];
+    const double rel_size = rs.size / max_size;
+    if( rel_size < min_rel_size )
+      break;
+
+    char buffer[160];
+    snprintf( buffer, sizeof(buffer), "Random sum %s (%.1f + %.1f keV)", nuc->symbol.c_str(), rs.e_a, rs.e_b );
+    const string desc = buffer;
+
+    RefLine line;
+    line.m_energy = rs.energy;
+    line.m_normalized_intensity = drawn_height * rel_size;
+    line.m_uncorrected_intensity = line.m_normalized_intensity;
+    line.m_decay_intensity = 0.0;  //not a per-decay quantity (the table would show it as a B.R.)
+    line.m_particle_sf_applied = 1.0;
+    line.m_parent_nuclide = nuc;
+    line.m_particle_type = RefLine::Particle::Gamma;
+    line.m_source_type = RefLine::RefGammaType::SumGammaPeak;
+    //m_attenuation_applies keeps its default, like the cascade sums: the constituents' amplitudes
+    //  already hold the efficiency, and `false` would mark every random sum a major line
+    line.m_sum_energies[0] = static_cast<float>( rs.e_a );
+    line.m_sum_energies[1] = static_cast<float>( rs.e_b );
+    line.m_decaystr = desc;
+    lines.push_back( std::move(line) );
+  }//for( loop over kept sums )
+}//add_random_sum_lines(...)
 
 }//namespace
 
@@ -2278,6 +2527,7 @@ RefLineInput::RefLineInput()
   m_showBetas( false ),
   m_showCascades( false ),
   m_showEscapes( false ),
+  m_showRandomSums( false ),
   m_detector_name(),
   m_det_intrinsic_eff(),
   m_shielding_name(),
@@ -2307,6 +2557,7 @@ bool RefLineInput::operator==(const RefLineInput &rhs) const
   && (m_showBetas == rhs.m_showBetas)
   && (m_showCascades == rhs.m_showCascades)
   && (m_showEscapes == rhs.m_showEscapes)
+  && (m_showRandomSums == rhs.m_showRandomSums)
   && (m_cascade_distance == rhs.m_cascade_distance)
   && (m_detector_name == rhs.m_detector_name)
   //&& (m_det_intrinsic_eff == rhs.)
@@ -2964,6 +3215,9 @@ void RefLineInput::deSerialize( const rapidxml::xml_node<char> *base_node )
   node = base_node->first_node("ShowEscapes", 11);
   input.m_showEscapes = node && node->value_size() && (node->value()[0] == '1');
 
+  node = base_node->first_node( "ShowRandomSums", 14 );
+  input.m_showRandomSums = node && node->value_size() && (node->value()[0] == '1');
+
   // Cascade-summing distance; any parse/validation problem falls back to the default.
   input.m_cascade_distance = RefLineInput::sm_default_cascade_distance;
   node = base_node->first_node( "CascadeDistance", 15 );
@@ -3229,6 +3483,12 @@ void RefLineInput::serialize( rapidxml::xml_node<char> *parent_node ) const
   value = (m_showEscapes ? "1" : "0");
   node = doc->allocate_node(rapidxml::node_element, name, value);
   base_node->append_node(node);
+
+  if( m_showRandomSums )
+  {
+    node = doc->allocate_node( rapidxml::node_element, "ShowRandomSums", "1" );
+    base_node->append_node( node );
+  }
 
   if( !m_cascade_distance.empty() )
   {
@@ -3847,6 +4107,15 @@ std::shared_ptr<ReferenceLineInfo> ReferenceLineInfo::generateRefLineInfo( RefLi
                  || (particle.type == SandiaDecay::XrayParticle)) )
             has_coincidences = true;
 
+          // A positron's annihilation photons come with the transition's gammas (e.g., Na-22's
+          //  511 + 1274.5 keV), which the summing engine pairs, but SandiaDecay lists no
+          //  coincidences for them, so the check above misses them.
+          if( !has_coincidences && (particle.type == SandiaDecay::PositronParticle) )
+          {
+            for( const SandiaDecay::RadParticle &other : transition->products )
+              has_coincidences = has_coincidences || (other.type == SandiaDecay::GammaParticle);
+          }
+
           if( !use_particle[particle.type] )
             continue;
           
@@ -4080,6 +4349,10 @@ std::shared_ptr<ReferenceLineInfo> ReferenceLineInfo::generateRefLineInfo( RefLi
   // Update showing cascades based on if there are actually any present
   input.m_showCascades = (answer.m_has_coincidences && input.m_showCascades);
   answer.m_input.m_showCascades = (answer.m_has_coincidences && input.m_showCascades);
+
+  // Random sums are only made for a single nuclide
+  input.m_showRandomSums = (nuc && input.m_showRandomSums);
+  answer.m_input.m_showRandomSums = input.m_showRandomSums;
   
   
   
@@ -4693,8 +4966,58 @@ std::shared_ptr<ReferenceLineInfo> ReferenceLineInfo::generateRefLineInfo( RefLi
   
   
   // If we add in escape peaks - we could put them in here
-  
-  
+
+  if( input.m_showRandomSums && nuc )
+  {
+    // The sums are of all the nuclide's photon lines, whichever kinds of lines are shown: from the
+    //  lines here when gammas and x-rays are both shown, else from the photon lines alone, made
+    //  with the same options (without cascade summing, which only reweights them a little).
+    vector<ReferenceLineInfo::RefLine> photon_lines;
+    bool lines_have_eff = (input.m_det_intrinsic_eff || do_summing);
+    if( input.m_showGammas && input.m_showXrays )
+    {
+      photon_lines = answer.m_ref_lines;
+    }else
+    {
+      RefLineInput photon_input = input;
+      photon_input.m_showGammas = photon_input.m_showXrays = true;
+      photon_input.m_showRandomSums = photon_input.m_showCascades = photon_input.m_showEscapes = false;
+      photon_input.m_showAlphas = photon_input.m_showBetas = false;
+      photon_input.m_do_cascade_summing = false;
+      const shared_ptr<ReferenceLineInfo> photons = generateRefLineInfo( photon_input );
+      if( photons )
+        photon_lines = photons->m_ref_lines;
+      lines_have_eff = !!input.m_det_intrinsic_eff;
+    }//if( gammas and x-rays shown ) / else
+
+    // The lines carry the detector's efficiency when one is loaded (or cascade summing used one);
+    //  otherwise weight the sums by the example HPGe's, so low-energy lines that no real detector
+    //  sees well do not make the largest sums.
+    std::function<double(double)> eff;
+    if( !lines_have_eff && do_summing )
+    {
+      eff = input.m_summing_fep_eff;
+    }else if( !lines_have_eff )
+    {
+      const std::shared_ptr<const DetectorPeakResponse> example = exampleDetector();
+      if( example )
+        eff = [example]( const double energy ) -> double {
+          try
+          {
+            return example->efficiency( static_cast<float>(energy), 25.0*PhysicalUnits::cm );
+          }catch( std::exception & )
+          {
+            return 0.0;
+          }
+        };
+    }//if( no efficiency in the lines )
+
+    const size_t num_photon_lines = photon_lines.size();
+    add_random_sum_lines( nuc, age, photon_lines, eff );
+    answer.m_ref_lines.insert( end(answer.m_ref_lines), begin(photon_lines) + num_photon_lines,
+                               end(photon_lines) );
+  }//if( input.m_showRandomSums && nuc )
+
   // Mark the major lines before sorting
   answer.markMajorLines();
   
@@ -4704,6 +5027,13 @@ std::shared_ptr<ReferenceLineInfo> ReferenceLineInfo::generateRefLineInfo( RefLi
   
   return answer_ptr;
 }//std::shared_ptr<ReferenceLineInfo> generateRefLineInfo()
+
+
+std::shared_ptr<const DetectorPeakResponse> ReferenceLineInfo::exampleDetector()
+{
+  // The cascade-summing calculation's own cached copy, so the file is read (and a failure judged) once.
+  return GammaInteractionCalc::CascadeSummingCalc::exampleDetector();
+}//ReferenceLineInfo::exampleDetector()
 
 
 vector<string> ReferenceLineInfo::additional_ref_line_sources()

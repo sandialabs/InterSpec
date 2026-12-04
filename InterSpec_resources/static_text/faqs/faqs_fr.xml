@@ -367,7 +367,7 @@
     <p>
     <code>InterSpec</code> peut exporter des spectres dans les formats suivants : <code>N42-2012</code>, 
     <code>N42-2006</code>, <code>CHN</code>, <code>IAEA</code>, <code>SPE</code>, <code>CSV</code>, 
-    <code>TXT</code>, <code>PCF</code>, <code>CNF</code>, <code>SPC</code> (virgule flottante, entier et ascii),
+    <code>TXT</code>, <code>PCF</code>, <code>ASC</code> (texte GADRAS), <code>CNF</code>, <code>SPC</code> (virgule flottante, entier et ascii),
      <code>TKA</code>, <code>EXPLORANIUM GR-130/135</code>, fichier HTML autonome, QR-codes, et 
      URI <code>raddata://</code> 
      (voir <a target="_blank" href="https://sandialabs.github.io/InterSpec/tutorials/references/spectrum_in_a_qr_code_uur_latest.pdf">ici</a>).

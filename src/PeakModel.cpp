@@ -328,6 +328,7 @@ std::vector<PeakDef> PeakModel::csv_to_candidate_fit_peaks(
   int roi_lower_index = -1, roi_upper_index = -1, nuc_index = -1, nuc_energy_index = -1;
   int color_index = -1, label_index = -1, cont_type_index = -1, skew_type_index = -1;
   int cont_coef_index = -1, skew_coef_index = -1, area_uncert_index = -1, peak_type_index = -1;
+  int sum_energies_index = -1;
   
   {//begin to get field_pos
     vector<string> headers;
@@ -350,6 +351,7 @@ std::vector<PeakDef> PeakModel::csv_to_candidate_fit_peaks(
     const auto cont_coef_pos = std::find( begin(headers), end(headers), "continuum_coefficients");
     const auto skew_coef_pos = std::find( begin(headers), end(headers), "skew_coefficients");
     const auto peak_type_pos = std::find( begin(headers), end(headers), "peak_type");
+    const auto sum_energies_pos = std::find( begin(headers), end(headers), "sum_energies");
     
     if( centroid_pos == end(headers) )
       throw runtime_error( "Header did not contain 'Centroid'" );
@@ -400,6 +402,9 @@ std::vector<PeakDef> PeakModel::csv_to_candidate_fit_peaks(
     
     if( peak_type_pos != end(headers) )
       peak_type_index = static_cast<int>( peak_type_pos - begin(headers) );
+
+    if( sum_energies_pos != end(headers) )
+      sum_energies_index = static_cast<int>( sum_energies_pos - begin(headers) );
   }//end to get field_pos
   
   
@@ -621,7 +626,20 @@ std::vector<PeakDef> PeakModel::csv_to_candidate_fit_peaks(
         }//try / catch
       }//if( (skew_type_index >= 0) && (skew_type_index < nfields) )
       
-      if( nuc_index >= 0 && nuc_energy_index >= 0
+      // A sum peak has its energies, like "1173.2280+1332.4920", in the "Sum_Energies" column, and an
+      //  empty "Photopeak_Energy" (so earlier versions leave it without a source).
+      if( (sum_energies_index >= 0) && (sum_energies_index < nfields)
+         && !fields[sum_energies_index].empty() )
+      {
+        string label = (nuc_index >= 0) && (nuc_index < nfields) ? fields[nuc_index] : string();
+        SpecUtils::ireplace_all( label, "-xray", " xray" );
+        const size_t open_pos = label.find( '(' ), space_pos = label.find( ' ', open_pos );
+        if( (space_pos != string::npos) && (space_pos < label.find( ')', open_pos )) )
+          label[space_pos] = ',';   //A reaction's comma is written as a space, e.g., "H(n g)"
+        const string sumtxt = label + " " + fields[sum_energies_index] + " keV";
+        if( setNuclideXrayReaction( peak, sumtxt, 4.0 ) == SetGammaSource::FailedSourceChange )
+          cerr << "csv_to_candidate_fit_peaks: could not assign sum peak '" << sumtxt << "'" << endl;
+      }else if( nuc_index >= 0 && nuc_energy_index >= 0
          && nuc_index < nfields && nuc_energy_index < nfields
          && !fields[nuc_index].empty() && !fields[nuc_energy_index].empty() )
       {
@@ -1925,6 +1943,30 @@ void PeakModel::setPeakFitFor( const Wt::WModelIndex index,
 }//setPeakFitFor(...)
 
 
+PeakModel::PeakShrdPtr PeakModel::setPeakUseForDrfIntrinsicEff( const PeakShrdPtr &peak, const bool use )
+{
+  const Wt::WModelIndex index = indexOfPeak( peak );
+  if( !m_peaks || !peak || !index.isValid() )
+    throw std::runtime_error( "PeakModel::setPeakUseForDrfIntrinsicEff(...): not a peak of the model" );
+
+  if( peak->useForDrfIntrinsicEffFit() == use )
+    return peak;
+
+  const std::deque<PeakShrdPtr>::iterator energy_pos = find( m_peaks->begin(), m_peaks->end(), peak );
+  if( energy_pos == m_peaks->end() )
+    throw runtime_error( "Serious logic error in setPeakUseForDrfIntrinsicEff(...)" );
+
+  const std::shared_ptr<PeakDef> changed = std::make_shared<PeakDef>( *peak );
+  changed->setUseForDrfIntrinsicEffFit( use );
+  m_sortedPeaks[index.row()] = changed;
+  *energy_pos = changed;
+
+  notifySpecMeasOfPeakChange();
+
+  return changed;
+}//setPeakUseForDrfIntrinsicEff(...)
+
+
 void PeakModel::setContinuumPolynomialFitFor( const Wt::WModelIndex index,
                                               size_t polyCoefNum,
                                               const bool fitfor )
@@ -2300,6 +2342,11 @@ Wt::cpp17::any PeakModel::data( const WModelIndex &index, Wt::ItemDataRole role 
         return WString( peak->xrayElement()->symbol + " xray" );
       else if( peak->reaction() )
         return WString( peak->reaction()->name() );
+      else if( peak->isSumPeak() )
+      {
+        const string label = peak->sourceName();
+        return label.empty() ? WString::tr("pm-sum-peak") : WString::tr("pm-src-sum-peak").arg( label );
+      }
       
       return Wt::cpp17::any();
     }//case kIsotope:
@@ -2333,6 +2380,14 @@ Wt::cpp17::any PeakModel::data( const WModelIndex &index, Wt::ItemDataRole role 
         
         switch( peak->sourceGammaType() )
         {
+          case PeakDef::SumPeak:
+          {
+            const std::array<float,2> energies = peak->sumPeakEnergies();
+            char text[64];
+            snprintf( text, sizeof(text), "%.2f+%.2f keV", energies[0], energies[1] );
+            return WString( text );
+          }
+
           case PeakDef::NormalGamma:
           case PeakDef::AnnihilationGamma:
             break;
@@ -2384,6 +2439,10 @@ Wt::cpp17::any PeakModel::data( const WModelIndex &index, Wt::ItemDataRole role 
           // Don't show "use for shielding/source fit" checkbox for single and double escape peaks
           return Wt::cpp17::any();
           break;
+
+        case PeakDef::SumPeak:
+          // Used by the fit only when it corrects for random summing
+          return peak->useForShieldingSourceFitAsSumPeak();
       }//switch( peak->sourceGammaType() )
       
       return peak->useForShieldingSourceFit();
@@ -2415,6 +2474,7 @@ Wt::cpp17::any PeakModel::data( const WModelIndex &index, Wt::ItemDataRole role 
 
         case PeakDef::SingleEscapeGamma:
         case PeakDef::DoubleEscapeGamma:
+        case PeakDef::SumPeak:
           return Wt::cpp17::any();
           break;
       }//switch( peak->sourceGammaType() )
@@ -2565,7 +2625,7 @@ PeakModel::SetGammaSource PeakModel::setNuclide( PeakDef &peak,
                                  const double ref_energy,
                                  const double nsigma_window )
 {
-  const bool hadSource = (peak.parentNuclide() || peak.xrayElement() || peak.reaction() );
+  const bool hadSource = (peak.parentNuclide() || peak.xrayElement() || peak.reaction() || peak.isSumPeak());
   assert( !nuclide || (ref_energy > 1.0) );
   
   if( !nuclide )
@@ -2605,6 +2665,10 @@ PeakModel::SetGammaSource PeakModel::setNuclide( PeakDef &peak,
       else if( sourceGammaType == PeakDef::AnnihilationGamma )
         transition = nullptr;  //dont expect this to ever happen
       break;
+
+    case PeakDef::SumPeak:   //Sum peaks are set with PeakModel::setSumPeak(...)
+      peak.clearSources();
+      return SetGammaSource::FailedSourceChange;
   }//switch( src_type )
   
   
@@ -2632,6 +2696,7 @@ PeakModel::SetGammaSource PeakModel::setNuclide( PeakDef &peak,
     case PeakDef::SingleEscapeGamma:
     case PeakDef::DoubleEscapeGamma:
     case PeakDef::XrayGamma:
+    case PeakDef::SumPeak:
       shouldFit = false;
       break;
   }//switch( src_type )
@@ -2656,7 +2721,7 @@ PeakModel::SetGammaSource PeakModel::setXray( PeakDef &peak,
                               const double ref_energy )
 {
   const SandiaDecay::Element * const prevEl = peak.xrayElement();
-  const bool hadSource = (peak.parentNuclide() || prevEl || peak.reaction() );
+  const bool hadSource = (peak.parentNuclide() || prevEl || peak.reaction() || peak.isSumPeak());
   assert( !el || (ref_energy > 1.0) );
   
   if( !el )
@@ -2701,7 +2766,7 @@ PeakModel::SetGammaSource PeakModel::setReaction( PeakDef &peak,
                                   const double ref_energy,
                                   const double windowHalfWidth )
 {
-  const bool hadSource = (peak.parentNuclide() || peak.xrayElement() || peak.reaction() );
+  const bool hadSource = (peak.parentNuclide() || peak.xrayElement() || peak.reaction() || peak.isSumPeak());
   assert( label.empty() || (ref_energy > 1.0) );
   
   if( label.empty() || SpecUtils::iequals_ascii(label, "none") )
@@ -2765,6 +2830,105 @@ PeakModel::SetGammaSource PeakModel::setReaction( PeakDef &peak,
 }//setReaction
 
 
+PeakModel::SetGammaSource PeakModel::setSumPeak( PeakDef &peak, const float energy_a,
+                                                const float energy_b, std::string label )
+{
+  const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
+  if( !db || !(energy_a > 0.0f) || !(energy_b > 0.0f) || IsInf(energy_a) || IsInf(energy_b) )
+    return SetGammaSource::FailedSourceChange;
+
+  // The two energies must add up to about the peak's: otherwise it is a typo (or a wrong unit),
+  //  and the fit would pair the peak with unrelated peaks.
+  const double fwhm = peak.gausPeak() ? peak.fwhm() : 0.5*peak.roiWidth();
+  if( fabs( (static_cast<double>(energy_a) + energy_b) - peak.mean() ) > std::max( 3.0*fwhm, 5.0 ) )
+    return SetGammaSource::FailedSourceChange;
+
+  SpecUtils::trim( label );
+
+  // A label of two sources, like "Cs137 + K40" (as sum_peak_check words a random sum), is no label
+  //  - unless both are the same source.
+  if( label.find( '+' ) != string::npos )
+  {
+    vector<string> parts;
+    SpecUtils::split( parts, label, "+" );
+    for( string &part : parts )
+      SpecUtils::trim( part );
+    const bool all_same = !parts.empty() && std::all_of( begin(parts), end(parts),
+                            [&parts]( const string &p ){ return SpecUtils::iequals_ascii( p, parts.front() ); } );
+    label = all_same ? parts.front() : string();
+  }//if( label.find( '+' ) != string::npos )
+
+  // Resolve the optional label: a nuclide, an element (e.g., "Pb", "Pb xray", "Lead"), or a reaction.
+  const SandiaDecay::Nuclide *nuc = nullptr;
+  const SandiaDecay::Element *el = nullptr;
+  const ReactionGamma::Reaction *rctn = nullptr;
+
+  if( !label.empty() )
+  {
+    string el_label = label;
+    PeakDef::SourceGammaType xray_type = PeakDef::NormalGamma;
+    PeakDef::gammaTypeFromUserInput( el_label, xray_type );
+
+    const SandiaDecay::Element * const maybe_el = db->element( el_label );
+
+    if( maybe_el && (SpecUtils::iequals_ascii(maybe_el->symbol, el_label)
+                     || SpecUtils::iequals_ascii(maybe_el->name, el_label)) )
+    {
+      el = maybe_el;
+    }else if( (nuc = db->nuclide( label )) )
+    {
+    }else if( SpecUtils::istarts_with( label, "annih" ) || (label.find( ')' ) != string::npos) )
+    {
+      // A reaction, matched by name as PeakDef::fromXml does; the annihilation reaction is named
+      //  just "Annihilation".
+      const string name = SpecUtils::istarts_with( label, "annih" ) ? string( "Annihilation" )
+                                                                     : label.substr( 0, label.find(')') + 1 );
+      try
+      {
+        vector<ReactionGamma::ReactionPhotopeak> photopeaks;
+        ReactionGammaServer::database()->gammas( name, photopeaks );
+        for( const ReactionGamma::ReactionPhotopeak &rp : photopeaks )
+        {
+          if( rp.reaction && SpecUtils::iequals_ascii( rp.reaction->name(), name ) )
+            rctn = rp.reaction;
+        }
+        if( !rctn && !photopeaks.empty() )
+          rctn = photopeaks.front().reaction;
+      }catch( std::exception & )
+      {
+      }
+    }
+
+    if( !nuc && !el && !rctn )
+      return SetGammaSource::FailedSourceChange;
+  }//if( !label.empty() )
+
+  const bool was_sum = peak.isSumPeak();
+  const std::array<float,2> prev_energies = peak.sumPeakEnergies();
+  const bool same = was_sum
+                    && (fabs(prev_energies[0] - std::min(energy_a, energy_b)) < 0.001f)
+                    && (fabs(prev_energies[1] - std::max(energy_a, energy_b)) < 0.001f)
+                    && (peak.sumPeakNuclide() == nuc) && (peak.sumPeakElement() == el)
+                    && (peak.sumPeakReaction() == rctn);
+  if( same )
+    return SetGammaSource::NoSourceChange;
+
+  const bool prev_fit_use = peak.useForShieldingSourceFit();
+  const bool prev_rel_eff_use = peak.useForManualRelEff();
+
+  peak.setSumPeak( energy_a, energy_b, nuc, el, rctn );
+
+  // A newly marked sum peak is offered to the Activity/Shielding fit, which uses it only when
+  //  correcting for random summing.
+  if( !was_sum )
+    peak.useForShieldingSourceFit( true );
+  peak.useForManualRelEff( false );
+
+  const bool use_changed = prev_fit_use || prev_rel_eff_use || !was_sum;
+  return use_changed ? SetGammaSource::SourceAndUseChanged : SetGammaSource::SourceChange;
+}//setSumPeak(...)
+
+
 PeakModel::SetGammaSource PeakModel::setNuclideXrayReaction( PeakDef &peak,
                                                             std::string label,
                                                     const double nsigma_window )
@@ -2776,7 +2940,7 @@ PeakModel::SetGammaSource PeakModel::setNuclideXrayReaction( PeakDef &peak,
   
   SpecUtils::to_lower_ascii( label );
   
-  const bool hadSource = (peak.parentNuclide() || peak.xrayElement() || peak.reaction() );
+  const bool hadSource = (peak.parentNuclide() || peak.xrayElement() || peak.reaction() || peak.isSumPeak());
   
   if( label.empty()
      || SpecUtils::contains( label, "none" )
@@ -2796,6 +2960,35 @@ PeakModel::SetGammaSource PeakModel::setNuclideXrayReaction( PeakDef &peak,
   }//if( getting rid of source )
   
   
+  // Sum peaks, like "Co60 1173.23+1332.49 keV" or "sum 661.66+661.66"; for a peak that already is a
+  //  sum peak, a label with the word "sum" but no energies (e.g., "Co60 sum", as the Nuclide column
+  //  shows it) changes just the label.
+  {
+    string sum_txt = label;
+    float energy_a = 0.0f, energy_b = 0.0f;
+    if( PeakDef::sumPeakFromUserInput( sum_txt, energy_a, energy_b ) )
+      return setSumPeak( peak, energy_a, energy_b, sum_txt );
+
+    vector<string> words;
+    SpecUtils::split( words, label, " \t" );
+    const bool says_sum = std::any_of( begin(words), end(words), []( const string &w ){
+      return SpecUtils::iequals_ascii( w, "sum" ) || SpecUtils::iequals_ascii( w, "cascade-sum" )
+             || SpecUtils::iequals_ascii( w, "random-sum" );
+    } );
+
+    if( says_sum )
+    {
+      if( !peak.isSumPeak() )
+        return SetGammaSource::FailedSourceChange;
+
+      const std::array<float,2> energies = peak.sumPeakEnergies();
+      sum_txt = label + " " + std::to_string(energies[0]) + "+" + std::to_string(energies[1]) + " kev";
+      if( !PeakDef::sumPeakFromUserInput( sum_txt, energy_a, energy_b ) )
+        return SetGammaSource::FailedSourceChange;
+      return setSumPeak( peak, energies[0], energies[1], sum_txt );
+    }//if( says_sum )
+  }
+
   PeakDef::SourceGammaType srcType;
   PeakDef::gammaTypeFromUserInput( label, srcType );
   
@@ -2819,6 +3012,9 @@ PeakModel::SetGammaSource PeakModel::setNuclideXrayReaction( PeakDef &peak,
         
       case PeakDef::DoubleEscapeGamma:
         ref_energy += 2.0*510.99891;
+        break;
+
+      case PeakDef::SumPeak:   //gammaTypeFromUserInput(...) does not return this
         break;
     }//switch( src_type )
   }//if( input string didnt contain energy )
@@ -3209,6 +3405,21 @@ bool PeakModel::setData( const WModelIndex &index,
         
         string text = SpecUtils::to_lower_ascii_copy( txt_val.narrow() );
 
+        // A sum peak takes new energies, like "1173.23+1332.49 keV", keeping its label.
+        if( new_peak.isSumPeak() )
+        {
+          float energy_a = 0.0f, energy_b = 0.0f;
+          if( !PeakDef::sumPeakFromUserInput( text, energy_a, energy_b ) || !text.empty() )
+            return false;
+          // The energies must add up to about the peak's (as PeakModel::setSumPeak requires)
+          const double fwhm = new_peak.gausPeak() ? new_peak.fwhm() : 0.5*new_peak.roiWidth();
+          if( fabs( (static_cast<double>(energy_a) + energy_b) - new_peak.mean() ) > std::max( 3.0*fwhm, 5.0 ) )
+            return false;
+          new_peak.setSumPeak( energy_a, energy_b, new_peak.sumPeakNuclide(),
+                               new_peak.sumPeakElement(), new_peak.sumPeakReaction() );
+          break;
+        }//if( new_peak.isSumPeak() )
+
         PeakDef::SourceGammaType srcType;
         PeakDef::gammaTypeFromUserInput( text, srcType );
         
@@ -3242,6 +3453,9 @@ bool PeakModel::setData( const WModelIndex &index,
             case PeakDef::DoubleEscapeGamma:
               energy = new_peak.mean() + 1022.0;
               break;
+
+            case PeakDef::SumPeak:   //gammaTypeFromUserInput(...) does not return this
+              return false;
           }//switch( srcType )
         }//if( !(convertstr >> energy) )
         
@@ -3274,6 +3488,8 @@ bool PeakModel::setData( const WModelIndex &index,
               if( energy > 1022.0 )
                 sourceGammaType = srcType;
               break;
+            case PeakDef::SumPeak:
+              return false;
           }//switch( srcType )
           
           new_peak.setNuclearTransition( new_peak.parentNuclide(), transition,
@@ -3291,6 +3507,7 @@ bool PeakModel::setData( const WModelIndex &index,
               break;
             case PeakDef::SingleEscapeGamma:
             case PeakDef::DoubleEscapeGamma:
+            case PeakDef::SumPeak:
               break;
             case PeakDef::XrayGamma:
               shouldFit = false;
@@ -3357,10 +3574,14 @@ bool PeakModel::setData( const WModelIndex &index,
 //          cerr << "myfalsebool value=" << Wt::cpp17::any_cast<bool>( myfalsebool)
 //               << " mytrueebool value=" << Wt::cpp17::any_cast<bool>( mytrueebool)
 //               << " and typename=" << myfalsebool.type().name() << endl;
-          if( use && !new_peak.parentNuclide() )
+          if( use && !new_peak.parentNuclide() && !new_peak.isSumPeak() )
             passMessage( WString::tr("pm-err-use-fit-no-nuc"), WarningWidget::WarningMsgHigh );
           
-          if( new_peak.useForShieldingSourceFit() == use )
+          // A sum peak is never reported as used by `useForShieldingSourceFit()`, so compare its
+          //  own flag.
+          const bool current = new_peak.isSumPeak() ? new_peak.useForShieldingSourceFitAsSumPeak()
+                                                    : new_peak.useForShieldingSourceFit();
+          if( current == use )
             return false;
 
           // Note: using x-ray peaks in the activity/shielding fit is now reported as a warning on
@@ -4053,8 +4274,8 @@ bool PeakModel::compare( const PeakShrdPtr &lhs, const PeakShrdPtr &rhs,
       
     case kUseForShieldingSourceFit:
     {
-      const bool lhsUse = lhs->useForShieldingSourceFit();
-      const bool rhsUse = rhs->useForShieldingSourceFit();
+      const bool lhsUse = lhs->useForShieldingSourceFit() || lhs->useForShieldingSourceFitAsSumPeak();
+      const bool rhsUse = rhs->useForShieldingSourceFit() || rhs->useForShieldingSourceFitAsSumPeak();
 
       if( lhsUse == rhsUse )
         return (asscend ? (lhs->mean() < rhs->mean()) : (lhs->mean() > rhs->mean()));
@@ -4181,7 +4402,8 @@ void PeakModel::write_peak_csv( std::ostream &outstrm,
         "<th>Continuum_Coefficients</th>"
         "<th>Skew_Coefficients</th>"
         "<th>RealTime (s)</th>"
-        "<th>Peak_Type</th>";
+        "<th>Peak_Type</th>"
+        "<th>Sum_Energies</th>";
       }
       outstrm << eol_char << "    </tr>" << eol_char
       << "  </thead>" << eol_char;
@@ -4194,7 +4416,7 @@ void PeakModel::write_peak_csv( std::ostream &outstrm,
       {
         outstrm <<
         ",         ,     ,     , Nuclide, Photopeak_Energy, ROI_Lower_Energy, ROI_Upper_Energy, Color, User_Label, Continuum_Type, "
-        "Skew_Type, Continuum_Coefficients, Skew_Coefficients,         , Peak_Type";
+        "Skew_Type, Continuum_Coefficients, Skew_Coefficients,         , Peak_Type, Sum_Energies";
       }
       outstrm << eol_char
       <<
@@ -4205,7 +4427,7 @@ void PeakModel::write_peak_csv( std::ostream &outstrm,
       {
         outstrm <<
         ", LiveTime, Date, Time,        ,              keV,              keV,              keV, (css),           ,               , "
-        "         ,                       ,                  , RealTime,          ";
+        "         ,                       ,                  , RealTime,          ,          keV";
       }
       outstrm << eol_char;
     }//if( write_html ) / else
@@ -4233,11 +4455,27 @@ void PeakModel::write_peak_csv( std::ostream &outstrm,
       region_area = gamma_integral( data, xlow, xhigh );
     }//if( data )
     
-    string nuclide;
+    string nuclide, sum_energies;
     char energy[32];
     energy[0] = '\0';
     
-    if( peak.hasSourceGammaAssigned() )
+    if( peak.isSumPeak() )
+    {
+      // Photopeak_Energy is left empty, so earlier versions, which do not know the Sum_Energies
+      //  column, do not assign the label's nearest line to the peak.
+      const std::array<float,2> energies = peak.sumPeakEnergies();
+      snprintf( energy, sizeof(energy), "%.4f+%.4f", energies[0], energies[1] );
+      sum_energies = energy;
+      energy[0] = '\0';
+
+      if( peak.sumPeakNuclide() )
+        nuclide = peak.sumPeakNuclide()->symbol;
+      else if( peak.sumPeakElement() )
+        nuclide = peak.sumPeakElement()->symbol + "-xray";
+      else if( peak.sumPeakReaction() )
+        nuclide = SpecUtils::trim_copy( peak.sumPeakReaction()->name() );
+      SpecUtils::ireplace_all( nuclide, ",", " " );
+    }else if( peak.hasSourceGammaAssigned() )
     {
       try
       {
@@ -4275,6 +4513,9 @@ void PeakModel::write_peak_csv( std::ostream &outstrm,
               
             case PeakDef::SourceGammaType::DoubleEscapeGamma:
               nuclide += " (D.E.)";
+              break;
+
+            case PeakDef::SourceGammaType::SumPeak:   //handled above
               break;
           }//switch( peak.sourceGammaType() )
         }//if( peak.parentNuclide() || peak.reaction() )
@@ -4497,7 +4738,8 @@ void PeakModel::write_peak_csv( std::ostream &outstrm,
         << field_sep << cont_coefs
         << field_sep << skew_coefs
         << field_sep << real_time_str
-        << field_sep << peak_type;
+        << field_sep << peak_type
+        << field_sep << sum_energies;
       }
       outstrm << "</td></tr>" << eol_char;
     }else
@@ -4529,7 +4771,8 @@ void PeakModel::write_peak_csv( std::ostream &outstrm,
         << ',' << cont_coefs
         << ',' << skew_coefs
         << ',' << real_time_str
-        << ',' << peak_type;
+        << ',' << peak_type
+        << ',' << sum_energies;
       }
       
       outstrm << eol_char;

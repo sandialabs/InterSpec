@@ -327,6 +327,27 @@ Further detail about each peak, including these statistics, is available in the 
   information, e.g., from a Monte-Carlo characterization.  Trace and self-attenuating sources are
   corrected throughout their volume.
   </li>
+  <li><b>Random summing corr.</b>: When checked, expected peak counts are corrected for random
+  (pile-up) summing: at high count rates two unrelated photons arriving within the detector
+  system's resolving time, tau, are recorded as one pulse.  Every full-energy peak then keeps only
+  exp(-2&nbsp;tau&nbsp;n) of its counts (n being the true count rate, which is a little above the
+  recorded rate when rates are high), and pairs of lines sum into peaks at the sum of their energies.  Since the loss is nearly the same for every peak, it
+  can not be told apart from a lower activity, so tau is determined from <em>sum peaks</em>: peaks
+  marked in the Peak Manager as the sum of two energies (e.g., type &quot;Cs137 661.66+661.66 keV&quot;,
+  or &quot;Sum 661.66+1460.82 keV&quot; for a sum of two sources, into the nuclide column) and
+  checked for use in the fit.  With &quot;Fit&quot; checked and at least one such peak, tau is fit,
+  and the fit value is entered for the next fit; otherwise the entered tau (in microseconds) is
+  used.  A sum peak whose two lines are a decay cascade of a fitted nuclide (e.g., the Ba-133
+  437&nbsp;keV = 81&nbsp;+&nbsp;356&nbsp;keV peak) also gets its cascade-summing counts when
+  &quot;Cascade summing corr.&quot; is checked (for a point source, with a detector response that has
+  total-efficiency information); otherwise the fit is warned that random summing will be fit to
+  counts that cascade summing gave.  Every sum peak marked for the fit is used; the fit points out
+  any that disagree with the others, or that are mostly cascade summing (and so set tau only as well
+  as cascade summing is modelled).  The &quot;Mark likely sum peaks&quot; link
+  marks peaks with no source that are the sum of two larger peaks.  Digital electronics with
+  pile-up rejection typically have tau of a fraction of a microsecond; analog systems a few
+  microseconds.  The resolving time and loss are given in the calculation log and report.
+  </li>
   <li><b>Create MC Eff</b> (the link to the right of the &quot;Shielding&quot; caption): Runs a Monte-Carlo of the current source and
   shielding with the detector response's Monte-Carlo detector model, and switches to a
   fixed-geometry detector response for exactly that setup.  The setup's source, shielding, and air

@@ -29,6 +29,7 @@
 #include <string>
 #include <memory>
 #include <vector>
+#include <limits>
 #include <fstream>
 #include <sstream>
 #include <iostream>
@@ -45,6 +46,8 @@
 #define BOOST_TEST_MODULE ExportSpecFile_suite
 #include <boost/test/included/unit_test.hpp>
 
+#include "rapidxml/rapidxml.hpp"
+
 #include "SpecUtils/SpecFile.h"
 #include "SpecUtils/Filesystem.h"
 #include "SpecUtils/StringAlgo.h"
@@ -54,8 +57,12 @@
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/InterSpecApp.h"
+#include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/ExportSpecFile.h"
+#include "InterSpec/UserPreferences.h"
 #include "InterSpec/DecayDataBaseServer.h"
+#include "InterSpec/GammaInteractionCalc.h"
+#include "InterSpec/ShieldingSourceDisplay.h"
 
 using namespace std;
 using namespace boost::unit_test;
@@ -975,6 +982,54 @@ BOOST_FIXTURE_TEST_CASE( restoreUrlWithNoSampleSelection, InterSpecTestFixture )
 }//BOOST_FIXTURE_TEST_CASE( restoreUrlWithNoSampleSelection, ... )
 
 
+/** ASC (GADRAS text) is a multi-record format: exporting all samples keeps each as its own
+ record, the format round-trips through the tool's state URL, and the written file reads back
+ with the same spectra.
+ */
+BOOST_FIXTURE_TEST_CASE( exportAllSamplesToAsc, InterSpecTestFixture )
+{
+  const shared_ptr<SpecMeas> fore = loadForeground( "13samples_1det_peaks_on_8.n42" );
+  BOOST_REQUIRE_EQUAL( static_cast<int>(fore->sample_numbers().size()), 13 );
+
+  ExportSpecFileTool *tool = m_app->root()->addNew<ExportSpecFileTool>( m_interspec );
+  tool->handleAppUrl( "V=1&FORE=1&FORMAT=ASC&ALLSAMPLES=1" );
+  BOOST_REQUIRE( tool->currentSaveType() == SpecUtils::SaveSpectrumAsType::Asc );
+  BOOST_CHECK( tool->encodeStateToUrl().find( "&Format=ASC" ) != string::npos );
+  BOOST_CHECK_EQUAL( ExportSpecFileTool::maxRecordsInCurrentSaveType( SpecUtils::SaveSpectrumAsType::Asc, fore ),
+                     std::numeric_limits<uint16_t>::max() );
+
+  const shared_ptr<const SpecMeas> result = tool->generateFileToSave();
+  BOOST_REQUIRE( result );
+  BOOST_REQUIRE_EQUAL( result->num_measurements(), fore->num_measurements() );
+
+  stringstream asc;
+  BOOST_REQUIRE( result->write_asc( asc ) );
+
+  SpecUtils::SpecFile reread;
+  BOOST_REQUIRE( reread.load_from_asc( asc ) );
+  BOOST_REQUIRE_EQUAL( reread.num_measurements(), result->num_measurements() );
+
+  for( size_t i = 0; i < result->num_measurements(); ++i )
+  {
+    const shared_ptr<const SpecUtils::Measurement> orig = result->measurement_at_index( i );
+    const shared_ptr<const SpecUtils::Measurement> back = reread.measurement_at_index( i );
+    BOOST_REQUIRE( orig && back && orig->gamma_counts() && back->gamma_counts() );
+    BOOST_CHECK( back->source_type() == orig->source_type() );
+
+    // Values are written with enough digits to read back the same float, but some float parsing
+    //  methods SpecUtils can be built with (i.e., boost) can be off by a bit in the last place.
+    BOOST_CHECK_CLOSE_FRACTION( back->live_time(), orig->live_time(), 2.5E-7 );
+    BOOST_CHECK_CLOSE_FRACTION( back->real_time(), orig->real_time(), 2.5E-7 );
+
+    const vector<float> &orig_counts = *orig->gamma_counts();
+    const vector<float> &back_counts = *back->gamma_counts();
+    BOOST_REQUIRE_EQUAL( back_counts.size(), orig_counts.size() );
+    for( size_t channel = 0; channel < orig_counts.size(); ++channel )
+      BOOST_CHECK_SMALL( back_counts[channel] - orig_counts[channel], 2.5E-7f*std::max( 1.0f, fabs(orig_counts[channel]) ) );
+  }
+}//BOOST_FIXTURE_TEST_CASE( exportAllSamplesToAsc, ... )
+
+
 /** Summing all samples to a single record: peaks keyed on the full sample set must survive
  (re-keyed to sample 1); peaks keyed on a subset (e.g. just sample 8) are - by design - not
  carried over to the sum (exact-match peak-key semantics).
@@ -1183,3 +1238,215 @@ BOOST_FIXTURE_TEST_CASE( exportGappedSampleNumbers, InterSpecTestFixture )
     BOOST_CHECK_EQUAL( static_cast<int>(out_peaks->size()), 1 );
   }
 }//BOOST_FIXTURE_TEST_CASE( exportGappedSampleNumbers, ... )
+
+
+/** Exporting a subset of samples, or a sum of them, must keep what InterSpec keys by sample number
+ (peaks, tool states) with the samples it was for - and not let it land on a different spectrum when
+ the exported samples are renumbered 1..N.
+ */
+BOOST_AUTO_TEST_CASE( exportKeepsSampleKeyedInfoWithItsSamples )
+{
+  set_data_dir();
+
+  typedef ExportSpecFileTool::DisplayStateInfo DisplayStateInfo;
+  typedef ExportSpecFileTool::ExportOptions ExportOptions;
+  const SpecMeas::ToolState act_shield = SpecMeas::ToolState::ShieldingSourceFit;
+
+  const auto make_doc = []( const string &tag ){
+    auto doc = make_unique<rapidxml::xml_document<char>>();
+    doc->append_node( doc->allocate_node( rapidxml::node_element, "ShieldingSourceFit",
+                                          doc->allocate_string( tag.c_str() ) ) );
+    return doc;
+  };
+  const auto tag_of = []( const SampleKeyedToolStates::DocPtr &doc ) -> string {
+    return (doc && doc->first_node()) ? string( doc->first_node()->value(), doc->first_node()->value_size() ) : string();
+  };
+  const auto keys_of = []( const SampleKeyedToolStates &states ){
+    vector<set<int>> keys;
+    for( const SampleKeyedToolStates::Entry &entry : states.entries() )
+      keys.push_back( entry.samples );
+    return keys;
+  };
+
+  vector<SynthSample> defs;
+  for( int i = 1; i <= 10; ++i )
+    defs.push_back( SynthSample{i, {"Aa1"}, SpecUtils::SourceType::Foreground} );
+  const shared_ptr<SpecMeas> ten = create_synthetic_file( defs );
+  ten->setPeaks( make_test_peaks(), {2} );
+  ten->setToolState( act_shield, {2}, make_doc( "two" ) );
+  ten->setToolState( act_shield, {5,6}, make_doc( "five-six" ) );
+  ten->setToolState( act_shield, {5}, make_doc( "five" ) );
+
+  DisplayStateInfo display;
+  display.spec_is_fore = true;
+  display.fore_samples = set<int>{5, 6};
+  display.fore_dets = vector<string>{"Aa1"};
+
+  // Samples 5 and 6 to N42, as separate records: they become samples 1 and 2, and what was for the
+  //  original sample 2 must not end up on (the new) sample 2.
+  {
+    ExportOptions options;
+    options.custom_samples = true;
+    options.custom_sample_nums = set<int>{5, 6};
+
+    const shared_ptr<const SpecMeas> result
+         = ExportSpecFileTool::generate_file_to_save( ten, SpecUtils::SaveSpectrumAsType::N42_2012, display, options );
+    BOOST_REQUIRE( result );
+    BOOST_CHECK( result->sample_numbers() == set<int>( {1, 2} ) );
+    BOOST_CHECK( result->sampleNumsWithPeaks().empty() );
+    BOOST_CHECK( keys_of( result->toolStates( act_shield ) ) == vector<set<int>>( { {1}, {1,2} } ) );
+    BOOST_CHECK_EQUAL( tag_of( result->toolState( act_shield, {1,2} ) ), "five-six" );
+  }
+
+  // The displayed samples 5 and 6 summed: what was for exactly them goes with the sum; what was for
+  //  only sample 5 doesnt apply to it - but as it was the most recently used, it stays as the state
+  //  samples without their own inherit.  The written file has the sums own state.
+  {
+    ExportOptions options;
+    options.use_disp_fore = true;
+
+    const shared_ptr<const SpecMeas> result
+         = ExportSpecFileTool::generate_file_to_save( ten, SpecUtils::SaveSpectrumAsType::SpeIaea, display, options );
+    BOOST_REQUIRE( result );
+    BOOST_REQUIRE_EQUAL( static_cast<int>(result->num_measurements()), 1 );
+    BOOST_CHECK( keys_of( result->toolStates( act_shield ) ) == vector<set<int>>( { {}, {1} } ) );
+    BOOST_CHECK_EQUAL( tag_of( result->toolState( act_shield, {1} ) ), "five-six" );
+    BOOST_CHECK_EQUAL( tag_of( result->toolState( act_shield, {} ) ), "five" );
+
+    stringstream n42;
+    BOOST_REQUIRE( result->write_2012_N42( n42 ) );
+    BOOST_CHECK( n42.str().find( ">five-six</ShieldingSourceFit>" ) != string::npos );
+    BOOST_CHECK( n42.str().find( ">five</ShieldingSourceFit>" ) == string::npos );
+  }
+
+  // Viewing sample 3, which only inherits the most recently used state, and exporting just it: the
+  //  exported sample still gets that state.
+  {
+    DisplayStateInfo display3 = display;
+    display3.fore_samples = set<int>{3};
+
+    ExportOptions options;
+    options.use_disp_fore = true;
+
+    const shared_ptr<const SpecMeas> result
+         = ExportSpecFileTool::generate_file_to_save( ten, SpecUtils::SaveSpectrumAsType::N42_2012, display3, options );
+    BOOST_REQUIRE( result );
+    BOOST_REQUIRE_EQUAL( static_cast<int>(result->num_measurements()), 1 );
+    BOOST_CHECK_EQUAL( tag_of( result->toolState( act_shield, {1} ) ), "five" );
+  }
+
+  // Leaving out InterSpec information drops the tool states too.
+  {
+    ExportOptions options;
+    options.all_samples = true;
+    options.remove_interspec_info = true;
+
+    const shared_ptr<const SpecMeas> result
+         = ExportSpecFileTool::generate_file_to_save( ten, SpecUtils::SaveSpectrumAsType::N42_2012, display, options );
+    BOOST_REQUIRE( result );
+    BOOST_CHECK( result->toolStates( act_shield ).empty() );
+    BOOST_CHECK( result->sampleNumsWithPeaks().empty() );
+  }
+}//BOOST_AUTO_TEST_CASE( exportKeepsSampleKeyedInfoWithItsSamples )
+
+
+/** The Activity/Shielding Fit setup is saved for the displayed foreground sample numbers - but only
+ when the user changes it - and is swapped as the displayed samples change, whether the tool is open
+ or not.  Samples without a setup of their own get the most recently used one.
+ */
+BOOST_AUTO_TEST_CASE( toolStateFollowsDisplayedSamples )
+{
+  InterSpecTestFixture fixture;
+  InterSpec * const viewer = fixture.m_interspec;
+  UserPreferences::setPreferenceValue<bool>( "AutoSaveSpectraToDb", false, viewer );
+
+  const SpecMeas::ToolState type = SpecMeas::ToolState::ShieldingSourceFit;
+  const SpecUtils::SpectrumType fore_type = SpecUtils::SpectrumType::Foreground;
+
+  vector<SynthSample> defs;
+  for( int i = 1; i <= 5; ++i )
+    defs.push_back( SynthSample{i, {"Aa1"}, SpecUtils::SourceType::Foreground} );
+  const string path = SpecUtils::temp_file_name( "tool_state_samples", SpecUtils::temp_dir() ) + ".n42";
+  BOOST_REQUIRE( create_synthetic_file( defs )->save2012N42File( path ) );
+
+  viewer->userOpenFileFromFilesystem( path, path );
+  Wt::WApplication::instance()->processEvents();
+  SpecUtils::remove_file( path );
+  const shared_ptr<SpecMeas> meas = viewer->measurment( fore_type );
+  BOOST_REQUIRE( meas && (meas->sample_numbers().size() == 5) );
+  viewer->changeDisplayedSampleNums( {1}, fore_type );
+  BOOST_REQUIRE( viewer->displayedSamples( fore_type ) == set<int>{1} );
+
+  const auto keys = [&meas, type](){
+    vector<set<int>> answer;
+    for( const SampleKeyedToolStates::Entry &entry : meas->toolStates( type ).entries() )
+      answer.push_back( entry.samples );
+    return answer;
+  };
+
+  // The source distance identifies the setup; the user changes it through a model load.
+  const auto set_distance = [viewer]( const double distance ){
+    ShieldingSourceDisplay * const gui = viewer->shieldingSourceFit();
+    BOOST_REQUIRE( gui );
+    ShieldingSourceDisplay::ShieldingSourceDisplayState state = gui->serialize();
+    BOOST_REQUIRE( state.config );
+    auto config = make_shared<GammaInteractionCalc::ShieldSourceConfig>( *state.config );
+    config->distance = distance;
+    state.config = config;
+    gui->deSerialize( state, Wt::WFlags<ShieldingSourceDisplay::DeserializeOptions>{} );
+  };
+  const auto shown_distance = [viewer]() -> double {
+    ShieldingSourceDisplay * const gui = viewer->shieldingSourceFit( false );
+    BOOST_REQUIRE( gui );
+    return gui->serialize().config->distance;
+  };
+  const double near = 150.0*PhysicalUnits::cm, far = 250.0*PhysicalUnits::cm;
+
+  // Opening and closing the tool without changing anything saves nothing.
+  ShieldingSourceDisplay *gui = viewer->shieldingSourceFit();
+  BOOST_REQUIRE( gui );
+  BOOST_CHECK( !gui->stateNeedsSaving() );
+  viewer->closeShieldingSourceFit();
+  BOOST_CHECK( keys().empty() );
+
+  // A change is saved for the samples it was made for, when the displayed samples change; the
+  //  open tool keeps showing it, as the new samples inherit it - but it isnt saved for them.
+  set_distance( near );
+  BOOST_CHECK( viewer->shieldingSourceFit( false )->stateNeedsSaving() );
+  viewer->changeDisplayedSampleNums( {2}, fore_type );
+  BOOST_CHECK( keys() == vector<set<int>>( { {1} } ) );
+  BOOST_CHECK_CLOSE( shown_distance(), near, 0.01 );
+  BOOST_CHECK( !viewer->shieldingSourceFit( false )->stateNeedsSaving() );
+  viewer->closeShieldingSourceFit();
+  BOOST_CHECK( keys() == vector<set<int>>( { {1} } ) );
+
+  // Re-opened for sample 2, the tool starts from sample 1's setup; changing it saves it for sample
+  //  2, leaving sample 1's alone.
+  viewer->shieldingSourceFit();
+  BOOST_CHECK_CLOSE( shown_distance(), near, 0.01 );
+  set_distance( far );
+  viewer->changeDisplayedSampleNums( {1}, fore_type );
+  BOOST_CHECK_CLOSE( shown_distance(), near, 0.01 );
+  BOOST_CHECK( keys() == vector<set<int>>( { {1}, {2} } ) );  // sample 1's was just used
+
+  viewer->changeDisplayedSampleNums( {2}, fore_type );
+  BOOST_CHECK_CLOSE( shown_distance(), far, 0.01 );
+  BOOST_CHECK( keys() == vector<set<int>>( { {2}, {1} } ) );
+
+  // Samples without a setup of their own keep showing the most recently used one.
+  viewer->changeDisplayedSampleNums( {3}, fore_type );
+  BOOST_CHECK_CLOSE( shown_distance(), far, 0.01 );
+  viewer->closeShieldingSourceFit();
+  BOOST_CHECK( keys() == vector<set<int>>( { {2}, {1} } ) );
+
+  // And it all survives writing to N42 and reading back.
+  stringstream strm;
+  BOOST_REQUIRE( meas->write_2012_N42( strm ) );
+  string data = strm.str();
+  SpecMeas reloaded;
+  BOOST_REQUIRE( reloaded.load_N42_from_data( &data[0], &data[0] + data.size() ) );
+  vector<set<int>> reloaded_keys;
+  for( const SampleKeyedToolStates::Entry &entry : reloaded.toolStates( type ).entries() )
+    reloaded_keys.push_back( entry.samples );
+  BOOST_CHECK( reloaded_keys == vector<set<int>>( { {2}, {1} } ) );
+}//BOOST_AUTO_TEST_CASE( toolStateFollowsDisplayedSamples )

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=InterSpec
+GenericName=Gamma Spectrum Analysis
+Comment=Analyze spectral gamma radiation data
+Exec=@INTERSPEC_DESKTOP_EXEC@ %U
+Icon=interspec
+Terminal=false
+StartupWMClass=interspec
+Categories=Science;Physics;
+Keywords=gamma;spectroscopy;radiation;nuclide;spectrum;isotope;
+MimeType=application/gamma-spectrum;application/x-interspec-package;x-scheme-handler/interspec;x-scheme-handler/raddata;

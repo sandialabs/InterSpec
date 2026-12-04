@@ -195,10 +195,10 @@
         "keywords":"Color Theme line background area peak"
       },
       {
-        "id":"file-parameters-dialog",
-        "title":"File Parameters",
-        "help-xml":"file_parameters_help.xml",
-        "keywords":"File Parameters Tool Not Calculating Activity Calculation Reload Spectrum"
+        "id":"file-meta-info-dialog",
+        "title":"File Meta-Info",
+        "help-xml":"file_meta_info_help.xml",
+        "keywords":"File Meta-Info Meta Information Metadata File Parameters Remarks Parse Warnings Live Time Real Time Start Time Title Description Source Type GPS Position Instrument Model Serial UUID Edit RID Preview"
       },
       {
         "id":"energy-range-count",

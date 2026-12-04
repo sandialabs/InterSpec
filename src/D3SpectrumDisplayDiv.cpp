@@ -32,7 +32,6 @@
 
 #include <Wt/Utils.h>
 #include <Wt/WPoint.h>
-#include <Wt/WTimer.h>
 #include <Wt/WServer.h>
 #include <Wt/WLength.h>
 #include <Wt/WIOService.h>
@@ -64,6 +63,7 @@
 #include "InterSpec/UndoRedoManager.h"
 #include "InterSpec/PeakSearchGuiUtils.h"
 #include "InterSpec/D3SpectrumDisplayDiv.h"
+#include "InterSpec/ClientImageRasterizer.h"
 
 using namespace Wt;
 using namespace std;
@@ -129,191 +129,6 @@ namespace
 }//namespace
 
 
-/** Shared JS helper that converts a SpectrumChartD3 or D3TimeChart to image data.
-
- @param chart The JS chart object (must have getStaticSvg() and svg)
- @param format "png", "jpeg", or "svg"
- @param maxSize Maximum longest side in pixels (0 = no resize)
- @param callback Function called with (base64Data, mimeType, widthPx, heightPx).
-        For SVG, the callback is called synchronously.
-        For PNG/JPEG, it is called asynchronously (from img.onload).
- */
-WT_DECLARE_WT_MEMBER
-(ChartToImageData, Wt::JavaScriptFunction, "ChartToImageData",
- function(chart, format, maxSize, callback)
-{
-  /* The callback must fire exactly once, whatever happens: the C++ side has a capture in flight until
-     it does, and (before the guard timer existed) a lost callback wedged every later capture.
-     Failure is signalled with EMPTY strings, never null: JSignal marshals arguments through
-     encodeURIComponent(), so a null would reach C++ as the literal text "null" - which is not empty,
-     and would be forwarded to the model as a successful image whose data is the word "null". */
-  var done = false;
-  var finish = function(b64,mime,w,h){
-    if( done )
-      return;
-    done = true;
-    clearTimeout( fallback );
-    callback( b64, mime, w, h );
-  };
-
-  /* Backstop for a path that returns without calling back at all (e.g. an image that never fires
-     either onload or onerror).  This MUST stay comfortably below the C++ guard
-     (D3SpectrumDisplayDiv::sm_image_capture_timeout_ms, 15 s): the chart-state restore steps run in
-     the callback below, so if C++ gives up first it issues the NEXT queued capture and this one's
-     late restore would then be applied on top of that capture's display state. */
-  var fallback = setTimeout( function(){ finish('','',0,0); }, 12000 );
-
-  try
-  {
-    var svgMarkup = chart.getStaticSvg();
-
-    // Compute chart dimensions (excluding slider chart and scaler widget)
-    var height = chart.svg.attr("height");
-    var width = chart.svg.attr("width");
-
-    if( chart.sliderChart && chart.size && chart.size.sliderChartHeight )
-      height -= chart.size.sliderChartHeight;
-    if( chart.scalerWidget )
-      width -= chart.scalerWidget.node().getBBox().width;
-
-    width = Math.round(width);
-    height = Math.round(height);
-
-
-    if( format === "svg" )
-    {
-      // For SVG, base64-encode the markup directly
-      finish( btoa(unescape(encodeURIComponent(svgMarkup))), "image/svg+xml", width, height );
-      return;
-    }
-
-    // Determine target canvas dimensions, respecting maxSize
-    var targetWidth = width;
-    var targetHeight = height;
-    if( maxSize > 0 && (width > maxSize || height > maxSize) )
-    {
-      var scale = maxSize / Math.max(width, height);
-      targetWidth = Math.round(width * scale);
-      targetHeight = Math.round(height * scale);
-    }
-
-    var canvas = document.createElement("canvas");
-    canvas.width = targetWidth;
-    canvas.height = targetHeight;
-
-    var ctx = canvas.getContext("2d");
-
-    // Fill with white background (the default theme has no SVG background fill, and without
-    //  this, Windows PNG viewer shows a black background)
-    ctx.fillStyle = 'white';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-    var img = new Image();
-    var svgBlob = new Blob([svgMarkup], {type: "image/svg+xml"});
-    var url = window.URL.createObjectURL(svgBlob);
-
-    img.onerror = function(e){
-      console.log( 'ChartToImageData img.error: ' );
-      console.log(e);
-      window.URL.revokeObjectURL(url);
-      finish( '', '', 0, 0 );
-    };
-
-    /* This runs asynchronously, so the outer try/catch does NOT cover it - a throwing toDataURL()
-       (e.g. a tainted or oversized canvas) would otherwise escape and lose the callback entirely. */
-    img.onload = function() {
-      try
-      {
-        // Draw at target size (may be scaled down from original)
-        ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
-        window.URL.revokeObjectURL(url);
-
-        var mimeType = (format === "jpeg") ? "image/jpeg" : "image/png";
-        var quality = (format === "jpeg") ? 0.85 : undefined;
-        var dataUrl = canvas.toDataURL(mimeType, quality);
-        canvas.remove();
-
-        // Strip the "data:<mime>;base64," prefix to get raw base64
-        var base64 = dataUrl.replace(/^data:[^;]+;base64,/, '');
-        finish( base64, mimeType, targetWidth, targetHeight );
-      }catch(e){
-        console.log( 'ChartToImageData img.onload error: ' );
-        console.log( e );
-        finish( '', '', 0, 0 );
-      }
-    };
-
-    img.src = url;
-  }catch(e){
-    console.log( 'ChartToImageData error: ' );
-    console.log( e );
-    finish( '', '', 0, 0 );
-  }
-}
-);
-
-
-/** Download chart as PNG or SVG file.  Uses ChartToImageData for the core conversion. */
-WT_DECLARE_WT_MEMBER
-(SvgToImgDownload, Wt::JavaScriptFunction, "SvgToImgDownload",
- function(chart, filename, asPng)
-{
-  try
-  {
-    if( filename.length === 0 )
-      filename = "spectrum." + (asPng ? "png" : "svg");
-
-    // A heavy-duty version of element.click()
-    function simulateClick( node ) {
-      try {
-        node.dispatchEvent(new MouseEvent('click'));
-      } catch (e) {
-        var evt = document.createEvent('MouseEvents');
-        evt.initMouseEvent('click', true, true, window,
-                            0, 0, 0, 100, 100,
-                            false, false, false, false, 0, null);
-        node.dispatchEvent(evt);
-      }
-    };// function simulateClick()
-
-    var format = asPng ? "png" : "svg";
-
-    Wt.WT.ChartToImageData(chart, format, 0, function(base64, mimeType, w, h) {
-      if( !base64 )
-        return;
-
-      var dataUrl;
-      if( !asPng )
-      {
-        dataUrl = "data:image/svg+xml," + encodeURIComponent(atob(base64));
-      }else
-      {
-        dataUrl = "data:application/octet-stream;base64," + base64;
-        dataUrl = dataUrl.replace(/^data:application\\/octet-stream/,
-          'data:application/octet-stream;headers=Content-Disposition%3A%20attachment%3B%20filename=' + filename);
-      }
-
-      var link = document.createElement("a");
-      link.style.display = "none";
-      document.body.appendChild(link);
-      link.download = filename;
-      link.href = dataUrl;
-      link.target = "_blank";
-      simulateClick(link);
-
-      window.URL.revokeObjectURL(link.href);
-      document.body.removeChild(link);
-    });
-  }catch(e){
-    console.log( 'Error saving PNG or SVG of spectrum: ' );
-    console.log( e );
-  }
-}
-);
-
-
-
-
 D3SpectrumDisplayDiv::D3SpectrumDisplayDiv()
 : WContainerWidget(),
   m_renderFlags(),
@@ -354,8 +169,6 @@ D3SpectrumDisplayDiv::D3SpectrumDisplayDiv()
   m_legendClosedJS{ nullptr },
   m_sliderDisplayed{ nullptr },
   m_yAxisTypeChanged{ nullptr },
-  m_imageCapturedJS{ nullptr },
-  m_pendingImageCallback{},
   m_downloadResource( nullptr ),
   //These next member variables are all the C++ signals for when events happen
   m_legendEnabledSignal(),
@@ -2814,105 +2627,26 @@ void D3SpectrumDisplayDiv::saveChartToImg( const std::string &filename, const bo
     return;
 
   const std::string format = asPng ? "png" : "svg";
+  const Wt::Core::observing_ptr<D3SpectrumDisplayDiv> self( this );  // (callbacks run in the session)
   captureChartImage( format, 0, {}, {}, {},
-    [this, filename]( std::string b64, std::string mime, int w, int h ){
-      handleChartImageForDownload( filename, std::move( b64 ), std::move( mime ), w, h );
+    [self, filename]( SpectrumChartImage::ImageResult image ){
+      if( self )
+        self->handleChartImageForDownload( filename, std::move( image ) );
     } );
 }//void saveChartToImg( const std::string &name, const bool asPng )
 
 
-void D3SpectrumDisplayDiv::issueNextQueuedCapture()
-{
-  if( m_imageCaptureQueue.empty() )
-  {
-    m_activeCaptureId = 0;  // nothing in flight; any further late result cannot match
-    if( m_imageCaptureTimer )
-      m_imageCaptureTimer->stop();
-    return;
-  }
-
-  std::pair<std::string,ImageCaptureCallback> next = std::move( m_imageCaptureQueue.front() );
-  m_imageCaptureQueue.pop_front();
-  m_pendingImageCallback = std::move( next.second );
-  m_activeCaptureId = m_nextCaptureId++;
-  m_activeCaptureDeadline = std::chrono::steady_clock::now()
-                            + std::chrono::milliseconds( sm_image_capture_timeout_ms );
-
-  // The queued JS was built with a "%CAPTUREID%" placeholder, since the id is only known now.
-  const std::string idStr = std::to_string( m_activeCaptureId );
-  std::string js = std::move( next.first );
-  SpecUtils::ireplace_all( js, "%CAPTUREID%", idStr.c_str() );
-  doJavaScript( js );
-
-  if( m_imageCaptureTimer && !m_imageCaptureTimer->isActive() )
-    m_imageCaptureTimer->start();
-}//void issueNextQueuedCapture()
-
-
-void D3SpectrumDisplayDiv::checkImageCaptureDeadline()
-{
-  if( m_activeCaptureId == 0 )
-  {
-    if( m_imageCaptureTimer )
-      m_imageCaptureTimer->stop();
-    return;
-  }
-
-  if( std::chrono::steady_clock::now() < m_activeCaptureDeadline )
-    return;  // still within its window
-
-  cerr << "D3SpectrumDisplayDiv: chart image capture " << m_activeCaptureId
-       << " did not complete within " << (sm_image_capture_timeout_ms/1000)
-       << "s; failing it so queued captures can proceed." << endl;
-
-  ImageCaptureCallback cb;
-  std::swap( cb, m_pendingImageCallback );
-
-  // Invalidate the in-flight id first, so a result that shows up later is recognized as stale.  Then
-  //  start the next queued capture, so one lost round-trip cannot wedge the whole queue.
-  m_activeCaptureId = 0;
-  issueNextQueuedCapture();
-
-  // Empty data is this API's "capture failed" signal (see executeGetSpectrumImageAsync).
-  if( cb )
-    cb( std::string(), std::string(), 0, 0 );
-}//void checkImageCaptureDeadline()
-
-
-void D3SpectrumDisplayDiv::handleImageCaptured( std::string base64, std::string mimeType,
-                                                 int w, int h, int captureId )
-{
-  // Discard a result whose capture we already gave up on (its guard timer fired and its caller has
-  //  been told the capture failed).  Without this check the stale result would be handed to whichever
-  //  capture is in flight now, permanently mis-pairing every subsequent image with the wrong caller.
-  if( (captureId != m_activeCaptureId) || (m_activeCaptureId == 0) )
-  {
-    cerr << "D3SpectrumDisplayDiv: ignoring stale chart image (captureId=" << captureId
-         << ", in-flight=" << m_activeCaptureId << ")" << endl;
-    return;
-  }
-
-  ImageCaptureCallback cb;
-  std::swap( cb, m_pendingImageCallback );
-
-  // Issue the next queued capture (if any) before invoking the callback, so a capture requested
-  //  from within the callback still queues correctly behind the ones already waiting.
-  issueNextQueuedCapture();
-
-  if( cb )
-    cb( std::move( base64 ), std::move( mimeType ), w, h );
-}//void handleImageCaptured(...)
-
-
 void D3SpectrumDisplayDiv::handleChartImageForDownload( const std::string &filename,
-                                                         std::string base64Data,
-                                                         std::string mimeType,
-                                                         int, int )
+                                                         SpectrumChartImage::ImageResult image )
 {
-  if( base64Data.empty() )
+  if( !image.ok() )
+  {
+    Wt::log("error") << "Saving the chart as an image failed: " << image.error;
     return;
+  }
 
-  const std::string decoded = Wt::Utils::base64Decode( base64Data );
+  const std::string &mimeType = image.mime_type;
+  const std::string decoded = Wt::Utils::base64Decode( image.base64 );
 
 #if( !BUILD_FOR_WEB_DEPLOYMENT )
   if( InterSpecApp::isPrimaryWindowInstance() )
@@ -2948,7 +2682,7 @@ void D3SpectrumDisplayDiv::captureChartImage( const std::string &format, int max
                                                std::optional<std::pair<double,double>> energyRange,
                                                std::optional<bool> yAxisLog,
                                                std::optional<bool> backgroundSubtract,
-                                               ImageCaptureCallback callback )
+                                               SpectrumChartImage::ImageCallback callback )
 {
   if( !callback )
     throw std::runtime_error( "captureChartImage: callback must not be null" );
@@ -2958,48 +2692,32 @@ void D3SpectrumDisplayDiv::captureChartImage( const std::string &format, int max
 
   assert( !energyRange || (energyRange->first >= 0.0 && energyRange->second > energyRange->first) );
 
-  // Too many captures already waiting: fail this one immediately rather than queueing it behind a
-  //  wait we cannot bound.  Reported through the callback (empty data == failure) rather than by
-  //  throwing, so every consumer handles it the same way - a consumer that only watches the callback
-  //  would otherwise wait forever for a call that threw.
-  if( m_imageCaptureQueue.size() >= sm_max_queued_captures )
+  InterSpec * const viewer = InterSpec::instance();
+  ClientImageRasterizer * const rasterizer = viewer ? viewer->clientImageRasterizer() : nullptr;
+  if( !rasterizer )
   {
-    cerr << "captureChartImage: " << m_imageCaptureQueue.size()
-         << " captures already queued - failing this request" << endl;
-    callback( std::string(), std::string(), 0, 0 );
+    SpectrumChartImage::ImageResult result;
+    result.error = "There is no InterSpec session to capture the chart in.";
+    callback( std::move( result ) );
     return;
   }
 
-  // Initialize the JSignal and guard timer on first use
-  if( !m_imageCapturedJS )
-  {
-    m_imageCapturedJS.reset( new Wt::JSignal<std::string, std::string, int, int, int>( this, "imageCaptured", true ) );
-    m_imageCapturedJS->connect( this, [this]( std::string b64, std::string mime,
-                                              int w, int h, int captureId ){
-      handleImageCaptured( std::move( b64 ), std::move( mime ), w, h, captureId );
-    } );
+  // The longest side, capped as for every browser-made image.
+  const int maxSide = (maxLongestSide > 0)
+                      ? std::min( maxLongestSide, ClientImageRasterizer::sm_max_side_px )
+                      : ClientImageRasterizer::sm_max_side_px;
 
-    // Repeating (not single-shot) and checked against a deadline - see m_imageCaptureTimer.
-    m_imageCaptureTimer.reset( new Wt::WTimer() );
-    m_imageCaptureTimer->setInterval( std::chrono::milliseconds(sm_image_capture_poll_ms) );
-    m_imageCaptureTimer->timeout().connect( this, &D3SpectrumDisplayDiv::checkImageCaptureDeadline );
-  }//if( !m_imageCapturedJS )
-
-  LOAD_JAVASCRIPT(wApp, "src/D3SpectrumDisplayDiv.cpp", "D3SpectrumDisplayDiv", wtjsChartToImageData);
-
-  // The capture id is only known when the JS is actually issued (a queued capture gets its id then),
-  //  so emit with a placeholder that issueNextQueuedCapture()/this function substitutes.
-  const std::string emitJs = m_imageCapturedJS->createCall( {"b64", "mime", "w", "h", "%CAPTUREID%"} );
-
-  // Build a single JS block that optionally zooms/changes y-scale/toggles background
-  //  subtraction, captures via requestAnimationFrame, and restores
+  // A single JS block that optionally zooms/changes y-scale/toggles background subtraction,
+  //  captures via requestAnimationFrame, restores, and then calls `reply` (provided by
+  //  ClientImageRasterizer, which also makes sure captures are not run concurrently, since they
+  //  temporarily change the chart).
   const bool changeRange = energyRange.has_value();
   const bool changeYScale = yAxisLog.has_value();
   const bool changeBgSub = backgroundSubtract.has_value();
 
   std::string js;
-  js += "(function(){";
   js += "var chart=" + m_jsgraph + ";";
+  js += "if(!chart){reply('','',0,0,'The spectrum chart is not available.');return;}";
 
   if( changeRange )
   {
@@ -3034,9 +2752,12 @@ void D3SpectrumDisplayDiv::captureChartImage( const std::string &format, int max
   //  comes first - otherwise an unattended session simply never captures.  `started` keeps the body
   //  to exactly one run, since the restore steps below are not idempotent.
   js += "var started=false;var go=function(){if(started)return;started=true;";
-  js += "Wt.WT.ChartToImageData(chart,'" + format + "'," + std::to_string(maxLongestSide)
-      + ",function(b64,mime,w,h){";
+  js += "try{";
+  js += "Wt.WT.ChartToImageData(chart,'" + format + "'," + std::to_string(maxSide) + ","
+        + std::to_string(ClientImageRasterizer::sm_max_pixels) + ",function(b64,mime,w,h,err){";
 
+  // The restore is in a try, so `reply` is always called.
+  js += "try{";
   if( changeRange )
   {
     // Restore original x-axis range
@@ -3062,32 +2783,15 @@ void D3SpectrumDisplayDiv::captureChartImage( const std::string &format, int max
     if( changeRange )
       js += "chart.updateFeatureMarkers(-1);";
   }
+  js += "}catch(x){console.log('Restoring the chart after capture failed:',x);}";
 
-  js += emitJs + ";";
+  js += "reply(b64,mime,w,h,err);";
   js += "});";  // end ChartToImageData callback
+  js += "}catch(x){reply('','',0,0,'Browser error capturing the chart: '+x);}";
   js += "};";   // end go()
   js += "requestAnimationFrame(go);setTimeout(go,250);";
-  js += "})();"; // end IIFE
 
-  // Serialize captures: a capture temporarily mutates the shared chart's zoom/y-scale/background-
-  //  subtract state, and the single m_imageCapturedJS signal can only carry one result at a time.
-  //  If a capture is already in flight, queue this one; it will be issued when the current completes.
-  if( m_pendingImageCallback )
-  {
-    m_imageCaptureQueue.emplace_back( std::move( js ), std::move( callback ) );
-  }else
-  {
-    m_pendingImageCallback = std::move( callback );
-    m_activeCaptureId = m_nextCaptureId++;
-    m_activeCaptureDeadline = std::chrono::steady_clock::now()
-                              + std::chrono::milliseconds( sm_image_capture_timeout_ms );
-    const std::string idStr = std::to_string( m_activeCaptureId );
-    SpecUtils::ireplace_all( js, "%CAPTUREID%", idStr.c_str() );
-    doJavaScript( js );
-
-    if( m_imageCaptureTimer && !m_imageCaptureTimer->isActive() )
-      m_imageCaptureTimer->start();
-  }
+  rasterizer->requestClientImage( std::move( js ), std::move( callback ) );
 }//void captureChartImage(...)
 
 
@@ -3458,9 +3162,14 @@ void D3SpectrumDisplayDiv::performExistingRoiEdgeDragWork( double new_lower_ener
         // Prefer the foreground's DRF/prefs - they are what the user has characterized - but if
         //  the foreground doesnt provide them, and we are dragging a ROI on the background or
         //  secondary spectrum, fall back to that spectrums own DRF/prefs.
-        const shared_ptr<const SpecMeas> fore_meas = viewer
+        shared_ptr<const SpecMeas> fore_meas = viewer
           ? viewer->measurment( SpecUtils::SpectrumType::Foreground )
           : nullptr;
+
+        // A chart other than the main one (e.g., the Make Detector Response peak editor) may be
+        //  showing a spectrum while nothing is displayed in the main one; use its own file then.
+        if( !fore_meas && m_peakModel )
+          fore_meas = m_peakModel->measurement( SpecUtils::SpectrumType::Foreground ).lock();
         const shared_ptr<const SpecMeas> drag_meas
           = (viewer && (spec_type != SpecUtils::SpectrumType::Foreground))
             ? viewer->measurment( spec_type )
@@ -4100,7 +3809,7 @@ void D3SpectrumDisplayDiv::performDragCreateRoiWork( double lower_energy, double
   if( allowAsync )
   {
     //Wt::WServer::instance()->post( wApp->sessionId(), fcnworker );
-    WServer::instance()->ioService().boost::asio::io_service::post( fcnworker );
+    boost::asio::post( WServer::instance()->ioService(), fcnworker );
   }else
   {
     fcnworker();
@@ -4198,24 +3907,6 @@ void D3SpectrumDisplayDiv::yAxisTypeChangedCallback( const std::string &type )
 
 D3SpectrumDisplayDiv::~D3SpectrumDisplayDiv()
 {
-  // Resolve any outstanding image-capture callbacks with an empty result so blocked callers
-  //  (e.g. an MCP get_spectrum_image awaiting on a future) get an error rather than hanging forever.
-  if( m_imageCaptureTimer )
-    m_imageCaptureTimer->stop();
-  m_activeCaptureId = 0;
-
-  if( m_pendingImageCallback )
-  {
-    ImageCaptureCallback cb;
-    std::swap( cb, m_pendingImageCallback );
-    try{ cb( std::string(), std::string(), 0, 0 ); }catch(...){}
-  }
-  for( auto &js_cb : m_imageCaptureQueue )
-  {
-    try{ if( js_cb.second ) js_cb.second( std::string(), std::string(), 0, 0 ); }catch(...){}
-  }
-  m_imageCaptureQueue.clear();
-
   // The below false lets the JS run before load
   wApp->doJavaScript( "try{" + m_jsgraph + ".destroy();}catch(e){console.log('Failed to cleanup:',e);}", false );
   

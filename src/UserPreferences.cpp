@@ -212,12 +212,12 @@ namespace
   /** The returned option will NOT be in the database. 
    Returned value will be valid, and will throw exception if invalid preference name.
    */
-  Wt::Dbo::ptr<UserOption> getDefaultUserPreference( const std::string &name, const int type )
+  Wt::Dbo::ptr<UserOption> getDefaultUserPreference( const std::string &name, const InterSpecDeviceType type )
   {
     const map<string,Wt::Dbo::ptr<UserOption>> prefs = defaultUserPreferences();
     
-    const bool isphone = ((type & InterSpecUser::PhoneDevice) != 0);
-    const bool istablet = ((type & InterSpecUser::TabletDevice) != 0);
+    const bool isphone = (type == InterSpecDeviceType::Phone);
+    const bool istablet = (type == InterSpecDeviceType::Tablet);
     
     if( isphone )
     {
@@ -256,11 +256,21 @@ namespace
 UserPreferences::UserPreferences( InterSpec *parent )
  : Wt::WObject(),
   m_interspec( parent ),
+  m_deviceType( InterSpecDeviceType::Desktop ),
   m_options{}
 {
   assert( m_interspec );
   if( !m_interspec )
     throw runtime_error( "UserPreferences got nullptr" );
+
+  // The device this session is on picks the defaults (e.g., "LlmSidePanelPct_phone") for preferences not
+  //  yet stored - not the device the user was made on, as a user's sessions may be on any device.  The same
+  //  precedence as `InterSpec` uses when making a user.
+  const InterSpecApp * const app = dynamic_cast<InterSpecApp *>( wApp );
+  if( app && app->isPhone() )
+    m_deviceType = InterSpecDeviceType::Phone;
+  else if( app && app->isTablet() )
+    m_deviceType = InterSpecDeviceType::Tablet;
   
   const Wt::Dbo::ptr<InterSpecUser> &user = m_interspec->user();
   std::shared_ptr<DataBaseUtils::DbSession> sql = m_interspec->sql();
@@ -293,7 +303,7 @@ UserPreferences::UserPreferences( InterSpec *parent )
     Dbo::ptr<UserOption> option = *iter;
     assert( option );
     
-    const string &name = option->m_name;
+    const string name = option->m_name;  //a copy, as `option` may be replaced below
     
     if( m_options.count(name) )
     {
@@ -312,7 +322,7 @@ UserPreferences::UserPreferences( InterSpec *parent )
       
       try
       {
-        option = getDefaultUserPreference( option->m_name,  user->deviceType() );
+        option = getDefaultUserPreference( name, m_deviceType );
       }catch( std::exception & )
       {
         cerr << "Failed to get a default preference value for '" << option->m_name
@@ -327,9 +337,8 @@ UserPreferences::UserPreferences( InterSpec *parent )
   
   if( m_options.empty() )
   {
-    auto app = dynamic_cast<InterSpecApp *>( wApp );
-    const bool isphone = app && app->isPhone();
-    const bool istablet = app && app->isTablet();
+    const bool isphone = (m_deviceType == InterSpecDeviceType::Phone);
+    const bool istablet = (m_deviceType == InterSpecDeviceType::Tablet);
     
     const map<string,Dbo::ptr<UserOption>> defopts = defaultUserPreferences();
     
@@ -534,13 +543,16 @@ bool UserPreferences::setPreferenceValueWorker( const std::string &name,
     }//if( noptions > 1 )
   }else
   {
-    new_opt = getDefaultUserPreference( name, user->deviceType() );
+    new_opt = getDefaultUserPreference( name, self->m_deviceType );
     new_opt.modify()->m_user = user;
     new_opt.modify()->m_value = value_as_string;
     sql->session()->add( new_opt );
   }//if( optioncol.size() >= 1 ) / else
     
   transaction.commit();
+  
+  // So the next read uses this row, rather than adding another with the default value.
+  self->m_options[name] = new_opt;
   
   return true;
 }//setPreferenceValueWorker(...)
@@ -560,7 +572,7 @@ Wt::cpp17::any UserPreferences::preferenceValueAny( const std::string &name, Int
   // No preferences also happens while an InterSpec is being destroyed (they are released early).
   if( !viewer || !viewer->preferences() )
   {
-    Dbo::ptr<UserOption> option = getDefaultUserPreference( name, InterSpecUser::DeviceType::Desktop );
+    Dbo::ptr<UserOption> option = getDefaultUserPreference( name, InterSpecDeviceType::Desktop );
     Wt::cpp17::any value = option->value();
     return value;
   }
@@ -581,7 +593,7 @@ Wt::cpp17::any UserPreferences::preferenceValueAny( const std::string &name, Int
   
   //from_default = true;
   
-  Wt::Dbo::ptr<UserOption> def_value = getDefaultUserPreference( name, user->deviceType() );
+  Wt::Dbo::ptr<UserOption> def_value = getDefaultUserPreference( name, self->m_deviceType );
   
   DataBaseUtils::DbTransaction transaction( *sql );
   def_value.modify()->m_user = user;

@@ -54,9 +54,12 @@
 
 #include "SandiaDecay.h"
 
+#include "io/DetectorResponse.h"
+
 #include "InterSpec/PeakDef.h"
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/InterSpec.h"
+#include "InterSpec/CeeLoUtils.h"
 #include "InterSpec/MaterialDB.h"
 #include "InterSpec/RelActCalc.h"
 #include "InterSpec/PeakFitUtils.h"
@@ -64,6 +67,7 @@
 #include "InterSpec/RelActCalcAuto.h"
 #include "InterSpec/RelActCalcCascade.h"
 #include "InterSpec/CascadeSummingCalc.h"
+#include "InterSpec/DetectorEfficiency.h"
 #include "InterSpec/DecayDataBaseServer.h"
 #include "InterSpec/DetectorPeakResponse.h"
 #include "InterSpec/RelActCalcCascade_imp.hpp"
@@ -147,6 +151,55 @@ vector<double> strong_lines( const SandiaDecay::Nuclide * const nuc, const doubl
   }
   return energies;
 }//strong_lines(...)
+
+
+/** Direction moments of the uniform cone of fractional solid angle `solid_angle` - where the summing model takes
+ the detected photons of a source at that front solid angle to come from - for the engine's angular correlation. */
+GammaInteractionCalc::CascadeSummingCalc::DirectionMomentsFcn cone_moments( const double solid_angle )
+{
+  const ceelo::DirectionMoments cone = ceelo::DirectionMoments::cone( 1.0 - 2.0*solid_angle );
+  return [cone]( double, bool, ceelo::DirectionMoments &m ) -> bool { m = cone; return true; };
+}
+
+
+/** The x-ray lines of the decays of `nuc` (and its progeny) at `age`, emitted more often than `min_yield` per
+ decay, above `min_energy` - as RelActCalcAuto lists a nuclide's x-ray lines. */
+vector<double> decay_xray_lines( const SandiaDecay::Nuclide * const nuc, const double age, const double min_yield,
+                                 const double min_energy )
+{
+  SandiaDecay::NuclideMixture mix;
+  mix.addAgedNuclideByActivity( nuc, 1.0, age );
+  vector<double> energies;
+  for( const SandiaDecay::EnergyRatePair &erp : mix.xrays( 0.0, SandiaDecay::NuclideMixture::OrderByEnergy ) )
+  {
+    if( (erp.numPerSecond >= min_yield) && (erp.energy >= min_energy)
+       && (energies.empty() || (erp.energy != energies.back())) )
+      energies.push_back( erp.energy );
+  }
+  return energies;
+}//decay_xray_lines(...)
+
+
+/** The element (atomic number) whose x-ray line, of the decays of `nuc`'s chain at `age`, is at `energy`: the
+ daughter of a transition that lists it; 0 if none does. */
+int xray_element( const SandiaDecay::Nuclide * const nuc, const double age, const double energy )
+{
+  SandiaDecay::NuclideMixture mix;
+  mix.addAgedNuclideByActivity( nuc, 1.0, age );
+  for( const SandiaDecay::NuclideActivityPair &nap : mix.activity( 0.0 ) )
+  {
+    for( const SandiaDecay::Transition *transition : nap.nuclide->decaysToChildren )
+    {
+      for( const SandiaDecay::RadParticle &particle : transition->products )
+      {
+        if( (particle.type == SandiaDecay::ProductType::XrayParticle) && (particle.energy == energy)
+           && transition->child )
+          return transition->child->atomicNumber;
+      }
+    }
+  }
+  return 0;
+}//xray_element(...)
 
 
 struct TestSource
@@ -439,10 +492,12 @@ BOOST_AUTO_TEST_CASE( point_source_matches_engine )
         return g0*RelActCalcCascade::detector_efficiencies( drf, { e } ).total[0];   //a pruned partner
       };
 
+      // The angular correlation over the cone the kernel takes the detected photons to come from.
+      const CascadeSummingCalc::DirectionMomentsFcn cone = cone_moments( g0 );
       const vector<ceelo::AnalyticPeakResultT<double>> same
-                                            = calc.evaluateWindows<double>( nuc, age, windows, fep_fcn, tot_fcn );
+                             = calc.evaluateWindows<double>( nuc, age, windows, fep_fcn, tot_fcn, false, cone );
       const vector<ceelo::AnalyticPeakResultT<double>> full
-                                       = calc.evaluateWindows<double>( nuc, age, windows, fep_fcn, tot_full_fcn );
+                        = calc.evaluateWindows<double>( nuc, age, windows, fep_fcn, tot_full_fcn, false, cone );
 
       double worst_same = 0.0, worst_full = 0.0, largest_loss = 0.0;
       size_t nfound = 0;
@@ -478,6 +533,112 @@ BOOST_AUTO_TEST_CASE( point_source_matches_engine )
     }//for( loop over distances )
   }//for( loop over sources )
 }//point_source_matches_engine
+
+
+BOOST_AUTO_TEST_CASE( decay_xray_lines_match_engine )
+{
+  // A decay's x-ray lines - its capture and conversion vacancies - sum out like its gammas.  The decay data's
+  //  x-ray energies are not CeeLo's relaxation lines; each is found as the nearest line of its element, and its
+  //  factor is then the engine's for a window on that line.  The response is characterized from 59.5 keV, so
+  //  these are K x-rays of heavy elements: thorium and protactinium from U-235's alpha and Th-231's beta decay,
+  //  uranium from Pu-239's, lead / bismuth / polonium from Ra-226's progeny, and lead from Bi-207's electron
+  //  capture (the capture vacancy, and a weak-decay outcome law).  Some of these come from decays whose level
+  //  scheme CeeLo rejects (Bi-214's, Bi-207's capture to the Pb-207m isomer, with no gamma of its own), whose
+  //  vacancies sum out pairwise - for the engine as for the summing model.
+  const shared_ptr<const DetectorPeakResponse> drf = example_hpge_mc();
+  using GammaInteractionCalc::CascadeSummingCalc;
+
+  struct XraySource { const char *name; double age_years; double min_yield; double min_loss_at_contact; };
+  // (The largest losses at contact are 2.9%, 0.78%, 9.9% and 1.6%.  Most of Bi-207's K x-rays are from its
+  //  capture to the Pb-207m isomer, whose 570 and 1064 keV gammas follow 0.8 s later - not in coincidence.)
+  const XraySource xray_sources[] = {
+    { "U235", 20.0, 1.0E-4, 0.015 }, { "Pu239", 20.0, 1.0E-5, 0.004 }, { "Ra226", 20.0, 1.0E-3, 0.05 },
+    { "Bi207", 1.0, 1.0E-3, 0.008 }
+  };
+
+  for( const XraySource &src : xray_sources )
+  {
+    const SandiaDecay::Nuclide * const nuc = nuclide( src.name );
+    const double age = src.age_years*PhysicalUnits::year;
+
+    RelActCalcCascade::SourceInput input;
+    input.nuclide = nuc;
+    input.age = age;
+    const vector<double> xrays = decay_xray_lines( nuc, age, src.min_yield, 65.0 );
+    BOOST_REQUIRE_MESSAGE( !xrays.empty(), src.name );
+    input.line_energies = xrays;
+    for( const double energy : strong_lines( nuc, age, 100.0*src.min_yield, 65.0 ) )
+      input.line_energies.push_back( energy );
+    std::sort( begin(input.line_energies), end(input.line_energies) );
+    input.line_energies.erase( std::unique( begin(input.line_energies), end(input.line_energies) ),
+                               end(input.line_energies) );
+
+    const RelActCalcCascade::SummingModel model( { input }, drf );
+    const RelActCalcCascade::SummingModel::Source &source = model.sources()[0];
+    const ceelo::SummingOutProgram &program = *source.program;
+
+    // Each x-ray line is found, as the CeeLo line of its element nearest it; the lines CeeLo and the decay
+    //  data both have are within 0.03 keV of each other.
+    vector<size_t> xray_index;
+    vector<ceelo::PeakWindow> windows;
+    vector<pair<double,double>> peak_widths;
+    size_t num_close = 0;
+    for( size_t line = 0; line < input.line_energies.size(); ++line )
+    {
+      if( !std::binary_search( begin(xrays), end(xrays), input.line_energies[line] ) )
+        continue;
+      const double cascade_energy = program.line( line ).energy_keV;
+      BOOST_CHECK_MESSAGE( source.line_found[line], src.name << " x-ray " << input.line_energies[line] << " keV not found" );
+      BOOST_CHECK_GT( program.line_xray_emission( line ), 0.0 );
+      BOOST_CHECK_LE( fabs( cascade_energy - input.line_energies[line] ), 1.0 );
+      num_close += (fabs( cascade_energy - input.line_energies[line] ) < 0.03);
+      xray_index.push_back( line );
+      ceelo::PeakWindow w;
+      w.energy_keV = cascade_energy;
+      w.tolerance_keV = 1.0E-3;
+      windows.push_back( w );
+      peak_widths.emplace_back( cascade_energy, 1.0 );
+    }//for( loop over lines )
+    BOOST_CHECK_GT( 2*num_close, xray_index.size() );
+
+    const CascadeSummingCalc calc( { { nuc, age } }, peak_widths, 1.0, drf, 0.0, false, g_data_dir );
+    const vector<double> &energies = model.energies();
+    for( const double dist_cm : { 0.0, 2.0 } )
+    {
+      const double g0 = model.front_solid_angle( dist_cm*PhysicalUnits::cm );
+      const RelActCalcCascade::EvalResult<double> result = evaluate_model<double>( model, g0, nullopt, {} );
+      vector<double> fep_abs, tot_abs;
+      model.point_efficiencies( g0, fep_abs, tot_abs );
+      auto at_model_energy = [&energies]( const vector<double> &values, const double e ) -> double {
+        const int index = CascadeSummingCalc::nearestEnergyIndex( energies, e );
+        return ((index >= 0) && (fabs( energies[index] - e ) < 1.0E-6)) ? values[index] : 0.0;
+      };
+      const function<double(double)> fep_fcn = [&]( double e ) -> double { return at_model_energy( fep_abs, e ); };
+      const function<double(double)> tot_fcn = [&]( double e ) -> double { return at_model_energy( tot_abs, e ); };
+      const vector<ceelo::AnalyticPeakResultT<double>> engine
+                         = calc.evaluateWindows<double>( nuc, age, windows, fep_fcn, tot_fcn, false, cone_moments( g0 ) );
+
+      double largest_loss = 0.0, worst = 0.0;
+      for( size_t i = 0; i < xray_index.size(); ++i )
+      {
+        const size_t line = xray_index[i];
+        const double kernel = result.summing_out[0][line];
+        BOOST_REQUIRE( engine[i].found );
+        worst = max( worst, fabs( kernel - engine[i].c_out ) );
+        largest_loss = max( largest_loss, 1.0 - kernel );
+        BOOST_CHECK_MESSAGE( fabs( kernel - engine[i].c_out ) < 2.0E-6, src.name << " x-ray "
+                             << input.line_energies[line] << " keV (" << program.line( line ).energy_keV
+                             << " keV in the cascade) at " << dist_cm << " cm: kernel " << kernel << ", engine "
+                             << engine[i].c_out );
+        BOOST_CHECK_LE( kernel, 1.0 );
+      }
+      BOOST_TEST_MESSAGE( src.name << " at " << dist_cm << " cm: " << xray_index.size() << " x-ray lines, largest loss "
+                          << largest_loss << ", worst |diff| from the engine " << worst );
+      if( dist_cm == 0.0 )
+        BOOST_CHECK_GT( largest_loss, src.min_loss_at_contact );
+    }//for( loop over distances )
+  }//for( loop over sources )
+}//decay_xray_lines_match_engine
 
 
 BOOST_AUTO_TEST_CASE( slab_closed_form_co60 )
@@ -554,16 +715,32 @@ BOOST_AUTO_TEST_CASE( derivatives_match_finite_differences )
   const SandiaDecay::Nuclide * const u238 = nuclide( "U238" );
   const double age = 20.0*PhysicalUnits::year;
 
-  vector<RelActCalcCascade::SourceInput> inputs( 2 );
+  // With x-ray lines: U-235's (conversions after alpha and beta decays) and Bi-207's (its electron capture).
+  const SandiaDecay::Nuclide * const bi207 = nuclide( "Bi207" );
+  vector<RelActCalcCascade::SourceInput> inputs( 3 );
   inputs[0].nuclide = u235;
   inputs[0].age = age;
   inputs[0].line_energies = strong_lines( u235, age, 1.0E-4, 120.0 );
+  for( const double energy : decay_xray_lines( u235, age, 1.0E-3, 80.0 ) )
+    inputs[0].line_energies.push_back( energy );
   inputs[0].sum_ranges.push_back( { 270.0, 400.0, 0.0 } );
   inputs[1].nuclide = u238;
   inputs[1].age = age;
   inputs[1].line_energies = strong_lines( u238, age, 1.0E-5, 120.0 );
+  inputs[2].nuclide = bi207;
+  inputs[2].age = PhysicalUnits::year;
+  inputs[2].line_energies = strong_lines( bi207, inputs[2].age, 1.0E-3, 120.0 );
+  for( const double energy : decay_xray_lines( bi207, inputs[2].age, 1.0E-3, 65.0 ) )
+    inputs[2].line_energies.push_back( energy );
   const RelActCalcCascade::SummingModel model( inputs, drf );
   BOOST_REQUIRE( !model.sources()[0].sum_peaks.empty() );
+  size_t num_xrays_found = 0;
+  for( const size_t src : { size_t(0), size_t(2) } )
+  {
+    for( size_t line = 0; line < inputs[src].line_energies.size(); ++line )
+      num_xrays_found += (model.sources()[src].program->line_xray_emission( line ) > 0.0);
+  }
+  BOOST_CHECK_GE( num_xrays_found, 6u );
 
   const shared_ptr<const Material> uo3 = MaterialDB::instance()->material( "Uranium trioxide" );
   const shared_ptr<const Material> iron = MaterialDB::instance()->material( "Fe (iron)" );
@@ -735,12 +912,19 @@ BOOST_AUTO_TEST_CASE( sum_peaks_match_engine )
       struct Provider final : public ceelo::EfficiencyProviderT<double>
       {
         const function<double(double)> *fep_f = nullptr, *tot_f = nullptr;
+        double cone_cos = 1.0;
         double fep( double e ) const override { return (*fep_f)( e ); }
         double total( double e ) const override { return (*tot_f)( e ); }
+        bool direction_moments( double, bool, ceelo::DirectionMoments &m ) const override
+        {
+          m = ceelo::DirectionMoments::cone( cone_cos );  //the kernel's cone
+          return true;
+        }
       };
       Provider prov;
       prov.fep_f = &fep_fcn;
       prov.tot_f = &tot_fcn;
+      prov.cone_cos = 1.0 - 2.0*g0;
       ceelo::AnalyticCascadeOptions opts;
       opts.report_pure_sums = true;
       opts.enumerate_triples = false;
@@ -965,8 +1149,8 @@ BOOST_AUTO_TEST_CASE( solver_fixed_distance )
     BOOST_CHECK_LT( info.solid_angle, 1.0E-4 );
     for( const CascadeInfo::LineFactor &line : info.lines )
       BOOST_CHECK_SMALL( line.factor - 1.0, 1.0E-4 );
-    // The model is the same to a part in 1e5; the answer only to the half percent this problem's two nearby
-    //  minima are apart (chi2 123.1 and 123.7), since which of them a solve ends in turns on its last digits.
+    // The model is the same to a part in 1e5; the answer only to the half percent nearby minima of this
+    //  problem can be apart, since which of them a solve ends in turns on its last digits.
     BOOST_CHECK_CLOSE( mass_fraction( far_sol, "U235" ), u235_off, 1.0 );
     BOOST_CHECK_CLOSE( far_sol.m_chi2, off.m_chi2, 1.0 );
     BOOST_CHECK_EQUAL( far_sol.m_final_parameters.size(), off.m_final_parameters.size() + 1 );
@@ -976,6 +1160,18 @@ BOOST_AUTO_TEST_CASE( solver_fixed_distance )
   options.rel_eff_curves[0].cascade_summing.distance = 1.0*PhysicalUnits::cm;
   const RelActCalcAuto::RelActAutoSolution near_sol = solve_problem( problem, options );
   BOOST_REQUIRE( near_sol.m_phys_model_results[0] && near_sol.m_phys_model_results[0]->cascade_summing );
+
+  // The spectrum is of a 100 g, 60%-enriched uranium-metal sphere 1.08 cm in radius (about 1 m away), so its
+  //  self-attenuation is large - 41 g/cm2 through its centre, 27 g/cm2 along a mean chord - and the factors
+  //  checked below are those of a thick source.  (Until 2026-11-27 the automated-search peaks led the solve
+  //  to a thin source behind ~2 cm of iron instead, at 25% U-235: a wrong basin of nearly the same chi2.)
+  {
+    const auto &self_atten = near_sol.m_phys_model_results[0]->self_atten;
+    BOOST_REQUIRE( self_atten.has_value() );
+    const double areal_density = self_atten->areal_density / (PhysicalUnits::g/PhysicalUnits::cm2);
+    BOOST_CHECK_MESSAGE( areal_density > 10.0, "the fit's self-attenuation is " << areal_density
+                         << " g/cm2 - not the thick source the spectrum is of" );
+  }
   {
     const CascadeInfo &info = *near_sol.m_phys_model_results[0]->cascade_summing;
     BOOST_CHECK( !info.distance_was_fit );
@@ -1000,16 +1196,48 @@ BOOST_AUTO_TEST_CASE( solver_fixed_distance )
       return answer;
     };
 
-    // U-235's 185.7 keV and Pa-234m's 766.4 keV have little in coincidence; 202.1 and 258.3 keV a lot.  (This
-    //  fit puts 2 cm of iron in front of the source, whose scattered photons add to every line's loss.)
+    // U-235's 185.7 keV and Pa-234m's 766.4 keV have little in coincidence; 202.1 and 258.3 keV a lot.  (In this
+    //  thick source a line's factor is averaged over the depths its own photons escape from, which also sets
+    //  how its coincident partners are attenuated on the way out - so 258.3 keV loses ~21%.)
     BOOST_CHECK_SMALL( factor( "U235", 185.71 ) - 1.0, 5.0E-3 );
     BOOST_CHECK_SMALL( factor( "U238", 766.37 ) - 1.0, 2.0E-2 );
     BOOST_CHECK_LT( factor( "U235", 202.11 ), 0.99 );
     BOOST_CHECK_GT( factor( "U235", 202.11 ), 0.90 );
     BOOST_CHECK_LT( factor( "U238", 258.26 ), 0.98 );
-    BOOST_CHECK_GT( factor( "U238", 258.26 ), 0.80 );
+    BOOST_CHECK_GT( factor( "U238", 258.26 ), 0.75 );
     BOOST_CHECK_LT( 1.0 - factor( "U238", 766.37 ), 0.25*(1.0 - factor( "U238", 258.26 )) );
     BOOST_CHECK_LT( 1.0 - factor( "U235", 185.71 ), 0.25*(1.0 - factor( "U235", 202.11 )) );
+
+    // The decay x-rays the fit models (those within reach of a ROI: K lines of thorium, protactinium and
+    //  uranium, from the alpha and beta decays of the chains) are corrected too; the K lines of one element
+    //  in one source's chain nearly alike, as they share their vacancies - nearly, as in this thick source each
+    //  line's factor is averaged over the depths its own photons escape from, deeper for the higher-energy
+    //  lines, so they spread a little with energy (1.6% between U-238's 98 and 116 keV uranium K lines).
+    //  (Those lose ~34%, most of it from Pa-234's cascade-rich decay - a level scheme CeeLo rejects, so summed
+    //  out pairwise; its thorium ones, from U-238's own alpha decay, nothing.)
+    size_t num_xray_lines = 0;
+    map<pair<string,int>,vector<double>> element_factors;  //(source, element Z) -> K line factors
+    for( const CascadeInfo::LineFactor &line : info.lines )
+    {
+      const SandiaDecay::Nuclide * const nuc = RelActCalcAuto::nuclide( line.source );
+      BOOST_REQUIRE( nuc );
+      const vector<double> xrays = decay_xray_lines( nuc, 20.0*PhysicalUnits::year, 0.0, 0.0 );
+      if( !std::binary_search( begin(xrays), end(xrays), line.energy ) )
+        continue;
+      ++num_xray_lines;
+      BOOST_CHECK_LT( line.factor, 1.0 );
+      BOOST_CHECK_GT( line.factor, 0.6 );
+      // K lines are above 85 keV for these elements (Th-U), L lines below 25 keV.
+      if( line.energy > 85.0 )  //a K line, for these elements (L lines are below 25 keV)
+        element_factors[{ nuc->symbol, xray_element( nuc, 20.0*PhysicalUnits::year, line.energy ) }].push_back( line.factor );
+      BOOST_TEST_MESSAGE( "  " << nuc->symbol << " x-ray " << line.energy << " keV: factor " << line.factor );
+    }
+    BOOST_CHECK_GT( num_xray_lines, 0u );
+    for( const auto &shell_factors : element_factors )
+    {
+      for( const double f : shell_factors.second )
+        BOOST_CHECK_CLOSE( f, shell_factors.second.front(), 3.0 );  //the escape depth differs by line
+    }
 
     bool have_sum = false;
     for( const CascadeInfo::SumPeak &peak : info.sum_peaks )
@@ -1557,6 +1785,15 @@ BOOST_AUTO_TEST_CASE( sum_pair_in_a_slab_closed_form )
   vector<double> fep, total;
   model.point_efficiencies( g0, fep, total );
 
+  // The 1173 and 1332 keV gammas are angularly correlated (a 4-2-0 cascade): the pair's factor over the cone
+  //  of the front solid angle, between one (touching) and the collinear W(0) = 1 + a2 + a4 (far away).
+  BOOST_CHECK_GT( pair.a2, 0.05 );
+  const double cone_cos = 1.0 - 2.0*g0;
+  const double q2 = 0.5*cone_cos*(1.0 + cone_cos), q4 = 0.125*cone_cos*(1.0 + cone_cos)*(7.0*cone_cos*cone_cos - 3.0);
+  const double angular = 1.0 + pair.a2*q2*q2 + pair.a4*q4*q4;
+  BOOST_CHECK_GT( angular, 1.0 );
+  BOOST_CHECK_LT( angular, 1.0 + pair.a2 + pair.a4 );
+
   for( const double ad_g_cm2 : { 0.0, 5.0, 40.0 } )
   {
     RelActCalc::PhysModelShield<double> self;
@@ -1568,8 +1805,8 @@ BOOST_AUTO_TEST_CASE( sum_pair_in_a_slab_closed_form )
 
     // Nothing else is emitted with the pair, so its coincident survival is one.
     const double xa = (*mu)[pair.energy_a]*self.areal_density, xb = (*mu)[pair.energy_b]*self.areal_density;
-    BOOST_CHECK_CLOSE( value.b_given_a, fep[pair.energy_b]*slab( xa + xb )/slab( xa ), 0.05 );
-    BOOST_CHECK_CLOSE( value.a_given_b, fep[pair.energy_a]*slab( xa + xb )/slab( xb ), 0.05 );
+    BOOST_CHECK_CLOSE( value.b_given_a, angular*fep[pair.energy_b]*slab( xa + xb )/slab( xa ), 0.05 );
+    BOOST_CHECK_CLOSE( value.a_given_b, angular*fep[pair.energy_a]*slab( xa + xb )/slab( xb ), 0.05 );
     if( ad_g_cm2 > 1.0 )   //the two differ: swapping the members would show
       BOOST_CHECK_GT( fabs( slab( xa )/slab( xb ) - 1.0 ), 0.01 );
   }//for( loop over areal densities )
@@ -1625,6 +1862,179 @@ BOOST_AUTO_TEST_CASE( point_efficiencies_follow_the_response )
       = RelActCalcCascade::detector_efficiencies( drf, { 20.0, 60.0, 661.7, 2614.5, 9000.0 } ).total_source;
   BOOST_CHECK( one == many );
 }//point_efficiencies_follow_the_response
+
+
+namespace
+{
+/** `drf` with its response's total efficiency taken away - an FEP-only characterization, like an imported grid
+ without a Monte-Carlo total - and, if `legacy_total`, a total-efficiency curve sampled from the response's own
+ far-field total-to-peak in its place. */
+shared_ptr<DetectorPeakResponse> fep_only_copy( const shared_ptr<const DetectorPeakResponse> &drf,
+                                                const bool legacy_total )
+{
+  BOOST_REQUIRE( drf && drf->ceeloResponse() && drf->ceeloResponse()->tot_eff.characterized() );
+
+  // The DRF's own full-energy curve times the response's far-field peak-to-total: a total curve on the same
+  //  disk as that curve, as a measured pair of curves is (a detector saved before its curves were put on the
+  //  response's active crystal face need not have its curve agree with the response's far-field efficiency).
+  const double far = CeeLoUtils::farFieldDistanceCm( drf->ceeloResponse()->descriptor ) * PhysicalUnits::cm;
+  vector<DetectorPeakResponse::EnergyEfficiencyPair> total_pairs;
+  for( int i = 0; i <= 40; ++i )
+  {
+    DetectorPeakResponse::EnergyEfficiencyPair pair;
+    pair.energy = static_cast<float>( 30.0*std::pow( 3000.0/30.0, i/40.0 ) );
+    const double fep = drf->fepEfficiencyEval( pair.energy, 0.0, 0.0, far ).value;
+    const double tot = drf->totalEfficiencyEval( pair.energy, 0.0, 0.0, far ).value;
+    BOOST_REQUIRE( (fep > 0.0) && (tot > 0.0) );
+    pair.efficiency = static_cast<float>( drf->farFieldIntrinsicEfficiency( pair.energy ) * tot / fep );
+    total_pairs.push_back( pair );
+  }
+
+  const shared_ptr<ceelo::DetectorResponse> resp
+                    = ceelo::DetectorResponse::from_xml_string( drf->ceeloResponse()->to_xml_string() );
+  BOOST_REQUIRE( resp );
+  resp->tot_eff.tier = ceelo::TotEffTier::NotCharacterized;
+
+  const shared_ptr<DetectorPeakResponse> copy = make_shared<DetectorPeakResponse>( *drf );
+  copy->setCeeloResponse( resp );
+  shared_ptr<DetectorEfficiencyCurve> curve;
+  if( legacy_total )
+  {
+    curve = make_shared<DetectorEfficiencyCurve>();
+    curve->setFromPairs( total_pairs, static_cast<float>(PhysicalUnits::keV) );
+  }
+  copy->setTotalEfficiencyCurve( curve );
+
+  BOOST_REQUIRE( copy->isValid() && copy->ceeloResponse() && !copy->ceeloResponse()->tot_eff.characterized() );
+  BOOST_REQUIRE_EQUAL( copy->hasAnyTotalEfficiencyInfo(), legacy_total );
+  return copy;
+}//fep_only_copy(...)
+
+
+/** Checks the kernel's absolute efficiencies near the detector against `drf`'s own: the full-energy efficiency
+ always; the total against the DRF's (`total_from_drf`), else as the far-field total-to-peak on the full-energy. */
+void check_point_efficiencies_follow( const shared_ptr<const DetectorPeakResponse> &drf,
+                                      const bool total_from_drf, const string &label )
+{
+  RelActCalcCascade::SourceInput input;
+  input.nuclide = nuclide( "U235" );
+  input.age = 20.0*PhysicalUnits::year;
+  input.line_energies = strong_lines( input.nuclide, input.age, 5.0E-3, 100.0 );
+  BOOST_REQUIRE_GE( input.line_energies.size(), 4u );
+  const RelActCalcCascade::SummingModel model( { input }, drf );
+
+  const vector<double> &energies = model.energies();
+  const RelActCalcCascade::DetectorEfficiencies &far = model.detector();
+  double worst_fep = 0.0, worst_tot = 0.0, worst_flat = 0.0;
+  for( const double dist_cm : { 0.5, 1.0, 2.6, 7.0, 30.0 } )
+  {
+    const double dist = dist_cm*PhysicalUnits::cm;
+    vector<double> fep, total;
+    model.point_efficiencies( model.front_solid_angle( dist ), fep, total );
+    const double flat_solid_angle = DetectorPeakResponse::fractionalSolidAngle( far.detector_diameter,
+                                                                                dist + far.detector_setback );
+    for( const double line : input.line_energies )
+    {
+      const int index = GammaInteractionCalc::CascadeSummingCalc::nearestEnergyIndex( energies, line );
+      BOOST_REQUIRE( (index >= 0) && (fabs( energies[index] - line ) < 1.0E-6) );
+      const float energy = static_cast<float>( line );
+      const double drf_fep = drf->fepEfficiencyEval( energy, 0.0, 0.0, dist ).value;
+      const double expected_tot = total_from_drf ? drf->totalEfficiencyEval( energy, 0.0, 0.0, dist ).value
+                                                 : (fep[index] * far.total[index] / far.fep[index]);
+      BOOST_REQUIRE( (drf_fep > 0.0) && (expected_tot > 0.0) );
+      worst_fep = max( worst_fep, fabs( fep[index]/drf_fep - 1.0 ) );
+      worst_tot = max( worst_tot, fabs( total[index]/expected_tot - 1.0 ) );
+      worst_flat = max( worst_flat, fabs( flat_solid_angle*far.fep[index]/drf_fep - 1.0 ) );
+      BOOST_CHECK_MESSAGE( fabs( fep[index]/drf_fep - 1.0 ) < 0.01, label << ": " << line << " keV at " << dist_cm
+                           << " cm: full-energy " << fep[index] << ", the response's " << drf_fep );
+      BOOST_CHECK_MESSAGE( fabs( total[index]/expected_tot - 1.0 ) < 0.01, label << ": " << line << " keV at "
+                           << dist_cm << " cm: total " << total[index] << ", expected " << expected_tot );
+    }
+  }//for( loop over distances )
+
+  BOOST_TEST_MESSAGE( label << ": kernel against the response, worst full-energy " << worst_fep << ", total "
+                      << worst_tot << " (the flat disk would be off by up to " << worst_flat << ")" );
+  // Close to the detector the response is far from a flat disk; otherwise this test would not show anything.
+  BOOST_CHECK_GT( worst_flat, 0.05 );
+}//check_point_efficiencies_follow(...)
+}//namespace
+
+
+// A response with no total of its own still sets the geometry: its own near-field full-energy efficiency, with
+//  the total following it - whether that total is the DRF's total-efficiency curve or a reference ratio.
+BOOST_AUTO_TEST_CASE( point_efficiencies_follow_an_fep_only_response )
+{
+  const shared_ptr<const DetectorPeakResponse> mc = example_hpge_mc();
+
+  const shared_ptr<const DetectorPeakResponse> no_total = fep_only_copy( mc, false );
+  BOOST_CHECK( RelActCalcCascade::detector_efficiencies( no_total, { 661.7 } ).total_source
+               == RelActCalcCascade::TotalEffSource::ExampleDetectorRatio );
+  check_point_efficiencies_follow( no_total, false, "FEP-only response" );
+
+  // The DRF's total curve on the response's full-energy efficiency (DetectorPeakResponse::totalEfficiencyEval).
+  const shared_ptr<const DetectorPeakResponse> curve_total = fep_only_copy( mc, true );
+  BOOST_CHECK( RelActCalcCascade::detector_efficiencies( curve_total, { 661.7 } ).total_source
+               == RelActCalcCascade::TotalEffSource::DetectorResponse );
+  for( const double dist_cm : { 0.5, 25.0 } )
+  {
+    const double dist = dist_cm*PhysicalUnits::cm;
+    const double fep = curve_total->fepEfficiencyEval( 661.7f, 0.0, 0.0, dist ).value;
+    const double tot = curve_total->totalEfficiencyEval( 661.7f, 0.0, 0.0, dist ).value;
+    BOOST_CHECK_CLOSE( tot, fep * curve_total->curveTotalToPeak( 661.7f ), 1.0E-6 );
+    // ... which is close to the response's own total, the curve having been sampled from it.
+    const double own = mc->totalEfficiencyEval( 661.7f, 0.0, 0.0, dist ).value;
+    BOOST_TEST_MESSAGE( "661.7 keV at " << dist_cm << " cm: total from the curve's peak-to-total " << tot
+                        << ", the response's own " << own );
+    BOOST_CHECK_CLOSE( tot, own, 2.0 );
+  }
+  check_point_efficiencies_follow( curve_total, true, "FEP-only response with a total curve" );
+}//point_efficiencies_follow_an_fep_only_response
+
+
+// A detector that states its geometry but carries no response is modeled through the curve transfer the
+//  Activity/Shielding fit gives it - not as a flat disk - unless Flat Disk switched the geometry off.
+BOOST_AUTO_TEST_CASE( geometry_without_response_is_modeled )
+{
+  const shared_ptr<const DetectorPeakResponse> mc = example_hpge_mc();
+
+  const shared_ptr<DetectorPeakResponse> detached = make_shared<DetectorPeakResponse>( *mc );
+  detached->setCeeloResponse( nullptr );   //keeps the geometry the response was traced for
+  BOOST_REQUIRE( detached->geometry() && !detached->ceeloResponse() && detached->isValid() );
+
+  const shared_ptr<const DetectorPeakResponse> modeled = CeeLoUtils::geometryModeledDrf( detached );
+  BOOST_REQUIRE( modeled && (modeled != detached) && modeled->ceeloResponse() );
+  BOOST_CHECK( modeled->ceeloResponse()->provenance.method == ceelo::ProductionMethod::CurveTransfer );
+  BOOST_CHECK( CeeLoUtils::geometryModeledDrf( detached ) == modeled );   //cached
+  BOOST_CHECK( CeeLoUtils::geometryModeledDrf( mc ) == mc );              //has a response already
+
+  // The kernel follows that transfer, at the detached DRF.
+  check_point_efficiencies_follow( modeled, false, "detached, as modeled" );
+  {
+    RelActCalcCascade::SourceInput input;
+    input.nuclide = nuclide( "U235" );
+    input.age = 20.0*PhysicalUnits::year;
+    input.line_energies = strong_lines( input.nuclide, input.age, 5.0E-3, 100.0 );
+    const RelActCalcCascade::SummingModel from_detached( { input }, detached );
+    const RelActCalcCascade::SummingModel from_modeled( { input }, modeled );
+    BOOST_REQUIRE( from_detached.energies() == from_modeled.energies() );
+    const double solid_angle = from_modeled.front_solid_angle( 1.0*PhysicalUnits::cm );
+    BOOST_CHECK_CLOSE( from_detached.front_solid_angle( 1.0*PhysicalUnits::cm ), solid_angle, 1.0E-9 );
+    vector<double> fep_d, tot_d, fep_m, tot_m;
+    from_detached.point_efficiencies( solid_angle, fep_d, tot_d );
+    from_modeled.point_efficiencies( solid_angle, fep_m, tot_m );
+    for( size_t i = 0; i < fep_m.size(); ++i )
+    {
+      BOOST_CHECK_CLOSE( fep_d[i], fep_m[i], 1.0E-9 );
+      BOOST_CHECK_CLOSE( tot_d[i], tot_m[i], 1.0E-9 );
+    }
+  }
+
+  // Flat Disk: the geometry is kept but switched off, so the detector is a flat disk everywhere.
+  const shared_ptr<DetectorPeakResponse> flat = make_shared<DetectorPeakResponse>( *detached );
+  flat->setGeometryDisabled( true );
+  BOOST_REQUIRE( flat->geometryDisabled() );
+  BOOST_CHECK( CeeLoUtils::geometryModeledDrf( flat ) == flat );
+}//geometry_without_response_is_modeled
 
 
 // Rates are per decay of the source now, whatever ages were asked for before; and a source with nothing

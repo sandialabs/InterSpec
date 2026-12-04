@@ -81,7 +81,7 @@ Not for items behind steel or other shielding, which removes this energy region;
 		</RelEffCurveInputs>
 		<SameCorrFcnForAllRelEffCurves>false</SameCorrFcnForAllRelEffCurves>
 		<SameExternalShieldingForAllRelEffCurves>false</SameExternalShieldingForAllRelEffCurves>
-		<AutoRemoveDegeneraciesChi2Delta enabled="true" remark="Auto-simplify: greedily remove redundant degrees of freedom (the empirical correction, then external attenuator(s), then the highest polynomial term) when removing one increases chi2 by no more than this value.">1</AutoRemoveDegeneraciesChi2Delta>
+		<AutoRemoveDegeneraciesChi2Delta enabled="false" remark="Auto-simplify: greedily remove redundant degrees of freedom (the empirical correction, then external attenuator(s), then the highest polynomial term) when removing one increases chi2 by no more than this value.">1</AutoRemoveDegeneraciesChi2Delta>
 		<RoiRangeList>
 			<RoiRange version="1">
 				<LowerEnergy>63.29</LowerEnergy>

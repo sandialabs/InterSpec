@@ -72,6 +72,7 @@
 #include "InterSpec/ReactionGamma.h"
 #include "InterSpec/InterSpecServer.h"
 #include "InterSpec/ReferenceLineInfo.h"
+#include "InterSpec/SpectrumChartImage.h"
 #include "InterSpec/DecayDataBaseServer.h"
 #include "InterSpec/DataBaseVersionUpgrade.h"
 
@@ -315,6 +316,9 @@ namespace InterSpecServer
       return;
     }
 
+    // PNG/JPEG of server-drawn images, if this build can make them (else the browser rasterizes SVG).
+    SpectrumChartImage::setDefaultRasterRenderer();
+
     // Wt 4: WString is always UTF-8, setDefaultEncoding removed   
 
     //If we are in an Apple Sandbox, we cant write to /tmp (especially done when
@@ -388,13 +392,13 @@ namespace InterSpecServer
       //  to wait to access the database.
       //  Using the minimized coincidence version of sandia.decay.xml increases parse time
       //  by about 170 ms.
-      ns_server->ioService().boost::asio::io_service::post( [](){
+      boost::asio::post( ns_server->ioService(), [](){
         DecayDataBaseServer::initialize();
         MaterialDB::initialize();
       } );
 
       // Checking for available languages probably doesnt take too long, but lets do it now anyway.
-      ns_server->ioService().boost::asio::io_service::post( [](){
+      boost::asio::post( ns_server->ioService(), [](){
         InterSpecApp::languagesAvailable();
       } );
       
@@ -429,6 +433,9 @@ void startWebServer( string name,
     std::cerr << "experimental_startServer: already running" << std::endl;
     return;
   }
+
+  // PNG/JPEG of server-drawn images, if this build can make them (else the browser rasterizes SVG).
+  SpectrumChartImage::setDefaultRasterRenderer();
     
   if( name.empty() )
     name = "\0";
@@ -541,7 +548,7 @@ void startWebServer( string name,
       
     
   // See remarks in startServer() on performance and reason for this next call
-  ns_server->ioService().boost::asio::io_service::post( [](){
+  boost::asio::post( ns_server->ioService(), [](){
     DecayDataBaseServer::initialize();
     MaterialDB::initialize();
 
@@ -556,7 +563,7 @@ void startWebServer( string name,
   } );
 
   // Checking for available languages probably doesnt take too long, but lets do it now anyway.
-  ns_server->ioService().boost::asio::io_service::post( [](){
+  boost::asio::post( ns_server->ioService(), [](){
     InterSpecApp::languagesAvailable();
   } );
       

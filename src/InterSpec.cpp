@@ -27,6 +27,7 @@
 #pragma warning(disable:4244)
 #pragma warning(disable:4800)
 
+#include <map>
 #include <ctime>
 #include <tuple>
 #include <mutex>
@@ -35,6 +36,7 @@
 #include <vector>
 #include <string>
 #include <limits>
+#include <cstdlib>
 #include <sstream>
 #include <fstream>
 #include <iostream>
@@ -163,9 +165,8 @@
 #include "InterSpec/EnergyCalPreserveWindow.h"
 #include "InterSpec/ReferencePhotopeakDisplay.h"
 
-#if( BUILD_AS_MCP_STDIO_SERVER )
 #include "InterSpec/SpectrumChartImage.h"
-#endif
+#include "InterSpec/ClientImageRasterizer.h"
 #include "InterSpec/LicenseAndDisclaimersWindow.h"
 
 
@@ -435,9 +436,14 @@ static const string LlmAssistantTabTitleKey(   "app-tab-llm-assistant" );
   /** Updates the spectrum's peak-fit prefs for a change of its DRF (unless the user set them in the
    GUI): the DRF's prefs are used, or if the DRF has none, prefs that came from the previous DRF are
    replaced by the defaults - so, e.g., a GADRAS detector's peak shape doesnt stay with the spectrum.
+   If the new prefs leave the detector type Unknown, the spectrum's current type is kept (unless a
+   previous DRF brought it), or else classified from the cached hint peaks of `samples` (fit to
+   `data`); with neither, it stays Unknown for the hint-peak search to classify when it finishes.
    Returns if the spectrum's prefs changed.
    */
-  bool update_peak_fit_prefs_for_drf( SpecMeas &meas, const DetectorPeakResponse *drf )
+  bool update_peak_fit_prefs_for_drf( SpecMeas &meas, const DetectorPeakResponse *drf,
+                                      const set<int> &samples,
+                                      const shared_ptr<const SpecUtils::Measurement> &data )
   {
     const shared_ptr<const PeakFitDetPrefs> meas_prefs = meas.peakFitDetPrefs();
     if( meas_prefs && (meas_prefs->m_source == PeakFitDetPrefs::LoadingSource::UserInputInGui) )
@@ -455,6 +461,35 @@ static const string LlmAssistantTabTitleKey(   "app-tab-llm-assistant" );
       prefs = default_peak_fit_prefs( meas );
     }
 
+    if( prefs && (prefs->m_det_type == PeakFitUtils::CoarseResolutionType::Unknown) )
+    {
+      // Keep the spectrum's type unless a previous DRF brought it; but re-applying the same DRF prefs
+      //  (the DRF-changed signal can fire more than once) keeps the type found for them before.
+      PeakFitUtils::CoarseResolutionType det_type = PeakFitUtils::CoarseResolutionType::Unknown;
+      if( meas_prefs )
+      {
+        PeakFitDetPrefs untyped_meas_prefs = *meas_prefs;
+        untyped_meas_prefs.m_det_type = PeakFitUtils::CoarseResolutionType::Unknown;
+        if( (meas_prefs->m_source != PeakFitDetPrefs::LoadingSource::FromDetectorPeakResponse)
+           || (untyped_meas_prefs == *prefs) )
+          det_type = meas_prefs->m_det_type;
+      }//if( meas_prefs )
+
+      const shared_ptr<const SpecMeas::PeakDeque> hint_peaks = meas.automatedSearchPeaks( samples );
+      if( (det_type == PeakFitUtils::CoarseResolutionType::Unknown) && hint_peaks && !hint_peaks->empty() )
+        det_type = PeakFitUtils::coarse_resolution_from_peaks( *hint_peaks, data );
+
+      if( det_type != PeakFitUtils::CoarseResolutionType::Unknown )
+      {
+        const shared_ptr<PeakFitDetPrefs> classified = make_shared<PeakFitDetPrefs>( *prefs );
+        classified->m_det_type = det_type;
+        // Prefs from a DRF keep their source, so a later DRF without prefs still replaces them.
+        if( classified->m_source != PeakFitDetPrefs::LoadingSource::FromDetectorPeakResponse )
+          classified->m_source = PeakFitDetPrefs::LoadingSource::FromSpectralData;
+        prefs = classified;
+      }
+    }//if( new prefs leave the detector type Unknown )
+
     if( !prefs || (meas_prefs && (*meas_prefs == *prefs)) )
       return false;
 
@@ -471,6 +506,8 @@ InterSpec::InterSpec()
     m_peakModel( nullptr ),
     m_spectrum( 0 ),
     m_timeSeries( 0 ),
+    m_clientImageRasterizer( nullptr ),
+    m_beingDestructed( false ),
     m_detectorToShowMenu( 0 ),
     m_mobileMenuButton(0),
     m_mobileBackButton(0),
@@ -679,10 +716,13 @@ InterSpec::InterSpec()
   }//if( no username )
 
   
+#if( BUILD_FOR_WEB_DEPLOYMENT )
+  // Web deployments keep a user per device type (as all builds did before database schema 16).
   if( app->isPhone() )
     username += "_phone";
   else if( app->isTablet() )
     username += "_tablet";
+#endif
 
 // Set up the session; open the database.
   m_sql.reset( new DataBaseUtils::DbSession() );
@@ -691,19 +731,30 @@ InterSpec::InterSpec()
   // Try to find the user in the database, if not, make a new entry
   {//begin interacting with DB
     DataBaseUtils::DbTransaction transaction( *m_sql );
+#if( BUILD_FOR_WEB_DEPLOYMENT )
     m_user = m_sql->session()->find< InterSpecUser >().where( "userName = ?" )
                          .bind( username ).limit(1).resultValue();
+#else
+    // One user for all device types; the database upgrade merged the "_phone"/"_tablet" users older
+    //  versions made, and if that has not happened, this picks the one last used.
+    m_user = InterSpecUser::findForLogin( *m_sql->session(), username );
+#endif
     
     if( m_user )
     {
       
     }else
     {
-      InterSpecUser::DeviceType type = InterSpecUser::Desktop;
+      // Only web deployments still make users per device type; elsewhere a user is for every device, so is
+      //  marked as a desktop one, so it is never taken for a per-device user older versions made (see
+      //  DataBaseVersionUpgrade::mergeDeviceSplitUsers).
+      InterSpecDeviceType type = InterSpecDeviceType::Desktop;
+#if( BUILD_FOR_WEB_DEPLOYMENT )
       if( app->isPhone() )
-        type = InterSpecUser::PhoneDevice;
+        type = InterSpecDeviceType::Phone;
       else if( app->isTablet() )
-        type = InterSpecUser::TabletDevice;
+        type = InterSpecDeviceType::Tablet;
+#endif
     
       m_user = m_sql->session()->add( std::make_unique<InterSpecUser>( username, type ) );
     }//if( m_user ) / else
@@ -912,10 +963,10 @@ InterSpec::InterSpec()
       {
         //The Edge WebView2 doesnt respect the "-webkit-app-region: drag" property, so we will
         //  do a workaround to have wxWidgets capture the mouse when titlebar is clicked on
-        const char* js = "function(el,evt){"
+        const string js = "function(el,evt){"
           // Make sure its left mouse button, and for `m_menuDiv`, make sure element clicked on was not a descendant (like a menu button)
           "if( (evt.button!==0) || (el.id !== evt.target.id)) return;"
-          "window.wx.postMessage('MouseDownInTitleBar');"
+          + wApp->javaScriptClass() + ".StartWindowDrag(evt);" // declared in InterSpecApp.cpp
           "evt.stopPropagation();"
           "evt.preventDefault();"
           "}";
@@ -946,11 +997,17 @@ InterSpec::InterSpec()
 #elif( BUILD_AS_WX_WIDGETS_APP )
         const string js = "function(){window.wx.postMessage('ToggleMaximizeWindow');}";
         maximizeIcon->clicked().connect(js);
-        // None of the below double-click events seem to work
-        appIcon->doubleClicked().connect(js);
-        dragRegion->doubleClicked().connect(js);
-        menuTitle->doubleClicked().connect(js);
-        m_menuDiv->doubleClicked().connect(js);
+        // On Windows none of the below double-click events seem to work (the mouse capture on
+        //  mousedown eats them); on Linux they do, so only the element double-clicked on reacts -
+        //  otherwise the event bubbling up to m_menuDiv would toggle maximization a second time.
+        const string dblclick_js = "function(el,evt){"
+          "if(el.id !== evt.target.id) return;"
+          "window.wx.postMessage('ToggleMaximizeWindow');"
+        "}";
+        appIcon->doubleClicked().connect(dblclick_js);
+        dragRegion->doubleClicked().connect(dblclick_js);
+        menuTitle->doubleClicked().connect(dblclick_js);
+        m_menuDiv->doubleClicked().connect(dblclick_js);
 #endif
       }
       else
@@ -1028,7 +1085,9 @@ InterSpec::InterSpec()
   //  browsers that support it (Chrome 125+, Safari/WKWebView 26+); in others (e.g., the macOS 12-15
   //  WKWebView) it still re-parents a popup into the nearest scrolling panel, which then clips it
   //  (see UnclipSuggestionPopups in js_inline/InterSpec.js).
+#if( WT_VERSION >= 0x040E0000 )
   if( !app->environment().positionAnchorSupported() )
+#endif
   {
     LOAD_JAVASCRIPT(wApp, "src/js_inline/InterSpec.js", "InterSpec", wtjsUnclipSuggestionPopups);
     doJavaScript( "Wt.WT.UnclipSuggestionPopups();" );
@@ -1038,6 +1097,9 @@ InterSpec::InterSpec()
   m_layout->setContentsMargins( 0, 0, 0, 0 );
   m_layout->setHorizontalSpacing( 0 );
   m_layout->setVerticalSpacing( 0 );
+
+  // Wt < 4.13.3 leaks 5px out of the bottom of the layout for the charts/tool-tabs splitter.
+  WidgetUtils::compensateRowHandleLeak( this );
 
   if( m_menuDiv )
     m_layout->addWidget( std::unique_ptr<WWidget>(m_menuDiv), m_layout->rowCount(), 0 );
@@ -1291,9 +1353,11 @@ InterSpec::InterSpec()
 #if( APPLY_OS_COLOR_THEME_FROM_JS && !BUILD_AS_OSX_APP && !BUILD_AS_ELECTRON_APP )
   // Wt reports the browsers preferred color scheme when the session starts, so the dark theme can be
   //  in the first render, instead of switched to once the page asks (see initOsColorThemeChangeDetect()).
+#if( WT_VERSION >= 0x040E0000 )
   const string preferredScheme = app->environment().preferredColorScheme();
   if( !preferredScheme.empty() )
     osThemeChange( preferredScheme );
+#endif
 #endif
 
 #if( APP_MENU_STATELESS_FIX )
@@ -1395,6 +1459,11 @@ InterSpec::~InterSpec() noexcept(true)
 #if( !BUILD_AS_UNIT_TEST_SUITE )
   Wt::log("info") << "Destructing InterSpec from session '" << (wApp ? wApp->sessionId() : string("")) << "'";
 #endif
+
+  // Fail any image requests in progress now, while the charts, LLM interface, etc. still exist, and
+  //  make sure no new rasterizer gets created by anything torn down below.
+  m_beingDestructed = true;
+  m_clientImageRasterizer.reset();
 
   // Signal any in-flight automated peak search workers to abort.  The SpecMeas
   //  objects may outlive this InterSpec (they're owned by SpecMeasManager and
@@ -1499,6 +1568,7 @@ InterSpec::~InterSpec() noexcept(true)
   AuxWindow::deleteAuxWindow( m_unitsConverter.get() );
   AuxWindow::deleteAuxWindow( m_fluxTool.get() );
   AuxWindow::deleteAuxWindow( m_makeDrfTool.get() );
+  AuxWindow::deleteAuxWindow( m_fileMetaInfoWindow.get() );
   AuxWindow::deleteAuxWindow( m_simpleActivityCalcWindow.get() );
   AuxWindow::deleteAuxWindow( m_helpWindow.get() );
   AuxWindow::deleteAuxWindow( m_useInfoWindow.get() );
@@ -1545,7 +1615,7 @@ InterSpec::~InterSpec() noexcept(true)
     m_fileManager->deleteSpectrumManager();
 
   // Backstop for every dialog the named teardowns above do not cover.  Most tool dialogs are
-  //  created *locally* with no member holding them (`SpecFileSummary`, the External RID warning,
+  //  created *locally* with no member holding them (the External RID warning, the Peak Editor,
   //  ...), yet their handlers capture an `InterSpec *` just the same - and since `AuxWindow::make`
   //  gives ownership to `wApp`, nothing else would ever destroy them.  Both factories register here
   //  via `WidgetUtils::trackSessionDialog`, so this catches those, and any window added in future.
@@ -1820,6 +1890,8 @@ void InterSpec::layoutSizeChanged( int w, int h )
         // The help window is kept open (it is often read alongside the app), just re-fit to the screen.
         if( m_helpWindow )
           m_helpWindow->refitPhoneFullScreen();
+        if( m_fileMetaInfoWindow )
+          m_fileMetaInfoWindow->refitPhoneFullScreen();
         if( m_licenseWindow )
           deleteLicenseAndDisclaimersWindow();
         if( m_useInfoWindow )
@@ -2791,7 +2863,7 @@ void InterSpec::handleRightClick( double energy, double counts,
                       peaks, refLines, detector, det_type, session_id, candidates, updater );
             };
             
-            io.boost::asio::io_service::post( worker );
+            boost::asio::post( io, worker );
           }//if( server )
         }//if( peak && m_rightClickNuclideSuggestMenu )
         
@@ -3715,7 +3787,9 @@ namespace
 }//namespace
 
 
-void InterSpec::saveStateToDb( Wt::Dbo::ptr<UserState> entry )
+std::vector<std::shared_ptr<SpecMeas>> InterSpec::saveStateToDb( Wt::Dbo::ptr<UserState> entry,
+                                   const std::vector<std::shared_ptr<SpectraFileHeader>> &otherFileHeaders,
+                                   const bool skipUnstorableOtherFiles )
 {
   if( !entry || (entry->user != m_user) || !m_user.session() )
     throw runtime_error( "Invalid input to saveStateToDb()" );
@@ -3724,14 +3798,86 @@ void InterSpec::saveStateToDb( Wt::Dbo::ptr<UserState> entry )
   //  auto-saved work, and end-of-session states always get their own new copies of the files.
   //  A state never writes to a file row that belongs to another state.
   const bool isHead = ((entry->stateType == UserState::kUserSaved) && !entry->snapshotTagParent);
-  
+
+  // A spectrum file to write to the database for this state, along with its serialization.
+  struct FileToWrite
+  {
+    std::shared_ptr<const SpecMeas> meas;
+    std::unique_ptr<UserFileInDbData> data;
+    long long int rolePrevId = -1;  //This states previous row for the same role (fg/bg/sec), if any
+    bool isOther = false;           //An other (not displayed) file of the state
+    Dbo::ptr<UserFileInDb> row;     //The row written to
+  };//struct FileToWrite
+
+  // Serialize the spectra before changing anything in the database, as this is what is most likely
+  //  to fail (e.g., a file too large to store); `Wt::Dbo` doesnt cleanly undo changes to already
+  //  persisted objects when a transaction is rolled back.
+  const auto serialize = []( const std::shared_ptr<const SpecMeas> &meas ) -> std::unique_ptr<UserFileInDbData> {
+    std::unique_ptr<UserFileInDbData> data = std::make_unique<UserFileInDbData>();
+    data->setFileData( meas, UserFileInDbData::sm_defaultSerializationFormat ); //throws if file too large
+    return data;
+  };//serialize lambda
+
+  // The other files are prepared first (and so before any database changes), so the errors about them
+  //  reach the user as-is.  Files not in memory are read back in from their temporary files.
+  vector<std::shared_ptr<SpecMeas>> otherFiles;
+  vector<std::unique_ptr<UserFileInDbData>> otherData;
+  const size_t numDisplayed = set<std::shared_ptr<SpecMeas>>{ m_dataMeasurement, m_backgroundMeasurement,
+                                                            m_secondDataMeasurement, nullptr }.size() - 1;
+  for( const std::shared_ptr<SpectraFileHeader> &header : otherFileHeaders )
+  {
+    if( !header )
+      continue;
+
+    std::shared_ptr<SpecMeas> meas;
+    try
+    {
+      meas = header->parseFile();
+    }catch( std::exception &e )
+    {
+      Wt::log("error") << "saveStateToDb(): failed to read in '" << header->displayName().toUTF8() << "': " << e.what();
+      if( !skipUnstorableOtherFiles )
+        throw runtime_error( WString::tr("db-err-other-file-unreadable")
+                              .arg( Wt::Utils::htmlEncode( header->displayName().toUTF8() ) ).toUTF8() );
+      continue;
+    }//try / catch
+
+    if( !meas || (meas == m_dataMeasurement) || (meas == m_secondDataMeasurement)
+       || (meas == m_backgroundMeasurement)
+       || (std::find( begin(otherFiles), end(otherFiles), meas ) != end(otherFiles)) )
+      continue;
+
+    // The cap is on the total number of files of the state (so a displayed file becoming an other file, e.g.,
+    //  by no longer showing a background, doesnt push an existing state over it).
+    if( (otherFiles.size() + numDisplayed) >= (3 + UserState::sm_maxOtherFiles) )
+    {
+      if( !skipUnstorableOtherFiles )
+        throw runtime_error( WString::tr("db-err-too-many-other-files")
+                              .arg( static_cast<int>(3 + UserState::sm_maxOtherFiles) ).toUTF8() );
+      Wt::log("info") << "saveStateToDb(): only saving the first " << UserState::sm_maxOtherFiles
+                      << " other files with the state.";
+      break;
+    }//if( too many other files )
+
+    try
+    {
+      otherData.push_back( serialize( meas ) );
+      otherFiles.push_back( meas );
+    }catch( FileToLargeForDbException &e )
+    {
+      if( !skipUnstorableOtherFiles )
+        throw;
+      Wt::log("info") << "saveStateToDb(): not saving '" << meas->filename() << "' with the state: " << e.what();
+    }//try / catch
+  }//for( loop over other files )
+
   // The file rows written to; if saving fails, we will discard our changes to these (and `entry`)
   vector<Dbo::ptr<UserFileInDb>> touchedRows;
   vector<Dbo::ptr<UserFileInDbData>> touchedData;
-  
+
   // The file rows this state used before, but no longer does; removed after the state is committed.
   vector<long long int> unusedRowIds;
-  
+
   const auto discardChanges = [&](){
     discardFailedDbChanges( entry );
     for( Dbo::ptr<UserFileInDb> &row : touchedRows )
@@ -3739,7 +3885,7 @@ void InterSpec::saveStateToDb( Wt::Dbo::ptr<UserState> entry )
     for( Dbo::ptr<UserFileInDbData> &data : touchedData )
       discardFailedDbChanges( data );
   };//discardChanges
-  
+
   try
   {
     syncAllToolStateToForegroundSpecMeas();
@@ -3747,64 +3893,137 @@ void InterSpec::saveStateToDb( Wt::Dbo::ptr<UserState> entry )
     const std::shared_ptr<const SpecMeas> foreground = measurment( SpecUtils::SpectrumType::Foreground );
     const std::shared_ptr<const SpecMeas> second = measurment( SpecUtils::SpectrumType::SecondForeground );
     const std::shared_ptr<const SpecMeas> background = measurment( SpecUtils::SpectrumType::Background );
-    
-    // Serialize the spectra before changing anything in the database, as this is what is most likely
-    //  to fail (e.g., a file too large to store); `Wt::Dbo` doesnt cleanly undo changes to already
-    //  persisted objects when a transaction is rolled back.
-    const auto serialize = []( const std::shared_ptr<const SpecMeas> &meas ) -> std::unique_ptr<UserFileInDbData> {
-      if( !meas )
-        return nullptr;
-      std::unique_ptr<UserFileInDbData> data = std::make_unique<UserFileInDbData>();
-      data->setFileData( meas, UserFileInDbData::sm_defaultSerializationFormat ); //throws if file too large
-      return data;
-    };//serialize lambda
-    
-    std::unique_ptr<UserFileInDbData> foreData = serialize( foreground );
-    std::unique_ptr<UserFileInDbData> secondData = (second != foreground) ? serialize( second ) : nullptr;
-    std::unique_ptr<UserFileInDbData> backData = ((background != foreground) && (background != second))
-                                                 ? serialize( background ) : nullptr;
-    
+
+    // The files to write: each distinct displayed file once (the same file may fill more than one
+    //  role), then the other files.
+    vector<FileToWrite> toWrite;
+    const auto addDisplayed = [&]( const std::shared_ptr<const SpecMeas> &meas, const int rolePrevId ){
+      for( const FileToWrite &f : toWrite )
+      {
+        if( f.meas == meas )
+          return;
+      }
+      FileToWrite f;
+      f.meas = meas;
+      f.data = serialize( meas );
+      f.rolePrevId = rolePrevId;
+      toWrite.push_back( std::move(f) );
+    };//addDisplayed lambda
+
+    if( foreground )
+      addDisplayed( foreground, entry->foregroundId );
+    if( second )
+      addDisplayed( second, entry->secondForegroundId );
+    if( background )
+      addDisplayed( background, entry->backgroundId );
+
+    for( size_t i = 0; i < otherFiles.size(); ++i )
+    {
+      FileToWrite f;
+      f.meas = otherFiles[i];
+      f.data = std::move( otherData[i] );
+      f.isOther = true;
+      toWrite.push_back( std::move(f) );
+    }//for( size_t i = 0; i < otherFiles.size(); ++i )
+
     DataBaseUtils::DbTransaction transaction( *m_sql );
     Wt::Dbo::Session &session = *m_sql->session();
-    
+
     // A new state (i.e., from "Store As...", "Tag...", or auto-saving) is only added to the database
     //  now, after the spectra were successfully serialized.
     if( !entry.session() )
       entry = session.add( entry );
-    
+
     entry.modify()->serializeTime = WDateTime::currentDateTime();
-    
+
     if( !entry->creationTime.isValid() )
       entry.modify()->creationTime = entry->serializeTime;
-    
+
     session.flush(); //Make sure `entry` has been assigned an id
-    
+
     const string sessionId = wApp ? wApp->sessionId() : string();
-    set<long long int> claimedIds; //The file rows written for this state
-    
-    // Returns this states previous file row, `prevId`, if it may be updated in place.
-    const auto ownedRow = [&]( const long long int prevId ) -> Dbo::ptr<UserFileInDb> {
-      if( !isHead || (prevId < 0) || claimedIds.count(prevId) )
-        return Dbo::ptr<UserFileInDb>();
-      
-      const Dbo::ptr<UserFileInDb> row = session.find<UserFileInDb>().where( "id = ?" ).bind( prevId ).resultValue();
-      if( !row || (row->user != m_user) )
-        return Dbo::ptr<UserFileInDb>();
-      
-      // Due to historical bugs, a row may be shared with another state; if so, we'll make a new row
-      if( UserFileInDb::numStatesUsingFile( session, prevId, entry.id() ) > 0 )
-        return Dbo::ptr<UserFileInDb>();
-      
-      return row;
-    };//ownedRow lambda
-    
-    // Writes `meas` (already serialized into `serialized`) to either this states previous row (if allowed),
-    //  or a new row
-    const auto writeSpectrum = [&]( const long long int prevId,
-                                    const std::shared_ptr<const SpecMeas> &meas,
-                                    std::unique_ptr<UserFileInDbData> &serialized ) -> Dbo::ptr<UserFileInDb> {
-      assert( meas && serialized );
-      Dbo::ptr<UserFileInDb> row = ownedRow( prevId );
+
+    // The rows this state used before: its displayed files, and its other files.
+    set<long long int> prevFileIds;
+    for( const int id : { entry->foregroundId, entry->backgroundId, entry->secondForegroundId } )
+    {
+      if( id >= 0 )
+        prevFileIds.insert( id );
+    }
+
+    {//begin get previous other files
+      // (Copied out, before any other queries are made, which could reset the collections statement.)
+      const vector<Dbo::ptr<UserFileInDb>> prevOther( entry->otherFiles.begin(), entry->otherFiles.end() );
+      for( const Dbo::ptr<UserFileInDb> &row : prevOther )
+        prevFileIds.insert( row.id() );
+    }//end get previous other files
+
+    // When explicitly storing a state, its previous rows (that only it uses) are rewritten in place: matched
+    //  to the files by UUID (as files may change roles; e.g., an other file is now the foreground), and
+    //  otherwise by role (e.g., a different file is now the background).  Everything else gets new rows.
+    set<long long int> keptIds; //Previous rows, of files that arent open, kept as they are
+    if( isHead )
+    {
+      vector<Dbo::ptr<UserFileInDb>> pool;
+      for( const long long int id : prevFileIds )
+      {
+        const Dbo::ptr<UserFileInDb> row = session.find<UserFileInDb>().where( "id = ?" ).bind( id ).resultValue();
+
+        // Due to historical bugs, a row may be shared with another state; if so, we'll make a new row
+        if( row && (row->user == m_user) && (UserFileInDb::numStatesUsingFile( session, id, entry.id() ) == 0) )
+          pool.push_back( row );
+      }//for( const long long int id : prevFileIds )
+
+      for( FileToWrite &f : toWrite )
+      {
+        const string uuid = f.meas->uuid().substr( 0, UserFileInDb::sm_maxUuidLength );
+        for( auto iter = begin(pool); !uuid.empty() && (iter != end(pool)); ++iter )
+        {
+          if( (*iter)->uuid == uuid )
+          {
+            f.row = *iter;
+            pool.erase( iter );
+            break;
+          }
+        }//for( loop over previous rows )
+      }//for( FileToWrite &f : toWrite )
+
+      for( FileToWrite &f : toWrite )
+      {
+        for( auto iter = begin(pool); !f.row && (f.rolePrevId >= 0) && (iter != end(pool)); ++iter )
+        {
+          if( iter->id() == f.rolePrevId )
+          {
+            f.row = *iter;
+            pool.erase( iter );
+            break;
+          }
+        }//for( loop over previous rows )
+      }//for( FileToWrite &f : toWrite )
+
+      // The rows left are of this states files that are not open now.  Only those the user removed from the
+      //  file manager are dropped from the state; any others (e.g., a file that failed to load, or was left
+      //  out of the auto-saved work or end-of-session state it was resumed from) are kept as they were last
+      //  stored, as other files of the state.
+      const map<long long int,set<string>>::const_iterator removed_pos = m_removedStateFileUuids.find( entry.id() );
+      for( Dbo::ptr<UserFileInDb> &row : pool )
+      {
+        if( (removed_pos != end(m_removedStateFileUuids)) && removed_pos->second.count( row->uuid ) )
+          continue;
+
+        if( row->otherFileOfState != entry )
+        {
+          touchedRows.push_back( row );
+          row.modify()->otherFileOfState = entry;
+        }
+        keptIds.insert( row.id() );
+      }//for( Dbo::ptr<UserFileInDb> &row : pool )
+    }//if( isHead )
+
+    // Writes a file (already serialized) to the row picked for it, or a new row
+    const auto writeSpectrum = [&]( FileToWrite &f ){
+      assert( f.meas && f.data );
+      Dbo::ptr<UserFileInDb> row = f.row;
       Dbo::ptr<UserFileInDbData> data;
       if( row )
       {
@@ -3816,58 +4035,67 @@ void InterSpec::saveStateToDb( Wt::Dbo::ptr<UserState> entry )
         row = session.add( std::make_unique<UserFileInDb>() );
       }
       touchedRows.push_back( row );
-      
-      row.modify()->setInfoForSaveState( *meas, m_user, sessionId );
-      
+
+      UserFileInDb * const rowobj = row.modify();
+      rowobj->setInfoForSaveState( *f.meas, m_user, sessionId );
+      if( f.isOther )
+        rowobj->otherFileOfState = entry;
+      else
+        rowobj->otherFileOfState.reset();
+
       if( data )
       {
         UserFileInDbData *dataobj = data.modify();
-        dataobj->gzipCompressed = serialized->gzipCompressed;
-        dataobj->fileFormat = serialized->fileFormat;
-        dataobj->fileData = std::move( serialized->fileData );
+        dataobj->gzipCompressed = f.data->gzipCompressed;
+        dataobj->fileFormat = f.data->fileFormat;
+        dataobj->fileData = std::move( f.data->fileData );
       }else
       {
-        serialized->fileInfo = row;
-        data = session.add( std::move(serialized) );
+        f.data->fileInfo = row;
+        data = session.add( std::move(f.data) );
       }
       touchedData.push_back( data );
-      
+
       session.flush(); //So `row.id()` is valid
-      claimedIds.insert( row.id() );
-      
-      return row;
+      f.row = row;
     };//writeSpectrum lambda
-    
-    Dbo::ptr<UserFileInDb> dbforeground, dbsecond, dbbackground;
-    if( foreground )
-      dbforeground = writeSpectrum( entry->foregroundId, foreground, foreData );
-    
-    if( second )
-      dbsecond = (second == foreground) ? dbforeground : writeSpectrum( entry->secondForegroundId, second, secondData );
-    
-    if( background )
+
+    set<long long int> claimedIds; //The file rows written for this state
+    for( FileToWrite &f : toWrite )
     {
-      if( background == foreground )
-        dbbackground = dbforeground;
-      else if( background == second )
-        dbbackground = dbsecond;
-      else
-        dbbackground = writeSpectrum( entry->backgroundId, background, backData );
-    }//if( background )
-    
-    const int prevFileIds[3] = { entry->foregroundId, entry->backgroundId, entry->secondForegroundId };
-    
-    entry.modify()->foregroundId = dbforeground ? static_cast<int>( dbforeground.id() ) : -1;
-    entry.modify()->backgroundId = dbbackground ? static_cast<int>( dbbackground.id() ) : -1;
-    entry.modify()->secondForegroundId = dbsecond ? static_cast<int>( dbsecond.id() ) : -1;
-    
-    // File rows this state used to own, but no longer uses, will be removed once this state is committed
-    for( const int oldId : prevFileIds )
+      writeSpectrum( f );
+      claimedIds.insert( f.row.id() );
+    }
+
+    const auto rowIdOf = [&toWrite]( const std::shared_ptr<const SpecMeas> &meas ) -> int {
+      for( const FileToWrite &f : toWrite )
+      {
+        if( meas && (f.meas == meas) )
+          return static_cast<int>( f.row.id() );
+      }
+      return -1;
+    };//rowIdOf lambda
+
+    entry.modify()->foregroundId = rowIdOf( foreground );
+    entry.modify()->backgroundId = rowIdOf( background );
+    entry.modify()->secondForegroundId = rowIdOf( second );
+
+    // File rows this state used to own, but no longer uses, will be removed once this state is committed;
+    //  a no-longer-used other file is unlinked from the state now, so the state wont keep it if that fails.
+    for( const long long int oldId : prevFileIds )
     {
-      if( (oldId >= 0) && !claimedIds.count(oldId)
-         && (std::find( begin(unusedRowIds), end(unusedRowIds), oldId ) == end(unusedRowIds)) )
-        unusedRowIds.push_back( oldId );
-    }//for( const int oldId : prevFileIds )
+      if( claimedIds.count(oldId) || keptIds.count(oldId) )
+        continue;
+
+      unusedRowIds.push_back( oldId );
+
+      Dbo::ptr<UserFileInDb> old = session.find<UserFileInDb>().where( "id = ?" ).bind( oldId ).resultValue();
+      if( old && (old->otherFileOfState == entry) )
+      {
+        touchedRows.push_back( old );
+        old.modify()->otherFileOfState.reset();
+      }
+    }//for( const long long int oldId : prevFileIds )
     
     
     {
@@ -4239,8 +4467,16 @@ void InterSpec::saveStateToDb( Wt::Dbo::ptr<UserState> entry )
       if( meas )
         meas->reset_modified();
     }
+
+    for( const std::shared_ptr<SpecMeas> &meas : otherFiles )
+      meas->reset_modified();
+
+    // The files the user removed are no longer part of the state
+    m_removedStateFileUuids.erase( entry.id() );
   }//if( isHead )
-}//void saveStateToDb( Wt::Dbo::ptr<UserState> entry )
+
+  return otherFiles;
+}//saveStateToDb(...)
 
 
 void InterSpec::loadStateFromDb( Wt::Dbo::ptr<UserState> entry )
@@ -4251,7 +4487,13 @@ void InterSpec::loadStateFromDb( Wt::Dbo::ptr<UserState> entry )
     throw runtime_error( "UserState was invalid" );
 
   UndoRedoManager::BlockUndoRedoInserts undo_blocker;
-  
+
+  // The states other (not displayed) files, once loaded; kept in memory until they are connected to the state.
+  vector<std::shared_ptr<SpecMeas>> otherFiles;
+
+  // Any files removed (by the user) from previously open states no longer matter.
+  m_removedStateFileUuids.clear();
+
   try
   {
     // Store current work to the database (if applicable).  We pass in `entry`, so if it is the
@@ -4373,7 +4615,6 @@ void InterSpec::loadStateFromDb( Wt::Dbo::ptr<UserState> entry )
     const set<int> foregroundNums = csvToInts( entry->foregroundSampleNumsCsvIds );
     const set<int> secondNums     = csvToInts( entry->secondForegroundSampleNumsCsvIds );
     const set<int> backgroundNums = csvToInts( entry->backgroundSampleNumsCsvIds );
-    const set<int> otherSamples   = csvToInts( entry->otherSpectraCsvIds );
     
     
 #if( InterSpec_PHONE_ROTATE_FOR_TABS )
@@ -4415,29 +4656,48 @@ void InterSpec::loadStateFromDb( Wt::Dbo::ptr<UserState> entry )
     }//if( foreground )
     
     
-    //Load the other spectra the user had opened.  Note that they were not
-    //  write protected so they may have been changed or removed
-    //...should check to make sure that they are lazily loaded, so as to not
-    //  waste to much CPU.
-    // TODO: this isnt currently saved when creating a state; should make it an option in the save-state dialog
-    for( const int id : otherSamples )
-    {
-      try
+    // Put the other files of the state (open, but not displayed, when it was saved) back into memory,
+    //  without displaying them.  A file that fails to load doesnt fail loading the state.
+    {//begin load other files
+      // (Copied out, before any other queries are made, which could reset the collections statement.)
+      Dbo::collection<Dbo::ptr<UserFileInDb>> otherQuery = entry->otherFiles.find().orderBy( "id" );
+      const vector<Dbo::ptr<UserFileInDb>> otherRows( otherQuery.begin(), otherQuery.end() );
+      
+      vector<string> failedFiles;
+      for( const Dbo::ptr<UserFileInDb> &dbfile : otherRows )
       {
-        Dbo::ptr<UserFileInDb> dbfile;
-        std::shared_ptr<SpecMeas> meas;
-        std::shared_ptr<SpectraFileHeader> header;
-        dbfile = m_sql->session()->find<UserFileInDb>().where( "id = ?" ).bind( id );
-        if( dbfile )
-          m_fileManager->setDbEntry( dbfile, header, meas, 0 );
-      }catch(...){}
-    }//for( const int id : otherSamples )
+        try
+        {
+          if( !dbfile || dbfile->filedata.empty() )
+            throw runtime_error( "missing from database" );
+          
+          std::shared_ptr<SpecMeas> meas;
+          std::shared_ptr<SpectraFileHeader> otherHeader;
+          m_fileManager->setDbEntry( dbfile, otherHeader, meas, false );
+          if( meas )
+            otherFiles.push_back( meas );
+        }catch( std::exception &e )
+        {
+          Wt::log("error") << "loadStateFromDb(): failed to load other file '"
+                           << (dbfile ? dbfile->filename : string()) << "': " << e.what();
+          failedFiles.push_back( dbfile ? dbfile->filename : string() );
+        }//try / catch
+      }//for( const Dbo::ptr<UserFileInDb> &dbfile : otherRows )
+      
+      if( !failedFiles.empty() )
+      {
+        string names;
+        for( const string &name : failedFiles )
+          names += (names.empty() ? "" : ", ") + Wt::Utils::htmlEncode( name );
+        passMessage( WString::tr("db-err-loading-other-files").arg( names ), WarningWidget::WarningMsgHigh );
+      }//if( !failedFiles.empty() )
+    }//end load other files
     
     //Load the ShieldingSourceModel
     //  20250303: for a long time (10 years?) we've just stored the ShieldingSourceModel as part of
     //            `SpecMeas`, and we arent doing a great job of actually loading the associated
     //            model, so lets just not.  I guess we could/should set `fitmodel->xmlData` to
-    //            `foreground->setShieldingSourceModel(...)`, but this would require testing I dont
+    //            `foreground->setToolState(...)`, but this would require testing I dont
     //            think I can do easily, so we'll just ignore this.
     //Dbo::ptr<ShieldingSourceModel> fitmodel;
     //if( entry->shieldSourceModelId >= 0 )
@@ -4944,8 +5204,15 @@ void InterSpec::loadStateFromDb( Wt::Dbo::ptr<UserState> entry )
     
     transaction.commit();
     
-    if( m_dataMeasurement )
-      m_dataMeasurement->setDbStateId( linkState ? linkState.id() : -1 );
+    // Every file of the state (displayed, or not) belongs to the state "Store" will update.
+    const long long int linkId = linkState ? linkState.id() : -1;
+    for( const std::shared_ptr<SpecMeas> &meas : { foreground, background, second } )
+    {
+      if( meas )
+        meas->setDbStateId( linkId );
+    }
+    for( const std::shared_ptr<SpecMeas> &meas : otherFiles )
+      meas->setDbStateId( linkId );
     
     updateSaveWorkspaceMenu();
     
@@ -4956,6 +5223,8 @@ void InterSpec::loadStateFromDb( Wt::Dbo::ptr<UserState> entry )
   {
     if( m_dataMeasurement )
       m_dataMeasurement->setDbStateId( -1 );
+    for( const std::shared_ptr<SpecMeas> &meas : otherFiles )
+      meas->setDbStateId( -1 );
     
     updateSaveWorkspaceMenu();
     cerr << "\n\n\n\nloadStateFromDb(...) caught: " << e.what() << endl;
@@ -4992,10 +5261,123 @@ long long int InterSpec::currentAppStateDbId()
 
 void InterSpec::resetCurrentAppStateDbId()
 {
+  const long long int stateId = currentAppStateDbId();
   if( m_dataMeasurement )
     m_dataMeasurement->setDbStateId( -1 );
-  updateSaveWorkspaceMenu();
+  disconnectFilesFromState( stateId ); //Also updates the menu
 }//void resetCurrentAppStateDbId()
+
+
+std::vector<std::shared_ptr<SpectraFileHeader>> InterSpec::nonDisplayedFiles()
+{
+  vector<std::shared_ptr<SpectraFileHeader>> answer;
+  SpectraFileModel * const model = m_fileManager ? m_fileManager->model() : nullptr;
+  if( !model )
+    return answer;
+  
+  const int nrows = model->rowCount();
+  for( int row = 0; row < nrows; ++row )
+  {
+    const std::shared_ptr<SpectraFileHeader> header = model->fileHeader( row );
+    if( !header )
+      continue;
+    
+    const std::shared_ptr<SpecMeas> meas = header->measurementIfInMemory();
+    if( meas && ((meas == m_dataMeasurement) || (meas == m_backgroundMeasurement)
+                 || (meas == m_secondDataMeasurement)) )
+      continue;
+    
+    answer.push_back( header );
+  }//for( int row = 0; row < nrows; ++row )
+  
+  return answer;
+}//nonDisplayedFiles()
+
+
+std::vector<std::shared_ptr<SpectraFileHeader>> InterSpec::stateMemberFiles( const long long int stateId )
+{
+  vector<std::shared_ptr<SpectraFileHeader>> answer;
+  if( stateId < 0 )
+    return answer;
+  
+  for( const std::shared_ptr<SpectraFileHeader> &header : nonDisplayedFiles() )
+  {
+    if( header->dbStateId() == stateId )
+      answer.push_back( header );
+  }
+  
+  return answer;
+}//stateMemberFiles(...)
+
+
+void InterSpec::disconnectFilesFromState( const long long int stateId )
+{
+  SpectraFileModel * const model = (m_fileManager && (stateId >= 0)) ? m_fileManager->model() : nullptr;
+  const int nrows = model ? model->rowCount() : 0;
+  for( int row = 0; row < nrows; ++row )
+  {
+    const std::shared_ptr<SpectraFileHeader> header = model->fileHeader( row );
+    if( header && (header->dbStateId() == stateId) )
+      header->setDbStateId( -1 );
+  }//for( int row = 0; row < nrows; ++row )
+  
+  for( const std::shared_ptr<SpecMeas> &meas : { m_dataMeasurement, m_backgroundMeasurement, m_secondDataMeasurement } )
+  {
+    if( meas && (stateId >= 0) && (meas->dbStateId() == stateId) )
+      meas->setDbStateId( -1 );
+  }
+  
+  updateSaveWorkspaceMenu();
+}//void disconnectFilesFromState( const long long int stateId )
+
+
+void InterSpec::stateFileRemoved( const std::shared_ptr<SpectraFileHeader> &header )
+{
+  const long long int stateId = header ? header->dbStateId() : -1;
+  if( (stateId >= 0) && !header->m_uuid.empty() )
+    m_removedStateFileUuids[stateId].insert( header->m_uuid );
+}//void stateFileRemoved( const std::shared_ptr<SpectraFileHeader> &header )
+
+
+void InterSpec::setStateMembership( const long long int stateId,
+                                    const std::vector<std::shared_ptr<SpecMeas>> &savedOtherFiles,
+                                    const long long int previousStateId )
+{
+  vector<std::shared_ptr<SpecMeas>> saved = savedOtherFiles;
+  for( const std::shared_ptr<SpecMeas> &meas : { m_dataMeasurement, m_backgroundMeasurement, m_secondDataMeasurement } )
+  {
+    if( meas )
+      saved.push_back( meas );
+  }
+  
+  // The states the files belonged to, before this save
+  set<long long int> formerStates;
+  if( previousStateId >= 0 )
+    formerStates.insert( previousStateId );
+  for( const std::shared_ptr<SpecMeas> &meas : saved )
+  {
+    if( meas->dbStateId() >= 0 )
+      formerStates.insert( meas->dbStateId() );
+  }
+  formerStates.erase( stateId );
+  
+  for( const std::shared_ptr<SpecMeas> &meas : saved )
+    meas->setDbStateId( stateId );
+  
+  if( !formerStates.empty() )
+  {
+    SpectraFileModel * const model = m_fileManager ? m_fileManager->model() : nullptr;
+    const int nrows = model ? model->rowCount() : 0;
+    for( int row = 0; row < nrows; ++row )
+    {
+      const std::shared_ptr<SpectraFileHeader> header = model->fileHeader( row );
+      if( header && formerStates.count( header->dbStateId() ) )
+        header->setDbStateId( -1 );
+    }//for( int row = 0; row < nrows; ++row )
+  }//if( !formerStates.empty() )
+  
+  updateSaveWorkspaceMenu();
+}//void setStateMembership(...)
 
 
 Wt::Dbo::ptr<UserState> InterSpec::connectedUserState()
@@ -5897,7 +6279,8 @@ void InterSpec::handlePeakInfoClose()
 #if( USE_DB_TO_STORE_SPECTRA )
 void InterSpec::finishStoreStateInDb( const WString &name,
                                       const WString &desc,
-                                      Dbo::ptr<UserState> parent )
+                                      Dbo::ptr<UserState> parent,
+                                      const std::vector<std::shared_ptr<SpectraFileHeader>> &otherFiles )
 {
   if( name.empty() )
   {
@@ -5908,6 +6291,11 @@ void InterSpec::finishStoreStateInDb( const WString &name,
   
   Dbo::ptr<UserState> answer;
   
+  // The state we were connected to before; for "Store As...", its files we dont save with the new state will
+  //  no longer belong to it (see #setStateMembership).
+  const long long int previousStateId = currentAppStateDbId();
+  vector<std::shared_ptr<SpecMeas>> savedOtherFiles;
+  
   try
   {
     {//Making sure we get the main parent
@@ -5916,6 +6304,9 @@ void InterSpec::finishStoreStateInDb( const WString &name,
         parent = parent->snapshotTagParent;
       transaction.commit();
     }
+    
+    // A tag gets the other open files of its parent state, so loading it gives the state as it was.
+    const vector<std::shared_ptr<SpectraFileHeader>> toSave = parent ? stateMemberFiles( parent.id() ) : otherFiles;
     
     std::unique_ptr<UserState> state = std::make_unique<UserState>();
     state->user = m_user;
@@ -5928,7 +6319,7 @@ void InterSpec::finishStoreStateInDb( const WString &name,
     // `saveStateToDb` adds the state to the database only once everything has been successfully
     //  serialized, and if saving fails, the state isnt left in the database.
     answer = Dbo::ptr<UserState>( std::move(state) );
-    saveStateToDb( answer );
+    savedOtherFiles = saveStateToDb( answer, toSave, false );
   }catch( FileToLargeForDbException &e )
   {
     passMessage( e.message(), WarningWidget::WarningMsgHigh );
@@ -5947,7 +6338,8 @@ void InterSpec::finishStoreStateInDb( const WString &name,
     const char *stateQueryTxt = "A.InterSpecUser_id = ? AND A.StateType = ? AND A.SnapshotTagParent_id IS NULL";
     query = m_sql->session()->query<Dbo::ptr<UserFileInDb>>(
               "SELECT ufd FROM UserFileInDb ufd"
-              " LEFT JOIN UserState us ON ufd.id IN (us.ForegroundId, us.BackgroundId, us.SecondForegroundId)"
+              " LEFT JOIN UserState us ON (ufd.id IN (us.ForegroundId, us.BackgroundId, us.SecondForegroundId)"
+              "                            OR us.id = ufd.OtherFileOfState_id)"
               " WHERE us.id IS NULL AND ufd.IsPartOfSaveState = 1 AND ufd.InterSpecUser_id = ?" ).bind( m_user.id() );
     
     const size_t num_dangling = query.size();
@@ -5975,18 +6367,22 @@ void InterSpec::finishStoreStateInDb( const WString &name,
   
   if( parent )
   {
+    // Names are user text, shown in an XHTML message: escape them (a '&' would otherwise not parse).
     WString msg = WString::tr("db-new-tag");
-    passMessage( msg.arg(name).arg(parent.get()->name), WarningWidget::WarningMsgInfo );
+    passMessage( msg.arg( Wt::Utils::htmlEncode(name) ).arg( Wt::Utils::htmlEncode(parent.get()->name) ),
+                 WarningWidget::WarningMsgInfo );
   }else
   {
     WString msg = WString::tr("db-new-snapshot");
-    passMessage( msg.arg(name), WarningWidget::WarningMsgSave );
+    passMessage( msg.arg( Wt::Utils::htmlEncode(name) ), WarningWidget::WarningMsgSave );
   }
   
-  // Connect to the new state; for a new tag, we stay connected to its parent state
-  if( m_dataMeasurement )
-    m_dataMeasurement->setDbStateId( parent ? parent.id() : answer.id() );
-  updateSaveWorkspaceMenu();
+  // Connect to the new state; for a new tag, we stay connected to its parent state (and the files
+  //  belonging to it are unchanged).
+  if( parent )
+    updateSaveWorkspaceMenu();
+  else
+    setStateMembership( answer.id(), savedOtherFiles, previousStateId );
 }//void finishStoreStateInDb()
 
 
@@ -6443,8 +6839,10 @@ void InterSpec::stateSave()
   
   try
   {
-    saveStateToDb( state );
-    passMessage( WString::tr("db-updated-state").arg( state->name ), WarningWidget::WarningMsgSave );
+    // Saves the states other files that are still open; any the user has closed are no longer part of it.
+    const vector<std::shared_ptr<SpecMeas>> saved = saveStateToDb( state, stateMemberFiles( state.id() ), false );
+    setStateMembership( state.id(), saved, state.id() );
+    passMessage( WString::tr("db-updated-state").arg( Wt::Utils::htmlEncode( state->name ) ), WarningWidget::WarningMsgSave );
   }catch( FileToLargeForDbException &e )
   {
     passMessage( e.message(), WarningWidget::WarningMsgHigh );
@@ -6465,37 +6863,92 @@ void InterSpec::stateSaveAs()
   window->finished().connect( window, [window](){ AuxWindow::deleteAuxWindow( window ); } );
   window->setClosable( false );
   window->disableCollapse(); //Not sure why the property flags dont get this
-  WGridLayout *layout = window->stretcher();
-    
-  WLineEdit *edit = new WLineEdit();
+  
+  // The contents are laid out with CSS (not a WGridLayout), so the dialog grows when the list of other
+  //  files is shown.
+  WContainerWidget *contents = window->contents();
+  contents->addStyleClass( "StoreStateAs" );
+  
+  WContainerWidget *fields = contents->addNew<WContainerWidget>();
+  fields->addStyleClass( "StoreStateAsFields" );
+  
+  fields->addNew<WText>( WString::tr("Name") );
+  WLineEdit *edit = fields->addNew<WLineEdit>();
   edit->setPlaceholderText( WString::tr("db-name-empty-txt") );
   
 #if( BUILD_AS_OSX_APP || IOS )
   edit->setAttributeValue( "autocorrect", "off" );
   edit->setAttributeValue( "spellcheck", "off" );
 #endif
-
   
-  WText *label = new WText( WString::tr("Name") );
-  layout->addWidget( std::unique_ptr<WWidget>(label), 2, 0 );
-  layout->addWidget( std::unique_ptr<WWidget>(edit), 2, 1 );
-
   if( !!m_dataMeasurement && m_dataMeasurement->filename().size() )
     edit->setText( m_dataMeasurement->filename() );
-
-  WTextArea *summary = new WTextArea();
-  label = new WText( WString::tr("Desc.") );
+  
+  fields->addNew<WText>( WString::tr("Desc.") );
+  WTextArea *summary = fields->addNew<WTextArea>();
   summary->setPlaceholderText( WString::tr("db-dec-empty-txt") );
-  layout->addWidget( std::unique_ptr<WWidget>(label), 3, 0 );
-  layout->addWidget( std::unique_ptr<WWidget>(summary), 3, 1 );
-
-  layout->setColumnStretch( 1, 1 );
-  layout->setRowStretch( 3, 1 );
-
-  label = new WText( WString::tr("db-dec-export-msg") );
+  
+  WText *label = contents->addNew<WText>( WString::tr("db-dec-export-msg") );
   label->setInline( false );
-  label->setTextAlignment( Wt::AlignmentFlag::Center );
-  layout->addWidget( std::unique_ptr<WWidget>(label), 4, 1 );
+  label->addStyleClass( "StoreStateAsMsg" );
+  
+  // Optionally also save the other open (not displayed) files with the state.  If we are connected to a
+  //  state that has other files, start with exactly those selected, so storing keeps the group together;
+  //  otherwise the option starts off, with all files selected once it is turned on.
+  typedef std::pair<WCheckBox *, std::weak_ptr<SpectraFileHeader>> FileCheckBox_t;
+  auto fileCheckBoxes = std::make_shared<vector<FileCheckBox_t>>();
+  WCheckBox *saveOthersCb = nullptr;
+  
+  const vector<std::shared_ptr<SpectraFileHeader>> others = nonDisplayedFiles();
+  if( !others.empty() )
+  {
+    const vector<std::shared_ptr<SpectraFileHeader>> members = stateMemberFiles( currentAppStateDbId() );
+    
+    saveOthersCb = contents->addNew<WCheckBox>( WString::tr("db-save-other-files-cb").arg( static_cast<int>(others.size()) ) );
+    saveOthersCb->setInline( false );
+    saveOthersCb->setToolTip( WString::tr("db-save-other-files-tt") );
+    saveOthersCb->setChecked( !members.empty() );
+    
+    WContainerWidget *filesDiv = contents->addNew<WContainerWidget>();
+    filesDiv->addStyleClass( "StoreOtherFiles" );
+    filesDiv->setHidden( members.empty() );
+    
+    if( others.size() > 1 )
+    {
+      WContainerWidget *btnsDiv = filesDiv->addNew<WContainerWidget>();
+      btnsDiv->addStyleClass( "StoreOtherFilesBtns" );
+      WPushButton *allBtn = btnsDiv->addNew<WPushButton>( WString::tr("db-other-files-all") );
+      allBtn->addStyleClass( "LinkBtn" );
+      WPushButton *noneBtn = btnsDiv->addNew<WPushButton>( WString::tr("db-other-files-none") );
+      noneBtn->addStyleClass( "LinkBtn" );
+      
+      const auto setAll = [fileCheckBoxes]( const bool checked ){
+        for( const FileCheckBox_t &cb : *fileCheckBoxes )
+          cb.first->setChecked( checked );
+      };
+      allBtn->clicked().connect( std::bind( setAll, true ) );
+      noneBtn->clicked().connect( std::bind( setAll, false ) );
+    }//if( others.size() > 1 )
+    
+    WContainerWidget *listDiv = filesDiv->addNew<WContainerWidget>();
+    listDiv->addStyleClass( "StoreOtherFilesList" );
+    for( const std::shared_ptr<SpectraFileHeader> &header : others )
+    {
+      const int nsamples = header->numSamples();
+      const WString txt = (nsamples > 1) ? WString::tr("db-other-file-label").arg( header->displayName() ).arg( nsamples )
+                                         : header->displayName();
+      WCheckBox *cb = listDiv->addNew<WCheckBox>( txt ); //Plain text, as the name is user data
+      cb->setInline( false );
+      cb->setChecked( members.empty()
+                      || (std::find( begin(members), end(members), header ) != end(members)) );
+      fileCheckBoxes->push_back( FileCheckBox_t{ cb, header } );
+    }//for( const std::shared_ptr<SpectraFileHeader> &header : others )
+    
+    saveOthersCb->changed().connect( [saveOthersCb, filesDiv, window](){
+      filesDiv->setHidden( !saveOthersCb->isChecked() );
+      window->resizeToFitOnScreen();
+    } );
+  }//if( !others.empty() )
   
   WPushButton *closeButton = window->addCloseButtonToFooter( WString::tr("Cancel"));
   closeButton->clicked().connect( window, [window](){ AuxWindow::deleteAuxWindow( window ); } );
@@ -6504,7 +6957,20 @@ void InterSpec::stateSaveAs()
   WidgetUtils::applyButtonRole( save, WidgetUtils::ButtonRole::Affirm );
   save->setIcon( "InterSpec_resources/images/disk2.png" );
 
-  save->clicked().connect( this, [this, edit, summary, window](){ stateSaveAsFinish( edit, summary, window ); } );
+  save->clicked().connect( this, [this, edit, summary, window, saveOthersCb, fileCheckBoxes](){
+    vector<std::shared_ptr<SpectraFileHeader>> otherFiles;
+    if( saveOthersCb && saveOthersCb->isChecked() )
+    {
+      for( const FileCheckBox_t &cb : *fileCheckBoxes )
+      {
+        const std::shared_ptr<SpectraFileHeader> header = cb.second.lock();
+        if( header && cb.first->isChecked() )
+          otherFiles.push_back( header );
+      }
+    }//if( saving other files )
+    
+    stateSaveAsFinish( edit, summary, window, otherFiles );
+  } );
 
   window->setMinimumSize(WLength(450), WLength(250));
 
@@ -6604,7 +7070,8 @@ void InterSpec::stateSaveTagFinish( WLineEdit *nameedit, AuxWindow *window )
 
 void InterSpec::stateSaveAsFinish( WLineEdit *nameedit,
                                       WTextArea *descriptionarea,
-                                      AuxWindow *window )
+                                      AuxWindow *window,
+                                      const std::vector<std::shared_ptr<SpectraFileHeader>> &otherFiles )
 {
   // Note: `finishStoreStateInDb(...)` --> `saveStateToDb(...)` will create new database entries for
   //  the spectrum files of the new state - it never writes to entries of other states.
@@ -6613,7 +7080,7 @@ void InterSpec::stateSaveAsFinish( WLineEdit *nameedit,
   const WString name = nameedit->text();
   const WString description = descriptionarea ? descriptionarea->text() : WString();
   
-  finishStoreStateInDb( name, description, Dbo::ptr<UserState>() );
+  finishStoreStateInDb( name, description, Dbo::ptr<UserState>(), otherFiles );
     
   //close window
   AuxWindow::deleteAuxWindow(window);
@@ -6659,9 +7126,21 @@ void InterSpec::saveStateAtForegroundChange( const bool doAsync, const long long
       saveRelActAutoStateToForegroundSpecMeas();
 #endif
       
-      // We will only save a state if the foreground file has been modified since it was stored, or last
-      //  auto-saved; we wont remove any previous auto-saved work, until we have saved newer work.
-      if( m_dataMeasurement->modified() )
+      // The states other files that are open; work on them (e.g., while they were the foreground) is
+      //  saved with the state too.  (A file that was removed from memory, and read back in, no longer
+      //  knows it was modified - but its changes are saved whenever the foreground changes.)
+      const vector<std::shared_ptr<SpectraFileHeader>> members = stateMemberFiles( parentState.id() );
+      bool memberModified = false;
+      for( const std::shared_ptr<SpectraFileHeader> &header : members )
+      {
+        const std::shared_ptr<SpecMeas> meas = header->measurementIfInMemory();
+        memberModified = memberModified || (meas && meas->modified());
+      }
+      
+      // We will only save a state if the foreground file (or other files of the state) has been modified
+      //  since it was stored, or last auto-saved; we wont remove any previous auto-saved work, until we
+      //  have saved newer work.
+      if( m_dataMeasurement->modified() || memberModified )
       {
         vector<Dbo::ptr<UserState>> prevAutoSaved;
         {//begin interaction with database
@@ -6686,9 +7165,10 @@ void InterSpec::saveStateAtForegroundChange( const bool doAsync, const long long
         state->description = desc;
         state->snapshotTagParent = parentState;
         
-        // Added to the database by `saveStateToDb`, only if saving succeeds (otherwise throws)
+        // Added to the database by `saveStateToDb`, only if saving succeeds (otherwise throws).  An other
+        //  file too large for the database is left out, rather than keeping all the work from being saved.
         Wt::Dbo::ptr<UserState> dbstate( std::move(state) );
-        saveStateToDb( dbstate );
+        const vector<std::shared_ptr<SpecMeas>> savedMembers = saveStateToDb( dbstate, members, true );
         
         // The current work is now saved in the database (as the auto-saved work of the connected
         //  state), so mark the files as unmodified, so we wont save the same work again (e.g., when the
@@ -6698,6 +7178,8 @@ void InterSpec::saveStateAtForegroundChange( const bool doAsync, const long long
           if( meas )
             meas->reset_modified();
         }
+        for( const std::shared_ptr<SpecMeas> &meas : savedMembers )
+          meas->reset_modified();
         
         // Now that newer work is saved, remove the previous auto-saved work; a failure here just
         //  leaves the older work in the database.
@@ -6849,9 +7331,12 @@ void InterSpec::saveStateForEndOfSession()
     state->description = desc;
     state->snapshotTagParent = parentState;
     
-    // Added to the database by `saveStateToDb`, only if saving succeeds (otherwise throws)
+    // Added to the database by `saveStateToDb`, only if saving succeeds (otherwise throws).  When connected
+    //  to a state, its other open files are saved too (so resuming the session brings them back).
+    const vector<std::shared_ptr<SpectraFileHeader>> members = parentState ? stateMemberFiles( parentState.id() )
+                                                     : vector<std::shared_ptr<SpectraFileHeader>>{};
     Wt::Dbo::ptr<UserState> dbstate( std::move(state) );
-    saveStateToDb( dbstate );
+    saveStateToDb( dbstate, members, true );
 
     Wt::log("debug") << "Saved end of session app state to database";
   }catch( std::exception &e )
@@ -8019,6 +8504,15 @@ void InterSpec::addViewMenu( WWidget *parent )
   m_showMultimedia->triggered().connect( this, [this](){ showMultimedia( SpecUtils::SpectrumType::Foreground ); } );
   HelpSystem::attachToolTipOn( m_showMultimedia, WString::tr("app-mi-tt-view-img"), showToolTips );
   m_showMultimedia->disable();
+
+  PopupDivMenuItem *fileMetaItem = m_displayOptionsPopupDiv->addMenuItem( WString::tr("app-mi-view-file-meta"), "" );
+  fileMetaItem->triggered().connect( this, [this](){ showFileMetaInfoTool( SpecUtils::SpectrumType::Foreground ); } );
+  HelpSystem::attachToolTipOn( fileMetaItem, WString::tr("app-mi-tt-view-file-meta"), showToolTips );
+  fileMetaItem->setDisabled( !m_dataMeasurement );
+  displayedSpectrumChanged().connect( fileMetaItem, [this,fileMetaItem]( SpecUtils::SpectrumType,
+                                     std::shared_ptr<SpecMeas>, std::set<int>, std::vector<std::string> ){
+    fileMetaItem->setDisabled( !m_dataMeasurement );
+  } );
   
   m_featureMarkerMenuItem = m_displayOptionsPopupDiv->addMenuItem( WString::tr("app-mi-view-feature-markers"), "", true );
   HelpSystem::attachToolTipOn( m_featureMarkerMenuItem, WString::tr("app-mi-tt-view-feature-markers"),
@@ -8566,7 +9060,19 @@ void InterSpec::finishHardBackgroundSub( std::shared_ptr<bool> truncate_neg, std
              << e.what() << endl;
       }//try / catch to fit peaks
     }//if( we need to refit peaks )
-    
+
+    // Carry over the analysis tool states the displayed foreground samples use (saving any changes
+    //  first), as the background subtracted spectrum continues the same analysis.
+    syncToolStatesToForegroundSpecMeas();
+    const set<int> &fore_samples = displayedSamples( SpecUtils::SpectrumType::Foreground );
+    for( int i = 0; i < static_cast<int>(SpecMeas::ToolState::NumToolStates); ++i )
+    {
+      const SpecMeas::ToolState type = static_cast<SpecMeas::ToolState>( i );
+      const shared_ptr<const rapidxml::xml_document<char>> state = m_dataMeasurement->toolState( type, fore_samples );
+      if( state && state->first_node() )
+        newmeas->setToolState( type, {newspec->sample_number()}, SampleKeyedToolStates::cloneToDoc( state->first_node() ) );
+    }//for( loop over tool types )
+
     // Get rid of the previously displayed background if there was one
     setSpectrum( nullptr, {}, SpecUtils::SpectrumType::Background, {} );
     
@@ -9210,50 +9716,163 @@ void InterSpec::saveChartToImg( const bool spectrum, const bool asPng )
 }//saveSpectrumToPng()
 
 
-#if( BUILD_AS_MCP_STDIO_SERVER )
 namespace
 {
-  /** Renders a chart image server-side, and gives it to `callback` as the browser capture would:
-   (base64 data, mime type, width, height), or empty data on failure.
-   */
-  void render_chart_image( const std::string &format, const int maxLongestSide,
-                           std::function<void(std::string, std::string, int, int)> callback,
-                           const std::function<void( Wt::WPaintDevice & )> &paint )
+  /** The developer switch documented at InterSpec::renderPaintedImage: "", "server", or "browser". */
+  std::string dev_chart_image_path()
   {
-    // About the size of the chart in a desktop window; scaled down to `maxLongestSide`.
+    const char * const value = std::getenv( "INTERSPEC_CHART_IMAGE_PATH" );
+    return value ? std::string( value ) : std::string();
+  }
+
+
+  /** If the chart captures should be drawn on the server rather than captured from the D3 charts:
+   always in builds with no browser, else only by the developer switch.
+   */
+  bool paint_chart_images()
+  {
+#if( NO_WT_HTTP_SERVER )
+    return true;
+#else
+    const std::string path = dev_chart_image_path();
+    return (path == "server") || (path == "browser");
+#endif
+  }//paint_chart_images()
+
+
+  /** The size of a server-drawn chart: about that of the chart in a desktop window, scaled down to
+   `maxLongestSide` (if positive).
+   */
+  std::pair<int,int> painted_chart_size( const int maxLongestSide )
+  {
     int width = 1200, height = 600;
     if( (maxLongestSide > 0) && (maxLongestSide < width) )
     {
       height = std::max( 1, (height * maxLongestSide) / width );
       width = maxLongestSide;
     }
+    return { width, height };
+  }//painted_chart_size(...)
 
-    const std::string mime = (format == "jpeg") ? "image/jpeg" : "image/png";
+
+  /** The color around a server-drawn chart: the theme's chart margin color, else its chart
+   background, else white.
+   */
+  WColor chart_image_background( const ColorTheme *theme )
+  {
+    if( theme && !theme->spectrumChartMargins.isDefault() )
+      return theme->spectrumChartMargins;
+    if( theme && !theme->spectrumChartBackground.isDefault() )
+      return theme->spectrumChartBackground;
+    return WColor( 255, 255, 255 );
+  }//chart_image_background(...)
+}//namespace
+
+
+ClientImageRasterizer *InterSpec::clientImageRasterizer()
+{
+  if( m_beingDestructed )
+    return nullptr;
+
+  if( !m_clientImageRasterizer )
+    m_clientImageRasterizer = std::make_unique<ClientImageRasterizer>();
+  return m_clientImageRasterizer.get();
+}//clientImageRasterizer()
+
+
+void InterSpec::renderPaintedImage( const int width, const int height, const std::string &format,
+                                    const Wt::WColor &background,
+                                    std::function<void( Wt::WPaintDevice & )> paint,
+                                    SpectrumChartImage::ImageCallback callback )
+{
+  if( !callback )
+    throw std::logic_error( "renderPaintedImage: no callback" );
+
+  const auto fail = [&callback]( const std::string &message ){
+    SpectrumChartImage::ImageResult result;
+    result.error = message;
+    callback( std::move( result ) );
+  };
+
+  if( !paint || (width <= 0) || (height <= 0) )
+  {
+    fail( "Invalid image request." );
+    return;
+  }
+
+  // A raster renderer draws on the server, right here.  (The callback is called outside the try, so
+  //  an exception from it can not lead to a second call.)
+  const bool skip_renderer = (dev_chart_image_path() == "browser");
+  if( (format != "svg") && SpectrumChartImage::canRenderRaster() && !skip_renderer )
+  {
+    std::optional<SpectrumChartImage::ImageResult> rendered;
     try
     {
-      const std::string image = SpectrumChartImage::renderImage( width, height, format, paint );
-      callback( Wt::Utils::base64Encode( image, false ), mime, width, height );
+      const std::string image = SpectrumChartImage::renderImage( width, height, format, paint, background );
+
+      rendered.emplace();
+      rendered->base64 = Wt::Utils::base64Encode( image, false );
+      rendered->mime_type = (format == "jpeg") ? "image/jpeg" : "image/png";
+      rendered->width = width;
+      rendered->height = height;
     }catch( std::exception &e )
     {
-      Wt::log("error") << "Rendering a chart image failed: " << e.what();
-      callback( std::string(), std::string(), 0, 0 );
+      // E.g., Direct2D refusing to start on this thread; the browser may still be able to.
+      Wt::log("error") << "Rendering a " << format << " image on the server failed: " << e.what();
+      if( !ClientImageRasterizer::clientUnavailableReason().empty() )
+      {
+        fail( std::string( "Rendering the image failed: " ) + e.what() );
+        return;
+      }
+    }//try / catch
+
+    if( rendered )
+    {
+      callback( std::move( *rendered ) );
+      return;
     }
-  }//render_chart_image(...)
-}//namespace
-#endif //BUILD_AS_MCP_STDIO_SERVER
+  }//if( the server can draw this )
+
+  // SVG, either as requested, or for the browser to rasterize; both go through the rasterizer, so
+  //  they get the same checks and font default (an "svg" result needs no browser).
+  ClientImageRasterizer * const rasterizer = clientImageRasterizer();
+  if( !rasterizer )
+  {
+    fail( "The session is ending." );
+    return;
+  }
+
+  std::string svg;
+  try
+  {
+    svg = SpectrumChartImage::renderImage( width, height, "svg", paint );
+  }catch( std::exception &e )
+  {
+    fail( std::string( "Drawing the image failed: " ) + e.what() );
+    return;
+  }
+
+  rasterizer->rasterizeSvg( std::move( svg ), format, width, height, background, std::move( callback ) );
+}//renderPaintedImage(...)
 
 
 void InterSpec::captureSpectrumImage( const std::string &format, int maxLongestSide,
                                        std::optional<std::pair<double,double>> energyRange,
                                        std::optional<bool> yAxisLog,
                                        std::optional<bool> backgroundSubtract,
-                                       std::function<void(std::string, std::string, int, int)> callback )
+                                       SpectrumChartImage::ImageCallback callback )
 {
   if( !m_spectrum )
     throw std::runtime_error( "captureSpectrumImage: no spectrum display available" );
 
-#if( BUILD_AS_MCP_STDIO_SERVER )
-  // No browser draws the chart, so draw what it would show here.
+  if( !paint_chart_images() )
+  {
+    m_spectrum->captureChartImage( format, maxLongestSide, energyRange, yAxisLog,
+                                   backgroundSubtract, std::move( callback ) );
+    return;
+  }
+
+  // Draw what the browser's chart would show.
   SpectrumChartImage::SpectrumOptions options;
   options.foreground = displayedHistogram( SpecUtils::SpectrumType::Foreground );
   options.background = displayedHistogram( SpecUtils::SpectrumType::Background );
@@ -9282,17 +9901,15 @@ void InterSpec::captureSpectrumImage( const std::string &format, int maxLongestS
   options.background_subtract = backgroundSubtract.value_or( m_spectrum->backgroundSubtract() );
   options.theme = getColorTheme();
 
-  render_chart_image( format, maxLongestSide, std::move( callback ),
-    [options]( Wt::WPaintDevice &device ){ SpectrumChartImage::paintSpectrum( device, options ); } );
-#else
-  m_spectrum->captureChartImage( format, maxLongestSide, energyRange, yAxisLog,
-                                 backgroundSubtract, std::move( callback ) );
-#endif
+  const std::pair<int,int> size = painted_chart_size( maxLongestSide );
+  renderPaintedImage( size.first, size.second, format, chart_image_background( options.theme.get() ),
+                      [options]( Wt::WPaintDevice &device ){ SpectrumChartImage::paintSpectrum( device, options ); },
+                      std::move( callback ) );
 }//captureSpectrumImage(...)
 
 
 void InterSpec::captureTimeChartImage( const std::string &format, int maxLongestSide,
-                                       std::function<void(std::string, std::string, int, int)> callback )
+                                       SpectrumChartImage::ImageCallback callback )
 {
   if( !m_timeSeries )
     throw std::runtime_error( "captureTimeChartImage: no time chart available" );
@@ -9300,8 +9917,13 @@ void InterSpec::captureTimeChartImage( const std::string &format, int maxLongest
   if( m_timeSeries->isHidden() )
     throw std::runtime_error( "captureTimeChartImage: time chart is not visible" );
 
-#if( BUILD_AS_MCP_STDIO_SERVER )
-  // No browser draws the chart, so draw what it would show here.
+  if( !paint_chart_images() )
+  {
+    m_timeSeries->captureChartImage( format, maxLongestSide, std::move( callback ) );
+    return;
+  }
+
+  // Draw what the browser's chart would show.
   SpectrumChartImage::TimeSeriesOptions options;
   options.meas = measurment( SpecUtils::SpectrumType::Foreground );
   if( !options.meas )
@@ -9314,11 +9936,10 @@ void InterSpec::captureTimeChartImage( const std::string &format, int maxLongest
     options.secondary_samples = displayedSamples( SpecUtils::SpectrumType::SecondForeground );
   options.theme = getColorTheme();
 
-  render_chart_image( format, maxLongestSide, std::move( callback ),
-    [options]( Wt::WPaintDevice &device ){ SpectrumChartImage::paintTimeSeries( device, options ); } );
-#else
-  m_timeSeries->captureChartImage( format, maxLongestSide, std::move( callback ) );
-#endif
+  const std::pair<int,int> size = painted_chart_size( maxLongestSide );
+  renderPaintedImage( size.first, size.second, format, chart_image_background( options.theme.get() ),
+                      [options]( Wt::WPaintDevice &device ){ SpectrumChartImage::paintTimeSeries( device, options ); },
+                      std::move( callback ) );
 }//captureTimeChartImage(...)
 
 
@@ -10371,11 +10992,76 @@ void InterSpec::deleteDecayBatchCalcWindow()
 }//void deleteDecayBatchCalcWindow()
 
 
-void InterSpec::createFileParameterWindow( const SpecUtils::SpectrumType type )
+SpecFileSummary *InterSpec::showFileMetaInfoTool( const SpecUtils::SpectrumType type )
 {
-  SpecFileSummary *window = AuxWindow::make<SpecFileSummary>( type, this );
-  window->addChild( std::make_unique<UndoRedoManager::BlockGuiUndoRedo>() ); // BlockGuiUndoRedo is WObject, so this `new` doesnt leak
-}//void createFileParameterWindow()
+  if( m_fileMetaInfoWindow )
+  {
+    m_fileMetaInfoWindow->setSpectrumType( type );
+    m_fileMetaInfoWindow->show();
+    m_fileMetaInfoWindow->centerWindowHeavyHanded();
+    return m_fileMetaInfoWindow.get();
+  }//if( m_fileMetaInfoWindow )
+
+  m_fileMetaInfoWindow = AuxWindow::make<SpecFileSummary>( type, this );
+  m_fileMetaInfoWindow->finished().connect( this, &InterSpec::closeFileMetaInfoTool );
+
+  if( m_undo && m_undo->canAddUndoRedoNow() )
+  {
+    auto undo = [](){
+      InterSpec *viewer = InterSpec::instance();
+      if( viewer )
+        viewer->closeFileMetaInfoTool();
+    };
+    auto redo = [type](){
+      InterSpec *viewer = InterSpec::instance();
+      if( viewer )
+        viewer->showFileMetaInfoTool( type );
+    };
+    m_undo->addUndoRedoStep( std::move(undo), std::move(redo), "Show File Meta-Info." );
+  }//if( m_undo && m_undo->canAddUndoRedoNow() )
+
+  return m_fileMetaInfoWindow.get();
+}//SpecFileSummary *showFileMetaInfoTool( const SpecUtils::SpectrumType type )
+
+
+void InterSpec::closeFileMetaInfoTool()
+{
+  if( !m_fileMetaInfoWindow )
+    return;
+
+  // Commit an edit the user may still have had focus in, so it isnt lost.
+  m_fileMetaInfoWindow->commitPendingEdits();
+
+  if( m_undo && m_undo->canAddUndoRedoNow() )
+  {
+    // Re-open showing the same measurement; the file is looked up when executed, and if it is no
+    //  longer displayed, the sample may not exist, in which case the tool shows its default.
+    const SpecUtils::SpectrumType type = m_fileMetaInfoWindow->spectrumType();
+    const int sampleNumber = m_fileMetaInfoWindow->sampleNumber();
+    const string detName = m_fileMetaInfoWindow->detectorName();
+    auto undo = [type, sampleNumber, detName](){
+      InterSpec *viewer = InterSpec::instance();
+      SpecFileSummary *tool = viewer ? viewer->showFileMetaInfoTool( type ) : nullptr;
+      if( tool )
+        tool->selectMeasurement( sampleNumber, detName );
+    };
+    auto redo = [](){
+      InterSpec *viewer = InterSpec::instance();
+      if( viewer )
+        viewer->closeFileMetaInfoTool();
+    };
+    m_undo->addUndoRedoStep( std::move(undo), std::move(redo), "Close File Meta-Info." );
+  }//if( m_undo && m_undo->canAddUndoRedoNow() )
+
+  AuxWindow::deleteAuxWindow( m_fileMetaInfoWindow.get() );
+  assert( !m_fileMetaInfoWindow );
+}//void closeFileMetaInfoTool()
+
+
+SpecFileSummary *InterSpec::fileMetaInfoTool()
+{
+  return m_fileMetaInfoWindow.get();
+}//SpecFileSummary *fileMetaInfoTool()
 
 
 #if( USE_GOOGLE_MAP )
@@ -11030,27 +11716,8 @@ RelActAutoGui *InterSpec::relActAutoWindow( const bool createIfNotOpen )
   
   m_relActAutoWindow->finished().connect( this, [this](){ handleRelActAutoClose(); } );
   
-  try
-  {
-    std::unique_ptr<RelActCalcAuto::RelActAutoGuiState> relActState = m_dataMeasurement
-    ? m_dataMeasurement->getRelActAutoGuiState()
-    : nullptr;
-    if( relActState )
-    {
-      m_relActAutoGui->deSerialize( *relActState );
-      m_relActAutoGui->checkIfInUserConfigOrCreateOne( true );
-    }
-  }catch( std::exception &e )
-  {
-    passMessage( "Error setting &quot;Isotopics from nuclides&quot; state to previously used state: "
-                + std::string(e.what()), WarningWidget::WarningMsgHigh );
-    
-#if( PERFORM_DEVELOPER_CHECKS )
-    log_developer_error( __func__, ("Error deserializing Rel. Act. GUI state: " + string(e.what())).c_str() );
-#endif
-    
-    //assert( 0 );
-  }//try / catch
+  // The state saved for the displayed samples, or else the one most recently used for this file.
+  loadRelActAutoStateFromForegroundSpecMeas( true );
   
   if( m_undo && m_undo->canAddUndoRedoNow() )
   {
@@ -11144,24 +11811,8 @@ RelActManualGui *InterSpec::createRelActManualWidget()
   assert( m_relActManualMenuItem );
   m_relActManualMenuItem->disable();
   
-  try
-  {
-    rapidxml::xml_document<char> *relActSate = m_dataMeasurement
-                                                 ? m_dataMeasurement->relActManualGuiState()
-                                                 : nullptr;
-    if( relActSate && relActSate->first_node() )
-      m_relActManualGui->deSerialize( relActSate->first_node() );
-  }catch( std::exception &e )
-  {
-    passMessage( "Error setting &quot;Isotopics from peaks&quot; state to previously used state: "
-                 + std::string(e.what()), WarningWidget::WarningMsgHigh );
-    
-#if( PERFORM_DEVELOPER_CHECKS )
-    log_developer_error( __func__, ("Error deserializing Rel. Act. GUI state: " + string(e.what())).c_str() );
-#endif
-    
-    assert( 0 );
-  }//try / catch
+  // The state saved for the displayed samples, or else the one most recently used for this file.
+  loadRelActManualStateFromForegroundSpecMeas( true );
   
   if( m_undo && m_undo->canAddUndoRedoNow() )
   {
@@ -11226,21 +11877,24 @@ void InterSpec::handleRelActManualClose()
 
 void InterSpec::saveRelActManualStateToForegroundSpecMeas()
 {
-  if( !m_relActManualGui || !m_dataMeasurement )
+  // Only save what the user changed, so other samples keep inheriting the most recently used state.
+  if( !m_relActManualGui || !m_dataMeasurement || !m_relActManualGui->stateNeedsSaving() )
     return;
   
-  string xml_data;
   std::unique_ptr<rapidxml::xml_document<char>> doc( new rapidxml::xml_document<char>() );
   
   m_relActManualGui->serialize( doc.get() );
   
-  m_dataMeasurement->setRelActManualGuiState( std::move(doc) );
+  m_dataMeasurement->setToolState( SpecMeas::ToolState::RelActManual,
+                                   displayedSamples(SpecUtils::SpectrumType::Foreground), std::move(doc) );
+  m_relActManualGui->markStateSaved();
 }//void saveRelActManualStateToForegroundSpecMeas()
 
 
 void InterSpec::saveRelActAutoStateToForegroundSpecMeas()
 {
-  if( !m_relActAutoGui || !m_dataMeasurement )
+  // Only save what the user changed, so other samples keep inheriting the most recently used state.
+  if( !m_relActAutoGui || !m_dataMeasurement || !m_relActAutoGui->stateNeedsSaving() )
     return;
 
   RelActCalcAuto::RelActAutoGuiState state;
@@ -11248,12 +11902,93 @@ void InterSpec::saveRelActAutoStateToForegroundSpecMeas()
   try
   {
     m_relActAutoGui->serialize( state );
-    m_dataMeasurement->setRelActAutoGuiState( &state );
+    m_dataMeasurement->setRelActAutoGuiState( displayedSamples(SpecUtils::SpectrumType::Foreground), &state );
+    m_relActAutoGui->markStateSaved();
   }catch( std::exception &e )
   {
     passMessage( "Error saving Rel. Act. Auto state: " + string(e.what()), WarningWidget::WarningMsgHigh );
   }
 }//void saveRelActAutoStateToForegroundSpecMeas()
+
+
+bool InterSpec::loadRelActManualStateFromForegroundSpecMeas( const bool use_most_recent )
+{
+  if( !m_relActManualGui )
+    return false;
+
+  bool loaded = false;
+  if( m_dataMeasurement )
+  {
+    const set<int> &samples = displayedSamples( SpecUtils::SpectrumType::Foreground );
+    bool is_exact = false;
+    const shared_ptr<const rapidxml::xml_document<char>> doc
+              = m_dataMeasurement->toolState( SpecMeas::ToolState::RelActManual, samples, &is_exact );
+
+    if( doc && doc->first_node() && (is_exact || use_most_recent) )
+    {
+      try
+      {
+        UndoRedoManager::BlockUndoRedoInserts undo_blocker;
+        m_relActManualGui->deSerialize( doc->first_node() );
+        loaded = true;
+
+        if( is_exact )
+          m_dataMeasurement->markToolStateUsed( SpecMeas::ToolState::RelActManual, samples );
+      }catch( std::exception &e )
+      {
+        passMessage( "Error setting &quot;Isotopics from peaks&quot; state to previously used state: "
+                     + std::string(e.what()), WarningWidget::WarningMsgHigh );
+#if( PERFORM_DEVELOPER_CHECKS )
+        log_developer_error( __func__, ("Error deserializing Rel. Act. GUI state: " + string(e.what())).c_str() );
+#endif
+      }//try / catch
+    }//if( we have a state to use )
+  }//if( m_dataMeasurement )
+
+  m_relActManualGui->markStateSaved();
+
+  return loaded;
+}//bool loadRelActManualStateFromForegroundSpecMeas( const bool use_most_recent )
+
+
+bool InterSpec::loadRelActAutoStateFromForegroundSpecMeas( const bool use_most_recent )
+{
+  if( !m_relActAutoGui )
+    return false;
+
+  bool loaded = false;
+  if( m_dataMeasurement )
+  {
+    try
+    {
+      const set<int> &samples = displayedSamples( SpecUtils::SpectrumType::Foreground );
+      bool is_exact = false;
+      const unique_ptr<RelActCalcAuto::RelActAutoGuiState> state
+                                   = m_dataMeasurement->getRelActAutoGuiState( samples, &is_exact );
+      if( state && (is_exact || use_most_recent) )
+      {
+        UndoRedoManager::BlockUndoRedoInserts undo_blocker;
+        m_relActAutoGui->deSerialize( *state );
+        m_relActAutoGui->showLoadedStateAsCustom();
+        loaded = true;
+
+        if( is_exact )
+          m_dataMeasurement->markToolStateUsed( SpecMeas::ToolState::RelActAuto, samples );
+      }//if( we have a state to use )
+    }catch( std::exception &e )
+    {
+      passMessage( "Error setting &quot;Isotopics from nuclides&quot; state to previously used state: "
+                  + std::string(e.what()), WarningWidget::WarningMsgHigh );
+#if( PERFORM_DEVELOPER_CHECKS )
+      log_developer_error( __func__, ("Error deserializing Rel. Act. GUI state: " + string(e.what())).c_str() );
+#endif
+    }//try / catch
+  }//if( m_dataMeasurement )
+
+  m_relActAutoGui->markStateSaved();
+
+  return loaded;
+}//bool loadRelActAutoStateFromForegroundSpecMeas( const bool use_most_recent )
 
 #endif //#if( USE_REL_ACT_TOOL )
 
@@ -11402,10 +12137,6 @@ void InterSpec::addToolsMenu( Wt::WWidget *parent )
     item->triggered().connect( this, [this](){ showMakeDrfWindow(); } );
   }
   
-  item = popup->addMenuItem( WString::tr("app-mi-tools-file-par") );
-  HelpSystem::attachToolTipOn( item, WString::tr("app-mi-tt-tools-file-par"), showToolTips );
-  item->triggered().connect( this, [this](){ createFileParameterWindow( SpecUtils::SpectrumType::Foreground ); } );
-
   item = popup->addMenuItem( WString::tr("app-mi-tools-en-sum") );
   HelpSystem::attachToolTipOn( item, WString::tr("app-mi-tt-tools-en-sum"), showToolTips );
   item->triggered().connect( this, [this](){ showGammaCountDialog(); } );
@@ -11827,29 +12558,92 @@ ShieldingSourceDisplay *InterSpec::shieldingSourceFit( const bool create_window 
 
 void InterSpec::saveShieldingSourceModelToForegroundSpecMeas()
 {
-  if( !m_shieldingSourceFitWindow || !m_shieldingSourceFit || !m_dataMeasurement )
+  // Only save what the user changed, so other samples keep inheriting the most recently used model.
+  if( !m_shieldingSourceFitWindow || !m_shieldingSourceFit || !m_dataMeasurement
+     || !m_shieldingSourceFit->stateNeedsSaving() )
     return;
   
-  string xml_data;
   std::unique_ptr<rapidxml::xml_document<char>> doc( new rapidxml::xml_document<char>() );
   
   m_shieldingSourceFit->serialize( doc.get() );
   
-  m_dataMeasurement->setShieldingSourceModel( std::move(doc) );
+  m_dataMeasurement->setToolState( SpecMeas::ToolState::ShieldingSourceFit,
+                                   displayedSamples(SpecUtils::SpectrumType::Foreground), std::move(doc) );
+  m_shieldingSourceFit->markStateSaved();
 }//void saveShieldingSourceModelToForegroundSpecMeas()
 
 
+bool InterSpec::loadShieldingSourceModelFromForegroundSpecMeas( const bool use_most_recent )
+{
+  if( !m_shieldingSourceFit )
+    return false;
+
+  // A fit of the previously displayed samples must not land on these ones.
+  m_shieldingSourceFit->cancelModelFitWithNoUpdate();
+
+  bool loaded = false;
+  if( m_dataMeasurement )
+  {
+    const set<int> &samples = displayedSamples( SpecUtils::SpectrumType::Foreground );
+    bool is_exact = false;
+    const shared_ptr<const rapidxml::xml_document<char>> doc
+                                  = m_dataMeasurement->shieldingSourceModel( samples, &is_exact );
+
+    if( doc && doc->first_node() && (is_exact || use_most_recent) )
+    {
+      try
+      {
+        UndoRedoManager::BlockUndoRedoInserts undo_blocker;
+        m_shieldingSourceFit->deSerialize( doc->first_node(),
+                                           Wt::WFlags<ShieldingSourceDisplay::DeserializeOptions>{} );
+        loaded = true;
+
+        if( is_exact )
+          m_dataMeasurement->markToolStateUsed( SpecMeas::ToolState::ShieldingSourceFit, samples );
+      }catch( std::exception &e )
+      {
+        passMessage( "There was an error loading the previous shielding/source model for these samples"
+                     " - model state is suspect: " + string(e.what()), WarningWidget::WarningMsgHigh );
+#if( PERFORM_DEVELOPER_CHECKS )
+        log_developer_error( __func__, ("Error deserializing Shielding/Source model: " + string(e.what())).c_str() );
+#endif
+      }//try / catch
+    }//if( we have a state to use )
+  }//if( m_dataMeasurement )
+
+  m_shieldingSourceFit->markStateSaved();
+
+  return loaded;
+}//bool loadShieldingSourceModelFromForegroundSpecMeas( const bool use_most_recent )
+
+
 void InterSpec::syncAllToolStateToForegroundSpecMeas()
+{
+  syncToolStatesToForegroundSpecMeas();
+#if( USE_LLM_INTERFACE )
+  syncLlmHistoryToSpecMeas();
+#endif
+}//void syncAllToolStateToForegroundSpecMeas()
+
+
+void InterSpec::syncToolStatesToForegroundSpecMeas()
 {
   saveShieldingSourceModelToForegroundSpecMeas();
 #if( USE_REL_ACT_TOOL )
   saveRelActManualStateToForegroundSpecMeas();
   saveRelActAutoStateToForegroundSpecMeas();
 #endif
-#if( USE_LLM_INTERFACE )
-  syncLlmHistoryToSpecMeas();
+}//void syncToolStatesToForegroundSpecMeas()
+
+
+void InterSpec::reloadToolStatesForDisplayedForeground( const bool new_file )
+{
+  loadShieldingSourceModelFromForegroundSpecMeas( new_file );
+#if( USE_REL_ACT_TOOL )
+  loadRelActAutoStateFromForegroundSpecMeas( new_file );
+  loadRelActManualStateFromForegroundSpecMeas( new_file );
 #endif
-}//void syncAllToolStateToForegroundSpecMeas()
+}//void reloadToolStatesForDisplayedForeground( const bool new_file )
 
 
 
@@ -12252,6 +13046,10 @@ void InterSpec::changeDisplayedSampleNums( const std::set<int> &samples,
   if( (*sampleset) == samples )
     return;
   
+  // Save tool states the user changed under the samples they were made for, before those change.
+  if( type == SpecUtils::SpectrumType::Foreground )
+    syncToolStatesToForegroundSpecMeas();
+  
   (*sampleset) = samples;
   
   
@@ -12273,6 +13071,10 @@ void InterSpec::changeDisplayedSampleNums( const std::set<int> &samples,
   const auto dets = detectorsToDisplay(type);
   m_displayedSpectrumChangedSignal.emit( type, meas, (*sampleset), dets );
   
+  // Show in the open analysis tools the states saved for the new samples (or keep what they are
+  //  showing, which the new samples then inherit).
+  if( type == SpecUtils::SpectrumType::Foreground )
+    reloadToolStatesForDisplayedForeground( false );
   
   switch( type )
   {
@@ -12456,7 +13258,7 @@ std::set<int> InterSpec::validForegroundSamples() const
     sample_nums.erase( s );
   
   // If we have "derived" and non-derived data, then don't let derived data be a valid foreground.
-  const bool hasDerivedData = m_dataMeasurement->contains_derived_data();
+  const bool hasDerivedData = SpecMeas::contains_derived_sample_data( *m_dataMeasurement );
   const bool hasNonDerivedData = m_dataMeasurement->contains_non_derived_data();
   
   set<int> to_rm;
@@ -12466,7 +13268,7 @@ std::set<int> InterSpec::validForegroundSamples() const
     
     for( const std::shared_ptr<const SpecUtils::Measurement> &m : meass )
     {
-      if( hasDerivedData && hasNonDerivedData && m->derived_data_properties() )
+      if( hasDerivedData && hasNonDerivedData && SpecMeas::is_derived_sample_data( *m ) )
         to_rm.insert( samplenum );
       
       switch( m->source_type() )
@@ -12502,7 +13304,9 @@ void InterSpec::initOsColorThemeChangeDetect()
   LOAD_JAVASCRIPT(wApp, "src/js_inline/InterSpec.js", "InterSpec", wtjsSetupOsColorThemeChangeJs);
 
   // If Wt got the browsers preferred color scheme at session start, the constructor applies it.
+#if( WT_VERSION >= 0x040E0000 )
   if( wApp->environment().preferredColorScheme().empty() )
+#endif
     doJavaScript( "Wt.WT.DetectOsColorThemeJs('" + id() + "')" );
   doJavaScript( "Wt.WT.SetupOsColorThemeChangeJs('" + id() + "')" );
 }//void initOsColorThemeChangeDetect()
@@ -12642,7 +13446,8 @@ void InterSpec::loadDetectorResponseFunction( std::shared_ptr<SpecMeas> meas,
     meas->setDetector( det );
 
     // Update PeakFitDetPrefs from DRF if the user hasnt explicitly set them
-    if( update_peak_fit_prefs_for_drf( *meas, det.get() ) )
+    if( update_peak_fit_prefs_for_drf( *meas, det.get(), viewer->m_displayedSamples,
+                                       viewer->displayedHistogram( SpecUtils::SpectrumType::Foreground ) ) )
       viewer->m_peakFitDetPrefsChanged.emit();
 
     if( !wasModified )
@@ -12669,29 +13474,16 @@ void InterSpec::doFinishupSetSpectrumWork( std::shared_ptr<SpecMeas> meas,
 {
   if( !meas || workers.empty() )
     return;
-  
-  bool modified, modifiedSinceDecode;
-  
-  {//begin codeblock to access meas
-    std::lock_guard<std::recursive_mutex> scoped_lock( meas->mutex() );
-    modified = meas->modified();
-    modifiedSinceDecode = meas->modified_since_decode();
-  }//end codeblock to access meas
-  
-  {
-    SpecUtilsAsync::ThreadPool pool;
-    for( size_t i = 0; i < workers.size(); ++i )
-      pool.post( workers[i] );
-    pool.join();
-  }
-  
-  {//begin codeblock to access meas
-    std::lock_guard<std::recursive_mutex> scoped_lock( meas->mutex() );
-    if( !modified )
-      meas->reset_modified();
-    if( !modifiedSinceDecode )
-      meas->reset_modified_since_decode();
-  }//end codeblock to access meas
+
+  // The workers do not modify `meas` (changes go through `WServer::post` to the session, which keeps
+  //  the modified flags itself - see `loadDetectorResponseFunction`), so the modified flags are not
+  //  saved and restored around them: the session thread may legitimately modify `meas` (e.g., the user
+  //  adds a peak) while they run - especially while they wait on the database - and restoring the
+  //  flags would discard that change, so it would never be auto-saved.
+  SpecUtilsAsync::ThreadPool pool;
+  for( size_t i = 0; i < workers.size(); ++i )
+    pool.post( workers[i] );
+  pool.join();
 }//void InterSpec::doFinishupSetSpectrumWork( std::function<void(void)> workers )
 
 
@@ -12735,6 +13527,10 @@ void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
     saveStateAtForegroundChange( true ); //This function will check "AutoSaveSpectraToDb" pref
 #endif //#if( USE_DB_TO_STORE_SPECTRA && !BUILD_AS_UNIT_TEST_SUITE )
     
+    // Save tool states the user changed to the file (and samples) they were made for.  The
+    //  "Isotopics from peaks" tool stays open, and gets the new files state at the end of this function.
+    syncToolStatesToForegroundSpecMeas();
+    
     // Close Shielding/Source fit Window
     if( m_shieldingSourceFitWindow )
     {
@@ -12763,6 +13559,11 @@ void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
   if( (spec_type == SpecUtils::SpectrumType::Foreground) && meas && (previous == meas) )
     syncLlmHistoryToSpecMeas();
 #endif
+  
+  // The same file again (e.g., other samples of it): save tool states the user changed for the samples
+  //  they were made for; the states for the new samples are loaded at the end of this function.
+  if( (spec_type == SpecUtils::SpectrumType::Foreground) && meas && (previous == meas) )
+    syncToolStatesToForegroundSpecMeas();
   
   if( !!meas && isMobile() && !toolTabsVisible()
       /* && options.test(SetSpectrumOptions::CheckToPreservePreviousEnergyCal) */
@@ -12833,10 +13634,12 @@ void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
           {
             auto drfcopy = std::make_shared<DetectorPeakResponse>( *drf );
             const long long userId = m_user.id();
-            std::function<void(void)> worker = [drfcopy, userId, sql = m_sql](){
+            // A database session of the worker's own: Dbo sessions (and their pointers) are not thread safe.
+            auto worker_sql = std::make_shared<DataBaseUtils::DbSession>( *m_sql );
+            std::function<void(void)> worker = [drfcopy, userId, sql = worker_sql](){
               DrfSelect::updateLastUsedTimeOrAddToDb( drfcopy, userId, sql );
             };
-            WServer::instance()->ioService().boost::asio::io_service::post( worker );
+            boost::asio::post( WServer::instance()->ioService(), worker );
           }
         }//if( meas->detector() != old_det )
       
@@ -12858,8 +13661,10 @@ void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
             const long long db_user_id = m_user.id();
             const string gadras_paths = DrfSelect::gadrasDrfSearchPaths( this );
             const WidgetUtils::WidgetHandle viewerHandle( this );
+            // A database session of the worker's own: Dbo sessions (and their pointers) are not thread safe.
+            auto worker_sql = std::make_shared<DataBaseUtils::DbSession>( *m_sql );
             std::function<void()> worker = [meas, type, serial_num, manufacturer, model, doLoadDefault,
-                                            sql = m_sql, db_user_id, gadras_paths, viewerHandle, sessionId](){
+                                            sql = worker_sql, db_user_id, gadras_paths, viewerHandle, sessionId](){
               loadDetectorResponseFunction( meas, type, serial_num, manufacturer, model, doLoadDefault,
                                             sql, db_user_id, gadras_paths, viewerHandle, sessionId );
             };
@@ -12873,7 +13678,9 @@ void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
 
           // A DRF the user picks brings its peak-fit prefs (e.g., a GADRAS detector's peak shape),
           //  unless the user has set the spectrum's prefs themselves.
-          if( update_peak_fit_prefs_for_drf( *measPtr, drf.get() ) )
+          const bool is_fg = (measPtr == m_dataMeasurement.get());
+          if( update_peak_fit_prefs_for_drf( *measPtr, drf.get(), is_fg ? m_displayedSamples : set<int>{},
+                          is_fg ? displayedHistogram( SpecUtils::SpectrumType::Foreground ) : nullptr ) )
             m_peakFitDetPrefsChanged.emit();
         } );
         m_detectorModifiedConnection = m_detectorModified.connect( this, [measPtr]( std::shared_ptr<DetectorPeakResponse> drf ){
@@ -13084,7 +13891,7 @@ void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
         m_preserveCalibWindow->finished().connect( this, [this, propigate_peaks_fcns](){
           deleteEnergyCalPreserveWindow();
           std::shared_ptr<const SpecUtils::Measurement> data = m_spectrum->data();
-          WServer::instance()->ioService().boost::asio::io_service::post( std::bind([=](){ propigate_peaks_fcns(data); }) );
+          boost::asio::post( WServer::instance()->ioService(), std::bind([=](){ propigate_peaks_fcns(data); }) );
         } );
         
         propigate_peaks_fcns = nullptr;
@@ -13099,7 +13906,7 @@ void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
   if( propigate_peaks_fcns )
   {
     std::shared_ptr<const SpecUtils::Measurement> data = m_spectrum->data();
-    WServer::instance()->ioService().boost::asio::io_service::post( std::bind([=](){ propigate_peaks_fcns(data); }) );
+    boost::asio::post( WServer::instance()->ioService(), std::bind([=](){ propigate_peaks_fcns(data); }) );
     propigate_peaks_fcns = nullptr;
   }
   
@@ -13345,7 +14152,7 @@ void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
     std::function<void(void)> worker = [meas, furtherworkers](){
       doFinishupSetSpectrumWork( meas, furtherworkers );
     };
-    WServer::instance()->ioService().boost::asio::io_service::post( worker );
+    boost::asio::post( WServer::instance()->ioService(), worker );
   }//if( meas && furtherworkers.size() )
   
   if( m_mobileBackButton && m_mobileForwardButton )
@@ -13456,6 +14263,13 @@ void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
   }//if( passthrough foreground )
    */
    
+  // Show in the open analysis tools the states saved for the new foreground samples.
+  if( (spec_type == SpecUtils::SpectrumType::Foreground)
+     && (!sameSpecFile || (prevsamples != displayedSamples(spec_type))) )
+  {
+    reloadToolStatesForDisplayedForeground( !sameSpecFile );
+  }
+   
 #if( USE_LLM_INTERFACE )
   // Load LLM conversation history from the new foreground SpecMeas.
   //  During benchmark SpectrumSequence steps, the conversation must be preserved across
@@ -13485,34 +14299,6 @@ void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
   }
 #endif
 }//void setSpectrum(...)
-
-
-void InterSpec::reloadCurrentSpectrum( SpecUtils::SpectrumType spec_type )
-{
-  std::shared_ptr<SpecMeas> meas;
-  std::set<int> sample_numbers;
-
-  switch( spec_type )
-  {
-    case SpecUtils::SpectrumType::Foreground:
-      meas = m_dataMeasurement;
-      sample_numbers = m_displayedSamples;
-    break;
-
-    case SpecUtils::SpectrumType::SecondForeground:
-      meas = m_secondDataMeasurement;
-      sample_numbers = m_sectondForgroundSampleNumbers;
-    break;
-
-    case SpecUtils::SpectrumType::Background:
-      meas = m_backgroundMeasurement;
-      sample_numbers = m_backgroundSampleNumbers;
-    break;
-  }//switch( spec_type )
-
-  setSpectrum( meas, sample_numbers, spec_type, {} );
-}//void reloadCurrentSpectrum( SpecUtils::SpectrumType spec_type )
-
 
 
 void InterSpec::finishLoadUserFilesystemOpenedFile(
@@ -13965,6 +14751,12 @@ void InterSpec::updateGuiForPrimarySpecChange( std::set<int> display_sample_nums
   const vector<string> &neut_det_names = m_dataMeasurement
                                  ? m_dataMeasurement->neutron_detector_names()
                                  : vector<string>();
+  
+  // Detectors that are sums of other detectors (e.g., RSI "VD3" = VD1 + VD2) aren't displayed by
+  //  default, so the data isnt double-counted; the user can still check them in this menu.
+  const map<string,string> summed_dets = m_dataMeasurement
+                                         ? SpecMeas::summed_detectors( *m_dataMeasurement )
+                                         : map<string,string>();
 
   for( size_t index = 0; index < det_nums.size(); ++index )
   {
@@ -13980,9 +14772,13 @@ void InterSpec::updateGuiForPrimarySpecChange( std::set<int> display_sample_nums
       continue;
     }
 
+    const auto sum_pos = summed_dets.find( name );
+    const bool is_sum = (sum_pos != end(summed_dets));
+    
     WString title;
     if( name.size() )
-      title = WString::tr("app-mi-det-with-name").arg(detnum).arg(name);
+      title = WString::tr("app-mi-det-with-name").arg(detnum)
+                .arg( (is_sum && !sum_pos->second.empty()) ? (name + " = " + sum_pos->second) : name );
     else
       title = WString::tr("app-mi-det-no-name").arg(detnum);
     
@@ -13996,12 +14792,12 @@ void InterSpec::updateGuiForPrimarySpecChange( std::set<int> display_sample_nums
     {
 #if( USE_OSX_NATIVE_MENU || USING_ELECTRON_NATIVE_MENU )
       WCheckBox *cb = new WCheckBox( title );
-      cb->setChecked( true );
+      cb->setChecked( !is_sum );
       PopupDivMenuItem *item = m_detectorToShowMenu->addWidget( cb, false );
 #else
       PopupDivMenuItem *item = m_detectorToShowMenu->addMenuItem(title,"",false);
       item->setCheckable( true );
-      item->setChecked( true );
+      item->setChecked( !is_sum );
       Wt::WCheckBox *cb = item->checkBox();
       if( !cb )
         throw runtime_error( "Serious error creating checkbox in menu item" );
@@ -14281,7 +15077,7 @@ void InterSpec::checkForDetectorGainMatch( const std::shared_ptr<SpecMeas> &meas
   std::weak_ptr<SpecMeas> weakMeas = meas;
   const std::set<int> samplesCopy = samples;
 
-  server->ioService().boost::asio::io_service::post( [inputs, sessionId, weakMeas, samplesCopy, server](){
+  boost::asio::post( server->ioService(), [inputs, sessionId, weakMeas, samplesCopy, server](){
     // --- worker thread: the CPU-heavy part (match + resolution peak fit) ---
     const GainMatchCalc::DetectorMatchResult result = GainMatchCalc::matchDetectorInputs( inputs );
     if( !result.beneficial )
@@ -14503,7 +15299,9 @@ void InterSpec::setHintPeaks( std::weak_ptr<SpecMeas> weak_spectrum,
         shared_ptr<PeakFitDetPrefs> prefs = hintFitPrefs ? make_shared<PeakFitDetPrefs>( *hintFitPrefs )
                                                          : make_shared<PeakFitDetPrefs>();
         prefs->m_det_type = peak_fwhm_type;
-        if( prefs->m_source != PeakFitDetPrefs::LoadingSource::UserInputInGui )
+        // Prefs from a DRF stay marked as such, so a later DRF without prefs still replaces them.
+        if( (prefs->m_source != PeakFitDetPrefs::LoadingSource::UserInputInGui)
+           && (prefs->m_source != PeakFitDetPrefs::LoadingSource::FromDetectorPeakResponse) )
           prefs->m_source = PeakFitDetPrefs::LoadingSource::FromSpectralData;
         m_dataMeasurement->setPeakFitDetPrefs( prefs );
         m_peakFitDetPrefsChanged.emit();
@@ -14694,7 +15492,7 @@ void InterSpec::excludePeaksFromRange( double x0, double x1, const SpecUtils::Sp
     erasePrefs = detector->peakFitDetPrefs();
   assert( erasePrefs );
   const PeakFitUtils::CoarseResolutionType eraseDetType
-    = erasePrefs ? erasePrefs->m_det_type : PeakFitUtils::coarse_det_type( data, eraseMeas );
+    = PeakFitUtils::effective_det_type( erasePrefs, data, eraseMeas );  //classifies if prefs say Unknown
 
   map<std::shared_ptr<const PeakContinuum>, PeakShrdVec >::const_iterator iter;
   for( iter = peaksinroi.begin(); iter != peaksinroi.end(); ++iter )
@@ -14766,7 +15564,7 @@ vector<pair<float,int> > InterSpec::passthroughTimeToSampleNumber() const
   /* If we have both "derived" data and non-derived data, we dont want to count the derived data
      spectra as background, because then weird things happen.
    */
-  const bool hasDerivedData = m_dataMeasurement->contains_derived_data();
+  const bool hasDerivedData = SpecMeas::contains_derived_sample_data( *m_dataMeasurement );
   const bool hasNonDerivedData = m_dataMeasurement->contains_non_derived_data();
   
   // We'll first grab foreground, background, and derived samples separately, then combine them
@@ -14789,7 +15587,7 @@ vector<pair<float,int> > InterSpec::passthroughTimeToSampleNumber() const
     
     for( const std::shared_ptr<const SpecUtils::Measurement> &m : meass )
     {
-      if( hasDerivedData && hasNonDerivedData && m->derived_data_properties() )
+      if( hasDerivedData && hasNonDerivedData && SpecMeas::is_derived_sample_data( *m ) )
       {
         isDerived = true;
         continue;
@@ -15126,6 +15924,167 @@ void InterSpec::refreshDisplayedCharts()
     }//if( either min or max range is outside of the data )
   }//if( possible energy range is valid )
 }//void refreshDisplayedCharts()
+
+
+void InterSpec::handleSpecMeasMetaInfoEdited( const std::shared_ptr<SpecMeas> &meas,
+                                              const bool dataDisplayChanged )
+{
+  if( !meas )
+    return;
+
+  const bool isFore = (meas == m_dataMeasurement);
+  const bool isBack = (meas == m_backgroundMeasurement);
+  const bool isSecond = (meas == m_secondDataMeasurement);
+
+  if( dataDisplayChanged && (isFore || isBack || isSecond) )
+  {
+    // Re-summing resets the background/secondary display scale factors to the live-time ratio,
+    //  which is what we want, since live times may have changed - unless the user had set a
+    //  scale factor by hand, which we detect by it differing from the (previous) live-time ratio.
+    const shared_ptr<const SpecUtils::Measurement> foreSum = m_spectrum->data();
+    const auto userScaleFactor = [this,&foreSum]( const SpecUtils::SpectrumType type, float &sf ) -> bool {
+      const bool isBackType = (type == SpecUtils::SpectrumType::Background);
+      const shared_ptr<const SpecUtils::Measurement> other = isBackType ? m_spectrum->background()
+                                                                        : m_spectrum->secondData();
+      if( !other )
+        return false;
+
+      const bool validLt = (foreSum && (foreSum->live_time() > 0.0f) && (other->live_time() > 0.0f));
+      const float autoSf = validLt ? (foreSum->live_time() / other->live_time()) : 1.0f;
+      sf = m_spectrum->displayScaleFactor( type );
+      return (fabs(sf - autoSf) > 1.0E-5f * std::max( fabs(sf), fabs(autoSf) ));
+    };//userScaleFactor lambda
+
+    float backSf = 1.0f, secondSf = 1.0f;
+    const bool keepBackSf = userScaleFactor( SpecUtils::SpectrumType::Background, backSf );
+    const bool keepSecondSf = userScaleFactor( SpecUtils::SpectrumType::SecondForeground, secondSf );
+
+    if( isFore )
+      displayForegroundData( true );
+    if( isSecond )
+      displaySecondForegroundData();
+    if( isBack )
+      displayBackgroundData();
+
+    if( keepSecondSf && m_spectrum->secondData() )
+      m_spectrum->setDisplayScaleFactor( secondSf, SpecUtils::SpectrumType::SecondForeground );
+    if( keepBackSf && m_spectrum->background() )
+      m_spectrum->setDisplayScaleFactor( backSf, SpecUtils::SpectrumType::Background );
+
+    // Let tools showing scaled counts (e.g., Energy Range Sum) know of a changed scale factor
+    for( const SpecUtils::SpectrumType type : { SpecUtils::SpectrumType::SecondForeground,
+                                                SpecUtils::SpectrumType::Background } )
+    {
+      const bool isBackType = (type == SpecUtils::SpectrumType::Background);
+      if( !(isBackType ? m_spectrum->background() : m_spectrum->secondData()) )
+        continue;
+      const float oldSf = isBackType ? backSf : secondSf;
+      const float newSf = m_spectrum->displayScaleFactor( type );
+      if( newSf != oldSf )
+        m_spectrumScaleFactorChanged.emit( type, static_cast<double>(newSf) );
+    }//for( loop over secondary and background )
+
+    // D3TimeChart::setData(...) only re-sends data when the file changes, so force it.
+    if( isFore && m_timeSeries && !m_timeSeries->isHidden() )
+      m_timeSeries->scheduleRenderAll();
+  }//if( need to re-sum displayed spectra )
+
+  // Updates the cached file name, times, etc used by the Spectrum Manager and Spectrum Files tab.
+  if( m_fileManager && m_fileManager->model() )
+    m_fileManager->model()->refreshFileHeader( meas );
+
+#if( USE_GOOGLE_MAP || USE_LEAFLET_MAP )
+  if( isFore && m_mapMenuItem )
+    m_mapMenuItem->setDisabled( !meas->has_gps_info() );
+#endif
+
+  if( m_fileMetaInfoWindow )
+    m_fileMetaInfoWindow->handleMetaInfoEdited( meas );
+}//void handleSpecMeasMetaInfoEdited(...)
+
+
+bool InterSpec::applySpecMeasMetaEdit( const std::shared_ptr<SpecMeas> &meas,
+                                       std::function<void(SpecMeas &)> redo,
+                                       std::function<void(SpecMeas &)> undo,
+                                       const bool dataDisplayChanged,
+                                       const std::string &description )
+{
+  if( !meas || !redo || !undo )
+    return false;
+  
+  try
+  {
+    redo( *meas );
+  }catch( std::exception &e )
+  {
+    passMessage( WString::fromUTF8( e.what() ), WarningWidget::WarningMsgHigh );
+    handleSpecMeasMetaInfoEdited( meas, dataDisplayChanged ); //Incase `redo` partially applied
+    return false;
+  }//try / catch
+  
+  handleSpecMeasMetaInfoEdited( meas, dataDisplayChanged );
+  
+  UndoRedoManager *undoManager = undoRedoManager();
+  if( !undoManager )
+    return true;
+  
+  // A file not being displayed may be written to disk and released from memory (e.g., when the
+  //  Spectrum Manager closes), so the steps find it through its Spectrum Manager entry, re-reading
+  //  it if needed; once the file is removed from the Spectrum Manager, the steps are skipped.
+  SpectraFileModel * const fileModel = m_fileManager ? m_fileManager->model() : nullptr;
+  const weak_ptr<SpectraFileHeader> weakHeader = fileModel ? fileModel->fileHeader( meas ) : nullptr;
+  const weak_ptr<SpecMeas> weakMeas = meas;
+  
+  // The files entry, if it is still in the Spectrum Manager.
+  const auto managedHeader = [weakHeader]() -> shared_ptr<SpectraFileHeader> {
+    const shared_ptr<SpectraFileHeader> header = weakHeader.lock();
+    InterSpec * const viewer = InterSpec::instance();
+    SpecMeasManager * const manager = viewer ? viewer->fileManager() : nullptr;
+    const bool inManager = (header && manager && manager->model()
+                            && manager->model()->index( header ).isValid());
+    return inManager ? header : nullptr;
+  };//managedHeader lambda
+  
+  const auto currentFile = [weakMeas, managedHeader]() -> shared_ptr<SpecMeas> {
+    shared_ptr<SpecMeas> m = weakMeas.lock();
+    if( !m )
+    {
+      const shared_ptr<SpectraFileHeader> header = managedHeader();
+      if( header )
+        m = header->parseFile();
+    }
+    return m;
+  };//currentFile lambda
+  
+  const auto fileAvailable = [weakMeas, managedHeader]() -> bool {
+    return !weakMeas.expired() || !!managedHeader();
+  };
+  
+  const auto makeStep = [currentFile, dataDisplayChanged]( std::function<void(SpecMeas &)> setter )
+                                                                           -> std::function<void()> {
+    return [currentFile, dataDisplayChanged, setter](){
+      const shared_ptr<SpecMeas> m = currentFile();
+      InterSpec *viewer = InterSpec::instance();
+      if( !m || !viewer )
+        return;
+      
+      try
+      {
+        setter( *m );
+      }catch( std::exception &e )
+      {
+        Wt::log("error") << "Meta-info undo/redo failed: " << e.what();
+      }
+      
+      viewer->handleSpecMeasMetaInfoEdited( m, dataDisplayChanged );
+    };
+  };//makeStep
+  
+  undoManager->addUndoRedoStepAfterGuiBlock( makeStep( std::move(undo) ), makeStep( std::move(redo) ),
+                                             description, fileAvailable );
+  
+  return true;
+}//bool applySpecMeasMetaEdit(...)
 
 
 void InterSpec::checkEnableViewImageMenuItem()

@@ -83,6 +83,7 @@
   <message id="x-ray">sinar-x</message>
   <message id="Live Time">Waktu Hidup</message>
   <message id="Real Time">Waktu Nyata</message>
+  <message id="Speed">Kecepatan</message>
   <message id="Geometry">Geometri</message>
   <message id="Load">Muat</message>
   <message id="Mass">Massa</message>
@@ -157,7 +158,7 @@
   <message id="window-title-select-det-eff-fcn">Pemilih Fungsi Respons Detektor</message>
   <message id="window-title-add-fwhm">Tambah FWHM ke Fungsi Respons Detektor</message>
   <message id="window-title-create-drf">Buat Fungsi Respons Detektor</message>
-  <message id="window-title-file-parameters">Parameter Berkas</message>
+  <message id="window-title-file-meta-info">Meta-Info Berkas</message>
   <message id="window-title-energy-range-sum">Jumlah Rentang Energi</message>
   <message id="window-title-external-rid">RID Eksternal</message>
   <message id="window-title-license-credit">Penafian, Lisensi, Kredit, dan Kontak</message>
@@ -278,6 +279,8 @@
   <message id="app-mi-tt-view-rid">Menampilkan hasil analisis ID detektor yang disertakan dalam berkas spektrum.</message>
   <message id="app-mi-view-img">Tampilkan Gambar</message>
   <message id="app-mi-tt-view-img">Menampilkan gambar yang disertakan dalam berkas spektrum.</message>
+  <message id="app-mi-view-file-meta">Meta-Info Berkas</message>
+  <message id="app-mi-tt-view-file-meta">Lihat meta-informasi berkas spektrum - instrumen, waktu pengukuran, posisi, catatan, peringatan pembacaan, dan hasil RID instrumen - serta, secara opsional, edit.</message>
   <message id="app-mi-view-feature-markers">Penanda Fitur...</message>
   <message id="app-mi-view-hide-feature-markers">Sembunyikan Penanda Fitur</message>
   <message id="app-mi-view-enable-dynamic-ref-lines">Tampilkan Garis Referensi Dinamis</message>
@@ -298,8 +301,8 @@
   <message id="app-mi-view-lbl-nuc-en">Tampilkan Energi Nuklida</message>
 
   <!-- The Detectors sub-menu under View -->
-  <message id="app-mi-det-no-name">Det. {1} ({2})</message>
-  <message id="app-mi-det-with-name">Det. {1}</message>
+  <message id="app-mi-det-no-name">Det. {1}</message>
+  <message id="app-mi-det-with-name">Det. {1} ({2})</message>
 
   
   <!-- Items in the "Tools" menu -->
@@ -341,8 +344,6 @@
   <message id="app-mi-tt-tools-select-drf">Memungkinkan pengguna untuk mengubah fungsi respons detektor.</message>
   <message id="app-mi-tools-make-drf">Buat Respons Detektor</message>
   <message id="app-mi-tt-tools-make-drf">Membuat fungsi respons detektor dari data karakterisasi.</message>
-  <message id="app-mi-tools-file-par">Parameter Berkas</message>
-  <message id="app-mi-tt-tools-file-par">Memungkinkan pengguna untuk melihat/mengedit parameter berkas. Jika aplikasi tidak dapat merender perhitungan aktivitas, gunakan alat ini untuk memberikan parameter yang tidak disediakan berkas asli; <code>InterSpec</code> memerlukan semua parameter untuk perhitungan aktivitas.</message>
   <message id="app-mi-tools-en-sum">Jumlah Rentang Energi</message>
   <message id="app-mi-tt-tools-en-sum">Menjumlahkan jumlah gamma dalam wilayah yang diminati (ROI). Juga dapat diakses dengan menyeret kiri-klik di atas ROI sambil menahan tombol <kbd><b>ALT</b></kbd> dan <kbd><b>SHIFT</b></kbd>.</message>
   <message id="app-mi-tools-query">Alat Kueri Berkas</message>

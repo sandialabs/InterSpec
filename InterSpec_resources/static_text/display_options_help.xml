@@ -29,6 +29,16 @@
       <li><b>Show 3D View</b>: This item is only enabled for search mode or passthrough data (e.g., files where spectra are taken at regular intervals).
         When enabled, this item will show a 3D view of your data with axis of time, energy, and counts.
       </li>
+      <li><b>Map</b>: Only enabled if the spectrum file contains GPS coordinates; shows where the measurements were taken on a map.
+      </li>
+      <li><b>Show ID Results</b>: Only enabled if the spectrum file contains the instruments nuclide identification (RID) results; shows them.
+      </li>
+      <li><b>Show Images</b>: Only enabled if the spectrum file contains images (e.g., camera pictures); shows them.
+      </li>
+      <li><b>File Meta-Info</b>: Shows the meta-information of the spectrum file, such as instrument information, measurement times,
+        positions, remarks, and warnings from reading the file; this information can also be edited.
+        See the <em>File Meta-Info</em> help topic for details.
+      </li>
       <li><b>Detectors</b>: For detectors systems with more than one detector element, typicaly radiation portal monitors, or search systems, this sub-menu
         allows you to choose which detector elements to display.
       </li>

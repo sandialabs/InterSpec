@@ -155,7 +155,7 @@ BatchGuiInputSpectrumFile::BatchGuiInputSpectrumFile( const std::string display_
         self->set_spectrum( spec_meas, status_ptr );
     };
 
-  WServer::instance()->ioService().boost::asio::io_service::post(
+  boost::asio::post( WServer::instance()->ioService(),
     [updateGuiCallback, spec_meas, status_ptr, display_name, path_to_file, sessionid]()
     {
       const bool success = spec_meas->load_file( path_to_file, SpecUtils::ParserType::Auto, display_name );

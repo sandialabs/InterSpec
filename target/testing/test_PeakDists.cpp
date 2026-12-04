@@ -26,6 +26,7 @@
 #include <chrono>
 #include <string>
 #include <iostream>
+#include <functional>
 
 
 //#define BOOST_TEST_DYN_LINK
@@ -37,6 +38,7 @@
 
 #include "SpecUtils/DateTime.h"
 
+#include "InterSpec/PeakDef.h"
 #include "InterSpec/PeakDists.h"
 
 #if ( defined( WIN32 ) )
@@ -1132,6 +1134,59 @@ BOOST_AUTO_TEST_CASE( DoubleSidedCrystalBall )
 }//BOOST_AUTO_TEST_CASE( DoubleSidedCrystalBall )
 
 
+// The channel integrals of the three-piece shapes (left tail, Gaussian core, right tail) against their
+//  scalar integrals, channel by channel, wherever the junctions fall: a ROI wholly within one tail,
+//  channels wide enough that both junctions fall in one, and ordinary ones; with a negative amplitude
+//  too (a fit may give one).
+BOOST_AUTO_TEST_CASE( ThreePieceShapeChannelIntegrals )
+{
+  const double mean = 500.0, sigma = 1.2;
+  const double egexp_left = 1.3, egexp_right = 0.9;
+  const double dscb_alpha_low = 1.1, dscb_n_low = 2.4, dscb_alpha_high = 1.7, dscb_n_high = 3.3;
+
+  struct Roi
+  {
+    double lower, upper;
+    size_t nchannel;
+  };
+  const vector<Roi> rois = {
+    { mean - 15.0*sigma, mean + 15.0*sigma, 120 },  // ordinary
+    { mean - 15.0*sigma, mean + 15.0*sigma, 7 },    // ~4 sigma wide channels: both junctions in one
+    { mean + 3.0*sigma, mean + 25.0*sigma, 40 },    // all right tail
+    { mean - 25.0*sigma, mean - 3.0*sigma, 40 },    // all left tail
+    { mean - 0.5*sigma, mean + 0.5*sigma, 3 }       // all Gaussian core
+  };
+
+  for( const double amplitude : { 1234.5, -321.0 } )
+  {
+    for( const Roi &roi : rois )
+    {
+      vector<float> energies( roi.nchannel + 1 );
+      for( size_t i = 0; i <= roi.nchannel; ++i )
+        energies[i] = static_cast<float>( roi.lower + (roi.upper - roi.lower)*i/roi.nchannel );
+
+      vector<double> egexp( roi.nchannel, 0.0 ), dscb( roi.nchannel, 0.0 );
+      exp_gauss_exp_integral( mean, sigma, amplitude, egexp_left, egexp_right, energies.data(),
+                              egexp.data(), roi.nchannel );
+      double_sided_crystal_ball_integral( mean, sigma, amplitude, dscb_alpha_low, dscb_n_low,
+                                          dscb_alpha_high, dscb_n_high, energies.data(), dscb.data(),
+                                          roi.nchannel );
+
+      for( size_t i = 0; i < roi.nchannel; ++i )
+      {
+        const double lo = energies[i], hi = energies[i+1];
+        const double egexp_expected = amplitude * exp_gauss_exp_integral( mean, sigma, egexp_left, egexp_right, lo, hi );
+        const double dscb_expected = amplitude * double_sided_crystal_ball_integral( mean, sigma, dscb_alpha_low,
+                                                              dscb_n_low, dscb_alpha_high, dscb_n_high, lo, hi );
+
+        BOOST_CHECK_SMALL( egexp[i] - egexp_expected, 1.0E-9*fabs(amplitude) );
+        BOOST_CHECK_SMALL( dscb[i] - dscb_expected, 1.0E-9*fabs(amplitude) );
+      }
+    }//for( const Roi &roi : rois )
+  }//for( loop over amplitudes )
+}//BOOST_AUTO_TEST_CASE( ThreePieceShapeChannelIntegrals )
+
+
 /** Pins the behaviour of CrystalBall / DSCB coverage limits when the power-law exponent sits near
  its 1.05 fit bound (`PeakDef::skew_parameter_range`).
  
@@ -1352,7 +1407,7 @@ BOOST_AUTO_TEST_CASE( VoigtPlusBortel )
     
   }
 
-  // Check VoigtExpTail CDF reaches 1.0 (unit area test)
+  // Check the VoigtExpTail coverage limits leave out the requested area (1E-6) - the CDF reaches 1.0
   {
     double mean = 14.0;
     double sigma = 0.0005;
@@ -1367,7 +1422,8 @@ BOOST_AUTO_TEST_CASE( VoigtPlusBortel )
 
     double total_area = voigt_exp_integral( mean, sigma, gamma_lor, tail_ratio, tail_slope, x0, x1 );
 
-    BOOST_CHECK_CLOSE( total_area, 1.0, 1.0E-4 );
+    // (the limits leave 1E-6 of the area outside them)
+    BOOST_CHECK_CLOSE( total_area, 1.0 - 1.0E-6, 1.0E-6 );
   }
 
   // Test limiting case: gamma_lor=0, tail_ratio=0 should produce Gaussian-like behavior
@@ -1769,6 +1825,97 @@ BOOST_AUTO_TEST_CASE( BortelDeepWindowFinite )
     BOOST_CHECK_CLOSE( dsum, 1.0, 1.0 );
   }
 }//BOOST_AUTO_TEST_CASE( BortelDeepWindowFinite )
+
+
+// The Bortel family's coverage limits, for tails short and long against the width: each limit leaves
+//  p/2 of the area beyond it.  (A lower search range of `mean - tau*sigma` - keV squared - and of only
+//  50 sigma below the mean, made long tails throw, or miss.)
+BOOST_AUTO_TEST_CASE( BortelCoverageLimitsLongTails )
+{
+  const double mean = 300.0;
+  for( const double sigma : { 0.3, 1.0, 30.0 } )
+  {
+    for( const double tau : { 0.0, 0.01, 0.5, 3.0, 15.0 } )
+    {
+      for( const double p : { 0.999, 0.05, 1.0E-6, 1.0E-10 } )
+      {
+        BOOST_TEST_CONTEXT( "sigma=" << sigma << ", tau=" << tau << ", p=" << p )
+        {
+          const auto check = [&]( const pair<double,double> &limits, const std::function<double(double)> &cdf ){
+            BOOST_CHECK_CLOSE( cdf( limits.first ), 0.5*p, 0.05 );
+            BOOST_CHECK_CLOSE( 1.0 - cdf( limits.second ), 0.5*p, 0.05 );
+          };
+
+          const auto bortel_cdf = [&]( const double tau_val ){
+            return [&, tau_val]( const double x ){ return bortel_indefinite_integral( x, mean, sigma, tau_val ) + 0.5; };
+          };
+
+          pair<double,double> limits;
+          BOOST_REQUIRE_NO_THROW( limits = bortel_coverage_limits( mean, sigma, tau, p ) );
+          check( limits, bortel_cdf( tau ) );
+
+          const double R = 0.6;
+          BOOST_REQUIRE_NO_THROW( limits = gauss_plus_bortel_coverage_limits( mean, sigma, R, tau, p ) );
+          check( limits, [&]( const double x ){
+            const double gauss = 0.5*(1.0 + std::erf( (x - mean)/(sigma*std::sqrt(2.0)) ));
+            return (1.0 - R)*gauss + R*bortel_cdf( tau )( x );
+          } );
+
+          const double tau2_delta = 2.0, eta = 0.4;
+          BOOST_REQUIRE_NO_THROW( limits = double_bortel_coverage_limits( mean, sigma, std::max( tau, 0.01 ), tau2_delta, eta, p ) );
+          check( limits, [&]( const double x ){
+            const double tau1 = std::max( tau, 0.01 );
+            return (1.0 - eta)*bortel_cdf( tau1 )( x ) + eta*bortel_cdf( tau1 + tau2_delta )( x );
+          } );
+
+          // The pseudo-Voigt plus Bortel, mostly tail (no Lorentzian: its own tails need a range of
+          //  their own), against its integral from far below.
+          if( tau > 0.0 )
+          {
+            const double voigt_R = 0.9, far_below = mean - 100.0*sigma - 30.0*tau;
+            BOOST_REQUIRE_NO_THROW( limits = voigt_exp_coverage_limits( mean, sigma, 0.0, voigt_R, tau, p ) );
+            check( limits, [&]( const double x ){
+              return voigt_exp_integral( mean, sigma, 0.0, voigt_R, tau, far_below, x );
+            } );
+          }
+        }//BOOST_TEST_CONTEXT
+      }//for( loop over p )
+    }//for( loop over tau )
+  }//for( loop over sigma )
+}//BOOST_AUTO_TEST_CASE( BortelCoverageLimitsLongTails )
+
+
+// A Bortel peak without a ROI range extends low enough that 2.5% of its area is below its `lowerX()`,
+//  but no lower than 8 sigma below the mean, nor higher than 4 sigma below it.
+BOOST_AUTO_TEST_CASE( BortelPeakLowerX )
+{
+  const double mean = 661.0, sigma = 1.0;
+  for( const double tau : { 0.05, 1.5, 5.0 } )
+  {
+    BOOST_TEST_CONTEXT( "tau=" << tau )
+    {
+      PeakDef peak( mean, sigma, 1000.0 );
+      peak.setSkewType( PeakDef::SkewType::Bortel );
+      peak.set_coefficient( tau, PeakDef::CoefficientType::SkewPar0 );
+      BOOST_REQUIRE( !peak.continuum()->energyRangeDefined() );
+
+      const double lower_x = peak.lowerX();
+      const auto cdf = [&]( const double x ){ return bortel_indefinite_integral( x, mean, sigma, tau ) + 0.5; };
+
+      BOOST_CHECK_GE( lower_x, mean - 8.0*sigma - 1.0E-9 );
+      BOOST_CHECK_LE( lower_x, mean - 4.0*sigma + 1.0E-9 );
+      if( tau == 0.05 )
+        BOOST_CHECK_CLOSE( lower_x, mean - 4.0*sigma, 1.0E-9 );   // a short tail: 2.5% is above -4 sigma
+      else if( tau == 5.0 )
+        BOOST_CHECK_CLOSE( lower_x, mean - 8.0*sigma, 1.0E-9 );   // a long one: more than 2.5% is below -8 sigma
+      else
+      {
+        BOOST_CHECK_GE( cdf( lower_x ), 0.025 );
+        BOOST_CHECK_LE( cdf( lower_x - 0.1*sigma ), 0.025 );
+      }
+    }//BOOST_TEST_CONTEXT
+  }//for( loop over tau )
+}//BOOST_AUTO_TEST_CASE( BortelPeakLowerX )
 
 
 // Review issue #8: the CrystalBall / DoubleSidedCrystalBall CDF (PeakDists::peak_cdf) used to

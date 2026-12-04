@@ -360,13 +360,14 @@ void startFitSources( const bool /*from_advanced_dialog*/ )
   }
 
   std::shared_ptr<SpecMeas> fg_meas = viewer->measurment( SpecUtils::SpectrumType::Foreground );
-  std::shared_ptr<const PeakFitDetPrefs> peak_fit_prefs = fg_meas ? fg_meas->peakFitDetPrefs() : nullptr;
+  // Resolve an Unknown type here, so the config and the fit's internals both use the classified type.
+  const std::shared_ptr<const PeakFitDetPrefs> peak_fit_prefs = PeakFitUtils::prefs_with_effective_det_type(
+                                  fg_meas ? fg_meas->peakFitDetPrefs() : nullptr, foreground, fg_meas );
   std::shared_ptr<const DetectorPeakResponse> drf_input = fg_meas ? fg_meas->detector() : nullptr;
   std::shared_ptr<const SpecUtils::Measurement> background
                                  = viewer->displayedHistogram( SpecUtils::SpectrumType::Background );
 
-  const PeakFitUtils::CoarseResolutionType det_type = peak_fit_prefs
-    ? peak_fit_prefs->m_det_type : PeakFitUtils::coarse_det_type( foreground, fg_meas );
+  const PeakFitUtils::CoarseResolutionType det_type = peak_fit_prefs->m_det_type;
   FitPeaksForNuclides::PeakFitForNuclideConfig config
     = FitPeaksForNuclides::PeakFitForNuclideConfig::default_config( det_type );
 
@@ -971,7 +972,8 @@ FitPeaksAdvancedWidget::FitPeaksAdvancedWidget()
   m_base_options = options;
   {
     std::shared_ptr<SpecMeas> fg_meas = viewer->measurment( SpecUtils::SpectrumType::Foreground );
-    m_peak_fit_prefs = fg_meas ? fg_meas->peakFitDetPrefs() : nullptr;
+    m_peak_fit_prefs = PeakFitUtils::prefs_with_effective_det_type(
+                                 fg_meas ? fg_meas->peakFitDetPrefs() : nullptr, foreground, fg_meas );
     m_drf = fg_meas ? fg_meas->detector() : nullptr;
   }
 
@@ -1327,7 +1329,7 @@ void FitPeaksAdvancedWidget::startComputation()
     }
   };
 
-  WServer::instance()->ioService().boost::asio::io_service::post( worker );
+  boost::asio::post( WServer::instance()->ioService(), worker );
 }
 
 void FitPeaksAdvancedWidget::updateFromResult( std::shared_ptr<FitPeaksForNuclides::PeakFitResult> result,
@@ -1527,13 +1529,11 @@ void FitPeaksAdvancedWidget::buildOptionsFromConfig()
 
   const std::shared_ptr<SpecMeas> fg_meas = viewer
     ? viewer->measurment( SpecUtils::SpectrumType::Foreground ) : nullptr;
-  const std::shared_ptr<const SpecUtils::Measurement> foreground = viewer
-    ? viewer->displayedHistogram( SpecUtils::SpectrumType::Foreground ) : nullptr;
   const std::shared_ptr<const PeakFitDetPrefs> prefs = fg_meas ? fg_meas->peakFitDetPrefs() : nullptr;
+  // The type the fit will use: the prefs resolved when this widget was made (`m_peak_fit_prefs`).
+  const PeakFitUtils::CoarseResolutionType det_type
+                               = PeakFitUtils::effective_det_type( m_peak_fit_prefs, m_fg_copy, nullptr );
 
-  const PeakFitUtils::CoarseResolutionType det_type = prefs
-    ? prefs->m_det_type
-    : PeakFitUtils::coarse_det_type( foreground, fg_meas );
   FitPeaksForNuclides::PeakFitForNuclideConfig config
     = FitPeaksForNuclides::PeakFitForNuclideConfig::default_config( det_type );
 
@@ -1785,15 +1785,9 @@ void FitPeaksAdvancedWidget::syncConfigFromOptions()
 
 FitPeaksForNuclides::PeakFitForNuclideConfig FitPeaksAdvancedWidget::currentConfig() const
 {
-  InterSpec *viewer = InterSpec::instance();
-  const std::shared_ptr<SpecMeas> fg_meas = viewer
-    ? viewer->measurment( SpecUtils::SpectrumType::Foreground ) : nullptr;
-  const std::shared_ptr<const SpecUtils::Measurement> foreground = viewer
-    ? viewer->displayedHistogram( SpecUtils::SpectrumType::Foreground ) : nullptr;
-  const std::shared_ptr<const PeakFitDetPrefs> prefs = fg_meas ? fg_meas->peakFitDetPrefs() : nullptr;
-  const PeakFitUtils::CoarseResolutionType det_type = prefs
-    ? prefs->m_det_type
-    : PeakFitUtils::coarse_det_type( foreground, fg_meas );
+  // The type the fit will use: the prefs resolved when this widget was made (`m_peak_fit_prefs`).
+  const PeakFitUtils::CoarseResolutionType det_type
+                               = PeakFitUtils::effective_det_type( m_peak_fit_prefs, m_fg_copy, nullptr );
   FitPeaksForNuclides::PeakFitForNuclideConfig config
     = FitPeaksForNuclides::PeakFitForNuclideConfig::default_config( det_type );
 

@@ -241,7 +241,7 @@ double klein_nishina_total(double energy_keV) {
 }
 
 double sample_rayleigh_cos_theta(int Z, double energy_keV, std::mt19937_64& rng) {
-    thread_local std::uniform_real_distribution<double> uniform(0.0, 1.0);
+    std::uniform_real_distribution<double> uniform(0.0, 1.0);
     const CrossSectionData& xsdata = CrossSectionData::instance();
 
     // Sample momentum transfer x ∝ F(x,Z)^2 by inverse transform (no rejection),
@@ -374,7 +374,7 @@ static double sample_kn_cos_theta(double alpha,
 
 double sample_compton_cos_theta(double energy_keV, int Z, std::mt19937_64& rng)
 {
-    thread_local std::uniform_real_distribution<double> uniform(0.0, 1.0);
+    std::uniform_real_distribution<double> uniform(0.0, 1.0);
     double alpha = energy_keV / kElectronMassKeV;
     double cos_theta;
 
@@ -512,7 +512,7 @@ ComptonScatterResult finish_compton_at_angle(
     bool doppler,
     const Eigen::Vector3d* new_dir_override)
 {
-    thread_local std::uniform_real_distribution<double> uniform(0.0, 1.0);
+    std::uniform_real_distribution<double> uniform(0.0, 1.0);
 
     // Compute scattered energy: free-electron Compton line, optionally
     // Doppler-broadened by the bound electron's momentum.

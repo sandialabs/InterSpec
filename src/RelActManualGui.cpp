@@ -639,7 +639,10 @@ RelActManualGui::RelActManualGui( InterSpec *viewer )
   m_resultMenu( nullptr ),
   m_chart( nullptr ),
   m_results( nullptr ),
-  m_defaultDetector( nullptr )
+  m_defaultDetector( nullptr ),
+  m_currentGuiState{},
+  m_stateNeedsSaving( false ),
+  m_pendingEditSaved( false )
 {
   assert( m_interspec && m_peakModel );
   if( !m_interspec || !m_peakModel )
@@ -1343,18 +1346,25 @@ void RelActManualGui::addUndoRedoStep( const shared_ptr<const RelActManualGui::G
   
   const shared_ptr<const GuiState> prev_state = m_currentGuiState;
   
+  // Undoing/redoing is a user change to the options, so they should be saved for the displayed samples.
   auto undo = [prev_state](){
     InterSpec *viewer = InterSpec::instance();
     RelActManualGui *gui = viewer->createRelActManualWidget();
     if( gui && prev_state )
+    {
       gui->setGuiState( *prev_state );
+      gui->m_stateNeedsSaving = true;
+    }
   };//undo
     
   auto redo = [state](){
     InterSpec *viewer = InterSpec::instance();
     RelActManualGui *gui = viewer->createRelActManualWidget();
     if( gui && state )
+    {
       gui->setGuiState( *state );
+      gui->m_stateNeedsSaving = true;
+    }
   };//redo
     
   undoRedo->addUndoRedoStep( std::move(undo), std::move(redo), "Isotopics from peaks change." );
@@ -1390,6 +1400,10 @@ void RelActManualGui::render( Wt::WFlags<Wt::RenderFlag> flags )
   const shared_ptr<const GuiState> current_gui_state = getGuiState();
   if( current_gui_state && m_renderFlags.test(RelActManualGui::RenderActions::AddUndoRedoStep ) )
   {
+    // A user edit - whether or not the undo/redo manager is accepting steps right now.
+    if( !m_pendingEditSaved && m_currentGuiState && !((*current_gui_state) == (*m_currentGuiState)) )
+      m_stateNeedsSaving = true;
+
     addUndoRedoStep( current_gui_state );
   }
   if( current_gui_state )
@@ -1397,6 +1411,7 @@ void RelActManualGui::render( Wt::WFlags<Wt::RenderFlag> flags )
   
   
   m_renderFlags = Wt::WFlags<RenderActions>();
+  m_pendingEditSaved = false;
   
   WContainerWidget::render( flags );
 }//render( Wt::WFlags<Wt::RenderFlag> )
@@ -2109,7 +2124,7 @@ void RelActManualGui::calculateSolution()
       }
     }//for( auto w : m_nuclidesDisp->children() )
 
-    WServer::instance()->ioService().boost::asio::io_service::post( std::bind(
+    boost::asio::post( WServer::instance()->ioService(), std::bind(
       [setup_output, sessionId, solution, updater, errmsg, err_updater](){
         try
         {
@@ -3048,6 +3063,10 @@ void RelActManualGui::updateSpectrumBasedOptions()
 
 void RelActManualGui::displayedSpectrumChanged()
 {
+  // The peaks changing because a different spectrum is displayed (which `handlePeaksChanged()`
+  //  marked as an undo step) is not a change the user made to this tool.
+  m_renderFlags.clear( RenderActions::AddUndoRedoStep );
+
   m_renderFlags |= RenderActions::UpdateCalc;
   m_renderFlags |= RenderActions::UpdateNuclides;
   m_renderFlags |= RenderActions::UpdateSpectrumOptions;
@@ -3192,12 +3211,30 @@ shared_ptr<const RelActCalcManual::RelEffSolution> RelActManualGui::currentSolut
 }//serialize(...)
 
 
+bool RelActManualGui::stateNeedsSaving() const
+{
+  // An edit sets AddUndoRedoStep right away, but is only compared to the previous state in render().
+  const bool pending_edit = m_renderFlags.test( RenderActions::AddUndoRedoStep ) && !m_pendingEditSaved;
+  return m_stateNeedsSaving || pending_edit;
+}
+
+
+void RelActManualGui::markStateSaved()
+{
+  m_stateNeedsSaving = false;
+  m_pendingEditSaved = m_renderFlags.test( RenderActions::AddUndoRedoStep );
+}
+
+
 void RelActManualGui::deSerialize( const ::rapidxml::xml_node<char> *base_node )
 {
   // Clear out any existing nuclides
   GuiState state;
   state.deSerialize( base_node );
   
+  // Loading a state is not a user edit (e.g., peaks changing as other samples were displayed may
+  //  have left an undo step pending); the render this schedules re-baselines `m_currentGuiState`.
+  m_renderFlags.clear( RenderActions::AddUndoRedoStep );
   setGuiState( state );
 }//deSerialize(...)
 

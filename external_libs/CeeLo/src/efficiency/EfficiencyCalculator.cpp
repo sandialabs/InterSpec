@@ -65,6 +65,57 @@ constexpr double kPi = 3.14159265358979323846;
 constexpr double kTwoPi = 2.0 * kPi;
 constexpr double kFourPi = 4.0 * kPi;
 
+/// Continuum bookkeeping for one FullRealization history (cascade_full_thread): the most energy
+/// any one photon that deposited something fell short of its own energy by, other than by losing
+/// one of the crystal's own K x-rays.  An event whose photons each deposited fully, not at all, or
+/// all but an escaping crystal x-ray is line-like - a peak, sum peak, escape peak, or an escape
+/// recovered by a coincident x-ray (I-125's 35.49 keV in NaI); any other partial deposit (Compton
+/// escape, scatter in the source or passive layers) is continuum, which a peak fit would not count.
+struct HistoryShortfall {
+    double max_continuum = 0.0;
+    const std::vector<double>* escape_lines = nullptr;  ///< crystal K x-ray energies (keV)
+
+    void note(const double energy_keV, const double dep) {
+        const double s = energy_keV - dep;
+        if (!(dep > 0.0) || !(s > 0.0)) return;
+        if (escape_lines)
+            for (const double x : *escape_lines)
+                if (std::abs(s - x) < kDefaultFepWindowKeV) return;
+        max_continuum = std::max(max_continuum, s);
+    }
+};
+
+/// The current thread's history being transported, else null (transport_cascade_member then
+/// records nothing).  Per thread: a history runs on one thread.
+thread_local HistoryShortfall* t_history_shortfall = nullptr;
+
+/// Points t_history_shortfall at `h` (reset) for one history.
+struct HistoryShortfallScope {
+    HistoryShortfallScope(HistoryShortfall& h, const std::vector<double>* escape_lines) {
+        h.max_continuum = 0.0;
+        h.escape_lines = escape_lines;
+        t_history_shortfall = &h;
+    }
+    ~HistoryShortfallScope() { t_history_shortfall = nullptr; }
+    HistoryShortfallScope(const HistoryShortfallScope&) = delete;
+    HistoryShortfallScope& operator=(const HistoryShortfallScope&) = delete;
+};
+
+/// The K x-ray energies a photon absorbed in `crystal` can lose by escape: every K line, with a
+/// probability of at least 1%, of each element whose K edge is above 1 keV.
+std::vector<double> crystal_escape_lines(const Material* crystal) {
+    std::vector<double> lines;
+    if (!crystal) return lines;
+    for (const MaterialComponent& c : crystal->composition()) {
+        const FluorescenceData* fl = CrossSectionData::instance().fluorescence(c.Z);
+        if (!fl || !(fl->k_edge_keV > 1.0f) || !(fl->fluorescence_yield > 0.0f)) continue;
+        for (int i = 0; i < fl->num_lines; ++i)
+            if (fl->line_probability[i] >= 0.01f)
+                lines.push_back(static_cast<double>(fl->line_energy_keV[i]));
+    }
+    return lines;
+}
+
 // Below this kinetic energy an internal-conversion / Auger electron is treated
 // as depositing locally (or dropped): its CSDA range is sub-mm and it cannot
 // bridge any real source->detector gap, so transporting it buys nothing. Also
@@ -155,12 +206,23 @@ struct SimulationState {
     // CPU time summed across worker threads (protected by mutex)
     double cpu_seconds = 0.0;
 
+    // The events still needed to meet every precision target, projected from the
+    //  current relative precisions (which go as 1/sqrt(N)); valid only when
+    //  have_projection (a target is set and every targeted efficiency is nonzero).
+    //  Workers size their batches from it (protected by mutex).
+    bool have_projection = false;
+    uint64_t projected_remaining = 0;
+
+    // Events handed to workers and not yet merged (protected by mutex).
+    uint64_t in_flight = 0;
+
     void merge_and_check(EfficiencyCalculator::ThreadTally& batch, double batch_cpu_s) {
         std::lock_guard<std::mutex> lock(mutex);
 
         cpu_seconds += batch_cpu_s;
 
         merged.num_events += batch.num_events;
+        in_flight -= std::min(in_flight, batch.num_events);
         merged.num_fep += batch.num_fep;
         merged.num_any += batch.num_any;
         merged.sum_weights += batch.sum_weights;
@@ -221,6 +283,27 @@ struct SimulationState {
         // Current efficiency estimates (IS variance; shared by the precision
         // checks and the progress callback payload).
         const TallyEstimates est = compute_estimates(merged);
+
+        {   // Project the events still needed: N (rel / target)^2 - N.
+            const double N = static_cast<double>(merged.num_events);
+            double need = 0.0;
+            bool ok = (termination.target_fep_rel_precision > 0.0
+                       || termination.target_total_rel_precision > 0.0);
+            if (termination.target_fep_rel_precision > 0.0) {
+                if (est.eps_fep > 0.0) {
+                    const double r = (est.sig_fep / est.eps_fep) / termination.target_fep_rel_precision;
+                    need = std::max(need, N * r * r);
+                } else ok = false;
+            }
+            if (termination.target_total_rel_precision > 0.0) {
+                if (est.eps_tot > 0.0) {
+                    const double r = (est.sig_tot / est.eps_tot) / termination.target_total_rel_precision;
+                    need = std::max(need, N * r * r);
+                } else ok = false;
+            }
+            have_projection = ok;
+            projected_remaining = (ok && need > N) ? static_cast<uint64_t>(need - N) : 0;
+        }
 
         // Precision checks (only after min_events)
         if (merged.num_events >= termination.min_events) {
@@ -1406,6 +1489,74 @@ EfficiencyCalculator::ThreadTally EfficiencyCalculator::simulate_thread(
     }
 
     std::vector<PathSegment> event_segments;
+
+    // FEP-only with source effects splits the events between two strata (see
+    // below): the direct one in `kFepDirectSlots` of every `kFepStrataSlots`
+    // events, the scattered one in the rest, each weighted by the inverse of
+    // its share.  The scattered stratum emits isotropically with probability
+    // kFepScatterAlpha, else into the detector cone.  Both settings only trade
+    // precision per CPU second; tuned on iron and lead shields at 59.5-662 keV
+    // and water and soil volume sources (within 15% of each case's best).
+    const bool fep_source_strata =
+        fep_only_mode_ && source_geometry_.has_source_effects();
+    constexpr int kFepStrataSlots = 20;
+    constexpr int kFepDirectSlots = 10;
+    constexpr double kFepScatterAlpha = 0.75;
+
+    // FEP-only detector side: carry a photon that has left the source at
+    // `photon_energy_keV` -- along `dir` from `start`, event_segments holding
+    // the trace of that ray and `t_entry` its first material -- into the
+    // crystal, and score it if it ends in the full-energy peak of the line.
+    auto score_fep_only = [&](const Eigen::Vector3d& start, const Eigen::Vector3d& dir,
+                              double photon_energy_keV, double t_entry, double weight) {
+        if (!geometry_.regions_disjoint()) {
+            // Overlapping regions (a negative dead layer) have no single
+            // material per point, and full transport resolves the overlap
+            // differently for a photon step and an electron walk; the
+            // shortcuts below cannot reproduce that, so these histories get
+            // full transport.
+            const TransportResult tr = transport_photon(
+                start + dir * t_entry, dir, photon_energy_keV, geometry_,
+                transport_config_, rng, TracedRay{&event_segments, t_entry});
+            weight *= tr.weight;
+            if (std::abs(tr.energy_deposited_scoring - energy_keV) < fep_window_keV_) {
+                tally.num_fep++;
+                tally.sum_fep_weights += weight;
+                tally.sum_fep_w_sq += weight * weight;
+            }
+            return;
+        }
+
+        // Carry the photon to the scoring volume (absorption on the way as a
+        // weight, scatters sampled -- see fep_only_entry), then transport it
+        // like any other, ending the history as soon as it can no longer be
+        // full-energy.  What it has lost outside the crystal is spent from the
+        // window: first in the source, then on the way in.
+        TransportConfig fep_config = transport_config_;
+        fep_config.fep_only_mode = true;
+        fep_config.force_first_interaction = force_interaction;
+        fep_config.fep_window_keV = fep_window_keV_ - (energy_keV - photon_energy_keV);
+
+        // event_segments comes back as the trace of the flight the photon
+        // enters the crystal on.
+        const FepOnlyEntry entry = fep_only_entry(
+            start, dir, photon_energy_keV, geometry_, fep_config, rng, &event_segments);
+        if (!entry.reached_scoring) return;
+        weight *= entry.weight;
+        fep_config.fep_window_keV -= (photon_energy_keV - entry.energy_keV);
+
+        const TransportResult tr = transport_photon(
+            entry.position, entry.direction, entry.energy_keV, geometry_, fep_config, rng,
+            TracedRay{&event_segments, entry.ray_t});
+        weight *= tr.weight;
+        if (tr.forced_absorption) tally.num_forced_absorption++;
+        if (std::abs(tr.energy_deposited_scoring - energy_keV) < fep_window_keV_) {
+            tally.num_fep++;
+            tally.sum_fep_weights += weight;
+            tally.sum_fep_w_sq += weight * weight;
+        }
+    };
+
     for (uint64_t event = 0; event < num_events; ++event) {
         double position_weight = 1.0;
         Eigen::Vector3d src_pos;
@@ -2051,6 +2202,75 @@ EfficiencyCalculator::ThreadTally EfficiencyCalculator::simulate_thread(
         }
 
         // ================================================================
+        // FEP-only with source effects: two strata.
+        //
+        // The photons that leave the source still in the full-energy window
+        // either crossed it without interacting -- the direct stratum, below:
+        // emitted toward the detector like any FEP-only photon, weighted by
+        // the probability of crossing untouched -- or scattered on the way
+        // out without leaving the window (Rayleigh, small-angle Compton) and
+        // left in a new direction -- the scattered stratum, here.  A scattered
+        // photon can reach the detector from any emission direction, so this
+        // stratum emits from the mixture
+        //   q(dir) = alpha/(4 pi) + (1 - alpha) 1[dir in cone]/Omega_c
+        // (weight (1/4pi)/q), and SourceGeometry::fep_only_scattered_walk
+        // forces a scatter on the emission ray and follows the photon out.
+        // ================================================================
+        double w_stratum = 1.0;
+        if (fep_source_strata) {
+            const bool direct = (event % kFepStrataSlots) < static_cast<uint64_t>(kFepDirectSlots);
+            if (direct) {
+                w_stratum = static_cast<double>(kFepStrataSlots) / kFepDirectSlots;
+            } else {
+                tally.sum_weights += 1.0;
+                const double w_scatter_stratum =
+                    static_cast<double>(kFepStrataSlots) / (kFepStrataSlots - kFepDirectSlots);
+
+                auto isotropic = [&]() {
+                    const double ct = 2.0 * uniform(rng) - 1.0;
+                    const double st = std::sqrt(1.0 - ct * ct);
+                    const double ph = kTwoPi * uniform(rng);
+                    return Eigen::Vector3d(st * std::cos(ph), st * std::sin(ph), ct);
+                };
+                Eigen::Vector3d direction;
+                double w_mix = 1.0;
+                const SamplingCone cone = use_cone_sampling_ ? sampling_cone(src_pos) : SamplingCone{};
+                if (use_cone_sampling_ && cone.half_angle < kPi - 0.01) {
+                    const double alpha = kFepScatterAlpha;
+                    bool in_cone = true;
+                    if (uniform(rng) < alpha) {
+                        direction = isotropic();
+                        in_cone = direction.dot(cone.axis) >= cone.cos_max;
+                    } else {
+                        direction = sample_cone_about(cone.axis, cone.cos_max, rng);
+                    }
+                    const double omega_c = kTwoPi * (1.0 - cone.cos_max);
+                    w_mix = in_cone ? omega_c / (alpha * omega_c + (1.0 - alpha) * kFourPi)
+                                    : 1.0 / alpha;
+                } else {
+                    direction = isotropic();
+                }
+
+                const SourceGeometry::FepSourceWalk walk = source_geometry_.fep_only_scattered_walk(
+                    src_pos, direction, energy_keV, fep_window_keV_, rng);
+                if (!(walk.weight > 0.0)) continue;
+
+                geometry_.trace_ray(walk.position, walk.direction, event_segments);
+                const PathSegment* first_seg = nullptr;
+                for (const auto& seg : event_segments) {
+                    if (seg.material) { first_seg = &seg; break; }
+                }
+                if (!first_seg) continue;
+
+                const double t_entry = std::max(first_seg->t_start, 0.0);
+                double weight = position_weight * w_mix * w_scatter_stratum * walk.weight;
+                if (mu_air_removal > 0.0) weight *= std::exp(-mu_air_removal * t_entry);
+                score_fep_only(walk.position, walk.direction, walk.energy_keV, t_entry, weight);
+                continue;
+            }
+        }
+
+        // ================================================================
         // Standard path: direction sampling (surface, cone, or isotropic).
         // ================================================================
         double event_weight = 1.0;
@@ -2134,31 +2354,26 @@ EfficiencyCalculator::ThreadTally EfficiencyCalculator::simulate_thread(
 
         double total_weight = event_weight * position_weight;
 
-        // FEP-only mode with source effects: stochastic Rayleigh
-        if (source_geometry_.has_source_effects()) {
-            auto src_result = source_geometry_.compute_transmission_fep_only(
-                src_pos, direction, energy_keV * 1e-3, rng);
-            total_weight *= src_result.weight;
-
-            if (src_result.direction != direction) {
-                direction = src_result.direction;
-                geometry_.trace_ray(src_pos, direction, event_segments);
-                if (event_segments.empty()) continue;
-                first_seg = nullptr;
-                for (const auto& seg : event_segments) {
-                    if (seg.material) { first_seg = &seg; break; }
-                }
-                if (!first_seg) continue;
-            }
-
-            // Air attenuation: distance from source exit to detector entry
+        if (fep_source_strata) {
+            // FEP-only direct stratum: the photons that cross the source
+            // geometry without interacting, weighted by the probability of that.
+            double src_path_cm = 0.0;
+            total_weight *= w_stratum * source_geometry_.no_interaction_probability(
+                src_pos, direction, energy_keV, &src_path_cm);
+            if (!(total_weight > 0.0)) continue;
             if (mu_air_removal > 0.0) {
-                Eigen::Vector3d det_entry = src_pos + direction * std::max(first_seg->t_start, 0.0);
-                double air_dist = (det_entry - src_result.exit_position).norm();
-                total_weight *= std::exp(-mu_air_removal * air_dist);
+                const double air_dist = std::max(first_seg->t_start, 0.0) - src_path_cm;
+                if (air_dist > 0.0) total_weight *= std::exp(-mu_air_removal * air_dist);
             }
-        } else if (mu_air_removal > 0.0) {
-            // No source effects: air gap = distance from source to detector entry
+            score_fep_only(src_pos, direction, energy_keV,
+                           std::max(first_seg->t_start, 0.0), total_weight);
+            continue;
+        }
+
+        // No source effects from here on: with them, full mode took its own
+        // branch above and FEP-only the direct stratum.
+        if (mu_air_removal > 0.0) {
+            // Air gap = distance from source to detector entry
             double air_dist = std::max(first_seg->t_start, 0.0);
             total_weight *= std::exp(-mu_air_removal * air_dist);
         }
@@ -2166,36 +2381,15 @@ EfficiencyCalculator::ThreadTally EfficiencyCalculator::simulate_thread(
         Eigen::Vector3d entry_point = src_pos + direction * std::max(first_seg->t_start, 0.0);
 
         if (fep_only_mode_) {
-            // FEP-only: stochastic Rayleigh in detector non-scoring segments,
-            // then full MC in scoring volume with boundary-exit kill.
-            auto rayleigh_result = compute_transmission_stochastic_rayleigh(
-                src_pos, direction, energy_keV, geometry_, rng);
-
-            if (!rayleigh_result.hit_scoring) {
-                continue;
-            }
-            total_weight *= rayleigh_result.weight;
-
-            TransportConfig fep_config = transport_config_;
-            fep_config.fep_only_mode = true;
-            fep_config.force_first_interaction = force_interaction;
-            auto transport_result = transport_photon(
-                rayleigh_result.position, rayleigh_result.direction, energy_keV,
-                geometry_, fep_config, rng);
-            total_weight *= transport_result.weight;
-            if (transport_result.forced_absorption) tally.num_forced_absorption++;
-
-            if (std::abs(transport_result.energy_deposited_scoring - energy_keV) < fep_window_keV_) {
-                tally.num_fep++;
-                tally.sum_fep_weights += total_weight;
-                tally.sum_fep_w_sq += total_weight * total_weight;
-            }
+            score_fep_only(src_pos, direction, energy_keV,
+                           std::max(first_seg->t_start, 0.0), total_weight);
         } else {
-            // Full mode without source effects
+            // Full mode without source effects.  event_segments is the trace of
+            // this very ray from the source, so the transport starts from it.
             auto transport_result = transport_photon(
                 entry_point, direction, energy_keV, geometry_,
                 force_interaction ? forced_transport_config : transport_config_,
-                rng);
+                rng, TracedRay{&event_segments, std::max(first_seg->t_start, 0.0)});
             total_weight *= transport_result.weight;
             if (transport_result.forced_absorption) tally.num_forced_absorption++;
 
@@ -2567,9 +2761,17 @@ double EfficiencyCalculator::transport_cascade_member(
     double energy_keV, std::vector<PathSegment>& seg_buffer,
     std::mt19937_64& rng) const
 {
+    // Records, for a FullRealization history, how far short of full absorption a detected photon
+    //  fell (source scatter, Compton escape, ...): see HistoryShortfall.
+    auto note = [energy_keV](const double dep) -> double {
+        if (t_history_shortfall)
+            t_history_shortfall->note(energy_keV, dep);
+        return dep;
+    };
+
     // No source material/shield: emit straight into the detector.
     if (!source_geometry_.has_source_effects())
-        return transport_into_detector(vertex, direction, energy_keV, seg_buffer, rng);
+        return note(transport_into_detector(vertex, direction, energy_keV, seg_buffer, rng));
 
     // Transport through the source material + shielding first (self-attenuation
     // and Compton/Rayleigh scatter), then sum the survivor and any source-
@@ -2583,7 +2785,7 @@ double EfficiencyCalculator::transport_cascade_member(
     for (const SourceGeometry::SourceSecondaryPhoton& s : src.secondaries)
         dep += transport_into_detector(s.position, s.direction,
                                        s.energy_keV, seg_buffer, rng);
-    return dep;
+    return note(dep);
 }
 
 // LevelDag (the shared visit/reach DAG DP) now lives in cascade/LevelDag.h so the
@@ -3930,6 +4132,7 @@ EfficiencyCalculator::CascadeFullTally EfficiencyCalculator::cascade_full_thread
     std::vector<double> dep;
     std::vector<Eigen::Vector3d> mdir;  // per-member emission directions (this event)
     std::vector<PathSegment> seg_buffer;
+    const std::vector<double> escape_lines = crystal_escape_lines(geometry_.detector_material());
 
     for (uint64_t e = 0; e < num_events; ++e) {
         ++tally.n;
@@ -3947,6 +4150,8 @@ EfficiencyCalculator::CascadeFullTally EfficiencyCalculator::cascade_full_thread
         mdir.assign(nm, Eigen::Vector3d::Zero());
         emitted.assign(nm, 0);
         double D = 0.0;
+        HistoryShortfall shortfall;
+        const HistoryShortfallScope shortfall_scope(shortfall, &escape_lines);
 
         // Select the weak decay mode exactly once.  The adapter's law is
         // branch-conditional and categorical: an EC vacancy and a positron can
@@ -4206,6 +4411,11 @@ EfficiencyCalculator::CascadeFullTally EfficiencyCalculator::cascade_full_thread
             const LevelOutTransition* sel = &lvl.out.front();
             for (const auto& t : lvl.out) { acct += t.weight; if (rt <= acct) { sel = &t; break; } }
             const double u = uniform(rng);
+            // The gamma correlations are adjacent-pair ones (see AngularSampling.h): a
+            // transition that does not emit its gamma (conversion, E0, ...) leaves the next
+            // gamma with no stated partner to be correlated with, so it starts afresh.
+            const int prev_gamma = prev_member;
+            prev_member = -1;
             // gamma_member is -1 for an E0 transition (no photon member). p_gamma
             // is 0 there so this branch is unreachable, but cascade_corr_link below
             // takes std::size_t and -1 would index at SIZE_MAX, so make the
@@ -4216,8 +4426,8 @@ EfficiencyCalculator::CascadeFullTally EfficiencyCalculator::cascade_full_thread
                 const int m = sel->gamma_member;
                 Eigen::Vector3d d;
                 double a2 = 0.0, a4 = 0.0;
-                if (prev_member >= 0 && cascade_corr_link(dc, prev_member, m, a2, a4))
-                    d = direction_at_angle(mdir[prev_member],
+                if (prev_gamma >= 0 && cascade_corr_link(dc, prev_gamma, m, a2, a4))
+                    d = direction_at_angle(mdir[prev_gamma],
                             sample_cos_theta_W(a2, a4, uniform, rng), kTwoPi * uniform(rng));
                 else
                     d = sample_isotropic_dir(uniform, rng);
@@ -4524,7 +4734,13 @@ EfficiencyCalculator::CascadeFullTally EfficiencyCalculator::cascade_full_thread
         for (std::size_t pi = 0; pi < targets.size(); ++pi) {
             const CascadePeakTarget& tg = targets[pi];
             if (!tg.found) continue;
-            if (std::abs(D - tg.energy_keV) < tg.tol_keV) ++tally.n_sum[pi];
+            // A peak area, as a fit would measure it: in the window, and line-like (see
+            //  HistoryShortfall; a continuum loss within the window's tolerance is in the peak).
+            //  Counting every event in the window also took in the continuum other lines leave
+            //  there - 49% of the Ba-133 160.6 keV window, 3.3% of 276.4 keV at a coax - and read
+            //  it as summing-in.
+            if ((std::abs(D - tg.energy_keV) < tg.tol_keV) && (shortfall.max_continuum < tg.tol_keV))
+                ++tally.n_sum[pi];
             // A fitted window can contain the same line from several mutually
             // exclusive branches, or multiple unresolved gamma identities in
             // one branch. The denominator is the total emitted-line yield, not
@@ -5181,6 +5397,25 @@ EfficiencyResult EfficiencyCalculator::compute(const SimulationConfig& config)
                 this_batch = std::min(this_batch, term.max_events - done);
             }
             if (this_batch == 0) break;
+
+            // Near a precision target no thread takes more than its share of the
+            //  events still needed - beyond those already handed out - plus 10%:
+            //  when one merge meets the target the others are mid-batch and run
+            //  theirs to the end, and full-size batches there ran DRF-generation
+            //  nodes 24% (short ones 2.4x) past their targets.  The floor keeps the
+            //  per-batch overhead small.
+            {
+                constexpr uint64_t kMinProjectedBatch = 1000;
+                std::lock_guard<std::mutex> lock(state.mutex);
+                if (state.have_projection) {
+                    const uint64_t unassigned = state.projected_remaining > state.in_flight
+                                                ? state.projected_remaining - state.in_flight : 0;
+                    const uint64_t share = unassigned / num_threads
+                                           + unassigned / (10 * num_threads);
+                    this_batch = std::min(this_batch, std::max(share, kMinProjectedBatch));
+                }
+                state.in_flight += this_batch;
+            }
 
             // Run batch using existing simulate_thread with a fresh per-batch seed
             uint64_t batch_seed = rng();

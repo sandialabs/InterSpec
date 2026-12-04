@@ -637,6 +637,8 @@ RelActAutoGui::RelActAutoGui( InterSpec *viewer )
   m_upper_menu( nullptr ),
   m_presets( nullptr ),
   m_loading_preset( false ),
+  m_state_needs_saving( false ),
+  m_pending_edit_saved( false ),
   m_current_preset_index( -1 ),
   m_user_note( nullptr ),
   m_error_msg( nullptr ),
@@ -1514,6 +1516,9 @@ void RelActAutoGui::restoreUndoState( const GuiUndoState &undo_state )
   m_render_flags.clear( RenderActions::AddUndoRedoStep );
   deSerialize( *undo_state.state );
   setPresetSelection( undo_state );
+
+  // The user undid/redid a change to the configuration.
+  m_state_needs_saving = true;
 }//void RelActAutoGui::restoreUndoState( const GuiUndoState & )
 
 
@@ -1559,6 +1564,32 @@ void RelActAutoGui::addUndoRedoStep( const GuiUndoState &baseline )
 
   addUndoRedoStep( baseline, m_currentGuiState, "RelActAutoGui gui change." );
 }//void addUndoRedoStep(...)
+
+
+bool RelActAutoGui::stateNeedsSaving() const
+{
+  // An edit sets AddUndoRedoStep right away, but is only compared to the previous state in render().
+  const bool pending_edit = m_render_flags.test( RenderActions::AddUndoRedoStep ) && !m_pending_edit_saved;
+  return m_state_needs_saving || pending_edit;
+}
+
+
+void RelActAutoGui::markStateSaved()
+{
+  m_state_needs_saving = false;
+  m_pending_edit_saved = m_render_flags.test( RenderActions::AddUndoRedoStep );
+}
+
+
+void RelActAutoGui::showLoadedStateAsCustom()
+{
+  // `checkIfInUserConfigOrCreateOne(true)` names its entry "Custom".
+  const bool showing_custom = (m_current_preset_index >= static_cast<int>(m_preset_paths.size()))
+                              && (m_current_preset_index < m_presets->count())
+                              && (m_presets->itemText( m_current_preset_index ).toUTF8() == "Custom");
+  if( !showing_custom )
+    checkIfInUserConfigOrCreateOne( true );
+}//void showLoadedStateAsCustom()
 
 
 void RelActAutoGui::setChartEnergyRange( const double lower_energy, const double upper_energy )
@@ -1691,6 +1722,15 @@ void RelActAutoGui::render( Wt::WFlags<Wt::RenderFlag> flags )
   const bool add_undo_step = m_render_flags.test( RenderActions::AddUndoRedoStep );
 
   captureGuiStateForUndo();
+
+  // A user edit to the configuration means it should be saved for the displayed samples - whether or
+  //  not the undo/redo manager is accepting steps right now.
+  if( add_undo_step && !m_pending_edit_saved && baseline.state && m_currentGuiState.state
+     && !(*m_currentGuiState.state == *baseline.state) )
+  {
+    m_state_needs_saving = true;
+  }
+  m_pending_edit_saved = false;
 
   if( add_undo_step )
     addUndoRedoStep( baseline );
@@ -3296,6 +3336,9 @@ void RelActAutoGui::deSerializeWithUndo( const RelActCalcAuto::RelActAutoGuiStat
   }
 
   deSerialize( state );
+
+  // A load the user initiated (an LLM tool call, a config file, ...).
+  m_state_needs_saving = true;
 
   if( !prev.state )
     return;
@@ -6967,7 +7010,7 @@ void RelActAutoGui::startUpdatingCalculation()
   
   m_calc_started.emit();
   
-  WServer::instance()->ioService().boost::asio::io_service::post( worker );
+  boost::asio::post( WServer::instance()->ioService(), worker );
 }//void startUpdatingCalculation()
 
 

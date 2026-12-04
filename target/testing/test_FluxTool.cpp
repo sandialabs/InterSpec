@@ -679,8 +679,8 @@ BOOST_AUTO_TEST_CASE( geometry_modeled_response )
   BOOST_REQUIRE( drf->ceeloResponse() );
 
   const ceelo::GeometryDescriptor &gd = drf->ceeloResponse()->descriptor;
-  const double crystal_diam = 2.0 * CeeLoUtils::crystalHalfExtent( gd ) * PhysicalUnits::cm;
-  const double crystal_setback = gd.endcap_front_offset_cm() * PhysicalUnits::cm;
+  const double crystal_diam = 2.0 * CeeLoUtils::activeFaceRadius( gd ) * PhysicalUnits::cm;
+  const double crystal_setback = CeeLoUtils::activeFaceSetback( gd ) * PhysicalUnits::cm;
   BOOST_CHECK_CLOSE( drf->modeledCrystalDiameter(), crystal_diam, 1.0E-10 );
   BOOST_CHECK_CLOSE( drf->modeledCrystalSetback(), crystal_setback, 1.0E-10 );
 

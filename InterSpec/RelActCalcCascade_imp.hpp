@@ -204,6 +204,16 @@ namespace RelActCalcCascade
     // The unattenuated absolute efficiencies; and the full-energy one behind the external attenuators, which
     //  is the same for every node.
     const T &front_solid_angle = input.front_solid_angle;
+
+    // The gamma-gamma angular correlation: the photons the detector records leave the source in the cone its
+    //  face subtends - the flat-disk model's uniform cone of the front solid angle f, cos(half angle) c = 1 - 2f -
+    //  whose directions' Legendre moments are q2 = c(1+c)/2, q4 = c(1+c)(7c^2-3)/8 (ceelo::DirectionMoments::
+    //  cone; the same for full-energy and any-deposit detection).  Far away c -> 1, the collinear W(0); touching
+    //  the detector, a hemisphere, where the correlation averages out.
+    const T cone_cos = 1.0 - 2.0*front_solid_angle;
+    const T cone_q2 = 0.5*cone_cos*(1.0 + cone_cos);
+    const T cone_q4 = 0.125*cone_cos*(1.0 + cone_cos)*(7.0*cone_cos*cone_cos - 3.0);
+
     std::vector<T> fep_bare, tot_bare;
     point_efficiencies( front_solid_angle, fep_bare, tot_bare );
     std::vector<T> fep_const( num_energies );
@@ -241,6 +251,17 @@ namespace RelActCalcCascade
     //  total efficiency for a photon from the node.
     std::vector<T> escape( num_energies, T(1.0) ), tot_node( num_energies ), program_tot, program_out, pair_survival;
     ceelo::SummingOutProgram::Workspace<T> workspace;
+
+    // The cone's moments at each of a source's summing-out program's energies.
+    std::vector<std::vector<T>> program_q2( num_sources ), program_q4( num_sources );
+    std::vector<ceelo::AxialMoments<T>> program_moments( num_sources );
+    for( size_t src = 0; src < num_sources; ++src )
+    {
+      program_q2[src].assign( m_sources[src].program_energy.size(), cone_q2 );
+      program_q4[src].assign( m_sources[src].program_energy.size(), cone_q4 );
+      program_moments[src].fep_q2 = program_moments[src].tot_q2 = program_q2[src].data();
+      program_moments[src].fep_q4 = program_moments[src].tot_q4 = program_q4[src].data();
+    }
 
     for( size_t node = 0; node < num_nodes; ++node )
     {
@@ -287,7 +308,8 @@ namespace RelActCalcCascade
         program_out.assign( program.num_lines(), T(1.0) );
         pair_survival.assign( program.num_pairs(), T(1.0) );
         program.evaluate( program_tot.data(), program_out.data(), workspace,
-                          pair_survival.empty() ? nullptr : pair_survival.data() );
+                          pair_survival.empty() ? static_cast<T *>(nullptr) : pair_survival.data(),
+                          &program_moments[src] );
 
         const size_t num_lines = source.input.line_energies.size();
         for( size_t line = 0; line < num_lines; ++line )
@@ -380,6 +402,16 @@ namespace RelActCalcCascade
             value.b_given_a = fep_const[pair.energy_b] * sums.both / sums.a;
           if( sums.b > 0.0 )
             value.a_given_b = fep_const[pair.energy_a] * sums.both / sums.b;
+
+          // Both photons full-energy detected, from the same cone: the pair's angular factor.
+          if( (pair.a2 != 0.0) || (pair.a4 != 0.0) )
+          {
+            T g = 1.0 + pair.a2*cone_q2*cone_q2 + pair.a4*cone_q4*cone_q4;
+            if( g < 0.0 )
+              g = T(0.0);
+            value.b_given_a *= g;
+            value.a_given_b *= g;
+          }
         }
       }//for( loop over sum peaks )
     }//for( loop over sources )

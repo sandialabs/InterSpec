@@ -16,6 +16,29 @@
 
   <!-- General tab: the instrument's icon and exterior 3D model (DrfAppearance). -->
   <message id="dmw-appearance">Picture</message>
+  <message id="dmw-pileup-tau">Pile-up time</message>
+  <message id="dmw-pileup-tau-units">us</message>
+  <message id="dmw-pileup-tau-none">none</message>
+  <message id="dmw-pileup-tau-fit-note">(fit to sum peaks, +- {1} us)</message>
+  <message id="dmw-pileup-tau-uncert-note">(+- {1} us)</message>
+  <message id="dmw-pileup-tau-kept-fit-note">(sum peaks gave {1} +- {2} us)</message>
+  <message id="dmw-pileup-tau-no-correct-note">(will not retroactively change characterization fit)</message>
+  <message id="dmw-pileup-tau-recorrect-note">(will retroactively correct characterization fit)</message>
+  <message id="dmw-pileup-tau-recorrect-fit-note">(will retroactively correct characterization fit; sum peaks gave {1} +- {2} us)</message>
+  <message id="dmw-tt-pileup-tau">The pile-up (random summing) resolving time of the detector's electronics, in microseconds.  The
+    Activity/Shielding fit's random-summing correction uses it when no time is entered there.  Make Detector
+    Response records the time it corrected its points for summing with; typically 0.5 to 2 us for HPGe
+    electronics with pile-up rejection.  Leave empty for none.<br />
+    For a detector whose calibration points were corrected for summing, changing the time redoes that
+    correction for it: the points are re-corrected, the efficiency equation re-fit to them, and the Monte
+    Carlo response re-grounded to them.</message>
+  <message id="dmw-err-pileup-tau">The pile-up time '{1}' is not a number of microseconds from 0 to 50.</message>
+  <message id="dmw-err-pileup-recorrect">The calibration points' summing correction could not be redone for the new pile-up time: {1}</message>
+  <message id="dmw-err-pileup-no-refit">The calibration points were corrected for summing with the old pile-up time, but this
+    detector's efficiency is not re-fit from its points, so the correction can not be redone for a new one.</message>
+  <message id="dmw-err-pileup-reground">The detector's response could not be updated to the points corrected for the new pile-up time: {1}</message>
+  <message id="dmw-note-pileup-response-not-regrounded">The calibration points were re-corrected for the new pile-up time and
+    the equation re-fit to them, but the Monte Carlo response is not grounded to the points, so it was left as it is.</message>
   <message id="dmw-appearance-none">No icon or 3D model</message>
   <message id="dmw-appearance-no-model">No 3D model</message>
   <message id="dmw-appearance-model">3D model</message>
@@ -334,6 +357,17 @@
   <message id="dmw-info-multiple">Scalar multiple</message>
   <!-- {1} = DetectorPeakResponse::efficiencyMultiple, shown only when it is not 1 -->
   <message id="dmw-info-multiple-value">×{1} - the efficiency is this many times that of the one detector element described (identical elements combined into one spectrum)</message>
+
+  <!-- General tab: the detector's Monte-Carlo characterization falls short of what the session is using it for -->
+  <message id="dmw-mc-upgrade-back">A source in the current analysis is beside or behind the detector, but this detector&apos;s response only covers sources in front of it.  A Monte-Carlo characterization with side &amp; back coverage would model them.</message>
+  <message id="dmw-mc-upgrade-total">Cascade summing is in use, which needs the detector&apos;s total efficiency, but this detector&apos;s response has none.</message>
+  <message id="dmw-mc-upgrade-near-field">A source in the current analysis is within about two crystal radii of the detector, where near-field effects change the efficiency by up to several percent, but this detector&apos;s response has no near-field Monte Carlo to model them.</message>
+  <message id="dmw-mc-upgrade-none">This detector&apos;s geometry is known, but it has no Monte-Carlo characterization, which the current analysis needs (a source close to or beside the detector, or cascade summing&apos;s total efficiency).</message>
+  <message id="dmw-mc-upgrade-nf-total">This detector&apos;s Monte-Carlo characterization was made before it recorded the total efficiency close to the detector, so for a source within about a crystal radius, cascade-summing corrections are under-stated by up to a few percent.  Adding it takes a few minutes and changes nothing else.</message>
+  <message id="dmw-mc-upgrade-btn-full">Run characterization</message>
+  <message id="dmw-mc-upgrade-btn-generate">Generate characterization</message>
+  <message id="dmw-mc-upgrade-btn-total">Generate total efficiency</message>
+  <message id="dmw-mc-upgrade-btn-nf-total">Add near-field total efficiency</message>
 
   <message id="dmw-export-note">Tip: after choosing &quot;Use&quot;, your copy is listed in the
     Detector Efficiency dialog under the detector it was made from (and under &quot;Made by

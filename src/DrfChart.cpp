@@ -24,6 +24,7 @@
 #include "InterSpec_config.h"
 
 
+#include <cmath>
 #include <atomic>
 #include <memory>
 #include <string>
@@ -86,6 +87,7 @@ DrfChart::DrfChart()
   m_showEffPoints( true ),
   m_showFwhmPoints( true ),
   m_keepZoom( false ),
+  m_showUnusedPoints( true ),
   m_dataRangeLow( 0.0 ),
   m_dataRangeHigh( 0.0 )
 {
@@ -182,7 +184,16 @@ void DrfChart::refreshData()
       if( need_angles && drf && show_angles )
         result.angles_json = drf->responseAngleSeriesJSON( distance );
       if( need_reference && ref_drf )
-        result.reference_json = ref_drf->toJSON();
+      {
+        // A comparison curve is drawn as low as its detector says it is good for: toJSON()'s 50 keV
+        //  floor is for where a chart of a detector opens, and this one is drawn over another's
+        const double lower = ref_drf->lowerEnergy(), upper = ref_drf->upperEnergy();
+        if( (lower > 0.0) && (lower < 50.0) && (upper > (lower + 100.0)) )
+          result.reference_json = ref_drf->toJSON( static_cast<float>( lower ),
+                                                   static_cast<float>( std::min( upper, 3000.0 ) ) );
+        else
+          result.reference_json = ref_drf->toJSON();
+      }
     }catch( std::exception &e )
     {
       cerr << "DrfChart: failed to compute chart data: " << e.what() << endl;
@@ -283,7 +294,7 @@ void DrfChart::pushData( const bool detector, const bool angles, const bool refe
     doChartJs( "setResponseSeries(" + m_anglesJson + ")" );
 
   if( reference )
-    doChartJs( "setReferenceData(" + m_referenceJson + ")" );
+    doChartJs( "setReferenceData(" + m_referenceJson + "," + m_referenceLabel.jsStringLiteral() + ")" );
 }//void pushData(...)
 
 
@@ -304,7 +315,7 @@ void DrfChart::setIntrinsicEfficiency( const bool intrinsic )
 }//DrfChart::setIntrinsicEfficiency(...)
 
 
-void DrfChart::setDataPoints( const std::vector<DrfChartPoint> &points )
+void DrfChart::setDataPoints( const std::vector<DrfChartPoint> &points, const bool residualsPending )
 {
   WStringStream js;
   js << "[";
@@ -315,9 +326,24 @@ void DrfChart::setDataPoints( const std::vector<DrfChartPoint> &points )
        << ",eff:" << p.efficiency << ",effSig:" << p.efficiencyUncert
        << ",fwhm:" << p.fwhm << ",fwhmSig:" << p.fwhmUncert
        << ",label:" << WWebWidget::jsStringLiteral(p.label)
-       << ",color:" << WWebWidget::jsStringLiteral(p.color) << "}";
+       << ",color:" << WWebWidget::jsStringLiteral(p.color)
+       << ",fit:" << (p.usedInFit ? 1 : 0);
+    // A non-finite number would print as "nan"/"inf", which is not valid JS
+    if( std::isfinite(p.residual) )
+    {
+      js << ",res:" << p.residual
+         << ",resSig:" << (std::isfinite(p.residualUncert) ? p.residualUncert : 0.0)
+         << ",pull:";
+      if( std::isfinite(p.pull) )
+        js << p.pull;
+      else
+        js << "null";
+    }//if( the point has a residual )
+    js << "}";
   }
   js << "]";
+
+  js << (residualsPending ? ",true" : ",false");
 
   m_dataPointsJs = js.str();
   doChartJs( "setDataPoints(" + m_dataPointsJs + ")" );
@@ -346,6 +372,13 @@ void DrfChart::setDataRange( const double lowKeV, const double highKeV )
 }//setDataRange(...)
 
 
+void DrfChart::setShowUnusedPoints( const bool show )
+{
+  m_showUnusedPoints = show;
+  doChartJs( "setShowUnusedPoints(" + string(show ? "true" : "false") + ")" );
+}//setShowUnusedPoints(...)
+
+
 void DrfChart::setKeepZoomOnUpdate( const bool keep )
 {
   m_keepZoom = keep;
@@ -367,11 +400,12 @@ void DrfChart::setShowEfficiency( const bool show )
 }//DrfChart::setShowEfficiency(...)
 
 
-void DrfChart::setReferenceDetector( std::shared_ptr<const DetectorPeakResponse> det )
+void DrfChart::setReferenceDetector( std::shared_ptr<const DetectorPeakResponse> det, const Wt::WString &label )
 {
-  if( det == m_reference )
+  if( (det == m_reference) && (label == m_referenceLabel) )
     return;
   m_reference = det;
+  m_referenceLabel = label;
   ++m_referenceSerial;
   scheduleRender();
 }//DrfChart::setReferenceDetector(...)
@@ -417,11 +451,12 @@ void DrfChart::defineJavaScript()
   doChartJs( "setDetectorData(" + m_detectorJson + ")" );
   doChartJs( "setShowFwhm(" + string(m_showFwhm ? "true" : "false") + ")" );
   doChartJs( "setShowEfficiency(" + string(m_showEfficiency ? "true" : "false") + ")" );
-  doChartJs( "setReferenceData(" + m_referenceJson + ")" );
+  doChartJs( "setReferenceData(" + m_referenceJson + "," + m_referenceLabel.jsStringLiteral() + ")" );
   doChartJs( "setEfficiencyMode('" + string(m_intrinsic ? "intrinsic" : "absolute") + "')" );
   doChartJs( "setShowEffPoints(" + string(m_showEffPoints ? "true" : "false") + ")" );
   doChartJs( "setShowFwhmPoints(" + string(m_showFwhmPoints ? "true" : "false") + ")" );
   doChartJs( "setKeepZoom(" + string(m_keepZoom ? "true" : "false") + ")" );
+  doChartJs( "setShowUnusedPoints(" + string(m_showUnusedPoints ? "true" : "false") + ")" );
   if( m_dataRangeHigh > m_dataRangeLow )
     doChartJs( "setDataRange(" + std::to_string(m_dataRangeLow) + ","
                                + std::to_string(m_dataRangeHigh) + ")" );

@@ -563,6 +563,54 @@ BOOST_AUTO_TEST_CASE(bullet_random_rays_match_oracle) {
     BOOST_CHECK_GT(checked, 1000);
 }
 
+BOOST_AUTO_TEST_CASE(bullet_rays_through_the_tangent_circles_keep_their_chord) {
+    // The fillet meets the side wall on the circle rho = R, z = z_c and the
+    // front face on rho = R - r_b, z = 0.  G is exactly zero there, so a ray
+    // entering through one of those circles leaves the corner zone at a point
+    // where rounding gives G either sign; that must not send it to the
+    // whole-chord minimiser, which assumes the chord stays in the corner zone
+    // and could report a miss for a chord full of germanium.
+    const FrontFillet f = gem_fillet();
+    std::mt19937_64 rng(20261124);
+    std::uniform_real_distribution<double> u(0.0, 1.0);
+
+    int hits = 0;
+    for (int i = 0; i < 40000; ++i) {
+        const double phi = 2.0 * M_PI * u(rng);
+        const Eigen::Vector3d radial(std::cos(phi), std::sin(phi), 0.0);
+        const Eigen::Vector3d on_circle = (i % 2 == 0)
+            ? Eigen::Vector3d(BR * radial + Eigen::Vector3d(0.0, 0.0, BRB))   // side tangent circle
+            : Eigen::Vector3d(BRHO * radial);                                // front tangent circle
+        const double c = 2.0 * u(rng) - 1.0, s = std::sqrt(1.0 - c * c), a = 2.0 * M_PI * u(rng);
+        const Eigen::Vector3d dir(s * std::cos(a), s * std::sin(a), c);
+        const Eigen::Vector3d origin = on_circle - 5.0 * dir;
+
+        const auto sharp  = intersect_cylinder(origin, dir, BR, 0.0, BL);
+        const auto bullet = intersect_bulletized_cylinder(origin, dir, BR, 0.0, BL, f);
+        if (!sharp) { BOOST_REQUIRE(!bullet.has_value()); continue; }
+        if (!bullet) {
+            const double t0 = std::max(sharp->t_enter, 0.0);
+            for (int k = 1; k < 2000; ++k) {
+                const double t = t0 + (sharp->t_exit - t0) * k / 2000.0;
+                BOOST_REQUIRE_MESSAGE(!bullet_contains(origin + dir * t),
+                    "returned no hit but t=" << t << " is inside the solid");
+            }
+            continue;
+        }
+        BOOST_REQUIRE(bullet_contains(origin + dir * (0.5 * (bullet->t_enter + bullet->t_exit))));
+        ++hits;
+    }
+    BOOST_CHECK_GT(hits, 10000);
+
+    // A ray that failed this way (R 2.5, L 3, r_b 0.8): its sharp entry lies on
+    // the side tangent circle to rounding, and it crosses 2.5 cm of germanium.
+    const Eigen::Vector3d o(-6.4274853544161434, 1.8714433411878433, -1.9187155389504011);
+    const Eigen::Vector3d d(0.80993362161994009, -0.21988852016508922, 0.54374310779008028);
+    const auto hit = intersect_bulletized_cylinder(o, d, 2.5, 0.0, 3.0, make_front_fillet(2.5, 0.0, 0.8));
+    BOOST_REQUIRE(hit.has_value());
+    BOOST_CHECK_GT(hit->t_exit - hit->t_enter, 3.5);
+}
+
 BOOST_AUTO_TEST_CASE(bullet_interior_origin_splits_full_chord) {
     // Firing forward and backward from an interior point must reconstruct the
     // full line chord.

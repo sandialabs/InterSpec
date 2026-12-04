@@ -37,6 +37,7 @@
 #include "InterSpec/PeakFit.h"
 #include "SpecUtils/SpecFile.h"
 #include "InterSpec/IsotopeId.h"
+#include "InterSpec/SumPeakUtils.h"
 #include "SpecUtils/Filesystem.h"
 #include "SpecUtils/ParseUtils.h"
 #include "SpecUtils/StringAlgo.h"
@@ -1061,6 +1062,9 @@ void findCandidates( vector<string> &suggestednucs,
                      p.nuclide->symbol.c_str(),
                      transition->products[radparticleIndex].energy );
             break;
+
+          case PeakDef::SumPeak:   //findNearestPhotopeak(...) does not return this
+            continue;
         }//switch( sourceGammaType )
         
         suggestednucs.push_back( buffer );
@@ -1319,6 +1323,9 @@ void isotopesFromOtherPeaks( vector<string> &otherpeaknucs,
               snprintf( buff, sizeof(buff), "%s xray %.2f keV",
                        nuc->symbol.c_str(), candidateE );
               otherpeaknucs.push_back( buff );
+            break;
+
+            case PeakDef::SumPeak:
             break;
           }//switch( type )
         }//if( candidateE > minenergy && candidateE < maxenergy )
@@ -1610,6 +1617,7 @@ void populateCandidateNuclides( std::shared_ptr<const SpecUtils::Measurement> da
     case PeakDef::SingleEscapeGamma: modifier = "S.E. "; break;
     case PeakDef::DoubleEscapeGamma: modifier = "D.E. "; break;
     case PeakDef::XrayGamma:         modifier = "xray "; break;
+    case PeakDef::SumPeak:           break;
   }//switch( peak->sourceGammaType() )
   
   if( peak->parentNuclide() && peak->decayParticle() )
@@ -1791,10 +1799,19 @@ void populateCandidateNuclides( std::shared_ptr<const SpecUtils::Measurement> da
     }
   }
 
-  //Now look for possible sum peak combinations, and let the user know of the
-  //  possiblity (but selecting them wont do any good)
+  //Now look for possible sum peak combinations; selecting one marks the peak as their sum peak
+  //  (e.g., "Cs137 661.66+661.66 keV", or "Sum 661.66+1460.82 keV" for two sources).
   //TODO: Extend this to check for peaks of identified nuclides who are
   //  higher in energy than the detector when up to
+  const auto sum_entry = []( const PeakDef &a, const PeakDef &b ) -> string {
+    const string src_a = a.sourceName(), src_b = b.sourceName();
+    const string label = (!src_a.empty() && (src_a == src_b) && !a.isSumPeak() && !b.isSumPeak()) ? src_a : string("Sum");
+    const double ea = SumPeakUtils::peak_photon_energy( a ), eb = SumPeakUtils::peak_photon_energy( b );
+    char buffer[128];
+    snprintf( buffer, sizeof(buffer), "%s %.2f+%.2f keV", label.c_str(), std::min(ea,eb), std::max(ea,eb) );
+    return buffer;
+  };//sum_entry
+
   vector<string> summs;
   for( size_t i = 0; i < allpeaks->size(); ++i )
   {
@@ -1802,16 +1819,16 @@ void populateCandidateNuclides( std::shared_ptr<const SpecUtils::Measurement> da
     if( !peak->gausPeak() )
       continue;  //be lazy for the moment and not deal with this edge case
       
-    char buffer[128];
     std::shared_ptr<const PeakDef> rpeak = (*allpeaks)[i];
     
     const double rpeakAmp = rpeak->gausPeak() ? rpeak->amplitude() : rpeak->areaFromData(data);
     
-    if( fabs(2.0*rpeak->mean() - mean) < 2.0*sigma && (peakAmp < rpeakAmp) )
+    if( fabs(2.0*rpeak->mean() - mean) < 2.0*sigma && (peakAmp < rpeakAmp) && !rpeak->isSumPeak() )
     {
       //cerr << "Have sum for peak " << rpeak.get() << endl;
-      snprintf( buffer, sizeof(buffer), "(Sum from %.2f keV peak)", rpeak->mean() );
-      summs.push_back( buffer );
+      const string entry = sum_entry( *rpeak, *rpeak );
+      summs.push_back( entry );
+      entries.insert( entry );
     }
     
     for( size_t j = 0; j < i; ++j )
@@ -1823,14 +1840,15 @@ void populateCandidateNuclides( std::shared_ptr<const SpecUtils::Measurement> da
       if( !lpeak->gausPeak() )
         continue; //be lazy for the moment and not deal with this edge case
       
+      // A sum peak is smaller than both peaks it is the sum of
       if( fabs(lpeak->mean() + rpeak->mean() - mean) < 2.0*sigma
-          && ((rpeakAmp+lpeakAmp) > peakAmp) )
+          && (rpeakAmp > peakAmp) && (lpeakAmp > peakAmp)
+          && !lpeak->isSumPeak() && !rpeak->isSumPeak() )
       {
         //cerr << "Have double sum for peak " << rpeak.get() << " and " << lpeak.get() << endl;
-        snprintf( buffer, sizeof(buffer), "(Sum %.2f and %.2f peaks)",
-                  lpeak->mean(), rpeak->mean() );
-        summs.push_back( buffer );
-        entries.insert( buffer );
+        const string entry = sum_entry( *lpeak, *rpeak );
+        summs.push_back( entry );
+        entries.insert( entry );
       }
     }//for( size_t j = 0; j < i; ++j )
   }//for( size_t i = 0; i < allpeaks->size(); ++i )

@@ -245,6 +245,9 @@ double skew_starting_value( const PeakDef::SkewType skew_type, const PeakDef::Co
  value are left to be fit - except those not fit by default (e.g., GADRAS powers/extents), which are
  fixed at the DRF's value (`drf_prefs`, may be null), or else their #PeakDef::skew_parameter_range
  starting value; see #skew_starting_value.
+
+ A coefficient left to be fit keeps the peak's value for it if the peak already had this skew type
+ (it is a previous fit's result); otherwise it is set to its #skew_starting_value.
  */
 void apply_prefs_skew_to_peak( PeakDef &peak, const PeakFitDetPrefs &prefs,
                                const std::shared_ptr<const SpecUtils::Measurement> &data,

@@ -358,4 +358,15 @@
   <message id="sfm-col-n-dets">ع-كاشفات</message>
   <message id="sfm-col-loaded">محمل</message>
   <message id="sfm-col-file-rid">RID ملف</message>
+  <message id="sfm-col-title">العنوان</message>
+  <message id="sfm-col-gam-cps">معدل غاما</message>
+  <message id="sfm-col-neut-cps">معدل النيوترون</message>
+  <message id="sfm-col-src-type">نوع الطيف</message>
+  <message id="sfm-col-n-channels">القنوات</message>
+  <message id="sfm-col-instrument">الجهاز</message>
+  <message id="sfm-col-serial-num">الرقم التسلسلي</message>
+  <message id="sfm-col-location">الموقع</message>
+  <message id="smm-tt-columns-menu">اختر الأعمدة التي يعرضها الجدول.</message>
+  <message id="smm-undo-rename-file">إعادة تسمية ملف الطيف</message>
+  <message id="smm-undo-set-title">تعيين عنوان الطيف</message>
 </messages>

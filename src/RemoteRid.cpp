@@ -41,11 +41,22 @@
 #include <libloaderapi.h>
 #endif
 
+#include <boost/version.hpp>
+#if( BOOST_VERSION >= 108800 )
+// Boost 1.88 made Process v2 the default; this code uses the v1 API, which this define puts back
+//  into the boost::process namespace.
+#define BOOST_PROCESS_VERSION 1
+#include <boost/process/v1.hpp>
+#if( defined(_WIN32) )
+#include <boost/process/v1/windows.hpp>
+#endif
+#else
 #include <boost/process.hpp>
-#include <boost/filesystem.hpp>
 #if( defined(_WIN32) )
 #include <boost/process/windows.hpp>
 #endif
+#endif
+#include <boost/filesystem.hpp>
 #endif //#if( !ANDROID && !IOS && !BUILD_FOR_WEB_DEPLOYMENT )
 
 
@@ -1276,7 +1287,7 @@ public:
         server->post( appsession, doUpdateFcn );
     };//commandRunner lamda
     
-    WServer::instance()->ioService().boost::asio::io_service::post( commandRunner );
+    boost::asio::post( WServer::instance()->ioService(), commandRunner );
   }//void startExeAnalysis()
 #endif
   
@@ -1395,7 +1406,7 @@ public:
         server->post( appsession, doUpdateFcn );
     };//commandRunner lamda
     
-    WServer::instance()->ioService().boost::asio::io_service::post( commandRunner );
+    boost::asio::post( WServer::instance()->ioService(), commandRunner );
   }//void requestExeInfo()
 #endif //#if( !ANDROID && !IOS && !BUILD_FOR_WEB_DEPLOYMENT )
   

@@ -1477,7 +1477,7 @@ findSharedPeaks( const std::vector<SpectrumInput> &inputs,
       string nuclide;
       for( const shared_ptr<const PeakDef> &p : id_peaks )
       {
-        if( !p || !p->gausPeak() || !p->hasSourceGammaAssigned() )
+        if( !p || !p->gausPeak() || !p->hasSourceGammaAssigned() || p->isSumPeak() )
           continue;
         if( std::fabs(p->mean() - peak.energy) <= window )
         {
@@ -2333,7 +2333,7 @@ void EnergyCalGainMatch::launchSharedPeakSearch()
     return;
   }
 
-  server->ioService().boost::asio::io_service::post( [=](){
+  boost::asio::post( server->ioService(), [=](){
     // --- worker thread: the CPU-heavy peak search on the (immutable) summed spectra ---
     const vector<GainMatchCalc::SharedPeak> peaks
           = GainMatchCalc::findSharedPeaks( inputs, stage2, id_peaks, lower, upper );

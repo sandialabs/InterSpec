@@ -27,6 +27,7 @@
 #include "InterSpec/DecayDataBaseServer.h"
 #include "InterSpec/GammaInteractionCalc.h"
 #include "InterSpec/DetectorPeakResponse.h"
+#include "InterSpec/CascadeSummingCalc.h"
 #include "InterSpec/ShieldSourcePullTrend.h"
 #include "InterSpec/ShieldingSourceFitCalc.h"
 #include "InterSpec/ShieldingSourceFitPlot.h"
@@ -1033,6 +1034,14 @@ nlohmann::json format_shielding_source_state_to_json(
   result["options"]["account_for_decay_during_meas"] = config.options.account_for_decay_during_meas;
   result["options"]["drf_uncert_method"] = ShieldingSourceFitCalc::drfUncertMethodName( config.options.drf_uncert_method );
   result["options"]["include_assumed_drf_uncert"] = config.options.drf_uncert_include_assumed;
+  result["options"]["correct_for_cascade_summing"] = config.options.correct_for_cascade_summing;
+  result["options"]["correct_for_random_summing"] = config.options.random_sum.enabled;
+  if( config.options.random_sum.enabled )
+  {
+    result["options"]["fit_random_sum_time"] = config.options.random_sum.fit_time;
+    result["options"]["random_sum_time_us"] = round_to_sig_figs(
+                       config.options.random_sum.resolving_time / (1.0E-6*PhysicalUnits::second), 4 );
+  }
 
   // Only when used, so the output is unchanged for setups that do not use it.
   const ShieldingSourceFitCalc::BackDecaySpec &back_decay = config.options.back_decay;
@@ -2070,8 +2079,49 @@ nlohmann::json executeModifyShieldingSourceConfig(
       options_changed = true;
     }
 
+    if( params.contains("correct_for_cascade_summing") )
+    {
+      const bool new_value = get_boolean( params, "correct_for_cascade_summing" );
+      if( new_value && !GammaInteractionCalc::CascadeSummingCalc::drfHasNeededInfo( detector ) )
+        throw runtime_error( "correct_for_cascade_summing needs a detector efficiency function with"
+                             " total-efficiency information (e.g., a Monte-Carlo characterization);"
+                             " the current one has none." );
+      modified_config.options.correct_for_cascade_summing = new_value;
+      result["correct_for_cascade_summing"] = new_value;
+      options_changed = true;
+    }
+
+    if( params.contains("correct_for_random_summing") )
+    {
+      const bool new_value = get_boolean( params, "correct_for_random_summing" );
+      modified_config.options.random_sum.enabled = new_value;
+      result["correct_for_random_summing"] = new_value;
+      options_changed = true;
+    }
+
+    if( params.contains("fit_random_sum_time") )
+    {
+      const bool new_value = get_boolean( params, "fit_random_sum_time" );
+      modified_config.options.random_sum.fit_time = new_value;
+      result["fit_random_sum_time"] = new_value;
+      options_changed = true;
+    }
+
+    if( params.contains("random_sum_time_us") )
+    {
+      const double value_us = params.at( "random_sum_time_us" ).get<double>();
+      if( !(value_us >= 0.0) || !(value_us <= 50.0) )
+        throw runtime_error( "random_sum_time_us must be between 0 and 50 (microseconds)" );
+      modified_config.options.random_sum.resolving_time = value_us * 1.0E-6 * PhysicalUnits::second;
+      result["random_sum_time_us"] = value_us;
+      options_changed = true;
+    }
+
     if( !options_changed )
-      throw runtime_error( "set_fit_options requires at least one option parameter (attenuate_for_air, multiple_nucs_contribute_to_peaks, background_peak_subtract, same_age_isotopes, drf_uncert_method, or include_assumed_drf_uncert)" );
+      throw runtime_error( "set_fit_options requires at least one option parameter (attenuate_for_air,"
+                           " multiple_nucs_contribute_to_peaks, background_peak_subtract, same_age_isotopes,"
+                           " drf_uncert_method, include_assumed_drf_uncert, correct_for_cascade_summing,"
+                           " correct_for_random_summing, fit_random_sum_time, or random_sum_time_us)" );
   }
   else
   {
@@ -2291,6 +2341,25 @@ void add_peak_info_to_json(
       peak_json["background_counts_uncert"] = peak.backgroundCountsUncert;
   }//if( peak.backgroundCounts > 0.0f )
 
+  if( peak.cascadeCorrApplied )
+    peak_json["cascade_summing_multiplier"] = round_to_sig_figs( peak.cascadeNetMult, 5 );
+
+  if( peak.randomSumCorrApplied )
+  {
+    peak_json["random_summing_multiplier"] = round_to_sig_figs( peak.randomSumLossMult, 5 );
+    if( peak.randomSumInCounts > 0.0 )
+      peak_json["random_sum_in_counts"] = round_to_sig_figs( peak.randomSumInCounts, 4 );
+  }
+
+  if( peak.isSumPeak )
+  {
+    peak_json["is_sum_peak"] = true;
+    peak_json["sum_of_energies_kev"] = { round_to_decimal_places( peak.sumEnergies[0], 2 ),
+                                         round_to_decimal_places( peak.sumEnergies[1], 2 ) };
+    if( peak.sumCascadeCounts > 0.0 )
+      peak_json["cascade_sum_counts"] = round_to_sig_figs( peak.sumCascadeCounts, 4 );
+  }//if( peak.isSumPeak )
+
   // Detector efficiency information
   peak_json["detector_solid_angle"] = peak.detSolidAngle;
   peak_json["detector_intrinsic_eff"] = peak.detIntrinsicEff;
@@ -2508,6 +2577,8 @@ void add_fit_config_to_json(
 
   fit_options["drf_uncert_method"] = ShieldingSourceFitCalc::drfUncertMethodName( results.options.drf_uncert_method );
   fit_options["include_assumed_drf_uncert"] = results.options.drf_uncert_include_assumed;
+  fit_options["correct_for_cascade_summing"] = results.options.correct_for_cascade_summing;
+  fit_options["correct_for_random_summing"] = results.options.random_sum.enabled;
 
   // What detector-efficiency uncertainty the fit actually used - "None", "Stated", "GeometryModelOnly",
   //  or "IncludesAssumed" - so it is plain whether the activity uncertainties include one.
@@ -2656,6 +2727,45 @@ nlohmann::json fit_results_to_comprehensive_json(
       result["sources"].push_back( src_json );
     }//for( sources )
   }//if( source_calc_details )
+
+  // The random-summing correction, when that option is used.
+  if( fit_results->random_sum.has_value() )
+  {
+    const ShieldingSourceFitCalc::RandomSumResults &rs = *fit_results->random_sum;
+    const double us = 1.0E-6 * PhysicalUnits::second;
+    json &rs_json = result["random_summing"];
+    rs_json["resolving_time_us"] = round_to_sig_figs( rs.resolving_time / us, 4 );
+    if( rs.time_was_fit )
+      rs_json["resolving_time_uncert_us"] = round_to_sig_figs( rs.resolving_time_uncert / us, 3 );
+    rs_json["resolving_time_was_fit"] = rs.time_was_fit;
+    rs_json["total_count_rate_cps"] = round_to_sig_figs( rs.total_rate * PhysicalUnits::second, 5 );
+    rs_json["loss_percent"] = round_to_sig_figs( 100.0*rs.loss_fraction, 3 );
+    rs_json["description"] = "Every peak keeps exp(-2 tau n) of its counts (tau the resolving time, n the"
+                             " true pulse rate, a little above the recorded rate at high rates); random sums"
+                             " of the peaks' photons are added to the peaks they fall on.";
+    rs_json["sum_peaks"] = json::array();
+    for( const ShieldingSourceFitCalc::RandomSumResults::SumPeak &sp : rs.sum_peaks )
+    {
+      json sp_json;
+      sp_json["energy_kev"] = round_to_decimal_places( sp.mean, 2 );
+      sp_json["sum_of_kev"] = { round_to_decimal_places( sp.energies[0], 2 ), round_to_decimal_places( sp.energies[1], 2 ) };
+      if( !sp.label.empty() )
+        sp_json["label"] = sp.label;
+      sp_json["observed_counts"] = round_to_sig_figs( sp.observed_counts, 5 );
+      sp_json["predicted_counts"] = round_to_sig_figs( sp.expected_counts, 5 );
+      sp_json["random_counts"] = round_to_sig_figs( sp.random_counts, 4 );
+      if( sp.cascade_counts > 0.0 )
+        sp_json["cascade_counts"] = round_to_sig_figs( sp.cascade_counts, 4 );
+      if( sp.line_counts > 0.0 )
+        sp_json["line_counts"] = round_to_sig_figs( sp.line_counts, 4 );
+      sp_json["num_sigma_off"] = round_to_sig_figs( sp.num_sigma_off, 3 );
+      if( sp.implied_resolving_time >= 0.0 )
+        sp_json["implied_resolving_time_us"] = round_to_sig_figs( sp.implied_resolving_time / us, 3 );
+      rs_json["sum_peaks"].push_back( sp_json );
+    }//for( loop over sum peaks )
+    if( !rs.notes.empty() )
+      rs_json["notes"] = rs.notes;
+  }//if( fit_results->random_sum.has_value() )
 
   // Activities at the "Back decay" reference time, when that option is used.
   if( fit_results->back_decay.has_value() && fit_results->options.back_decay.enabled )
@@ -2972,6 +3082,8 @@ nlohmann::json executeActivityFit(
     result["pull_trend_diagnostic"] = formatted_results["pull_trend_diagnostic"];
     if( formatted_results.contains("back_decay") )
       result["back_decay"] = formatted_results["back_decay"];
+    if( formatted_results.contains("random_summing") )
+      result["random_summing"] = formatted_results["random_summing"];
 
     // Keep legacy fields for backward compatibility
     result["chi2"] = formatted_results["fit_quality"]["chi2"];
@@ -3083,10 +3195,16 @@ nlohmann::json executeActivityFitOneOff(
   // Filter peaks to use for fitting
   std::deque<std::shared_ptr<const PeakDef>> fitting_peaks;
 
+  // When correcting for random summing, sum peaks may be fit too, and every peak's area is needed
+  //  (the random sums of their photons are added to the peaks they fall on).
+  const bool random_sum_opt = params.contains("options") && params["options"].is_object()
+                              && params["options"].value( "correct_for_random_summing", false );
+
+  // The session's peaks the caller asked for (the originals, before any marked copy below)
+  std::set<std::shared_ptr<const PeakDef>> requested;
   if( params.contains("peak_energies") && params["peak_energies"].is_array() )
   {
     // Use specified peaks
-    std::set<std::shared_ptr<const PeakDef>> requested;
     for( const auto &energy_json : params["peak_energies"] )
     {
       const double energy = energy_json.get<double>();
@@ -3094,9 +3212,11 @@ nlohmann::json executeActivityFitOneOff(
       if( !peak )
         throw runtime_error( "No peak found near " + std::to_string(energy) + " keV" );
 
-      if( !peak->parentNuclide() )
+      if( !peak->parentNuclide() && !(random_sum_opt && peak->isSumPeak()) )
         throw runtime_error( "Peak at " + std::to_string(peak->mean())
-                           + " keV does not have a nuclide assigned" );
+                           + " keV does not have a nuclide assigned"
+                           + (peak->isSumPeak() ? string(" (it is a sum peak, which is only used when"
+                                                         " correcting for random summing)") : string()) );
 
       // Two energies matching the same peak must not count it twice.
       if( !requested.insert( peak ).second )
@@ -3118,7 +3238,8 @@ nlohmann::json executeActivityFitOneOff(
     // Use peaks marked for fitting
     for( const auto &peak : *all_peaks )
     {
-      if( peak && peak->useForShieldingSourceFit() && peak->parentNuclide() )
+      if( peak && ((peak->useForShieldingSourceFit() && peak->parentNuclide())
+                   || (random_sum_opt && peak->useForShieldingSourceFitAsSumPeak())) )
         fitting_peaks.push_back( peak );
     }
   }
@@ -3135,6 +3256,22 @@ nlohmann::json executeActivityFitOneOff(
   chi_input.background = background;
   chi_input.foreground_peaks.assign( fitting_peaks.begin(), fitting_peaks.end() );
   chi_input.background_peaks = background_peaks;
+
+  // The other peaks - not used in the fit - are what the random sums are made of.
+  if( random_sum_opt )
+  {
+    for( const auto &peak : *all_peaks )
+    {
+      // Skip the peaks in the fit - including requested ones that were swapped for a marked copy,
+      //  which would otherwise be in twice and double their random sums
+      if( !peak || requested.count( peak )
+          || (std::find( begin(fitting_peaks), end(fitting_peaks), peak ) != end(fitting_peaks)) )
+        continue;
+      auto unused = std::make_shared<PeakDef>( *peak );
+      unused->useForShieldingSourceFit( false );
+      chi_input.foreground_peaks.push_back( unused );
+    }
+  }//if( random_sum_opt )
 
   // Parse distance
   if( detector->isFixedGeometry() )
@@ -3174,9 +3311,23 @@ nlohmann::json executeActivityFitOneOff(
     chi_input.config.options.photopeak_cluster_sigma = opts.value( "photopeak_cluster_sigma", 1.25 );
     chi_input.config.options.background_peak_subtract = opts.value( "background_peak_subtract", true );
     chi_input.config.options.same_age_isotopes = opts.value( "same_age_isotopes", true );
+    chi_input.config.options.correct_for_cascade_summing = opts.value( "correct_for_cascade_summing", false );
+    if( chi_input.config.options.correct_for_cascade_summing
+        && !GammaInteractionCalc::CascadeSummingCalc::drfHasNeededInfo( detector ) )
+      throw runtime_error( "correct_for_cascade_summing needs a detector efficiency function with"
+                           " total-efficiency information (e.g., a Monte-Carlo characterization)." );
+    chi_input.config.options.random_sum.enabled = opts.value( "correct_for_random_summing", false );
+    chi_input.config.options.random_sum.fit_time = opts.value( "fit_random_sum_time", true );
+    const double tau_us = opts.value( "random_sum_time_us", 0.0 );
+    if( !(tau_us >= 0.0) || !(tau_us <= 50.0) )
+      throw runtime_error( "random_sum_time_us must be between 0 and 50 (microseconds)" );
+    chi_input.config.options.random_sum.resolving_time = tau_us * 1.0E-6 * PhysicalUnits::second;
   }
-  
-  
+
+  // Background peaks are only for subtraction (as in the GUI): ShieldingSourceChi2Fcn::create
+  //  treats being handed them with subtraction off as a caller error.
+  if( !chi_input.config.options.background_peak_subtract )
+    chi_input.background_peaks = nullptr;
 
   // Build source definitions from peaks or parse from parameters
   chi_input.config.sources.clear();
@@ -3649,6 +3800,8 @@ nlohmann::json executeActivityFitOneOff(
   result["pull_trend_diagnostic"] = fit_json["pull_trend_diagnostic"];
   if( fit_json.contains("back_decay") )
     result["back_decay"] = fit_json["back_decay"];
+  if( fit_json.contains("random_summing") )
+    result["random_summing"] = fit_json["random_summing"];
 
   // Keep legacy fields for backward compatibility
   result["chi2"] = fit_json["fit_quality"]["chi2"];

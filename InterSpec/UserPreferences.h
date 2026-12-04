@@ -36,6 +36,7 @@
 class InterSpec;
 class UserOption;
 class InterSpecUser;
+enum class InterSpecDeviceType : int;  //InterSpecUser.h
 namespace rapidxml{ template<class Ch> class xml_node; }
 
 
@@ -240,6 +241,12 @@ protected:
   
 protected:
   InterSpec *m_interspec;
+
+  /** The device this session is on; picks the defaults of device-specific preferences (e.g., a phone gets
+   "LlmSidePanelPct_phone"'s) when a preference is first stored.
+   */
+  InterSpecDeviceType m_deviceType;
+
   std::map<std::string,Wt::Dbo::ptr<UserOption>> m_options;
   
   /** Holds callbacks set from #addCallbackWhenChanged, for boolean preferences.

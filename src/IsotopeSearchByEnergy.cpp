@@ -530,7 +530,7 @@ void IsotopeSearchByEnergy::render( Wt::WFlags<Wt::RenderFlag> flags )
     // Initialize the mapping from energies to nuclides when we render this widget the first
     //  time, so this way it will be ever so slightly quicker when the user does the first search.
     const double minHl = m_minHl, minBr = m_minRelativeBr;
-    WServer::instance()->ioService().boost::asio::io_service::post( [minHl,minBr](){
+    boost::asio::post( WServer::instance()->ioService(), [minHl,minBr](){
       EnergyToNuclideServer::setLowerLimits( minHl, minBr );
       EnergyToNuclideServer::energyToNuclide();
     } );
@@ -1249,6 +1249,8 @@ void IsotopeSearchByEnergy::refreshCategories()
     cerr << "IsotopeSearchByEnergy::refreshCategories(): " << e.what() << endl;
   }
 
+  // The previous ones are kept, to tell below if what the current category searches through changed.
+  const vector<NucSearchCategory> previous_categories = std::move( m_search_categories );
   m_search_categories = std::move( categories );
   m_search_category_select->clear();
   int new_index = -1;
@@ -1261,10 +1263,29 @@ void IsotopeSearchByEnergy::refreshCategories()
 
   if( new_index >= 0 )
   {
-    // Still there (its definition may have changed with a package update, so search again).
+    // Still there.
     m_search_category_select->setCurrentIndex( new_index );
     m_search_category_select->setToolTip( m_search_categories[new_index].m_description );
-    startSearch( true );
+
+    // Search again only if what it searches through changed (e.g., with a package update): a new search clears
+    //  the selected result, and the reference lines showing - which a change elsewhere in the user library
+    //  (a detector, saved states, ... being added) must not do.  (A category's name, description, and
+    //  default minimum branching ratio and half-life do not affect a search's results.)
+    const bool had_previous = ((index >= 0) && (index < static_cast<int>(previous_categories.size())));
+    const NucSearchCategory * const was = had_previous ? &(previous_categories[index]) : nullptr;
+    const NucSearchCategory &now = m_search_categories[new_index];
+    const bool same_sources = was
+                              && (was->m_nuclides == now.m_nuclides)
+                              && (was->m_fluorescence_xrays == now.m_fluorescence_xrays)
+                              && (was->m_reactions == now.m_reactions)
+                              && (was->m_alphas == now.m_alphas)
+                              && (was->m_beta_endpoint == now.m_beta_endpoint)
+                              && (was->m_no_progeny == now.m_no_progeny)
+                              && (was->m_specific_elements == now.m_specific_elements)
+                              && (was->m_specific_nuclides == now.m_specific_nuclides)
+                              && (was->m_specific_reactions == now.m_specific_reactions);
+    if( !same_sources )
+      startSearch( true );
   }else
   {
     // Its category is gone: back to the first one, as if the user chose it.
@@ -1377,8 +1398,10 @@ void IsotopeSearchByEnergy::resultSelectionChanged()
   // This is a bit of a hack, but if the tool tabs are not visible, then the
   //  ReferencePhotopeakDisplay pointer will be nullptr, so we will create a reference gamma lines
   //  window - havent tested this on phones, as of 20201030
+  //  (Only to show a selected result in: with nothing selected, and no reference lines widget, there are
+  //   no lines to clear either - and results arriving from a search, which un-selects, must not open it.)
   ReferencePhotopeakDisplay *display = m_viewer->referenceLinesWidget();
-  if( !display && !m_viewer->toolTabsVisible() )
+  if( !display && !m_viewer->toolTabsVisible() && !m_results->selectedIndexes().empty() )
   {
     m_viewer->showGammaLinesWindow();
     if( m_viewer->isPhone() )
@@ -1473,7 +1496,9 @@ void IsotopeSearchByEnergy::resultSelectionChanged()
       search->resultSelectionChanged();
     };
     
-    if( undoManager && (orig_selected_row >= 0) && !m_undo_redo_sentry.lock() )
+    // (Without a reference lines widget - tool tabs hidden, and its window closed - no lines were cleared,
+    //  and the step, which needs the widget, would have nothing to undo.)
+    if( undoManager && display && (orig_selected_row >= 0) && !m_undo_redo_sentry.lock() )
       undoManager->addUndoRedoStep( undo, redo, "Clear nuclide search selection." );
     
     return;
@@ -2547,7 +2572,7 @@ void IsotopeSearchByEnergy::startSearch( const bool refreshBr )
     IsotopeSearchByEnergyModel::setSearchEnergies( workingspace, minRelBr, minHl, srcs,
         elements, nuclides, reactions, sessionId, updatefcnt );
   };
-  WServer::instance()->ioService().boost::asio::io_service::post( worker );
+  boost::asio::post( WServer::instance()->ioService(), worker );
   
   m_searching->show();
 }//void startSearch()

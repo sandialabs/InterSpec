@@ -20,7 +20,7 @@ cd build_vscode && ./InterSpec --docroot . --http-address 127.0.0.1 --http-port 
 
 | Class | `max_records` | Formats |
 |---|---|---|
-| **N-record** | `uint16_t::max` | N42-2012, N42-2006, CSV, TXT, PCF, GR-130, GR-135 |
+| **N-record** | `uint16_t::max` | N42-2012, N42-2006, CSV, TXT, PCF, ASC, GR-130, GR-135 |
 | **2-record** | 2 | HTML; QR-code **iff** `num_gamma_channels < 2075` |
 | **1-record** | 1 | CHN, SPC (int/float/ascii), IAEA SPE, CNF, TKA; QR-code iff `channels >= 2075` |
 

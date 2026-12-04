@@ -23,6 +23,7 @@
 
 #include "InterSpec_config.h"
 
+#include <regex>
 #include <memory>
 #include <vector>
 #include <cstdlib>
@@ -95,6 +96,7 @@
 #include "InterSpec/ColorTheme.h"
 #include "InterSpec/HelpSystem.h"
 #include "InterSpec/MaterialDB.h"
+#include "InterSpec/CeeLoUtils.h"
 #include "InterSpec/BatchInfoLog.h"
 #include "InterSpec/UserLibrary.h"
 #include "InterSpec/InterSpecApp.h"
@@ -120,6 +122,7 @@
 #include "InterSpec/PeakFitDetPrefs.h"
 #include "InterSpec/PeakSearchGuiUtils.h"
 #include "InterSpec/GammaInteractionCalc.h"
+#include "InterSpec/SumPeakUtils.h"
 #include "InterSpec/CascadeSummingCalc.h"
 #include "InterSpec/MakeFixedGeomResponse.h"
 #include "InterSpec/IsotopeSelectionAids.h"
@@ -216,9 +219,11 @@ rapidxml::xml_node<char> *ShieldingSourceDisplay::ShieldingSourceDisplayState::s
   rapidxml::xml_node<char> *base_node = doc->allocate_node( rapidxml::node_element, "ShieldingSourceFit" );
   parent_node->append_node( base_node );
   
-  // For backward compatibility, only claim the version that added back-decay when it is actually in
-  //  the XML; otherwise the XML is identical to what the previous version wrote.
-  const bool uses_back_decay = config && !config->options.back_decay.is_default();
+  // For backward compatibility, only claim the version that added back-decay (and random summing)
+  //  when one of them is actually in the XML; otherwise the XML is identical to what the previous
+  //  version wrote.
+  const bool uses_back_decay = config && (!config->options.back_decay.is_default()
+                                          || !config->options.random_sum.is_default());
   const int minor_version = uses_back_decay
                 ? std::max( versionMinor, ShieldingSourceDisplay::sm_xmlSerializationMinorVersion )
                 : std::min( versionMinor, ShieldingSourceDisplay::sm_preBackDecayMinorVersion );
@@ -589,6 +594,8 @@ const int ShieldingSourceDisplay::sm_xmlSerializationMajorVersion = 0;
  - 20230712, no version change: split out to SourceFitDef::sm_xmlSerializationMinorVersion.
  - 20261107, Version 2: added the optional "BackDecay" node (see ShieldingSourceFitCalc::BackDecaySpec);
                   version 1 is still written when that node is not present.
+ - 20261119, no version change: added the optional "RandomSumming" node under the options (see
+                  ShieldingSourceFitCalc::RandomSumSpec), written with version 2 like "BackDecay".
  */
 const int ShieldingSourceDisplay::sm_xmlSerializationMinorVersion = 2;
 const int ShieldingSourceDisplay::sm_preBackDecayMinorVersion = 1;
@@ -2924,10 +2931,16 @@ pair<ShieldingSourceDisplay *,AuxWindow *> ShieldingSourceDisplay::createWindow(
       
     //Should take lock on m_dataMeasurement->mutex_
     
+    // Load the model saved for the displayed foreground samples - or if none, the model most recently
+    //  used for another sample of this file, which these samples inherit (it is only saved for these
+    //  samples if the user then changes it; see InterSpec::saveShieldingSourceModelToForegroundSpecMeas).
     shared_ptr<SpecMeas> meas = viewer->measurment(SpecUtils::SpectrumType::Foreground);
-    rapidxml::xml_document<char> *shield_source = nullptr;
-    if( meas )
-      shield_source = meas->shieldingSourceModel();
+    const set<int> &samples = viewer->displayedSamples(SpecUtils::SpectrumType::Foreground);
+    bool is_exact_state = false;
+    const shared_ptr<const rapidxml::xml_document<char>> shield_source
+                                        = meas ? meas->shieldingSourceModel( samples, &is_exact_state ) : nullptr;
+    if( meas && is_exact_state )
+      meas->markToolStateUsed( SpecMeas::ToolState::ShieldingSourceFit, samples );
       
     if( shield_source && shield_source->first_node() )
     {
@@ -2958,6 +2971,9 @@ pair<ShieldingSourceDisplay *,AuxWindow *> ShieldingSourceDisplay::createWindow(
 #endif
       }
     }//if( shield_source )
+
+    // Nothing the user did yet - constructing and loading the model dont count as changes.
+    disp->markStateSaved();
     
   //    m_shieldingSourceFitWindow->resizeScaledWindow( 0.75, 0.75 );
       
@@ -3048,7 +3064,7 @@ ShieldingSourceDisplay::ShieldingSourceDisplay( std::shared_ptr<PeakModel> peakM
     m_width( 0 ),
     m_height( 0 ),
     m_nResizeSinceHint( 0 ),
-    m_modifiedThisForeground( false ),
+    m_stateNeedsSaving( false ),
     m_peakModel( peakModel ),
     m_specViewer( specViewer ),
     m_sourceModel( nullptr ),
@@ -3595,6 +3611,49 @@ ShieldingSourceDisplay::ShieldingSourceDisplay( std::shared_ptr<PeakModel> peakM
   m_correctForCascade->checked().connect( this, &ShieldingSourceDisplay::correctForCascadeChanged );
   m_correctForCascade->unChecked().connect( this, &ShieldingSourceDisplay::correctForCascadeChanged );
 
+  // Random (pile-up) summing: the resolving time is fit from the sum peaks marked for the fit, or
+  //  else the entered value is used - see ShieldingSourceFitCalc::RandomSumSpec.
+  lineDiv = m_optionsDiv->addNew<WContainerWidget>();
+  lineDiv->addStyleClass( "FitOptionsRow RandomSumRow" );
+  m_randomSumCb = lineDiv->addNew<WCheckBox>( WString::tr("ssd-cb-random-sum") );
+  m_randomSumCb->addStyleClass( "CbNoLineBreak" );
+  HelpSystem::attachToolTipOn( lineDiv, WString::tr("ssd-tt-random-sum"), showToolTips );
+  m_randomSumCb->checked().connect( this, &ShieldingSourceDisplay::randomSumInputChanged );
+  m_randomSumCb->unChecked().connect( this, &ShieldingSourceDisplay::randomSumInputChanged );
+
+  m_randomSumTimeEdit = lineDiv->addNew<WLineEdit>();
+  m_randomSumTimeEdit->addStyleClass( "RandomSumTimeEdit" );
+  m_randomSumTimeEdit->setAutoComplete( false );
+  m_randomSumTimeEdit->setPlaceholderText( WString::tr("ssd-random-sum-time-placeholder") );
+  m_randomSumTimeEdit->changed().connect( this, &ShieldingSourceDisplay::randomSumInputChanged );
+  m_randomSumTimeEdit->enterPressed().connect( this, &ShieldingSourceDisplay::randomSumInputChanged );
+  lineDiv->addNew<WText>( WString::tr("ssd-random-sum-time-units") )->addStyleClass( "RandomSumTimeUnits" );
+
+  m_randomSumFitCb = lineDiv->addNew<WCheckBox>( WString::tr("ssd-cb-random-sum-fit") );
+  m_randomSumFitCb->addStyleClass( "CbNoLineBreak" );
+  m_randomSumFitCb->setChecked( true );  //matches RandomSumSpec default
+  m_randomSumFitCb->checked().connect( this, &ShieldingSourceDisplay::randomSumInputChanged );
+  m_randomSumFitCb->unChecked().connect( this, &ShieldingSourceDisplay::randomSumInputChanged );
+
+  m_randomSumStatus = lineDiv->addNew<WText>( WString(), TextFormat::Plain );
+  m_randomSumStatus->addStyleClass( "RandomSumStatus" );
+  m_randomSumStatus->addStyleClass( "SelectableTxt" );
+
+  m_randomSumAssignBtn = lineDiv->addNew<WPushButton>();
+  m_randomSumAssignBtn->setStyleClass( "LinkBtn RandomSumAssignBtn" );
+  m_randomSumAssignBtn->clicked().connect( this, &ShieldingSourceDisplay::assignSumPeaks );
+  m_randomSumAssignBtn->hide();
+
+  // A peak edit emits several signals (a refit of k peaks, 2k), so update once, at the next render
+  const auto schedule_random_sum_update = [this](){
+    m_randomSumDisplayNeedsUpdate = true;
+    scheduleRender();
+  };
+  m_peakModel->dataChanged().connect( this, schedule_random_sum_update );
+  m_peakModel->rowsInserted().connect( this, schedule_random_sum_update );
+  m_peakModel->rowsRemoved().connect( this, schedule_random_sum_update );
+  updateRandomSumDisplay();
+
   lineDiv = m_optionsDiv->addNew<WContainerWidget>();
   lineDiv->addStyleClass( "FitOptionsRow" );
   WLabel *volEffLabel = lineDiv->addNew<WLabel>( WString::tr("ssd-lbl-vol-eff") );
@@ -3651,6 +3710,14 @@ ShieldingSourceDisplay::ShieldingSourceDisplay( std::shared_ptr<PeakModel> peakM
                                 std::shared_ptr<SpecMeas>, std::set<int>, std::vector<std::string> ){
     if( (type == SpecUtils::SpectrumType::Foreground) && m_backDecaySpec.enabled )
       updateBackDecayDisplay();
+
+    // The last fit's result was for the previous spectrum, and the likely-sum-peak count depends
+    //  on this one's live time and counts (the peak-model signals came before it was set).
+    if( type == SpecUtils::SpectrumType::Foreground )
+    {
+      m_randomSumLastResultTxt = WString();
+      updateRandomSumDisplay();
+    }
   } );
 
   updateBackDecayDisplay();
@@ -4018,6 +4085,12 @@ void ShieldingSourceDisplay::render( Wt::WFlags<Wt::RenderFlag> flags )
     updateChi2ChartActual( nullptr );
     m_chi2ChartNeedsUpdating = false;
   }
+
+  if( m_randomSumDisplayNeedsUpdate )
+  {
+    m_randomSumDisplayNeedsUpdate = false;
+    updateRandomSumDisplay();
+  }
   
   WContainerWidget::render( flags );
 }//void render( Wt::WFlags<Wt::RenderFlag> flags )
@@ -4027,6 +4100,49 @@ SourceFitModel *ShieldingSourceDisplay::sourceFitModel()
 {
   return m_sourceModel;
 }
+
+
+CeeLoUtils::McUseNeeds ShieldingSourceDisplay::detectorUseNeeds() const
+{
+  const GammaInteractionCalc::GeometryType geom = geometry();
+  if( geom == GammaInteractionCalc::GeometryType::NumGeometryType )
+    return CeeLoUtils::McUseNeeds();
+
+  double distance = 0.0;
+  try
+  {
+    distance = PhysicalUnits::stringToSignedDistance( m_distanceEdit->text().toUTF8() );
+  }catch( std::exception & )
+  {
+    return CeeLoUtils::McUseNeeds();
+  }
+
+  double dx = 0.0, dy = 0.0;
+  sourceOffsets( dx, dy );
+
+  // The outermost material shell's cumulative extents, as the fit accumulates them.
+  double outer[3] = { 0.0, 0.0, 0.0 };
+  for( const WWidget *widget : m_shieldingSelects->children() )
+  {
+    const ShieldingSelect *select = dynamic_cast<const ShieldingSelect *>( widget );
+    if( !select )
+      continue;
+    const ShieldingSourceFitCalc::ShieldingInfo info = select->toShieldingInfo();
+    if( info.m_isGenericMaterial || !info.m_material )
+      continue;
+    for( int i = 0; i < 3; ++i )
+      outer[i] += std::max( 0.0, info.m_dimensions[i] );
+  }//for( each shielding )
+
+  try
+  {
+    return GammaInteractionCalc::detector_use_needs( geom, outer, distance, dx, dy,
+                                                     fitOptions().correct_for_cascade_summing );
+  }catch( std::exception & )
+  {
+    return CeeLoUtils::McUseNeeds();
+  }
+}//detectorUseNeeds()
 
 
 ShieldingSourceFitCalc::ShieldingSourceFitOptions ShieldingSourceDisplay::fitOptions() const
@@ -4067,6 +4183,8 @@ ShieldingSourceFitCalc::ShieldingSourceFitOptions ShieldingSourceDisplay::fitOpt
   //  batch run never uses a value the user is being told is invalid.
   options.back_decay = m_backDecaySpec;
   options.back_decay.enabled = (m_backDecaySpec.enabled && m_backDecayInputError.empty());
+
+  options.random_sum = m_randomSumSpec;
 
   return options;
 }//ShieldingSourceFitOptions fitOptions() const
@@ -5843,6 +5961,9 @@ void ShieldingSourceDisplay::correctForCascadeChanged()
 
   updateFixedGeomMcAvailability();  //summing + a volumetric source blocks the button
   updateChi2Chart();
+
+  m_randomSumDisplayNeedsUpdate = true;  //its status says whether sum peaks' cascade part is modelled
+  scheduleRender();
 }//void correctForCascadeChanged()
 
 
@@ -5903,8 +6024,11 @@ void ShieldingSourceDisplay::updateCascadeAvailability()
       //Incomplete shielding input; the centre distance is a fine estimate meanwhile
     }
 
+    // A marked sum peak that may be partly a cascade sum needs the option to model that part,
+    //  however small the effect on the lines is (both random and cascade sums go as the product of
+    //  the two efficiencies, so a sum peak's cascade share does not shrink with distance).
     const double predicted = CascadeSummingCalc::estimateMaxSummingMagnitude( det, distance );
-    enable = (predicted >= 0.003);
+    enable = ((predicted >= 0.003) || m_randomSumCascadePeaks);
   }//if( enable && !det->isFixedGeometry() )
 
   if( !enable && m_correctForCascade->isChecked() )
@@ -6018,6 +6142,259 @@ void ShieldingSourceDisplay::volEffMethodChanged()
 }//void volEffMethodChanged()
 
 
+void ShieldingSourceDisplay::randomSumInputChanged()
+{
+  using ShieldingSourceFitCalc::RandomSumSpec;
+
+  const RandomSumSpec before = m_randomSumSpec;
+  RandomSumSpec spec = m_randomSumSpec;
+  spec.enabled = m_randomSumCb->isChecked();
+  spec.fit_time = m_randomSumFitCb->isChecked();
+
+  // The resolving time: a number, in microseconds unless a unit (ns, us, ms, s) follows.  An entry
+  //  that can not be read, or that is longer than the dead time per recorded count (so physically
+  //  impossible - most likely a wrong unit), keeps the previous value.
+  const string txt = SpecUtils::trim_copy( m_randomSumTimeEdit->text().toUTF8() );
+  if( txt.empty() )
+  {
+    spec.resolving_time = 0.0;
+  }else
+  {
+    static const std::regex time_regex( "^\\s*([0-9]*\\.?[0-9]+(?:[eE][-+]?[0-9]+)?)\\s*(ns|us|\xC2\xB5s|\xCE\xBCs|ms|s)?\\s*$",
+                                        std::regex::ECMAScript | std::regex::icase );
+    std::smatch match;
+    double value_us = -1.0;
+    if( std::regex_match( txt, match, time_regex ) )
+    {
+      double value = 0.0;
+      if( SpecUtils::parse_double( match[1].str().c_str(), match[1].length(), value ) )
+      {
+        const string unit = SpecUtils::to_lower_ascii_copy( match[2].str() );
+        const double scale = (unit == "ns") ? 1.0E-3 : (unit == "ms") ? 1.0E3 : (unit == "s") ? 1.0E6 : 1.0;
+        value_us = value * scale;
+      }
+    }//if( std::regex_match( txt, match, time_regex ) )
+
+    double limit_us = 50.0;
+    const shared_ptr<const SpecUtils::Measurement> fore
+                    = m_specViewer->displayedHistogram( SpecUtils::SpectrumType::Foreground );
+    if( fore )
+    {
+      const std::optional<double> ub = SumPeakUtils::tau_upper_bound( fore->live_time(), fore->real_time(),
+                                                                      fore->gamma_count_sum() );
+      if( ub )
+        limit_us = std::min( limit_us, *ub / (1.0E-6 * PhysicalUnits::second) );
+    }//if( fore )
+
+    if( !(value_us >= 0.0) || !std::isfinite(value_us) )
+    {
+      passMessage( WString::tr("ssd-random-sum-invalid-time").arg( txt ), WarningWidget::WarningMsgHigh );
+    }else if( value_us > limit_us )
+    {
+      passMessage( WString::tr("ssd-random-sum-time-too-long").arg( txt )
+                     .arg( SpecUtils::printCompact( limit_us, 3 ) ), WarningWidget::WarningMsgHigh );
+    }else
+    {
+      spec.resolving_time = value_us * 1.0E-6 * PhysicalUnits::second;
+    }
+  }//if( txt.empty() ) / else
+
+  if( spec != before )
+  {
+    m_randomSumSpec = spec;
+    m_randomSumLastResultTxt = WString();
+    m_stateNeedsSaving = true;
+
+    UndoRedoManager *undoRedo = UndoRedoManager::instance();
+    if( undoRedo && !undoRedo->isInUndoOrRedo() )
+    {
+      auto set_to = []( const RandomSumSpec &value ){
+        ShieldingSourceDisplay *display = InterSpec::instance()->shieldingSourceFit();
+        if( display )
+        {
+          display->setRandomSumSpec( value );
+          display->updateChi2Chart();
+        }
+      };
+      undoRedo->addUndoRedoStep( std::bind(set_to, before), std::bind(set_to, spec),
+                                 "Random-summing correction changed." );
+    }//if( undoRedo )
+
+    updateChi2Chart();
+  }//if( spec != before )
+
+  setRandomSumSpec( m_randomSumSpec );  //normalizes the shown text
+}//void randomSumInputChanged()
+
+
+void ShieldingSourceDisplay::setRandomSumSpec( const ShieldingSourceFitCalc::RandomSumSpec &spec )
+{
+  m_randomSumSpec = spec;
+  m_randomSumLastResultTxt = WString();  //a restored or undone setting is not the last fit's
+  m_randomSumCb->setChecked( spec.enabled );
+  m_randomSumFitCb->setChecked( spec.fit_time );
+  const double value_us = spec.resolving_time / (1.0E-6 * PhysicalUnits::second);
+  m_randomSumTimeEdit->setText( (value_us > 0.0) ? WString::fromUTF8( SpecUtils::printCompact( value_us, 4 ) )
+                                                 : WString() );
+  updateRandomSumDisplay();
+}//void setRandomSumSpec(...)
+
+
+void ShieldingSourceDisplay::updateRandomSumDisplay()
+{
+  if( !m_randomSumCb || !m_randomSumTimeEdit || !m_randomSumFitCb || !m_randomSumStatus )
+    return;
+
+  const bool enabled = m_randomSumSpec.enabled;
+  m_randomSumTimeEdit->setDisabled( !enabled );
+
+  // With no time entered, the detector's own (DetectorPeakResponse::pileupResolvingTime) is used - and
+  //  shown in place of one, so it can be seen, and typed over
+  const shared_ptr<const DetectorPeakResponse> det = m_detectorDisplay ? m_detectorDisplay->detector() : nullptr;
+  const double det_tau_us = (det && det->pileupResolvingTime())
+                            ? (det->pileupResolvingTime()->value / (1.0E-6 * PhysicalUnits::second)) : 0.0;
+  const bool use_det_tau = (det_tau_us > 0.0) && !(m_randomSumSpec.resolving_time > 0.0);
+  m_randomSumTimeEdit->setPlaceholderText( (det_tau_us > 0.0)
+                                           ? WString::fromUTF8( SpecUtils::printCompact( det_tau_us, 4 ) )
+                                           : WString::tr("ssd-random-sum-time-placeholder") );
+
+  if( !enabled )
+  {
+    m_randomSumStatus->setText( WString() );
+    m_randomSumAssignBtn->hide();
+    m_randomSumFitCb->hide();
+    if( m_randomSumCascadePeaks )
+    {
+      m_randomSumCascadePeaks = false;
+      updateCascadeAvailability();
+    }
+    return;
+  }
+
+  m_randomSumDisplayNeedsUpdate = false;
+
+  // The marked sum peaks, and how many of them may be partly cascade summing: those whose two lines
+  //  their labelled nuclide emits together (the fit's own test, with the source geometry, can still
+  //  find that part negligible).  Cascade summing of a sum peak is only modelled with cascade
+  //  summing correction on, so keep that option available while there are any.
+  const shared_ptr<const deque<PeakModel::PeakShrdPtr>> all_peaks = m_peakModel ? m_peakModel->peaks() : nullptr;
+  size_t num_marked = 0, num_cascade = 0;
+  vector<shared_ptr<const PeakDef>> peaks;
+  if( all_peaks )
+  {
+    for( const PeakModel::PeakShrdPtr &p : *all_peaks )
+    {
+      if( !p )
+        continue;
+      peaks.push_back( p );
+      if( !p->useForShieldingSourceFitAsSumPeak() )
+        continue;
+
+      num_marked += 1;
+      const std::array<float,2> energies = p->sumPeakEnergies();
+      const SandiaDecay::Nuclide * const nuc = p->sumPeakNuclide();
+      const bool cascade = nuc && (SumPeakUtils::cascade_pair_probability( SumPeakUtils::nuclide_cascades( nuc ),
+                                                         energies[0], 1.0, energies[1], 1.0 ) > 0.0);
+      num_cascade += cascade;
+    }
+  }//if( all_peaks )
+
+  if( m_randomSumCascadePeaks != (num_cascade > 0) )
+  {
+    m_randomSumCascadePeaks = (num_cascade > 0);
+    updateCascadeAvailability();
+  }
+
+  // The resolving time can only be fit from a marked sum peak, so only offer "Fit" when there is
+  //  one; the remembered fit_time choice is left as it is.
+  m_randomSumFitCb->setHidden( !num_marked );
+
+  // The last fit's result, if it used random summing, else what will be used
+  WString status;
+  if( !m_randomSumLastResultTxt.empty() )
+  {
+    status = m_randomSumLastResultTxt;
+  }else if( num_cascade && !m_correctForCascade->isChecked() )
+  {
+    status = WString::tr( "ssd-random-sum-n-marked-cascade-off" ).arg( static_cast<int>(num_marked) )
+                                                                 .arg( static_cast<int>(num_cascade) );
+  }else if( num_marked )
+  {
+    status = WString::tr( "ssd-random-sum-n-marked" ).arg( static_cast<int>(num_marked) );
+  }else if( m_randomSumSpec.resolving_time > 0.0 )
+  {
+    status = WString::tr( "ssd-random-sum-none-marked" );
+  }else if( use_det_tau )
+  {
+    status = WString::tr( "ssd-random-sum-detector-time" ).arg( SpecUtils::printCompact( det_tau_us, 4 ) );
+  }else
+  {
+    status = WString::tr( "ssd-random-sum-need-time" );
+  }
+  m_randomSumStatus->setText( status );
+
+  // Offer to mark the likely sum peaks among the peaks with no source
+  size_t num_candidates = 0;
+  const shared_ptr<const SpecUtils::Measurement> fore
+                        = m_specViewer->displayedHistogram( SpecUtils::SpectrumType::Foreground );
+  if( fore && !peaks.empty() )
+  {
+    try
+    {
+      num_candidates = SumPeakUtils::find_sum_peaks( peaks, fore->live_time(), fore->real_time(),
+                                                     fore->gamma_count_sum(), true ).size();
+    }catch( std::exception & )
+    {
+    }
+  }//if( fore && !peaks.empty() )
+
+  if( num_candidates )
+    m_randomSumAssignBtn->setText( WString::tr("ssd-random-sum-assign").arg( static_cast<int>(num_candidates) ) );
+  m_randomSumAssignBtn->setHidden( !num_candidates );
+}//void updateRandomSumDisplay()
+
+
+void ShieldingSourceDisplay::assignSumPeaks()
+{
+  const shared_ptr<const SpecUtils::Measurement> fore
+                        = m_specViewer->displayedHistogram( SpecUtils::SpectrumType::Foreground );
+  const shared_ptr<const deque<PeakModel::PeakShrdPtr>> all_peaks = m_peakModel ? m_peakModel->peaks() : nullptr;
+  if( !fore || !all_peaks || all_peaks->empty() )
+    return;
+
+  vector<PeakModel::PeakShrdPtr> originals;
+  vector<PeakDef> values;
+  for( const PeakModel::PeakShrdPtr &p : *all_peaks )
+  {
+    if( p )
+    {
+      originals.push_back( p );
+      values.push_back( *p );
+    }
+  }//for( const PeakModel::PeakShrdPtr &p : *all_peaks )
+
+  const size_t nassigned = SumPeakUtils::assign_sum_peak_relationships( values, fore->live_time(),
+                                                        fore->real_time(), fore->gamma_count_sum() );
+  if( !nassigned )
+    return;
+
+  vector<PeakModel::PeakShrdPtr> changed_orig;
+  vector<PeakDef> changed_new;
+  for( size_t i = 0; i < originals.size(); ++i )
+  {
+    if( values[i].isSumPeak() && !originals[i]->isSumPeak() )
+    {
+      changed_orig.push_back( originals[i] );
+      changed_new.push_back( values[i] );
+    }
+  }//for( size_t i = 0; i < originals.size(); ++i )
+
+  UndoRedoManager::PeakModelChange peak_undo_creator;
+  m_peakModel->updatePeaks( changed_orig, changed_new );
+  updateRandomSumDisplay();
+}//void assignSumPeaks()
+
+
 void ShieldingSourceDisplay::backDecayInputChanged()
 {
   using ShieldingSourceFitCalc::BackDecaySpec;
@@ -6059,7 +6436,7 @@ void ShieldingSourceDisplay::backDecayInputChanged()
   if( spec != before )
   {
     m_backDecaySpec = spec;
-    m_modifiedThisForeground = true;
+    m_stateNeedsSaving = true;
 
     UndoRedoManager *undoRedo = UndoRedoManager::instance();
     if( undoRedo && !undoRedo->isInUndoOrRedo() )
@@ -6449,7 +6826,7 @@ void ShieldingSourceDisplay::computeFixedGeomDrfRequested()
   };//worker
 
   wApp->enableUpdates( true );
-  WServer::instance()->ioService().boost::asio::io_service::post( worker );
+  boost::asio::post( WServer::instance()->ioService(), worker );
 }//void computeFixedGeomDrfRequested()
 
 
@@ -7342,6 +7719,7 @@ void ShieldingSourceDisplay::handleDetectorChanged( std::shared_ptr<DetectorPeak
 
   updateChi2Chart();  //also updates the efficiency-uncertainty controls
   updateCascadeAvailability();
+  updateRandomSumDisplay();  //the detector's resolving time stands in for an entered one
 }//void handleDetectorChanged()
 
 
@@ -7576,9 +7954,21 @@ void ShieldingSourceDisplay::updateChi2ChartActual( std::shared_ptr<const Shield
         const ShieldSourcePullTrend::FitConfigSummary trend_config =
           ShieldSourcePullTrend::summarize_fit_config( chi2Fcn->initialShieldings(),
                                                        chi2Fcn->initialSourceDefinitions() );
+        // Sum peaks are not lines of the sources, so leave them out, as fill_fit_results does
+        vector<GammaInteractionCalc::PeakResultPlotInfo> trend_comparisons;
+        vector<GammaInteractionCalc::PeakDetail> trend_details;
+        for( const GammaInteractionCalc::PeakResultPlotInfo &pc : *temp_results.peak_comparisons )
+        {
+          if( !pc.isSumPeak )
+            trend_comparisons.push_back( pc );
+        }
+        for( const GammaInteractionCalc::PeakDetail &pd : *temp_results.peak_calc_details )
+        {
+          if( !pd.isSumPeak )
+            trend_details.push_back( pd );
+        }
         temp_results.pull_trend = make_shared<const ShieldSourcePullTrend::TrendResult>(
-          ShieldSourcePullTrend::fit_pull_trend( *temp_results.peak_comparisons,
-                                                 *temp_results.peak_calc_details,
+          ShieldSourcePullTrend::fit_pull_trend( trend_comparisons, trend_details,
                                                  chi2Fcn->initialShieldings(), trend_config ) );
       }catch( std::exception & )
       {
@@ -7996,7 +8386,7 @@ bool ShieldingSourceDisplay::loadModelFromFile( const std::string &path, const s
     new_doc.parse<flags>( &data.front() );
     deSerialize( new_doc.first_node(), DeserializeOptions::UpdatePeaksUseForFittingFromState );
     
-    m_modifiedThisForeground = true;
+    m_stateNeedsSaving = true;
   }catch( std::exception &e )
   {
     passMessage( WString::tr("ssd-err-opening-import-model").arg( Wt::Utils::htmlEncode( string( e.what() ) ) ),
@@ -8111,7 +8501,7 @@ void ShieldingSourceDisplay::presetSelected()
 
     ShieldSourceChange change( this, "Load Activity/Shielding preset." );
     if( loadModelFromDb( model ) )
-      m_modifiedThisForeground = true;
+      m_stateNeedsSaving = true;
     else
       change.m_pre_state.reset();
   }//if( choice.dbId >= 0 )
@@ -9180,7 +9570,6 @@ void ShieldingSourceDisplay::deSerializeShieldings( const std::vector<ShieldingS
 
 void ShieldingSourceDisplay::reset( const bool set_use_peaks_false )
 {
-  m_modifiedThisForeground = false;
   m_prevDistStr = "100 cm";
   m_distanceEdit->setValueText( m_prevDistStr );
   m_prevOffset1Str = m_prevOffset2Str = "0 cm";
@@ -9209,15 +9598,20 @@ void ShieldingSourceDisplay::reset( const bool set_use_peaks_false )
 
 void ShieldingSourceDisplay::newForegroundSet()
 {
-  m_modifiedThisForeground = false;
   m_skipBackgroundPeakCheck = false;
 }//void newForegroundSet()
 
 
-bool ShieldingSourceDisplay::userChangedDuringCurrentForeground() const
+bool ShieldingSourceDisplay::stateNeedsSaving() const
 {
-  return m_modifiedThisForeground;
-}//bool userChangedDuringCurrentForeground() const;
+  return m_stateNeedsSaving;
+}//bool stateNeedsSaving() const
+
+
+void ShieldingSourceDisplay::markStateSaved()
+{
+  m_stateNeedsSaving = false;
+}//void markStateSaved()
 
 
 void ShieldingSourceDisplay::deSerialize( const rapidxml::xml_node<char> *base_node,
@@ -9288,6 +9682,7 @@ void ShieldingSourceDisplay::deSerialize( const ShieldingSourceDisplayState &sta
   m_lastVolEffMethodIndex = m_volEffMethodCombo->currentIndex();  //else the next user change undoes to a stale index
   updateVolEffMethodAvailability();
   setBackDecaySpec( options.back_decay );
+  setRandomSumSpec( options.random_sum );
   m_showChiOnChart->setChecked( state.showChiOnChart );
   m_chi2Plot->setShowChi( state.showChiOnChart );
   string dist_str = PhysicalUnits::printToBestLengthUnitsCompact( state.config->distance );  //e.g. "1 m", not "1.000000 m"
@@ -9316,7 +9711,7 @@ void ShieldingSourceDisplay::deSerialize( const ShieldingSourceDisplayState &sta
   deSerializeSourcesToFitFor( state.config->sources );
   deSerializeShieldings( state.config->shieldings );
   
-  m_modifiedThisForeground = true;
+  m_stateNeedsSaving = true;
 
   // The restored state is authoritative: don't let a previously displayed embedded scene be
   //  "restored" over it.  (If the DRF embeds a scene, handleDetectorChanged() drops the restored
@@ -9572,7 +9967,7 @@ ShieldingSelect *ShieldingSourceDisplay::addShielding( ShieldingSelect *before,
   if( addUndoRedo )
     state_undo_creator = make_unique<ShieldSourceChange>( this, "Add Shielding" );
   
-  m_modifiedThisForeground = true;
+  m_stateNeedsSaving = true;
   
   ShieldingSelect *select = new ShieldingSelect( m_sourceModel, this );
 
@@ -9639,7 +10034,7 @@ ShieldingSelect *ShieldingSourceDisplay::addShielding( ShieldingSelect *before,
 
 void ShieldingSourceDisplay::addSourceIsotopesToShieldings( Wt::WModelIndex, int firstRow, int lastRow )
 {
-//  m_modifiedThisForeground = true;
+//  m_stateNeedsSaving = true;
   
   firstRow = max( 0, firstRow );
   lastRow = min( lastRow, m_sourceModel->rowCount() );
@@ -9669,7 +10064,7 @@ void ShieldingSourceDisplay::addSourceIsotopesToShieldings( Wt::WModelIndex, int
 
 void ShieldingSourceDisplay::removeSourceIsotopesFromShieldings( Wt::WModelIndex, int firstRow, int lastRow )
 {
-//  m_modifiedThisForeground = true;
+//  m_stateNeedsSaving = true;
   
   const int nrow = m_sourceModel->rowCount();
   if( firstRow<0 || firstRow>lastRow || lastRow<0 || lastRow>=nrow )
@@ -9710,7 +10105,7 @@ void ShieldingSourceDisplay::materialModifiedCallback( ShieldingSelect *select )
   }//if( !select )
 
   
-  m_modifiedThisForeground = true;
+  m_stateNeedsSaving = true;
   
   //I meant to do some more work here, but dont recall what
 
@@ -9730,7 +10125,7 @@ void ShieldingSourceDisplay::materialChangedCallback( ShieldingSelect *select )
   //The select has already removed any isotopes as sources which arent in the
   //  current material, however, we have to add in all other candidate isotopes
 
-  m_modifiedThisForeground = true;
+  m_stateNeedsSaving = true;
   
   const int nrow = m_sourceModel->rowCount();
   for( int row = 0; row < nrow; ++row )
@@ -10086,7 +10481,7 @@ void ShieldingSourceDisplay::removeShielding( ShieldingSelect *select )
 
   ShieldSourceChange state_undo_creator( this, "Remove Shielding" );
   
-  m_modifiedThisForeground = true;
+  m_stateNeedsSaving = true;
   
   bool foundShielding = false;
   // Iterate a copy and pointer-compare (don't dynamic_cast every entry): we mutate the live
@@ -10180,6 +10575,11 @@ void ShieldingSourceDisplay::markModelChanged()
   //  ourselves while writing fit results back into the model (m_applyingFitResults).
   if( !m_autoFitArmed || m_applyingFitResults )
     return;
+
+  // The user changed a fit input, so the model should be saved for the displayed samples.  (Peaks
+  //  changing because other samples are displayed also land here, but InterSpec calls
+  //  markStateSaved() right after the swap; see InterSpec::reloadToolStatesForDisplayedForeground().)
+  m_stateNeedsSaving = true;
 
   if( autoFitEnabled() )
   {
@@ -10690,6 +11090,7 @@ void ShieldingSourceDisplay::updateGuiWithModelFitResults( std::shared_ptr<Shiel
   //  re-sets it if needed, and it is folded into the fit warnings near the end of this function.
   m_dimConsistencyMsg.clear();
 
+
   setWidgetStateForFitBeingDone();
   
   std::lock( results->m_mutex, m_currentFitFcnMutex );
@@ -10737,6 +11138,33 @@ void ShieldingSourceDisplay::updateGuiWithModelFitResults( std::shared_ptr<Shiel
     m_currentFitFcn.reset();
     return;
   }//if( initial_shieldings.size() != gui_shieldings.size() )
+
+  // The random-summing result: a fit time becomes the entered value (so the next fit starts there,
+  //  and it is saved), and is shown in the option's row.  Done after the checks above, so the
+  //  results of a fit that no longer matches the model are not used.
+  m_randomSumLastResultTxt = WString();
+  if( results->random_sum && (results->successful == ShieldingSourceFitCalc::ModelFitResults::FitStatus::Final) )
+  {
+    const ShieldingSourceFitCalc::RandomSumResults &rs = *results->random_sum;
+    const double us = 1.0E-6 * PhysicalUnits::second;
+    const string time_str = (rs.resolving_time_uncert > 0.0)
+              ? PhysicalUnits::printValueWithUncertainty( rs.resolving_time / us, rs.resolving_time_uncert / us, 2 )
+              : SpecUtils::printCompact( rs.resolving_time / us, 3 );
+    m_randomSumLastResultTxt = WString::tr( rs.time_was_fit ? "ssd-random-sum-result-fit" : "ssd-random-sum-result-fixed" )
+                                 .arg( WString::fromUTF8(time_str) )
+                                 .arg( WString::fromUTF8( SpecUtils::printCompact( 100.0*rs.loss_fraction, 2 ) ) );
+    // Only if the settings are still the ones the fit ran with: a live fit can finish after the user
+    //  changed them, and must not overwrite what they entered.
+    if( rs.time_was_fit && (results->options.random_sum == m_randomSumSpec) )
+    {
+      ShieldingSourceFitCalc::RandomSumSpec spec = m_randomSumSpec;
+      spec.resolving_time = rs.resolving_time;
+      const WString result_txt = m_randomSumLastResultTxt;
+      setRandomSumSpec( spec );
+      m_randomSumLastResultTxt = result_txt;
+    }
+  }//if( results->random_sum )
+  updateRandomSumDisplay();
   
 #if( PERFORM_DEVELOPER_CHECKS || BUILD_AS_UNIT_TEST_SUITE )
   for( size_t i = 0; i < initial_shieldings.size(); ++i )
@@ -11385,7 +11813,9 @@ std::shared_ptr<ShieldingSourceFitCalc::ModelFitResults> ShieldingSourceDisplay:
     return nullptr;
   }//try / catch
 
-  m_modifiedThisForeground = true;
+  // An explicit fit is a user action; automatic (live-mode) fits alone dont make the model need saving.
+  if( !autoTriggered )
+    m_stateNeedsSaving = true;
 
   try
   {
@@ -11459,7 +11889,7 @@ std::shared_ptr<ShieldingSourceFitCalc::ModelFitResults> ShieldingSourceDisplay:
       self->updateGuiWithModelFitProgress( progress );
   };
 
-  std::function<void()> gui_updater = [thisid, results, launch_epoch](){
+  std::function<void()> gui_updater = [thisid, results, launch_epoch, autoTriggered](){
     ShieldingSourceDisplay *self = dynamic_cast<ShieldingSourceDisplay *>( wApp->domRoot() ? wApp->domRoot()->findById(thisid) : nullptr );
     if( !self )
       return;
@@ -11469,6 +11899,11 @@ std::shared_ptr<ShieldingSourceFitCalc::ModelFitResults> ShieldingSourceDisplay:
     if( self->m_autoFitEpoch != launch_epoch )
       return;
     self->updateGuiWithModelFitResults( results );
+
+    // The results of a fit the user asked for need saving - even if the model was saved (e.g., for
+    //  an export) while the fit was running.
+    if( !autoTriggered )
+      self->m_stateNeedsSaving = true;
   };
   
   const string sessionid = wApp->sessionId();
@@ -11492,7 +11927,7 @@ std::shared_ptr<ShieldingSourceFitCalc::ModelFitResults> ShieldingSourceDisplay:
       m_currentFitFuture = task->get_future().share();
     }
 
-    server->ioService().boost::asio::io_service::post( [task](){ (*task)(); } );
+    boost::asio::post( server->ioService(), [task](){ (*task)(); } );
   }else
   {
     ShieldingSourceFitCalc::fit_model( sessionid, chi2Fcn, inputPrams, progress, progress_updater, results, gui_updater );

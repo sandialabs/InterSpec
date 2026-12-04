@@ -48,6 +48,7 @@ class Material;
 class Geometry;
 struct PathSegment;
 struct ElectronDepositResult;
+struct ElectronStartRegion;
 
 /// Which detector-side electron walk to run (see ElectronCsda).
 enum class ElectronTransport : std::uint8_t {
@@ -92,13 +93,16 @@ struct TransportConfig {
     /// broadening (the subshell is only sampled there) and enable_fluorescence.
     bool enable_compton_fluorescence = false;
 
-    /// Half-width (keV) of the full-energy-peak window the CALLER will score
-    /// with.  Used only by the fep_only_mode early kill, which abandons a
-    /// photon once enough energy has escaped that FEP is impossible - so this
-    /// must never be SMALLER than the window the caller actually scores, or
-    /// the kill discards events that would have counted and FEP comes out
-    /// biased low with no error and no flag.  EfficiencyCalculator keeps the
-    /// two in lockstep via set_fep_window_keV(); see physics/FepWindow.h.
+    /// Energy (keV) this photon can still lose and land in the full-energy
+    /// peak the CALLER scores.  Read only in fep_only_mode: by the early kill,
+    /// which abandons a photon once that much has escaped, and by
+    /// fep_only_entry(), which ends a history whose Compton scatters outside
+    /// the crystal have cost that much.  For a photon that reaches the detector
+    /// at its line energy it is the scored half-width; EfficiencyCalculator
+    /// passes the half-width less whatever the photon has already lost in the
+    /// source.  Any LARGER value only wastes time; a SMALLER one discards
+    /// events that would have counted, and FEP comes out biased low with no
+    /// error and no flag.  See physics/FepWindow.h.
     double fep_window_keV = kDefaultFepWindowKeV;
 
     /// Enable CSDA electron tracking at interaction sites.
@@ -147,13 +151,15 @@ struct TransportConfig {
     /// Zero cost when false. Used by diag_interactions tool.
     bool record_interactions = false;
 
-    /// FEP-only mode: kill event when any energy escapes the scoring volume.
-    /// Used by EfficiencyCalculator to short-circuit non-FEP events.
+    /// FEP-only mode: end a history as soon as more than fep_window_keV has
+    /// escaped the scoring volume for good (it can no longer be full-energy).
+    /// A photon that merely LEAVES the scoring volume is followed on -- across
+    /// a bore, or scattering back in from the housing it can still make the
+    /// peak.  Used by EfficiencyCalculator to short-circuit non-FEP events.
     bool fep_only_mode = false;
 
-    /// Disable FEP early-kill optimization (for benchmarking only).
-    /// When true, FEP mode still kills on crystal exit but doesn't check
-    /// energy deficit mid-transport.
+    /// Disable the FEP early kill (for benchmarking only): fep_only_mode then
+    /// transports every history to the end.
     bool disable_fep_early_kill = false;
 
     /// Force the photon's first interaction to occur inside the detector
@@ -163,8 +169,10 @@ struct TransportConfig {
     /// interaction point is sampled from the truncated exponential across
     /// segments; everything downstream is analog. Secondaries are never
     /// re-forced (the flag is cleared before any recursive transport).
-    /// In fep_only_mode the optical depth stops at the first non-scoring
-    /// segment after scoring (the photon would be killed there anyway).
+    /// The optical depth covers the whole ray, beyond the scoring volume too
+    /// (a photon can scatter back in).  Ignored where regions overlap (a
+    /// negative dead layer): the sum over the trace's segments would count the
+    /// overlap twice; those histories are analog.
     bool force_first_interaction = false;
 };
 
@@ -330,6 +338,85 @@ TransportResult transport_photon(
     const TransportConfig& config,
     std::mt19937_64& rng);
 
+/// A ray the caller has already traced through the geometry the photon is about
+/// to be transported in: `segments` is Geometry::trace_ray() from the point
+/// `t_position` cm BEHIND the photon's start position, along its direction.
+/// (A source photon is traced from the source to find where it enters the
+/// detector; that trace is also the photon's own first one.)
+struct TracedRay {
+    const std::vector<PathSegment>* segments = nullptr;
+    double t_position = 0.0;
+};
+
+/// transport_photon() for a caller that already holds the trace of the
+/// photon's ray: the transport starts from it instead of tracing the ray again.
+/// The result is the same to rounding.
+TransportResult transport_photon(
+    Eigen::Vector3d position,
+    Eigen::Vector3d direction,
+    double energy_keV,
+    const Geometry& geometry,
+    const TransportConfig& config,
+    std::mt19937_64& rng,
+    const TracedRay& traced_ray);
+
+/// Where and how a source photon arrives at the scoring volume in FEP-only
+/// transport (fep_only_entry()).
+struct FepOnlyEntry {
+    /// Probability of not being absorbed (photoelectric, pair production) on the
+    /// way in; the history carries it as a weight.  0 when the photon is lost.
+    double weight = 0.0;
+    Eigen::Vector3d position{0.0, 0.0, 0.0};   ///< entry point on the scoring volume
+    Eigen::Vector3d direction{0.0, 0.0, 1.0};
+    /// Its energy there: the start energy, less whatever Compton scatters on
+    /// the way in took (always less than the full-energy window).
+    double energy_keV = 0.0;
+    bool reached_scoring = false;
+    /// With the `ray` argument: how far along that ray the entry point is.
+    double ray_t = 0.0;
+};
+
+/// FEP-only transport of a source photon through whatever lies between it and
+/// the scoring volume (endcap, housing layers, dead layer).
+///
+/// Only a history that can still be full-energy is worth following, and on the
+/// way in that leaves three things a photon can do:
+///   - be absorbed (photoelectric, pair production): the history is over.  This
+///     is not sampled; its probability is carried as `weight` (the expected
+///     value, in place of a 0/1 outcome).
+///   - Rayleigh scatter: no energy lost.  Sampled; the photon is re-traced from
+///     the scatter point along its new direction.
+///   - Compton scatter: sampled exactly as full transport samples it (bound
+///     electron, Doppler broadening).  If the energy it has now lost outside the
+///     scoring volume reaches the full-energy window the history cannot be
+///     full-energy and ends there; otherwise it carries on, at its new energy
+///     and direction -- a small-angle scatter in the housing still lands in the
+///     peak, and full transport counts it.
+/// So the photons that reach the scoring volume, with their weights, are the
+/// ones full transport would deliver that can still make the peak.
+///
+/// `config` supplies the physics switches full transport uses (Rayleigh, pair
+/// production, Doppler) and the window, fep_window_keV.
+///
+/// Needs geometry.regions_disjoint().  Where regions overlap (a negative dead
+/// layer reaching into the housing) full transport steps a photon through the
+/// overlap as one material while an electron walk finds itself in another, so
+/// a Compton scatter "in the housing" there can still deposit its recoil in the
+/// crystal; only full transport reproduces that, and EfficiencyCalculator gives
+/// such histories full transport.
+///
+/// `ray`, if given, must hold the caller's Geometry::trace_ray() of the photon's
+/// ray from `position` (so it is not traced again), and comes back holding the
+/// trace of the flight the photon arrived on, the entry point FepOnlyEntry::ray_t
+/// along it -- ready to hand to transport_photon() as a TracedRay.
+FepOnlyEntry fep_only_entry(const Eigen::Vector3d& position,
+                            const Eigen::Vector3d& direction,
+                            double energy_keV,
+                            const Geometry& geometry,
+                            const TransportConfig& config,
+                            std::mt19937_64& rng,
+                            std::vector<PathSegment>* ray = nullptr);
+
 /// Walk an electron (or positron) from `position` through the detector
 /// geometry with the walk `config` selects (electron_transport,
 /// disable_moliere, disable_brems).
@@ -340,6 +427,18 @@ ElectronDepositResult walk_electron(const Eigen::Vector3d& position,
                                     const TransportConfig& config,
                                     std::mt19937_64& rng,
                                     bool is_positron = false);
+
+/// As above, for a caller that knows the region `position` is in: it spares the
+/// walk the ray traces that would re-derive it (see ElectronStartRegion in
+/// physics/ElectronCsda.h).  The result does not depend on it.
+ElectronDepositResult walk_electron(const Eigen::Vector3d& position,
+                                    const Eigen::Vector3d& direction,
+                                    double KE_keV,
+                                    const Geometry& geometry,
+                                    const TransportConfig& config,
+                                    std::mt19937_64& rng,
+                                    bool is_positron,
+                                    const ElectronStartRegion& start_region);
 
 /// The two photons a positron annihilates into.
 struct AnnihilationPair {

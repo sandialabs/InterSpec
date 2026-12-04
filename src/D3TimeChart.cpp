@@ -23,8 +23,10 @@
 
 #include "InterSpec_config.h"
 
+#include <map>
 #include <array>
 #include <tuple>
+#include <cstdio>
 #include <limits>
 #include <memory>
 #include <vector>
@@ -38,7 +40,6 @@
 
 #include <Wt/Utils.h>
 #include <Wt/WLabel.h>
-#include <Wt/WTimer.h>
 #include <Wt/WServer.h>
 #include <Wt/WCheckBox.h>
 #include <Wt/WPushButton.h>
@@ -52,6 +53,7 @@
 #include "SpecUtils/SpecFile.h"
 #include "SpecUtils/StringAlgo.h"
 
+#include "InterSpec/GpsSpeed.h"
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/HelpSystem.h"
 #include "InterSpec/InterSpecApp.h"
@@ -59,6 +61,7 @@
 #include "InterSpec/D3TimeChart.h"
 #include "InterSpec/UndoRedoManager.h"
 #include "InterSpec/UserPreferences.h"
+#include "InterSpec/ClientImageRasterizer.h"
 
 using namespace Wt;
 using namespace std;
@@ -1037,8 +1040,6 @@ D3TimeChart::D3TimeChart()
   m_pendingJs{},
   m_displayedSampleNumbers{-1,-1},
   m_displayedTimes{ 0.0, 0.0 },
-  m_imageCapturedJS{ nullptr },
-  m_pendingImageCallback{},
   m_downloadResource( nullptr )
 {
   // Load the scripts now, with the page, even though `init()` may wait until the chart is shown:
@@ -1085,19 +1086,6 @@ void D3TimeChart::init()
 D3TimeChart::~D3TimeChart()
 {
   // Do we need to cleanup any JS objects here?
-
-  // Resolve an outstanding image-capture callback with an empty result, so a blocked caller (e.g. an
-  //  MCP get_time_chart_image awaiting on a future) gets an error rather than hanging forever.
-  if( m_imageCaptureTimer )
-    m_imageCaptureTimer->stop();
-  m_activeCaptureId = 0;
-
-  if( m_pendingImageCallback )
-  {
-    ImageCaptureCallback cb;
-    std::swap( cb, m_pendingImageCallback );
-    try{ cb( std::string(), std::string(), 0, 0 ); }catch(...){}
-  }
 }
 
 #if( OPTIMIZE_D3TimeChart_HIDDEN_LOAD )
@@ -1141,6 +1129,7 @@ void D3TimeChart::defineJavaScript()
   options += ", chartLineWidth: 1.0";  //ToDo: Let this be specified in C++
   options += ", dontRebin: " + jsbool(m_dontRebin);
   options += ", gammaLogY: " + jsbool(m_gammaLogY);
+  options += ", speedTxt: " + WString::tr("Speed").jsStringLiteral();
   options += "}";
   
   setJavaScriptMember( "chart", "new D3TimeChart(" + m_chart->jsRef() + "," + options + ");");
@@ -1299,6 +1288,11 @@ void D3TimeChart::setDataToClient()
      //  In the future may add timestamp as third element of array.
      gpsCoordinates: [[37.675821,-121.709863],[37.675821,-121.709863],null,[37.675821,-121.709863],
                       [37.675821,-121.709863],...],
+   
+     // Speed, in m/s, of each timeslice; either as recorded in the file, or estimated from the GPS
+     //  track (see GpsSpeed.h).  This array will be missing if no sample has a speed, and an entry
+     //  will be null for samples without one.
+     speeds: [10.21,10.34,null,9.87,...],
    
      // The gamma counts to plot.  Usually we will only plot one line, but if it makes sense to
      //  plan ahead now, being able to plot multiple gamma lines would be useful (either stacked, or
@@ -1695,13 +1689,42 @@ void D3TimeChart::setDataToClient()
       
       const auto &coords = gpsCoordinates[i];
       if( IsNan(std::get<0>(coords)) )
+      {
         js << "null";
-      else
-        js << "[" << std::get<0>(coords) << "," << std::get<1>(coords) << "]";
+      }else
+      {
+        // WStringStream prints doubles with only 6 significant figures (~100 m of longitude)
+        char buffer[64];
+        snprintf( buffer, sizeof(buffer), "[%.7f,%.7f]", std::get<0>(coords), std::get<1>(coords) );
+        js << buffer;
+      }
     }//for( size_t i = 0; i < gpsCoordinates.size(); ++i )
     
     js << "]";
   }//if( haveAnyGps )
+  
+  // GPS belongs to the instrument, so speeds use every detector, not just the displayed ones.
+  const map<int,float> sample_speeds = GpsSpeed::sample_speeds( *m_spec );
+  if( !sample_speeds.empty() && !sampleNumbers.empty() )
+  {
+    js << ",\n\t\"speeds\": ";
+    for( size_t i = 0; i < sampleNumbers.size(); ++i )
+    {
+      js << jssep[i ? 1 : 0];
+      
+      const map<int,float>::const_iterator speed_iter = sample_speeds.find( sampleNumbers[i] );
+      if( speed_iter == end(sample_speeds) )
+      {
+        js << "null";
+      }else
+      {
+        char buffer[32];
+        snprintf( buffer, sizeof(buffer), "%.2f", static_cast<double>(speed_iter->second) );
+        js << buffer;
+      }
+    }//for( size_t i = 0; i < sampleNumbers.size(); ++i )
+    js << "]";
+  }//if( !sample_speeds.empty() && !sampleNumbers.empty() )
   
 
    //Now need to add `gammaNormCounts` to JSON and then modify JS so it doesnt divide by LT (if it even does), and insteda if gammaNormCounts exitst, it , and also so that it gets the y - axis title, and mouse - overs right.
@@ -2159,59 +2182,26 @@ void D3TimeChart::saveChartToImg( const std::string &filename, const bool asPng 
 #endif
 
   const std::string format = asPng ? "png" : "svg";
+  const Wt::Core::observing_ptr<D3TimeChart> self( this );  // (callbacks run in the session)
   captureChartImage( format, 0,
-    [this, filename]( std::string b64, std::string mime, int w, int h ){
-      handleChartImageForDownload( filename, std::move( b64 ), std::move( mime ), w, h );
+    [self, filename]( SpectrumChartImage::ImageResult image ){
+      if( self )
+        self->handleChartImageForDownload( filename, std::move( image ) );
     } );
 }//void saveChartToImg( const std::string &filename, const bool asPng )
 
 
-void D3TimeChart::handleImageCaptureTimeout()
+void D3TimeChart::handleChartImageForDownload( const std::string &filename,
+                                                SpectrumChartImage::ImageResult image )
 {
-  cerr << "D3TimeChart: chart image capture " << m_activeCaptureId << " did not complete within "
-       << (sm_image_capture_timeout_ms/1000) << "s; failing it." << endl;
-
-  ImageCaptureCallback cb;
-  std::swap( cb, m_pendingImageCallback );
-  m_activeCaptureId = 0;
-
-  if( cb )
-    cb( std::string(), std::string(), 0, 0 );
-}//void handleImageCaptureTimeout()
-
-
-void D3TimeChart::handleImageCaptured( std::string base64, std::string mimeType,
-                                        int w, int h, int captureId )
-{
-  // Discard a result whose capture we already gave up on, rather than handing it to whatever capture
-  //  is in flight now (which would pair the image with the wrong caller).
-  if( (captureId != m_activeCaptureId) || (m_activeCaptureId == 0) )
+  if( !image.ok() )
   {
-    cerr << "D3TimeChart: ignoring stale chart image (captureId=" << captureId
-         << ", in-flight=" << m_activeCaptureId << ")" << endl;
+    Wt::log("error") << "Saving the time chart as an image failed: " << image.error;
     return;
   }
 
-  if( m_imageCaptureTimer )
-    m_imageCaptureTimer->stop();
-  m_activeCaptureId = 0;
-
-  ImageCaptureCallback cb;
-  std::swap( cb, m_pendingImageCallback );
-  if( cb )
-    cb( std::move( base64 ), std::move( mimeType ), w, h );
-}//void handleImageCaptured(...)
-
-
-void D3TimeChart::handleChartImageForDownload( const std::string &filename,
-                                                std::string base64Data,
-                                                std::string mimeType,
-                                                int, int )
-{
-  if( base64Data.empty() )
-    return;
-
-  const std::string decoded = Wt::Utils::base64Decode( base64Data );
+  const std::string &mimeType = image.mime_type;
+  const std::string decoded = Wt::Utils::base64Decode( image.base64 );
 
 #if( !BUILD_FOR_WEB_DEPLOYMENT )
   if( InterSpecApp::isPrimaryWindowInstance() )
@@ -2244,116 +2234,52 @@ void D3TimeChart::handleChartImageForDownload( const std::string &filename,
 
 
 void D3TimeChart::captureChartImage( const std::string &format, int maxLongestSide,
-                                     ImageCaptureCallback callback )
+                                     SpectrumChartImage::ImageCallback callback )
 {
   if( !callback )
     throw std::runtime_error( "captureChartImage: callback must not be null" );
+
+  // (The JS is run at the application level, so is not held back until the chart is rendered.)
+  if( !isRendered() )
+    throw std::runtime_error( "captureChartImage: chart is not rendered" );
 
 #if( OPTIMIZE_D3TimeChart_HIDDEN_LOAD )
   if( !m_inited )
     throw std::runtime_error( "captureChartImage: chart is not initialized" );
 #endif
 
-  // Initialize the JSignal and guard timer on first use
-  if( !m_imageCapturedJS )
+  InterSpec * const viewer = InterSpec::instance();
+  ClientImageRasterizer * const rasterizer = viewer ? viewer->clientImageRasterizer() : nullptr;
+  if( !rasterizer )
   {
-    m_imageCapturedJS.reset( new Wt::JSignal<std::string, std::string, int, int, int>(
-      this, "timeChartImageCaptured", true ) );
-    m_imageCapturedJS->connect( this, [this]( std::string b64, std::string mime,
-                                              int w, int h, int captureId ){
-      handleImageCaptured( std::move( b64 ), std::move( mime ), w, h, captureId );
-    } );
-
-    // Single-shot is safe HERE only because handleImageCaptureTimeout() never re-arms the timer (there
-    //  is no capture queue on this chart).  D3SpectrumDisplayDiv deliberately does NOT use this
-    //  pattern - re-arming a single-shot WTimer from its own handler silently cancels the re-arm, see
-    //  the comment on its m_imageCaptureTimer.  Do not copy this without checking that property holds.
-    m_imageCaptureTimer.reset( new Wt::WTimer() );
-    m_imageCaptureTimer->setSingleShot( true );
-    m_imageCaptureTimer->setInterval( std::chrono::milliseconds(sm_image_capture_timeout_ms) );
-    m_imageCaptureTimer->timeout().connect( this, &D3TimeChart::handleImageCaptureTimeout );
-  }//if( !m_imageCapturedJS )
-
-  // Captures are not queued here (unlike the spectrum chart), so a second request supersedes the
-  //  first - but the first caller must still be resolved, or it waits forever.
-  if( m_pendingImageCallback )
-  {
-    ImageCaptureCallback superseded;
-    std::swap( superseded, m_pendingImageCallback );
-    cerr << "D3TimeChart::captureChartImage: superseding an in-flight capture" << endl;
-    superseded( std::string(), std::string(), 0, 0 );
+    SpectrumChartImage::ImageResult result;
+    result.error = "There is no InterSpec session to capture the chart in.";
+    callback( std::move( result ) );
+    return;
   }
 
-  m_pendingImageCallback = std::move( callback );
-  m_activeCaptureId = m_nextCaptureId++;
+  const int maxSide = (maxLongestSide > 0)
+                      ? std::min( maxLongestSide, ClientImageRasterizer::sm_max_side_px )
+                      : ClientImageRasterizer::sm_max_side_px;
 
-  const std::string emitJs = m_imageCapturedJS->createCall( {"b64", "mime", "w", "h",
-                                                             std::to_string(m_activeCaptureId)} );
-
-  // The Wt.WT.ChartToImageData function is normally defined in D3SpectrumDisplayDiv.cpp,
-  //  but may not be loaded yet. We define it inline if not already present.
+  // `reply` is provided by ClientImageRasterizer.
   std::string js;
-  js += "(function(){";
-
-  // Define ChartToImageData if not already available
-  js += "if(!Wt.WT.ChartToImageData){";
-  js += "Wt.WT.ChartToImageData=function(chart,format,maxSize,callback){";
-  // NOTE: this is a hand-built duplicate of the wtjsChartToImageData member defined in
-  //  D3SpectrumDisplayDiv.cpp, and only ever runs when THAT one has not been loaded yet (see the
-  //  `if(!Wt.WT.ChartToImageData)` guard above).  Which copy runs therefore depends on which chart
-  //  captured first in the session, so the two MUST stay behaviourally identical.  (Worth collapsing
-  //  into one shared loader; WT_DECLARE_WT_MEMBER emits into an anonymous namespace, so exposing the
-  //  spectrum chart's copy needs a small static loader function.)
-  // The callback must fire exactly once, whatever happens, and signals failure with EMPTY strings
-  //  rather than null (a null marshals to the literal text "null") - see D3SpectrumDisplayDiv's copy.
-  js += "var done=false;";
-  js += "var finish=function(b64,mime,w,h){if(done)return;done=true;clearTimeout(fallback);callback(b64,mime,w,h);};";
-  js += "var fallback=setTimeout(function(){finish('','',0,0);},12000);";
-  js += "try{";
-  js += "var svgMarkup=chart.getStaticSvg();";
-  js += "var height=chart.svg.attr('height');";
-  js += "var width=chart.svg.attr('width');";
-  js += "if(chart.sliderChart&&chart.size&&chart.size.sliderChartHeight)height-=chart.size.sliderChartHeight;";
-  js += "if(chart.scalerWidget)width-=chart.scalerWidget.node().getBBox().width;";
-  js += "width=Math.round(width);height=Math.round(height);";
-  js += "if(format==='svg'){finish(btoa(unescape(encodeURIComponent(svgMarkup))),'image/svg+xml',width,height);return;}";
-  js += "var tw=width,th=height;";
-  js += "if(maxSize>0&&(width>maxSize||height>maxSize)){var s=maxSize/Math.max(width,height);tw=Math.round(width*s);th=Math.round(height*s);}";
-  js += "var canvas=document.createElement('canvas');canvas.width=tw;canvas.height=th;";
-  js += "var ctx=canvas.getContext('2d');ctx.fillStyle='white';ctx.fillRect(0,0,canvas.width,canvas.height);";
-  js += "var img=new Image();var svgBlob=new Blob([svgMarkup],{type:'image/svg+xml'});var url=window.URL.createObjectURL(svgBlob);";
-  js += "img.onerror=function(e){window.URL.revokeObjectURL(url);finish('','',0,0);};";
-  // onload runs asynchronously, so the outer try/catch does not cover it - a throwing toDataURL()
-  //  would otherwise escape and lose the callback entirely.
-  js += "img.onload=function(){try{ctx.drawImage(img,0,0,tw,th);window.URL.revokeObjectURL(url);";
-  js += "var mimeType=(format==='jpeg')?'image/jpeg':'image/png';var quality=(format==='jpeg')?0.85:undefined;";
-  js += "var dataUrl=canvas.toDataURL(mimeType,quality);canvas.remove();";
-  js += "var base64=dataUrl.replace(/^data:[^;]+;base64,/,'');finish(base64,mimeType,tw,th);";
-  js += "}catch(e){console.log('ChartToImageData onload error:',e);finish('','',0,0);}};";
-  js += "img.src=url;";
-  js += "}catch(e){console.log('ChartToImageData error:',e);finish('','',0,0);}";
-  js += "};"; // end function definition
-  js += "}";  // end if(!Wt.WT.ChartToImageData)
-
   js += "var chart=" + m_jsgraph + ";";
+  js += "if(!chart){reply('','',0,0,'The time chart is not available.');return;}";
   // The chart learns its size from a ResizeObserver, which does not run while the page is hidden
   //  (e.g., an unattended session in a background tab), so make sure it has its current size.
   js += "try{if(chart&&chart.chart&&chart.state&&((chart.state.width!==chart.chart.clientWidth)"
         "||(chart.state.height!==chart.chart.clientHeight)))chart.handleResize();}catch(e){}";
   // rAF never fires while the window is hidden/occluded, so race it against a timeout.
   js += "var started=false;var go=function(){if(started)return;started=true;";
-  js += "Wt.WT.ChartToImageData(chart,'" + format + "',"
-      + std::to_string( maxLongestSide ) + ",function(b64,mime,w,h){";
-  js += emitJs + ";";
-  js += "});";  // end ChartToImageData callback
+  js += "try{";
+  js += "Wt.WT.ChartToImageData(chart,'" + format + "'," + std::to_string( maxSide ) + ","
+        + std::to_string( ClientImageRasterizer::sm_max_pixels ) + ",reply);";
+  js += "}catch(x){reply('','',0,0,'Browser error capturing the time chart: '+x);}";
   js += "};";   // end go()
   js += "requestAnimationFrame(go);setTimeout(go,250);";
-  js += "})();"; // end IIFE
 
-  doJavaScript( js );
-
-  if( m_imageCaptureTimer )
-    m_imageCaptureTimer->start();
+  rasterizer->requestClientImage( std::move( js ), std::move( callback ) );
 }//void captureChartImage(...)
 
 

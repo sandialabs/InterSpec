@@ -57,9 +57,7 @@
 #include <Wt/WRegExpValidator.h>
 #include <Wt/WMessageResourceBundle.h>
 
-//Following include only needed for lines:
-//  answer->setShieldingSourceModel(...);
-//  answer->setRelActManualGuiState(...);
+//Following include only needed for SpecMeas tool-state (XML document) handling
 #include "external_libs/SpecUtils/3rdparty/rapidxml/rapidxml.hpp"
 #include "external_libs/SpecUtils/3rdparty/rapidxml/rapidxml_print.hpp"
 
@@ -117,6 +115,7 @@ const std::vector<std::pair<SpecUtils::SaveSpectrumAsType,std::string>> sm_file_
   { SpecUtils::SaveSpectrumAsType::Csv, "CSV" },
   { SpecUtils::SaveSpectrumAsType::Txt, "TXT" },
   { SpecUtils::SaveSpectrumAsType::Pcf, "PCF" },
+  { SpecUtils::SaveSpectrumAsType::Asc, "ASC" },
   { SpecUtils::SaveSpectrumAsType::Cnf, "CNF" },
   { SpecUtils::SaveSpectrumAsType::SpcBinaryInt, "SPC-int" },
   { SpecUtils::SaveSpectrumAsType::SpcBinaryFloat, "SPC-float" },
@@ -153,6 +152,42 @@ std::string clean_uuid( string uuid )
   
   return uuid;
 }//std::string clean_uuid( string uuid )
+
+
+/** The record of what `samples` measured (the source, and how far away it was), when they are summed
+ into one spectrum numbered `sum_sample`: the sum of several samples is of no one of them, so their
+ records go; one sample's (its detectors summed) becomes the sum's.  A spectrum that one of them was
+ the background of has the sum as its background. */
+void item_states_of_summed_samples( SpecMeas &meas, const std::set<int> &samples, const int sum_sample )
+{
+  if( samples.empty() || meas.radItemStates().empty() )
+    return;
+
+  std::map<int,std::vector<SpecMeas::RadItemState>> states = meas.radItemStates();
+  std::vector<SpecMeas::RadItemState> kept;
+  if( samples.size() == 1 )
+  {
+    const auto pos = states.find( *begin(samples) );
+    if( pos != end(states) )
+      kept = std::move( pos->second );
+  }
+
+  for( const int sample : samples )
+    states.erase( sample );
+  if( !kept.empty() )
+    states[sum_sample] = std::move( kept );
+
+  for( std::pair<const int,std::vector<SpecMeas::RadItemState>> &sample_states : states )
+  {
+    for( SpecMeas::RadItemState &state : sample_states.second )
+    {
+      if( samples.count( state.backgroundSample ) )
+        state.backgroundSample = sum_sample;
+    }
+  }//for( loop over the states left )
+
+  meas.setRadItems( meas.radItems(), std::move(states) );
+}//item_states_of_summed_samples(...)
 }//namespace
 
 #if( USE_QR_CODES )
@@ -789,6 +824,7 @@ namespace ExportSpecFileTool_imp
         case SpecUtils::SaveSpectrumAsType::SpeIaea:
         case SpecUtils::SaveSpectrumAsType::Cnf:
         case SpecUtils::SaveSpectrumAsType::Tka:
+        case SpecUtils::SaveSpectrumAsType::Asc:
           response.setMimeType( "application/octet-stream" );
         break;
           
@@ -870,6 +906,10 @@ namespace ExportSpecFileTool_imp
         
       case SpecUtils::SaveSpectrumAsType::Pcf:
         measurement->write_pcf( output );
+        break;
+
+      case SpecUtils::SaveSpectrumAsType::Asc:
+        measurement->write_asc( output );
         break;
         
       case SpecUtils::SaveSpectrumAsType::N42_2006:
@@ -1214,9 +1254,11 @@ void ExportSpecFileTool::init()
 
     if( !isMobile )
     {
-      string description;
-      if( descrip_bundle.resolveKey(label, description) )
+      // Note: with Wt 4, `resolveKey(...)` takes the locale, and returns the result
+      const Wt::LocalizedString resolved = descrip_bundle.resolveKey( Wt::WLocale::currentLocale(), label );
+      if( resolved.success )
       {
+        string description = resolved.value;
         SpecUtils::trim( description );
 
         description = Wt::Utils::htmlEncode( description, Wt::Utils::HtmlEncodingFlag::EncodeNewLines );
@@ -1241,6 +1283,7 @@ void ExportSpecFileTool::init()
   addFormatItem( "CSV", SpecUtils::SaveSpectrumAsType::Csv );
   addFormatItem( "TXT", SpecUtils::SaveSpectrumAsType::Txt );
   addFormatItem( "PCF", SpecUtils::SaveSpectrumAsType::Pcf );
+  addFormatItem( "ASC", SpecUtils::SaveSpectrumAsType::Asc );
   addFormatItem( "CNF", SpecUtils::SaveSpectrumAsType::Cnf );
   addFormatItem( "SPC (int)", SpecUtils::SaveSpectrumAsType::SpcBinaryInt );
   addFormatItem( "SPC (float)", SpecUtils::SaveSpectrumAsType::SpcBinaryFloat );
@@ -1943,7 +1986,10 @@ std::shared_ptr<const SpecMeas> ExportSpecFileTool::currentlySelectedFile() cons
     result->uniqueCopyContents( *fore );
     result->remove_measurements( result->measurements() );
     
-    result->removeAllPeaks();
+    // The spectra added below are numbered anew, so the foreground file's measured-item states
+    //  (e.g., a calibration source and its distance) would be of other spectra.  (Its peaks and
+    //  tool states are moved to the new numbers below.)
+    result->setRadItems( {}, {} );
     
     const set<int> &fore_samples = m_interspec->displayedSamples(SpecUtils::SpectrumType::Foreground);
     const set<int> &back_samples = m_interspec->displayedSamples(SpecUtils::SpectrumType::Background);
@@ -1953,12 +1999,14 @@ std::shared_ptr<const SpecMeas> ExportSpecFileTool::currentlySelectedFile() cons
     const vector<string> back_dets = m_interspec->detectorsToDisplay(SpecUtils::SpectrumType::Background);
     const vector<string> seco_dets = m_interspec->detectorsToDisplay(SpecUtils::SpectrumType::SecondForeground);
     
+    // Adds the records of `meas` with new sample numbers, and returns the new sample numbers.
     const auto add_meas = [&result]( const shared_ptr<const SpecMeas> &meas,
                                                     const set<int> &samples,
                                                     const vector<string> &dets,
-                                                    const SpecUtils::SpectrumType type ){
+                                                    const SpecUtils::SpectrumType type,
+                                                    const bool copy_peaks ) -> set<int> {
       if( !meas )
-        return;
+        return {};
       
       int current_sample = result->sample_numbers().empty() ? 0 : (*result->sample_numbers().rbegin());
       set<int> used_samples, added_samples;
@@ -2001,13 +2049,27 @@ std::shared_ptr<const SpecMeas> ExportSpecFileTool::currentlySelectedFile() cons
       }//for( const int sample : fore_samples )
       
       shared_ptr<const deque<shared_ptr<const PeakDef>>> peaks = meas->peaks( samples );
-      if( peaks )
+      if( copy_peaks && peaks )
         result->setPeaks( *peaks, added_samples );
+      
+      return added_samples;
     };//add_meas lamda
     
-    add_meas( fore, fore_samples, fore_dets, SpecUtils::SpectrumType::Foreground );
-    add_meas( back, back_samples, back_dets, SpecUtils::SpectrumType::Background );
-    add_meas( seco, seco_samples, seco_dets, SpecUtils::SpectrumType::SecondForeground );
+    // What the foreground keyed by its displayed samples (peaks, tool states, etc) moves to their new
+    //  sample numbers; anything for its other samples doesnt apply (the legacy, un-keyed, info is kept).
+    const set<int> new_fore_samples = add_meas( fore, fore_samples, fore_dets,
+                                                SpecUtils::SpectrumType::Foreground, false );
+    result->transformSampleKeyedInfo( [&fore_samples, &new_fore_samples]( const set<int> &samples )
+                                                                          -> std::optional<set<int>> {
+      if( samples.empty() )
+        return samples;
+      if( (samples == fore_samples) && !new_fore_samples.empty() )
+        return new_fore_samples;
+      return std::nullopt;
+    } );
+    
+    add_meas( back, back_samples, back_dets, SpecUtils::SpectrumType::Background, true );
+    add_meas( seco, seco_samples, seco_dets, SpecUtils::SpectrumType::SecondForeground, true );
     
     result->cleanup_after_load( SpecUtils::SpecFile::CleanupAfterLoadFlags::DontChangeOrReorderSamples );
     
@@ -2346,6 +2408,7 @@ uint16_t ExportSpecFileTool::maxRecordsInCurrentSaveType( const SpecUtils::SaveS
     case SpecUtils::SaveSpectrumAsType::Txt:
     case SpecUtils::SaveSpectrumAsType::Csv:
     case SpecUtils::SaveSpectrumAsType::Pcf:
+    case SpecUtils::SaveSpectrumAsType::Asc:
     case SpecUtils::SaveSpectrumAsType::N42_2006:
     case SpecUtils::SaveSpectrumAsType::N42_2012:
     case SpecUtils::SaveSpectrumAsType::ExploraniumGr130v0:
@@ -3100,6 +3163,11 @@ std::shared_ptr<const SpecMeas> ExportSpecFileTool::generate_file_to_save(
 
   set<set<int>> peaks_to_remove;
   map<set<int>,shared_ptr<const deque<shared_ptr<const PeakDef>>>> peaks_to_set;
+
+  // (sample numbers, new sample number) of background subtracted records, to re-key the information
+  //  (tool states, etc) that was for the foreground samples.  A set, as the subtraction may be done
+  //  for each detector.
+  set<pair<set<int>,int>> back_sub_rekeys;
   set<shared_ptr<const SpecUtils::Measurement>> meas_to_remove;
   vector<shared_ptr<SpecUtils::Measurement>> meas_to_add;
   
@@ -3235,6 +3303,7 @@ std::shared_ptr<const SpecMeas> ExportSpecFileTool::generate_file_to_save(
             }//switch( type )
             
             meas_to_add.push_back( newspec );
+            back_sub_rekeys.insert( {fore_samples, newspec->sample_number()} );
             
             for( const int sample : fore_samples )
             {
@@ -3383,16 +3452,9 @@ std::shared_ptr<const SpecMeas> ExportSpecFileTool::generate_file_to_save(
     {
       assert( !sum_samples.empty() );
 
-      // Use the const `peaks(...)` overload (no insert-on-miss), and copy the deque by value
-      //  before mutating the peak map: `setPeaks(...)` clears the existing deque in-place,
-      //  which is the same deque the non-const `peaks(...)` returns - this aliasing previously
-      //  caused the peaks to be lost from exports (see notes in SpecMeas.h).
-      const SpecMeas &const_answer = *answer;
-      const shared_ptr<const deque<shared_ptr<const PeakDef>>> peaks = const_answer.peaks( sum_samples );
-      const deque<shared_ptr<const PeakDef>> peaks_copy = peaks ? *peaks : deque<shared_ptr<const PeakDef>>{};
-
       shared_ptr<SpecUtils::Measurement> m = answer->sum_measurements( sum_samples, detectors, nullptr );
       m->set_sample_number( *begin(sum_samples) );
+      item_states_of_summed_samples( *answer, sum_samples, *begin(sum_samples) );
       const auto typePos = sampleSourceTypes.find(sum_samples);
       if( typePos != end(sampleSourceTypes) )
       {
@@ -3418,9 +3480,11 @@ std::shared_ptr<const SpecMeas> ExportSpecFileTool::generate_file_to_save(
 
       meas_to_add.push_back( m );
 
-      answer->removePeaks( sum_samples );
-      if( !peaks_copy.empty() )
-        answer->setPeaks( peaks_copy, {m->sample_number()} );
+      // Peaks, tool states, etc for exactly the summed samples now go with the sum, and any for
+      //  only some of them no longer apply.  (Summing just the detectors of a single sample
+      //  leaves the sample - and so what is keyed by it - as it was.)
+      if( sum_samples.size() > 1 )
+        answer->rekeySampleKeyedInfoForSum( sum_samples, m->sample_number() );
       
       // We will make a feeble attempt to preserve title, or for portal data
       //  set it to background, for that sample
@@ -3477,6 +3541,7 @@ std::shared_ptr<const SpecMeas> ExportSpecFileTool::generate_file_to_save(
         det_to_meas[m->detector_name()].push_back( m );
     }//for( const auto &m : answer->measurements() )
     
+    set<set<int>> summed_sample_sets;
     for( const auto &det_meas : det_to_meas )
     {
       const string &det = det_meas.first;
@@ -3489,13 +3554,34 @@ std::shared_ptr<const SpecMeas> ExportSpecFileTool::generate_file_to_save(
       {
         auto sum_meas = answer->sum_measurements( samples, {det}, nullptr );
         sum_meas->set_sample_number( *begin(samples) );
+        item_states_of_summed_samples( *answer, samples, *begin(samples) );
         sum_meas->set_detector_name( det ); //just to make sure
         
         meas_to_add.push_back( sum_meas );
         for( const auto &m : meass )
           meas_to_remove.insert(m);
+        summed_sample_sets.insert( samples );
       }//if( samples.size() > 1 )
     }//for( const auto &det_meas : det_to_meas )
+    
+    // Peaks, tool states, etc for exactly the summed samples go with the sum.  If the detectors
+    //  didnt all have the same samples, nothing for any of the summed samples applies to the sums.
+    if( summed_sample_sets.size() == 1 )
+    {
+      const set<int> &summed = *begin(summed_sample_sets);
+      answer->rekeySampleKeyedInfoForSum( summed, *begin(summed) );
+    }else if( summed_sample_sets.size() > 1 )
+    {
+      set<int> all_summed;
+      for( const set<int> &samples : summed_sample_sets )
+        all_summed.insert( begin(samples), end(samples) );
+      
+      answer->transformSampleKeyedInfo( [&all_summed]( const set<int> &samples ) -> std::optional<set<int>> {
+        const bool overlaps = std::any_of( begin(samples), end(samples),
+                                [&all_summed]( const int sample ){ return all_summed.count(sample) > 0; } );
+        return overlaps ? std::nullopt : std::optional<set<int>>( samples );
+      } );
+    }//if( all detectors summed the same samples ) / else
   }//if( sumSamplesPerDetector )
   
   
@@ -3516,6 +3602,11 @@ std::shared_ptr<const SpecMeas> ExportSpecFileTool::generate_file_to_save(
       answer->add_measurement( i, false );
     }
   }
+
+  // Move what was keyed by the background subtracted foreground samples (tool states, etc) to the
+  //  new records sample number; the peaks are then replaced by the refit ones below.
+  for( const pair<set<int>,int> &rekey : back_sub_rekeys )
+    answer->rekeySampleKeyedInfoForSum( rekey.first, rekey.second );
 
   // Apply peak changes from background subtraction: remove old peaks keyed on
   //  original sample numbers, then set refit peaks on new sample numbers.
@@ -3550,6 +3641,10 @@ std::shared_ptr<const SpecMeas> ExportSpecFileTool::generate_file_to_save(
       detectors.erase( std::find( begin(detectors), end(detectors), d ) );
     }
   }//if( !meas_to_remove.empty() || !meas_to_add.empty() )
+
+  // Drop peaks, tool states, etc. for sample numbers that were removed, so the renumbering below
+  //  cant attach them to a different record that ends up with that sample number.
+  answer->cleanup_orphaned_info();
 
   // Map sample numbers to 1 through N, on every path (not just when measurements were
   //  removed/added), so the exported file always has sample numbers starting at 1.
@@ -3594,19 +3689,11 @@ std::shared_ptr<const SpecMeas> ExportSpecFileTool::generate_file_to_save(
     if( !sum_meas )
       throw runtime_error( "Error summing records - perhaps empty sample numbers or detector names." );
 
-    // Use the const `peaks(...)` overload (no insert-on-miss), and copy the deque by value
-    //  before mutating the peak map: `setPeaks(...)` clears the existing deque in-place,
-    //  which is the same deque the non-const `peaks(...)` returns - this aliasing previously
-    //  caused the peaks to be lost from exports (see notes in SpecMeas.h).
-    const SpecMeas &const_answer = *answer;
-    const shared_ptr<const deque<shared_ptr<const PeakDef>>> peaks = const_answer.peaks( samples );
-    const deque<shared_ptr<const PeakDef>> peaks_copy = peaks ? *peaks : deque<shared_ptr<const PeakDef>>{};
-
-    answer->removePeaks( samples );
+    // Peaks, tool states, etc for all the samples go with the sum; ones for only some dont apply.
+    answer->rekeySampleKeyedInfoForSum( samples, 1 );
+    item_states_of_summed_samples( *answer, samples, 1 );
 
     sum_meas->set_sample_number( 1 );
-    if( !peaks_copy.empty() )
-      answer->setPeaks( peaks_copy, {1} );
 
     answer->remove_measurements( orig_meass );
     answer->add_measurement( sum_meas, true );
@@ -3677,15 +3764,15 @@ std::shared_ptr<const SpecMeas> ExportSpecFileTool::generate_file_to_save(
   }//if( sum to single record ) / else if( sumDetectorsPerSample )
   */
   
-  // We will check for this later as well, but we'll remove as much of the InterSpec info
-  //  here as well (the displayed sample numbers and wont be removed though).
+  // We will check for this later as well, but we'll remove as much of the InterSpec info here as
+  //  well: peaks, tool states, LLM history, displayed samples, and the detector.
   if( options.remove_interspec_info )
   {
-    answer->removeAllPeaks();
-    answer->setShieldingSourceModel( std::unique_ptr<rapidxml::xml_document<char>>{} );
-#if( USE_REL_ACT_TOOL )
-    answer->setRelActManualGuiState( std::unique_ptr<rapidxml::xml_document<char>>{} );
-#endif
+    answer->transformSampleKeyedInfo( []( const set<int> & ) -> std::optional<set<int>> {
+      return std::nullopt;
+    } );
+    for( int i = 0; i < static_cast<int>(SpecMeas::ToolState::NumToolStates); ++i )
+      answer->clearToolStates( static_cast<SpecMeas::ToolState>(i) );
     answer->setDetector( nullptr );
   }//if( get rid of InterSpec info )
 

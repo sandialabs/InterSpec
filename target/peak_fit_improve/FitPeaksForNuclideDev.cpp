@@ -673,7 +673,7 @@ void eval_peaks_for_nuclide( const std::vector<DataSrcInfo> &srcs_info )
         gui_state.note = "RelActAuto fit from PeakFitImprove";
         gui_state.description = "Source: " + src.src_name;
 
-        output.setRelActAutoGuiState( &gui_state );
+        output.setRelActAutoGuiState( output.sample_numbers(), &gui_state );
 
         output.save2012N42File( out_n42, [=](){
           cerr << "Failed to write '" << out_n42 << "'" << endl;

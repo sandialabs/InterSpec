@@ -640,6 +640,126 @@ BOOST_AUTO_TEST_CASE( SumPeaksMatchEngine )
 }//BOOST_AUTO_TEST_CASE( SumPeaksMatchEngine )
 
 
+// The cascade sums weight each correlated pair by its gamma-gamma angular correlation averaged over
+//  the detector: the collinear W(0) = 1 + a2 + a4 when no geometry is given, and
+//  1 + a2 <P2> + a4 <P4> over the photons' direction moments when it is
+//  (CascadeSummingCalc::detectorDirectionMoments - what the GUI sets).  Ba-133's 437 keV sum is
+//  mostly 356.0 + 81.0 (a2 = +0.036) with 383.8 + 53.2 and 276.4 + 160.6 (a2 = -0.49) beside it; at
+//  1 cm the finite solid angle moves it by a few percent.
+BOOST_AUTO_TEST_CASE( AngularCorrelationGeometry )
+{
+  set_data_dir();
+  const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
+  const shared_ptr<DetectorPeakResponse> det = example_detector();
+  const SandiaDecay::Nuclide * const nuc = db->nuclide( "Ba133" );
+  BOOST_REQUIRE( nuc );
+  const double sum_energy = 437.01;
+
+  const CascadeSummingCalc::DirectionMomentsFcn moments
+                                 = CascadeSummingCalc::detectorDirectionMoments( det, 0.0, 0.0, kDist );
+  BOOST_REQUIRE( moments );
+
+  auto sum_amplitude = [&]( const bool with_moments, double &age_s ) -> double {
+    RefLineInput input;
+    input.m_input_txt = "Ba133";
+    input.m_age = "20 y";
+    input.m_showGammas = true;
+    input.m_showXrays = true;
+    input.m_showCascades = true;
+    input.m_lower_br_cutt_off = 0.0;
+    input.m_do_cascade_summing = true;
+    input.m_summing_fep_eff = [det]( double e ){ return CascadeSummingCalc::detectorFepEffAbs( det, e, 0, 0, kDist ); };
+    input.m_summing_total_eff = [det]( double e ){ return CascadeSummingCalc::detectorTotEffAbs( det, e, 0, 0, kDist ); };
+    if( with_moments )
+      input.m_summing_direction_moments = moments;
+
+    const shared_ptr<ReferenceLineInfo> info = ReferenceLineInfo::generateRefLineInfo( input );
+    BOOST_REQUIRE( info && (info->m_validity == ReferenceLineInfo::InputValidity::Valid) );
+    age_s = PhysicalUnitsLocalized::stringToTimeDurationPossibleHalfLife( info->m_input.m_age, nuc->halfLife )
+            / PhysicalUnits::second;
+    double amp = 0.0;
+    for( const ReferenceLineInfo::RefLine &l : info->m_ref_lines )
+    {
+      if( (l.m_source_type == ReferenceLineInfo::RefLine::RefGammaType::CoincidenceSumPeak)
+          && (std::fabs(l.m_energy - sum_energy) < 0.5) )
+        amp += l.m_decay_intensity;
+    }
+    return amp;
+  };//sum_amplitude
+
+  double age_s = 0.0;
+  const double amp_w0 = sum_amplitude( false, age_s );
+  const double amp_geom = sum_amplitude( true, age_s );
+  BOOST_REQUIRE( (amp_w0 > 0.0) && (amp_geom > 0.0) );
+
+  // Reconstruct both from the pairs (triples into 437 keV are a few tenths of a percent here).
+  ceelo::cascade_adapter::CascadeOptions copt;
+  copt.age_seconds = age_s;
+  copt.prompt_equilibrium = false;
+  copt.include_xrays = true;
+  copt.vacancy_xray_model = false;   //match production
+  const vector<ceelo::DecayCascade> cascades = ceelo::cascade_adapter::build_cascades( nuc, copt );
+  auto fep = [&det]( double e ){ return CascadeSummingCalc::detectorFepEffAbs( det, e, 0, 0, kDist ); };
+  auto tot = [&det]( double e ){ return CascadeSummingCalc::detectorTotEffAbs( det, e, 0, 0, kDist ); };
+
+  double recon_w0 = 0.0, recon_geom = 0.0;
+  for( const ceelo::DecayCascade &dc : cascades )
+  {
+    const size_t nmem = dc.members.size();
+    vector<double> msurv( nmem, 1.0 );
+    double bsurv = 1.0;
+    for( size_t m = 0; m < nmem; ++m )
+    {
+      const double e = dc.members[m].energy_keV;
+      if( (e < 5.0) || (dc.members[m].type == ceelo::CascadeParticleType::Annih511) )
+        continue;
+      const double dep = std::min( 1.0, dc.members[m].intensity ) * tot(e);
+      if( dep <= 1.0E-6 )
+        continue;
+      msurv[m] = std::max( 1.0E-6, 1.0 - dep );
+      bsurv *= msurv[m];
+    }
+
+    std::set<std::pair<uint16_t,uint16_t>> seen;
+    for( size_t a = 0; a < nmem; ++a )
+    {
+      const double ea = dc.members[a].energy_keV;
+      for( const ceelo::CoincidenceLink &lk : dc.members[a].coincident )
+      {
+        if( (lk.partner >= nmem) || (ea < 5.0) ) continue;
+        const uint16_t ai = static_cast<uint16_t>(a), bi = lk.partner;
+        if( !seen.insert( make_pair( std::min(ai,bi), std::max(ai,bi) ) ).second ) continue;
+        const double eb = dc.members[bi].energy_keV;
+        if( (eb < 5.0) || (std::fabs( (ea + eb) - sum_energy ) > 0.25) ) continue;
+
+        const double g = dc.branch_weight * dc.members[a].intensity * lk.prob * fep(ea) * fep(eb)
+                         * bsurv / (msurv[ai] * msurv[bi]);
+        double w0 = 1.0, geom = 1.0;
+        if( lk.has_correlation )
+        {
+          ceelo::DirectionMoments ma, mb;
+          BOOST_REQUIRE( moments( ea, true, ma ) && moments( eb, true, mb ) );
+          const std::array<double,2> p = ceelo::legendre_overlap( ma, mb );
+          BOOST_CHECK( (p[0] > 0.0) && (p[0] < 1.0) );   //a finite cone: 0 < <P2> < 1
+          w0 = std::max( 0.0, 1.0 + lk.a2 + lk.a4 );
+          geom = std::max( 0.0, 1.0 + lk.a2*p[0] + lk.a4*p[1] );
+        }
+        recon_w0 += g * w0;
+        recon_geom += g * geom;
+      }
+    }
+  }//for( cascades )
+
+  BOOST_TEST_MESSAGE( "Ba-133 437 keV at 1 cm: W(0) " << amp_w0 << " (recon " << recon_w0 << "), finite solid angle "
+                      << amp_geom << " (recon " << recon_geom << ")" );
+  BOOST_CHECK_CLOSE( amp_w0, recon_w0, 1.0 );
+  BOOST_CHECK_CLOSE( amp_geom, recon_geom, 1.0 );
+  BOOST_CHECK_CLOSE( amp_geom/amp_w0, recon_geom/recon_w0, 0.2 );
+  BOOST_CHECK_MESSAGE( std::fabs(recon_geom/recon_w0 - 1.0) > 0.005,
+                       "The finite solid angle should matter at 1 cm: ratio " << recon_geom/recon_w0 );
+}//BOOST_AUTO_TEST_CASE( AngularCorrelationGeometry )
+
+
 // K x-ray - K x-ray sums: two K vacancies in one decay (a K-shell electron capture
 //  plus a K-converted transition after it, or two K-converted transitions) give two
 //  K x-rays, which sum to peaks that are prominent in close-geometry HPGe spectra.

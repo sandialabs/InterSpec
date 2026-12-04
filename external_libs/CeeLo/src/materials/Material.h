@@ -98,6 +98,12 @@ public:
     /// @return Atomic number Z of the selected element
     int select_element(double energy_MeV, int interaction_type, double xi) const;
 
+    /// Element Z's photoelectric cross section (barn) at energy_MeV, as this
+    /// material's cross-section cache holds it: the same number as
+    /// CrossSectionData::sigma_photoelectric(Z, energy_MeV).  Z must be one of
+    /// the material's elements (e.g. from select_element).
+    double element_sigma_pe(double energy_MeV, int Z) const;
+
     // Accessors
     const std::string& name() const { return name_; }
     double density() const { return density_g_per_cm3_; }
@@ -138,6 +144,13 @@ private:
     uint64_t cache_id_;
 
     static uint64_t next_cache_id();
+
+    /// One entry of the per-thread cross-section cache behind macroscopic_xs()
+    /// and select_element() (defined in Material.cpp).
+    struct XsCacheEntry;
+    /// The cache entry for this material at `energy_MeV`, computed on a miss.
+    /// The reference is good until the calling thread's next lookup.
+    const XsCacheEntry& cached_xs(double energy_MeV) const;
 };
 
 // Avogadro's number

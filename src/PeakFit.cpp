@@ -23,6 +23,7 @@
 
 #include "InterSpec_config.h"
 
+#include <map>
 #include <mutex>
 #include <memory>
 #include <limits>
@@ -1022,8 +1023,11 @@ recover_background_peaks_under_foreground(
       const double ncausality = 7.5;
       const double stat_threshold = search_cuts().background_recovery_min_nsigma;  // minimum area significance
       const double hypothesis_threshold = -1.0;
-      //  (Chi2 trial fits, as the search; the recovered peaks are evidence - see AnalystChecks.)
-      const Wt::WFlags<PeakFitLM::PeakFitLMOptions> fit_options( PeakFitLM::PeakFitLMOptions::NoSparseDataLikelihood );
+      //  (Chi2 trial fits, as the search; the recovered peaks are evidence - see AnalystChecks.  Its
+      //  thresholds were tuned with peak amplitudes allowed to be negative: without, ~9% more peaks
+      //  are recovered, 29% of them unexplained - see `PeakFitLMOptions::AllowNegativeAmplitudes`.)
+      Wt::WFlags<PeakFitLM::PeakFitLMOptions> fit_options( PeakFitLM::PeakFitLMOptions::NoSparseDataLikelihood );
+      fit_options |= PeakFitLM::PeakFitLMOptions::AllowNegativeAmplitudes;
       const vector<PeakDef> fit = fitPeaksInRange( span_lo, span_hi, ncausality, stat_threshold,
                                         hypothesis_threshold, fit_input, background_spectrum,
                                         fit_options, det_type );
@@ -2038,6 +2042,239 @@ vector<shared_ptr<const PeakDef>> refitPeaksThatShareROI( const std::shared_ptr<
 }//PeakShrdVec refitPeaksThatShareROI(...)
 
 
+vector<shared_ptr<const PeakDef>> refitPeaksWithFixedSkew( const shared_ptr<const Measurement> &data,
+                                                           const DetctorPtr &detector,
+                                                           const vector<shared_ptr<const PeakDef>> &peaks,
+                                                           const PeakFitUtils::CoarseResolutionType det_type )
+{
+  // Copies of the peaks, with the skew not fit, grouped by ROI (as indices into `peaks`)
+  vector<shared_ptr<const PeakDef>> fixed_skew( peaks.size() );
+  map<shared_ptr<const PeakContinuum>, vector<size_t>> roi_indices;
+  for( size_t i = 0; i < peaks.size(); ++i )
+  {
+    const shared_ptr<PeakDef> peak = make_shared<PeakDef>( *peaks[i] );
+    for( size_t k = 0; k < PeakDef::num_skew_parameters( peak->skewType() ); ++k )
+      peak->setFitFor( PeakDef::CoefficientType( PeakDef::SkewPar0 + k ), false );
+    fixed_skew[i] = peak;
+    roi_indices[peak->continuum()].push_back( i );
+  }//for( size_t i = 0; i < peaks.size(); ++i )
+
+  vector<shared_ptr<const PeakDef>> answer( peaks.size() );
+  if( !data )
+    return answer;
+
+  for( pair<const shared_ptr<const PeakContinuum>, vector<size_t>> &roi : roi_indices )
+  {
+    vector<size_t> &indices = roi.second;
+    std::sort( begin(indices), end(indices), [&fixed_skew]( const size_t lhs, const size_t rhs ){
+      return fixed_skew[lhs]->mean() < fixed_skew[rhs]->mean();
+    } );
+
+    vector<shared_ptr<const PeakDef>> roi_peaks;
+    for( const size_t index : indices )
+      roi_peaks.push_back( fixed_skew[index] );
+
+    vector<shared_ptr<const PeakDef>> refit
+      = refitPeaksThatShareROI( data, detector, roi_peaks, det_type, PeakFitLM::SmallRefinementOnly );
+    if( refit.size() != roi_peaks.size() )
+      continue;
+
+    std::sort( begin(refit), end(refit), &PeakDef::lessThanByMeanShrdPtr );
+    for( size_t i = 0; i < indices.size(); ++i )
+      answer[indices[i]] = refit[i];
+  }//for( loop over ROIs )
+
+  return answer;
+}//refitPeaksWithFixedSkew(...)
+
+
+namespace
+{
+  /** Where a peak's shape falls to half its maximum, below and above the maximum. */
+  struct ShapeHalfMax
+  {
+    double lower = 0.0, upper = 0.0;
+  };
+
+
+  /** The half-maximum points of the shape of `peak` - found numerically, from the shape's integral
+   over narrow intervals, so for any skew type.  Empty if they can not be found.
+   */
+  std::optional<ShapeHalfMax> shape_half_max( const PeakDef &peak )
+  {
+    const double mean = peak.mean(), sigma = peak.sigma();
+    if( !std::isfinite( mean ) || !std::isfinite( sigma ) || (sigma <= 0.0) )
+      return std::nullopt;
+
+    if( peak.skewType() == PeakDef::SkewType::NoSkew )
+    {
+      const double half_width = sqrt( 2.0*log( 2.0 ) ) * sigma;
+      return ShapeHalfMax{ mean - half_width, mean + half_width };
+    }
+
+    PeakDef unit( peak );
+    unit.setAmplitude( 1.0 );
+
+    // The density, as the area over an interval narrow enough to not blur the shape
+    const double h = 0.01*sigma;
+    const auto density = [&unit,h]( const double x ) -> double {
+      return unit.gauss_integral( x - 0.5*h, x + 0.5*h ) / h;
+    };
+
+    // Every shape has its maximum within a few widths of its mean
+    const double step = 0.1*sigma;
+    const int num_steps = 80;  //(so +-8 sigma)
+    std::vector<double> grid( 2*num_steps + 1 );
+    int max_index = 0;
+    for( int i = 0; i <= 2*num_steps; ++i )
+    {
+      grid[i] = density( mean + (i - num_steps)*step );
+      if( !std::isfinite( grid[i] ) )
+        return std::nullopt;
+      if( grid[i] > grid[max_index] )
+        max_index = i;
+    }
+
+    if( !(grid[max_index] > 0.0) || (max_index == 0) || (max_index == 2*num_steps) )
+      return std::nullopt;
+
+    // The maximum, between the grid points either side of the highest (golden-section search on them)
+    const double golden = 0.5*(sqrt( 5.0 ) - 1.0);
+    double a = mean + (max_index - 1 - num_steps)*step, b = mean + (max_index + 1 - num_steps)*step;
+    double c = b - golden*(b - a), d = a + golden*(b - a);
+    double fc = density( c ), fd = density( d );
+    for( int iter = 0; iter < 25; ++iter )
+    {
+      if( fc > fd )
+      {
+        b = d; d = c; fd = fc;
+        c = b - golden*(b - a);
+        fc = density( c );
+      }else
+      {
+        a = c; c = d; fc = fd;
+        d = a + golden*(b - a);
+        fd = density( d );
+      }
+    }//for( golden-section iterations )
+
+    ShapeHalfMax answer;
+    const double half_max = 0.5*std::max( {grid[max_index], fc, fd} );
+
+    // Where the shape falls through half its maximum: stepped out to from the highest grid point (a
+    //  long tail may take it past the grid), then bisected
+    for( const int direction : { -1, 1 } )
+    {
+      int i = max_index;
+      double inside = mean + (i - num_steps)*step, outside = inside;
+      bool found = false;
+      for( int n = 1; !found && (n <= 400); ++n )
+      {
+        i += direction;
+        outside = mean + (i - num_steps)*step;
+        const double value = ((i >= 0) && (i <= 2*num_steps)) ? grid[i] : density( outside );
+        if( !std::isfinite( value ) )
+          return std::nullopt;
+        if( value < half_max )
+          found = true;
+        else
+          inside = outside;
+      }//for( step out from the maximum )
+
+      if( !found )
+        return std::nullopt;
+
+      for( int iter = 0; iter < 25; ++iter )
+      {
+        const double middle = 0.5*(inside + outside);
+        if( density( middle ) >= half_max )
+          inside = middle;
+        else
+          outside = middle;
+      }//for( bisection )
+
+      if( direction < 0 )
+        answer.lower = 0.5*(inside + outside);
+      else
+        answer.upper = 0.5*(inside + outside);
+    }//for( below, then above, the maximum )
+
+    if( !(answer.upper > answer.lower) )
+      return std::nullopt;
+
+    return answer;
+  }//shape_half_max(...)
+}//namespace
+
+
+bool keep_peak_half_max_points( PeakDef &peak, const PeakDef &before )
+{
+  // (Matching the maximum instead of the half-maximum points' center, or only moving the mean, did
+  //  about as well on Make DRF's skew fits of JRC HPGe spectra.  But an ExGauss tail longer than about
+  //  0.8 sigma widens the peak at half maximum by more than a small refinement of the width reaches.)
+  // (a data-defined peak has no shape to move)
+  if( !peak.gausPeak() || !before.gausPeak() )
+    return false;
+
+  try
+  {
+    const std::optional<ShapeHalfMax> target = shape_half_max( before );
+    if( !target.has_value() )
+      return false;
+
+    PeakDef trial( peak );
+    std::optional<ShapeHalfMax> now = shape_half_max( trial );
+    if( !now.has_value() )
+      return false;
+
+    // The width: the full width at half maximum is about proportional to it (exactly, for the shapes
+    //  whose skew values are in units of it)
+    if( peak.fitFor( PeakDef::CoefficientType::Sigma ) )
+    {
+      const double target_width = target->upper - target->lower;
+      for( int iter = 0; iter < 8; ++iter )
+      {
+        const double ratio = target_width / (now->upper - now->lower);
+        if( !std::isfinite( ratio ) || (ratio <= 0.0) )
+          return false;
+
+        if( fabs( ratio - 1.0 ) < 1.0E-5 )
+          break;
+
+        trial.setSigma( ratio * trial.sigma() );
+        now = shape_half_max( trial );
+        if( !now.has_value() )
+          return false;
+      }//for( iterate the width )
+    }//if( the width is fit )
+
+    if( peak.fitFor( PeakDef::CoefficientType::Mean ) )
+    {
+      const double shift = 0.5*(target->lower + target->upper) - 0.5*(now->lower + now->upper);
+      if( !std::isfinite( shift ) )
+        return false;
+      trial.setMean( trial.mean() + shift );
+    }//if( the mean is fit )
+
+    // (a shape so unlike the one it replaces is left where it is; one that already has the same
+    //  half-maximum points, to the precision they are found to, is left as it is)
+    const double sigma_ratio = trial.sigma() / peak.sigma();
+    const double mean_change = fabs( trial.mean() - peak.mean() ) / peak.sigma();
+    if( !(sigma_ratio > 0.5) || !(sigma_ratio < 2.0) || !(mean_change < 5.0) )
+      return false;
+    if( (mean_change < 1.0E-4) && (fabs( sigma_ratio - 1.0 ) < 1.0E-4) )
+      return false;
+
+    peak.setSigma( trial.sigma() );
+    peak.setMean( trial.mean() );
+    return true;
+  }catch( std::exception & )
+  {
+    return false;
+  }
+}//keep_peak_half_max_points(...)
+
+
 double evaluate_chi2dof_for_range( const std::vector<PeakDef> &peaks,
                                   const std::shared_ptr<const Measurement> &dataH,
                                   const double startx,
@@ -2091,15 +2328,16 @@ double evaluate_chi2dof_for_range( const std::vector<PeakDef> &peaks,
 }//double evaluate_chi2dof_for_range(...);
 
 
-//refit_for_new_roi(): resultPeaks empty upon error.
-void refit_for_new_roi( std::vector< std::shared_ptr<const PeakDef> > originalPeaks,
-                       const std::shared_ptr<const Measurement> &dataH,
-                       const double new_lower_roi,
-                       const double new_roi_upper,
-                       const PeakFitUtils::CoarseResolutionType det_type,
-                       std::vector<PeakDef> &resultPeaks )
+/** Refits the peaks - all of one ROI - from where they are, with a chi2 fit (the peak search decides
+ with chi2 trial fits: its acceptance tests compare chi2 values).
+
+ `resultPeaks` is empty upon error.
+ */
+static void refit_roi_peaks( const std::vector< std::shared_ptr<const PeakDef> > &originalPeaks,
+                             const std::shared_ptr<const Measurement> &dataH,
+                             const PeakFitUtils::CoarseResolutionType det_type,
+                             std::vector<PeakDef> &resultPeaks )
 {
-  // Part of the peak search, which decides with chi2 trial fits (its acceptance tests compare chi2 values).
   Wt::WFlags<PeakFitLM::PeakFitLMOptions> lm_fit_options( PeakFitLM::PeakFitLMOptions::MediumRefinementOnly );
   lm_fit_options |= PeakFitLM::PeakFitLMOptions::NoSparseDataLikelihood;
   const double stat_threshold = 0.0;
@@ -2116,9 +2354,7 @@ void refit_for_new_roi( std::vector< std::shared_ptr<const PeakDef> > originalPe
     for( const shared_ptr<const PeakDef> &p : results )
       resultPeaks.push_back( *p );
   }
-  
-  return;
-}//void refit_for_new_roi(...)
+}//void refit_roi_peaks(...)
 
 
 
@@ -3025,453 +3261,6 @@ void get_candidate_peak_estimates_for_user_click(
 
 
 
-//lowres_shrink_roi(): all peaks in 'inpeaks' are assumed to share a ROI, and
-//  have the correct definition of chi2/DOF.
-//  This function has not been tested well, and could use further development.
-//If there is an error 'inpeaks' will be returned.
-PeakShrdVec lowres_shrink_roi( const PeakShrdVec &inpeaks,
-                               const std::shared_ptr<const Measurement> &dataH,
-                               const bool lowstatregion,
-                               const bool automated )
-{
-  PeakShrdVec answer;
-  
-//  const double lowres_roi_shrink_min_nsigma_lowstat = automated ? 3.5 : 2.0;
-//  const double lowres_roi_shrink_min_nsigma_highstat = 2.5;
-  const double lowres_roi_rel_len_ratio = 1.25;
-  
-  if( inpeaks.empty() )
-    return answer;
-  
-  try
-  {
-    vector<PeakDef> fitpeaks;
-    for( size_t i = 0; i < inpeaks.size(); ++i )
-      fitpeaks.push_back( *inpeaks[i] );
-    
-    double roiLower = inpeaks[0]->continuum()->lowerEnergy();
-    double roiUpper = inpeaks[0]->continuum()->upperEnergy();
-    
-    //  now go through and try to ahrink ROI by taking off bins until the end bin is close
-    //  to the average chi2/bin of the fit, or when datahits zero or when gaussian
-    //  contribution becomes significant
-    const size_t initialFirstChannel = dataH->find_gamma_channel( roiLower );
-    const size_t initialLastChannel = dataH->find_gamma_channel( roiUpper );
-      
-    size_t finalFirstChannel = initialFirstChannel;
-    size_t finalLastChannel = initialLastChannel;
-      
-    double finalUpperE = roiUpper;
-    double finalLowerE = roiLower;
-    const double origFitChi2Dof = inpeaks[0]->chi2dof();
-    double chi2Dof = origFitChi2Dof;
-    
-    //Try to shrink the upper edge of ROI
-    //We could now look at the the regions above ~4 sigma away, and see if
-    //  their chi2/dof is just really good, in which case we should consider
-    //  removing.  But for right now (20141203) the above appears to be
-    //  working mostly pretty well, see
-    //  W187_GR135P(NaI)_52sec_0.5cmW.chn_20140724T124116.n42
-    //  (upper ROIO range for peak at 777 keV) for a case that doesnt work so
-    //  well currently (not bad, just ROI is larger than necassarry).
-    const double lower_sigma = fitpeaks.front().sigma();
-    const double upper_sigma = fitpeaks.back().sigma();
-    const double lower_start = (fitpeaks.front().mean() - 2.0*lower_sigma);
-    const double upper_start = (fitpeaks.back().mean() + 2.0*upper_sigma);
-    
-    double lower_extent = std::max( 2.0*lower_sigma, lower_start - finalLowerE );
-    double upper_extent = std::max( 2.0*upper_sigma, finalUpperE - upper_start );
-      
-    if( upper_extent > lowres_roi_rel_len_ratio*lower_extent )
-    {
-      const double startx = upper_start + lower_extent;
-      const double endx = finalUpperE;
-      const double tailChi2Dof = evaluate_chi2dof_for_range( fitpeaks, dataH, startx, endx );
-      const double generalChi2Dof = evaluate_chi2dof_for_range( fitpeaks, dataH, finalLowerE, startx );
-      
-#if( PRINT_DEBUG_INFO_FOR_PEAK_SEARCH_FIT_LEVEL > 0 )
-      DebugLog(cout) << "Above tail checked " << startx << " to " << endx << "\n"
-           << "tailChi2Dof=" << tailChi2Dof
-           << ", generalChi2Dof=" << generalChi2Dof
-           << ", origFitChi2Dof=" << origFitChi2Dof << "\n";
-#endif
-      
-      if( tailChi2Dof < 0.95*generalChi2Dof )
-      {
-        
-        vector<PeakDef> newfitpeaks;
-        refit_for_new_roi( inpeaks, dataH, finalLowerE, startx, PeakFitUtils::CoarseResolutionType::LowOrMedRes, newfitpeaks );
-        
-        const double newChi2Dof = newfitpeaks.empty() ? DBL_MAX : evaluate_chi2dof_for_range( newfitpeaks, dataH, finalLowerE, startx );
-        const double totalOldlen  = finalUpperE - finalLowerE;
-        const double totalNewLen  = startx - finalLowerE;
-        const double totalRemovedFrac = (totalOldlen - totalNewLen) / totalOldlen;
-        double oldChi2Body = (chi2Dof - totalRemovedFrac*tailChi2Dof) /( 1.0 - totalRemovedFrac );
-        
-#if( PRINT_DEBUG_INFO_FOR_PEAK_SEARCH_FIT_LEVEL > 0 )
-        DebugLog(cout) << "newChi2Dof=" << newChi2Dof << ", oldchi2dof=" << chi2Dof
-             << ", oldChi2Body=" << oldChi2Body << "\n";
-#endif
-        
-        //1.25 is arbitrary
-        if( !newfitpeaks.empty() && (newChi2Dof < 1.25*oldChi2Body) )
-        {
-          chi2Dof = newChi2Dof;
-          fitpeaks = newfitpeaks;
-          finalLastChannel = dataH->find_gamma_channel( startx );
-          finalUpperE = startx;
-        }
-      }//if( tailChi2Dof < 0.95*generalChi2Dof )
-        
-    }else if( lower_extent > lowres_roi_rel_len_ratio*upper_extent )
-    {
-      const double startx = finalLowerE;
-      const double endx = finalLowerE + upper_extent;
-      const double tailChi2Dof = evaluate_chi2dof_for_range( fitpeaks, dataH, startx, endx );
-      const double generalChi2Dof = evaluate_chi2dof_for_range( fitpeaks, dataH, endx, finalUpperE );
-      
-#if( PRINT_DEBUG_INFO_FOR_PEAK_SEARCH_FIT_LEVEL > 0 )
-      DebugLog(cout) << "Below tail checked " << startx << " to " << endx << "\n"
-           << "tailChi2Dof=" << tailChi2Dof
-           << ", generalChi2Dof=" << generalChi2Dof
-           << ", chi2Dof=" << chi2Dof << "\n";
-#endif
-      
-      //0.95 is arbitrary
-      if( tailChi2Dof < 0.95*generalChi2Dof )
-      {
-        vector<PeakDef> newfitpeaks;
-        refit_for_new_roi( inpeaks, dataH, endx, finalUpperE, PeakFitUtils::CoarseResolutionType::LowOrMedRes, newfitpeaks );
-       
-        const double newChi2Dof = newfitpeaks.empty() ? DBL_MAX : evaluate_chi2dof_for_range( newfitpeaks, dataH, endx, finalUpperE );
-        const double totalOldlen  = finalUpperE - finalLowerE;
-        const double totalNewLen  = finalUpperE - endx;
-        const double totalRemovedFrac = (totalOldlen - totalNewLen) / totalOldlen;
-        double oldChi2Body = (chi2Dof - totalRemovedFrac*tailChi2Dof) /( 1.0 - totalRemovedFrac );
-          
-#if( PRINT_DEBUG_INFO_FOR_PEAK_SEARCH_FIT_LEVEL > 0 )
-        DebugLog(cout) << "newChi2Dof=" << newChi2Dof << ", oldchi2dof=" << chi2Dof << ", oldChi2Body=" << oldChi2Body << "\n";
-#endif
-        
-        //1.25 is arbitrary
-        if( !newfitpeaks.empty() && (newChi2Dof < 1.25*oldChi2Body) )
-        {
-          chi2Dof = newChi2Dof;
-          fitpeaks = newfitpeaks;
-          finalFirstChannel = dataH->find_gamma_channel( endx );
-          finalLowerE = endx;
-        }
-      }//if( tailChi2Dof < 0.95*generalChi2Dof )
-    }//if( upper_extent > 1.5*lower_extent ) / else
-    
-    if( fitpeaks.size() )
-    {
-#if( PRINT_DEBUG_INFO_FOR_PEAK_SEARCH_FIT_LEVEL > 0 )
-      DebugLog(cout) << "Stopping shrinking upper end at channel " << finalLastChannel << " {"
-           << dataH->gamma_channel_lower( finalLastChannel )
-           << " kev}, (started at " << initialLastChannel << " {"
-        << dataH->gamma_channel_lower(initialLastChannel) << " kev}), newChi2Dof="
-        << chi2Dof << ", origFitChi2Dof=" << origFitChi2Dof
-        << ", preAmp=" << inpeaks.back()->amplitude()
-        << ", not Amp=" << fitpeaks.back().amplitude() << " keV"
-        << "\n";
-#endif
-      
-      if( (finalLastChannel != initialLastChannel)
-            || (finalFirstChannel != initialFirstChannel) )
-      {
-        
-        vector<PeakDef> newfitpeaks;
-          
-        PeakShrdVec peaksToReFit;
-        for( const PeakDef &p : fitpeaks )
-          peaksToReFit.push_back( std::make_shared<PeakDef>(p) );
-          
-        const vector<double> originalFitPars, originalFitErrors;
-          
-        refit_for_new_roi( peaksToReFit, dataH, finalLowerE, finalUpperE, PeakFitUtils::CoarseResolutionType::LowOrMedRes, newfitpeaks );
-          
-        const double newChi2Dof = newfitpeaks.empty() ? DBL_MAX
-                                           : evaluate_chi2dof_for_range( newfitpeaks, dataH, finalLowerE, finalUpperE );
-        
-        if( (newChi2Dof < chi2Dof) && (newfitpeaks.size() > 0) )
-        {
-#if( PRINT_DEBUG_INFO_FOR_PEAK_SEARCH_FIT_LEVEL > 0 )
-          cerr << "Refitign peak dropped chi2/dof from " << chi2Dof << " to " << newChi2Dof << endl;
-#endif
-          chi2Dof = newChi2Dof;
-          fitpeaks = newfitpeaks;
-        }else
-        {
-#if( PRINT_DEBUG_INFO_FOR_PEAK_SEARCH_FIT_LEVEL > 0 )
-          cerr << "Refit of peaks didnt actually help! newChi2Dof=" << newChi2Dof << " vs chi2Dof=" << chi2Dof << endl;
-#endif
-        }
-        
-#if( PRINT_DEBUG_INFO_FOR_PEAK_SEARCH_FIT_LEVEL > 0 )
-        DebugLog(cout) << "Final PeakRoiLower=" << fitpeaks[0].continuum()->lowerEnergy()
-             << ", PeakRoiUpper=" << fitpeaks[0].continuum()->upperEnergy() << "\n";
-#endif
-      }//if( finalLastBin != upBin )
-        
-      answer.clear();
-      for( size_t i = 0; i < fitpeaks.size(); ++i )
-        answer.push_back( std::make_shared<PeakDef>(fitpeaks[i]) );
-    }//if( fitpeaks.size() )
-  }catch( std::exception & )
-  {
-    answer.clear();
-  }
-  
-  if( answer.empty() )
-    return inpeaks;
-  
-  return answer;
-}//PeakShrdVec lowres_shrink_roi( PeakShrdVec initialfitpeaks )
-
-
-
-PeakShrdVec highres_shrink_roi( const PeakShrdVec &inpeaks,
-                                const std::shared_ptr<const Measurement> &dataH,
-                                const bool lowstatregion,
-                                const bool automated )
-{
-  PeakShrdVec answer;
-  
-  const double nsigma_start_shrinking = 10.0;
-  const double nsigma_shrink_to = 8.0;
-  
-  if( inpeaks.empty() )
-    return answer;
-  
-  try
-  {
-    vector<PeakDef> fitpeaks;
-    for( size_t i = 0; i < inpeaks.size(); ++i )
-      fitpeaks.push_back( *inpeaks[i] );
-    
-    const double origRoiLower = inpeaks[0]->continuum()->lowerEnergy();
-    const double origRoiUpper = inpeaks[0]->continuum()->upperEnergy();
-    
-    const size_t initialFirstChannel = dataH->find_gamma_channel( origRoiLower );
-    const size_t initialLastChannel = dataH->find_gamma_channel( origRoiUpper );
-    
-    size_t finalFirstChannel = initialFirstChannel;
-    size_t finalLastChannel = initialLastChannel;
-    
-    double finalUpperE = origRoiUpper;
-    double finalLowerE = origRoiLower;
-    const double origFitChi2Dof = inpeaks[0]->chi2dof();
-    double chi2Dof = origFitChi2Dof;
-    
-    //Try to shrink the upper edge of ROI
-    //We could now look at the the regions above ~4 sigma away, and see if
-    //  their chi2/dof is just really good, in which case we should consider
-    //  removing.  But for right now (20141203) the above appears to be
-    //  working mostly pretty well, see
-    //  W187_GR135P(NaI)_52sec_0.5cmW.chn_20140724T124116.n42
-    //  (upper ROIO range for peak at 777 keV) for a case that doesnt work so
-    //  well currently (not bad, just ROI is larger than necassarry).
-    const double lower_mean = fitpeaks.front().mean();
-    const double upper_mean = fitpeaks.back().mean();
-    const double lower_sigma = fitpeaks.front().sigma();
-    const double upper_sigma = fitpeaks.back().sigma();
-    
-//    const double tailChi2Dof = evaluate_chi2dof_for_range( fitpeaks, dataH, startx, endx );
-//    const double generalChi2Dof = evaluate_chi2dof_for_range( fitpeaks, dataH, finalLowerE, startx );
-    
-    
-    const double nLowOriginal = (lower_mean - origRoiLower) / lower_sigma;
-    const double nHighOriginal = (origRoiUpper - upper_mean) / upper_sigma;
-    
-    const bool tryShrinkLow = (nLowOriginal > nsigma_start_shrinking);
-    const bool tryShrinkHigh = (nHighOriginal > nsigma_start_shrinking);
-    
-    if( tryShrinkLow || tryShrinkHigh )
-    {
-      //const double origChi2dof = inpeaks[0]->chi2dof();
-      
-//      const double extraTailChi2Dof = evaluate_chi2dof_for_range( fitpeaks, dataH, origRoiLower, lower_mean-3.0*nsigmatry );
-      const double test_lower_roi = tryShrinkLow ? lower_mean-nsigma_shrink_to*lower_sigma : origRoiLower;
-      const double test_upper_roi = tryShrinkHigh ? upper_mean+nsigma_shrink_to*upper_sigma : origRoiUpper;
-      
-      
-      vector<PeakDef> newfitpeaks;
-      refit_for_new_roi( inpeaks, dataH, test_lower_roi, test_upper_roi, PeakFitUtils::CoarseResolutionType::High, newfitpeaks );
-      const double origChi2ForNewRange = evaluate_chi2dof_for_range( fitpeaks, dataH, test_lower_roi, test_upper_roi );
-      const double testChi2Dof = newfitpeaks.empty() ? DBL_MAX
-                                     : evaluate_chi2dof_for_range( newfitpeaks, dataH, test_lower_roi, test_upper_roi );
-      
-//      if( fabs(lower_mean-144.176) < 1.0 )
-//        cout << endl;
-      
-      if( newfitpeaks.size() && (testChi2Dof < (1.1*origChi2ForNewRange+0.2)) )
-      {
-        const double delta_lower_mean = fabs(lower_mean - newfitpeaks.front().mean())/lower_sigma;
-        const double delta_upper_mean = fabs(upper_mean - newfitpeaks.back().mean())/upper_sigma;
-        
-#if( PRINT_DEBUG_INFO_FOR_PEAK_SEARCH_FIT_LEVEL > 0 )
-        DebugLog(cout) << "Shrinking from {" <<origRoiLower
-        << ", " << origRoiUpper << "} to {" << test_lower_roi << ", "
-        << test_upper_roi << "} made chi2dof go from " << origFitChi2Dof << " to "
-        << testChi2Dof << ", delta_lower_mean=" << delta_lower_mean
-        << ", delta_upper_mean=" << delta_upper_mean << "\n";
-#endif
-
-        if( delta_lower_mean < 0.05 && delta_upper_mean < 0.05 )
-        {
-          try
-          {
-            bool lowisgood = true, highisgood = true;
-            
-            const vector<float> &energies = *dataH->gamma_channel_energies();
-            const vector<float> &contents = *dataH->gamma_channel_contents();
-            
-            if( tryShrinkLow )
-            {
-              const size_t start_channel = initialFirstChannel;
-              const size_t end_channel = dataH->find_gamma_channel( lower_mean - 5.0*lower_sigma );
-              
-              std::vector<double> poly_coeffs, coeff_uncerts;
-              const size_t nchannelsrange = (1 + end_channel - start_channel);
-              const float *x = &(energies[0]) + start_channel;
-              const float *y = &(contents[0]) + start_channel;
-              const double linechi2 = fit_to_polynomial( x, y, nchannelsrange,
-                                                1, poly_coeffs, coeff_uncerts );
-              const double linchi2dof = linechi2 / (nchannelsrange - 2);
-              
-#if( PRINT_DEBUG_INFO_FOR_PEAK_SEARCH_FIT_LEVEL > 0 )
-              cout << lower_mean << ", Lowerside linchi2dof=" << linchi2dof << ", nLowOriginal=" << nLowOriginal << endl;
-#endif
-              
-              lowisgood = (linchi2dof < 1.5);
-            }//if( tryShrinkLow )
-            
-            if( tryShrinkHigh )
-            {
-              const size_t start_channel = dataH->find_gamma_channel( upper_mean + 5.0*upper_sigma );
-              const size_t end_channel = initialLastChannel;
-              
-              std::vector<double> poly_coeffs, coeff_uncerts;
-              const size_t nchannelsrange = (1 + end_channel - start_channel);
-              const float *x = &(energies[0]) + start_channel;
-              const float *y = &(contents[0]) + start_channel;
-              const double linechi2 = fit_to_polynomial( x, y, nchannelsrange,
-                                                        1, poly_coeffs, coeff_uncerts );
-              const double linchi2dof = linechi2 / (nchannelsrange - 2);
-              
-#if( PRINT_DEBUG_INFO_FOR_PEAK_SEARCH_FIT_LEVEL > 0 )
-              cout << upper_mean << ", Upperside linchi2dof=" << linchi2dof <<", nHighOriginal=" << nHighOriginal << endl;
-#endif
-              
-              highisgood = (linchi2dof < 1.5);
-            }//if( tryShrinkHigh )
-          
-            //fit a line from
-            if( lowisgood && highisgood )
-            {
-              finalFirstChannel = dataH->find_gamma_channel( test_lower_roi );
-              finalLastChannel = dataH->find_gamma_channel( test_upper_roi );
-              finalLowerE = test_lower_roi;
-              finalUpperE = test_upper_roi;
-              fitpeaks = newfitpeaks;
-            } else
-            {
-              //Check if its a super high stat region - if so, try to shrink the
-              //  ROI even more
-            }
-          }catch(...)
-          {
-          }
-        }//if( delta_lower_mean < 0.05 && delta_upper_mean < 0.05 )
-      }
-      
-    }//if( nLowOriginal > nsigma_start_shrinking )
-    
-  
-    
-    if( fitpeaks.size() )
-    {
-#if( PRINT_DEBUG_INFO_FOR_PEAK_SEARCH_FIT_LEVEL > 0 )
-      DebugLog(cout) << "Stopping shrinking upper end at channel " << finalLastChannel << " {"
-      << dataH->gamma_channel_lower( finalLastChannel )
-      << " kev}, (started at " << initialLastChannel << " {"
-      << dataH->gamma_channel_lower(initialLastChannel) << " kev}), newChi2Dof="
-      << chi2Dof << ", origFitChi2Dof=" << origFitChi2Dof
-      << ", preAmp=" << inpeaks.back()->amplitude()
-      << ", not Amp=" << fitpeaks.back().amplitude() << " keV"
-      << "\n";
-#endif
-      
-      if( (finalLastChannel != initialLastChannel)
-         || (finalFirstChannel != initialFirstChannel) )
-      {
-        vector<PeakDef> newfitpeaks;
-        
-        PeakShrdVec peaksToReFit;
-        for( const PeakDef &p : fitpeaks )
-          peaksToReFit.push_back( std::make_shared<PeakDef>(p) );
-        
-        const vector<double> originalFitPars, originalFitErrors;
-        
-        refit_for_new_roi( peaksToReFit, dataH, finalLowerE, finalUpperE, PeakFitUtils::CoarseResolutionType::High, newfitpeaks );
-        
-        const double newChi2Dof = newfitpeaks.empty() ? DBL_MAX
-                                            : evaluate_chi2dof_for_range( newfitpeaks, dataH, finalLowerE, finalUpperE );
-        
-        vector<PeakDef> origpeaks;
-        for( size_t i = 0; i < inpeaks.size(); ++i )
-          origpeaks.push_back( *inpeaks[i] );
-//        const double origChi2ForNewRange = evaluate_chi2dof_for_range( origpeaks, dataH, finalLowerE, finalUpperE );
-        
-        
-        if( (newChi2Dof < (chi2Dof+0.2)) && (newfitpeaks.size() > 0) )
-        {
-#if( PRINT_DEBUG_INFO_FOR_PEAK_SEARCH_FIT_LEVEL > 0 )
-          cerr << "Refitign peak dropped chi2/dof from " << chi2Dof << " to " << newChi2Dof << endl;
-#endif
-          chi2Dof = newChi2Dof;
-          fitpeaks = newfitpeaks;
-        }else
-        {
-#if( PRINT_DEBUG_INFO_FOR_PEAK_SEARCH_FIT_LEVEL > 0 )
-          cerr << "Refit of peaks didnt actually help! newChi2Dof=" << newChi2Dof << " vs chi2Dof=" << chi2Dof << endl;
-#endif
-        }
-        
-#if( PRINT_DEBUG_INFO_FOR_PEAK_SEARCH_FIT_LEVEL > 0 )
-        DebugLog(cout) << "Final PeakRoiLower=" << fitpeaks[0].continuum()->lowerEnergy()
-        << ", PeakRoiUpper=" << fitpeaks[0].continuum()->upperEnergy() << "\n";
-#endif
-      }//if( finalLastBin != upBin )
-      
-      answer.clear();
-      for( size_t i = 0; i < fitpeaks.size(); ++i )
-        answer.push_back( std::make_shared<PeakDef>(fitpeaks[i]) );
-    }//if( fitpeaks.size() )
-  }catch( std::exception &e )
-  {
-    answer.clear();
-#if( PRINT_DEBUG_INFO_FOR_PEAK_SEARCH_FIT_LEVEL > 0 )
-    DebugLog(cout) << "Caught exception; clearing peaks: " << e.what() << "\n";
-#endif
-  }
-  
-  if( answer.empty() )
-  {
-#if( PRINT_DEBUG_INFO_FOR_PEAK_SEARCH_FIT_LEVEL > 0 )
-    DebugLog(cout) << "Answer is empty, returning inpeaks.\n";
-#endif
-    
-    return inpeaks;
-  }
-  
-  return answer;
-}//PeakShrdVec highres_shrink_roi( PeakShrdVec initialfitpeaks )
-
-
-
-
 /** Sets `*reason` (if non-null) to the printf-formatted rejection reason of a candidate peak. */
 template<typename... Args>
 static void set_peak_rejection_reason( std::string *reason, const char *fmt, Args... args )
@@ -4106,7 +3895,7 @@ PeakRejectionStatus check_lowres_multi_peak_fit( const vector<std::shared_ptr<co
     vector<PeakDef> withoutResultPeaks;
     const double withNewChi2Dof = newpeak->chi2dof();
     
-    refit_for_new_roi( otherpeak, dataH, lx, ux, PeakFitUtils::CoarseResolutionType::LowOrMedRes, withoutResultPeaks );
+    refit_roi_peaks( otherpeak, dataH, PeakFitUtils::CoarseResolutionType::LowOrMedRes, withoutResultPeaks );
     
     const double withoutNewChi2Dof = withoutResultPeaks.empty() ? DBL_MAX
                                                   : evaluate_chi2dof_for_range( withoutResultPeaks, dataH, lx, ux );
@@ -4828,8 +4617,6 @@ static pair< PeakShrdVec, PeakShrdVec > search_for_peak_from_user_imp( const dou
   if( automated )
     pixelPerKev = 5.0;
   
-  const bool lowres_shrink_roi_for_multipeaks = true;
-  
   bool lowstatregion = false;
   const size_t nchannels = dataH->num_gamma_channels();
   
@@ -4968,11 +4755,10 @@ static pair< PeakShrdVec, PeakShrdVec > search_for_peak_from_user_imp( const dou
     }
   }//if( !isHPGe && initialfitpeaks.size() > 1 )
   
-  if( !isHPGe && lowres_shrink_roi_for_multipeaks && (initialfitpeaks.size() > 1 || lowstatregion) )
-    initialfitpeaks = lowres_shrink_roi( initialfitpeaks, dataH, lowstatregion, automated );
-  
-  if( isHPGe && initialfitpeaks.size()==1 )
-    initialfitpeaks = highres_shrink_roi( initialfitpeaks, dataH, lowstatregion, automated );
+  // (There were steps here meant to shrink the ROI when its ends were fit much better than its body,
+  //  but, since the Minuit2 based fitter was removed, they only refit the ROI as it was - a solve or
+  //  two for every peak.  Actually narrowing the ROI was tried (2026-11), and lost about half a
+  //  percent of the moderate-significance peaks the search finds, so the steps were removed.)
   
   if( initialfitpeaks.size() == 1 )
   {
@@ -6062,7 +5848,7 @@ double fit_to_polynomial( const float *x, const float *data, const size_t nbin,
       A(row,col) = std::pow( double(x[row]), double(col)) / uncert;
   }//for( int col = 0; col < poly_terms; ++col )
   
-#if( EIGEN_VERSION_AT_LEAST( 3, 4, 1 ) )
+#if( EIGEN_VERSION_AT_LEAST( 3, 4, 90 ) )
   const Eigen::JacobiSVD<Eigen::MatrixX<double>,Eigen::ComputeThinU | Eigen::ComputeThinV> svd(A);
 #else
   const Eigen::BDCSVD<Eigen::MatrixX<double>> svd(A, Eigen::ComputeThinU | Eigen::ComputeThinV );
@@ -6280,8 +6066,8 @@ bool chi2_significance_test( const PeakDef &peak,
   if( peak.fitFor(PeakDef::CoefficientType::Sigma) && ((peak.sigma() <= 0.0)) )
     return false;
 
-  // Neither test asked for: skip the likelihood refit of the null.
-  if( by_likelihood && !statistics && (withoutPeakDSigma <= 0.0) && (chi2ratioRequired <= 0.0) )
+  // Neither test asked for: skip fitting the null hypothesis.
+  if( !statistics && (withoutPeakDSigma <= 0.0) && (chi2ratioRequired <= 0.0) )
     return true;
 
 

@@ -39,13 +39,13 @@
 #include <memory>
 #include <iostream>
 
-#include <boost/functional/hash.hpp>
-
 #include <rapidxml/rapidxml.hpp>
 #include <rapidxml/rapidxml_print.hpp>
 
-#include "InterSpec/DetectorEfficiency.h"
+#include "io/ContentHasher.h"
+
 #include "InterSpec/PhysicalUnits.h"
+#include "InterSpec/DetectorEfficiency.h"
 #include "InterSpec/DetectorPeakResponse.h"
 
 using namespace std;
@@ -435,19 +435,19 @@ BOOST_AUTO_TEST_CASE( test_uncert_hash_and_equality )
 
   BOOST_CHECK( *a == *b );
 
-  size_t seed_a = 0, seed_b = 0;
-  a->appendToHash( seed_a );
-  b->appendToHash( seed_b );
-  BOOST_CHECK_EQUAL( seed_a, seed_b );
+  ceelo::ContentHasher hash_a, hash_b;
+  a->appendToHash( hash_a );
+  b->appendToHash( hash_b );
+  BOOST_CHECK_EQUAL( hash_a.value(), hash_b.value() );
 
   // Different content (a differing node covariance) gives different hash
   shared_ptr<DetectorEfficiencyUncert> c
       = DetectorEfficiencyUncert::fromPointUncerts( energies, { 0.08f, 0.05f, 0.09f } );
   BOOST_CHECK( !(*a == *c) );
 
-  size_t seed_c = 0;
-  c->appendToHash( seed_c );
-  BOOST_CHECK_NE( seed_a, seed_c );
+  ceelo::ContentHasher hash_c;
+  c->appendToHash( hash_c );
+  BOOST_CHECK_NE( hash_a.value(), hash_c.value() );
 }//test_uncert_hash_and_equality
 
 
@@ -584,12 +584,12 @@ BOOST_AUTO_TEST_CASE( test_measured_points_sources_table_roundtrip )
 #endif
 
   // The hash sees the source table
-  size_t seed_with = 0, seed_without = 0;
-  orig.appendToHash( seed_with );
+  ceelo::ContentHasher hash_with, hash_without;
+  orig.appendToHash( hash_with );
   MeasuredDrfPoints no_srcs;
   no_srcs.setPoints( orig.points() );
-  no_srcs.appendToHash( seed_without );
-  BOOST_CHECK_NE( seed_with, seed_without );
+  no_srcs.appendToHash( hash_without );
+  BOOST_CHECK_NE( hash_with.value(), hash_without.value() );
 
   // A source needs a key
   MeasuredSourceInfo keyless;
@@ -597,39 +597,25 @@ BOOST_AUTO_TEST_CASE( test_measured_points_sources_table_roundtrip )
 }//test_measured_points_sources_table_roundtrip
 
 
-BOOST_AUTO_TEST_CASE( test_measured_points_legacy_hash_unchanged )
+BOOST_AUTO_TEST_CASE( test_measured_points_provenance_changes_hash )
 {
-  // Points without provenance must hash exactly as before the provenance fields existed - i.e.,
-  //  the six original fields, in this order - so every stored DRF keeps its identity.
+  // Measured points are content newer than v1.0.14, so a DRF with them is hashed through ceelo::ContentHasher
+  //  (no older values to keep); a point's provenance is part of what identifies it.
   const vector<MeasuredEffPoint> pts = { legacy_point( 122.0f, "Eu152#0" ),
                                          legacy_point( 661.7f, "Cs137#1" ) };
   MeasuredDrfPoints points;
   points.setPoints( pts );
+  ceelo::ContentHasher original;
+  points.appendToHash( original );
 
-  size_t expected = 0;
-  for( const MeasuredEffPoint &p : points.points() )
-  {
-    boost::hash_combine( expected, p.energy );
-    boost::hash_combine( expected, p.efficiency );
-    boost::hash_combine( expected, p.fracStatUncert );
-    boost::hash_combine( expected, p.fracCertUncert );
-    boost::hash_combine( expected, p.sourceKey );
-    boost::hash_combine( expected, p.distance );
-  }
-
-  size_t actual = 0;
-  points.appendToHash( actual );
-  BOOST_CHECK_EQUAL( actual, expected );
-
-  // ...and adding provenance to a point does change it
   vector<MeasuredEffPoint> with_prov = pts;
   with_prov[0].liveTime = 600.0f;
   MeasuredDrfPoints points2;
   points2.setPoints( with_prov );
-  size_t changed = 0;
+  ceelo::ContentHasher changed;
   points2.appendToHash( changed );
-  BOOST_CHECK_NE( changed, expected );
-}//test_measured_points_legacy_hash_unchanged
+  BOOST_CHECK_NE( changed.value(), original.value() );
+}//test_measured_points_provenance_changes_hash
 
 
 BOOST_AUTO_TEST_CASE( test_measured_points_legacy_xml_reads )

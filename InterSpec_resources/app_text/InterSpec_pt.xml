@@ -83,6 +83,7 @@
   <message id="x-ray">raio x</message>
   <message id="Live Time">Tempo Vivo</message>
   <message id="Real Time">Tempo Real</message>
+  <message id="Speed">Velocidade</message>
   <message id="Geometry">Geometria</message>
   <message id="Load">Carregar</message>
   <message id="Mass">Massa</message>
@@ -157,7 +158,7 @@
   <message id="window-title-select-det-eff-fcn">Selecionar Função de Resposta do Detector</message>
   <message id="window-title-add-fwhm">Adicionar FWHM à Função de Resposta do Detector</message>
   <message id="window-title-create-drf">Criar Função de Resposta do Detector</message>
-  <message id="window-title-file-parameters">Parâmetros do Arquivo</message>
+  <message id="window-title-file-meta-info">Metainformações do Arquivo</message>
   <message id="window-title-energy-range-sum">Soma de Faixa de Energia</message>
   <message id="window-title-external-rid">RID Externo</message>
   <message id="window-title-license-credit">Avisos, Licenças, Créditos e Contato</message>
@@ -278,6 +279,8 @@
   <message id="app-mi-tt-view-rid">Mostra os resultados da análise de ID do detector incluídos no arquivo de espectro.</message>
   <message id="app-mi-view-img">Mostrar Imagens</message>
   <message id="app-mi-tt-view-img">Mostra imagens incluídas no arquivo de espectro.</message>
+  <message id="app-mi-view-file-meta">Metainformações do Arquivo</message>
+  <message id="app-mi-tt-view-file-meta">Ver as metainformações do arquivo de espectro (instrumento, tempos de medição, posições, observações, avisos de leitura e resultados de identificação do instrumento) e, opcionalmente, editá-las.</message>
   <message id="app-mi-view-feature-markers">Marcadores de Características...</message>
   <message id="app-mi-view-hide-feature-markers">Ocultar Marcadores de Características</message>
   <message id="app-mi-view-enable-dynamic-ref-lines">Mostrar Linhas de Referência Dinâmicas</message>
@@ -298,8 +301,8 @@
   <message id="app-mi-view-lbl-nuc-en">Mostrar Energias dos Nuclídeos</message>
 
   <!-- The Detectors sub-menu under View -->
-  <message id="app-mi-det-no-name">Det. {1} ({2})</message>
-  <message id="app-mi-det-with-name">Det. {1}</message>
+  <message id="app-mi-det-no-name">Det. {1}</message>
+  <message id="app-mi-det-with-name">Det. {1} ({2})</message>
 
 
   <!-- Items in the "Tools" menu -->
@@ -341,8 +344,6 @@
   <message id="app-mi-tt-tools-select-drf">Permite ao usuário alterar a função de resposta do detector.</message>
   <message id="app-mi-tools-make-drf">Criar Resposta do Detector</message>
   <message id="app-mi-tt-tools-make-drf">Criar função de resposta do detector a partir de dados de caracterização.</message>
-  <message id="app-mi-tools-file-par">Parâmetros do Arquivo</message>
-  <message id="app-mi-tt-tools-file-par">Permite ao usuário visualizar/editar os parâmetros do arquivo. Se o aplicativo não conseguir calcular a atividade, use esta ferramenta para fornecer parâmetros que o arquivo original não forneceu; <code>InterSpec</code> precisa de todos os parâmetros para cálculo de atividade.</message>
   <message id="app-mi-tools-en-sum">Soma de Faixa de Energia</message>
   <message id="app-mi-tt-tools-en-sum">Soma o número de raios gama na região de interesse (ROI). Também pode ser acessado arrastando com o botão esquerdo sobre a ROI enquanto mantém as teclas <kbd><b>ALT</b></kbd> e <kbd><b>SHIFT</b></kbd> pressionadas.</message>
   <message id="app-mi-tools-query">Ferramenta de Consulta de Arquivo</message>

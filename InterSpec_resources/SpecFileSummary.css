@@ -1,34 +1,494 @@
-.SpecFileSummary
+/* The "File Meta-Info" tool (SpecFileSummary).
+
+ Layout goals: field boxes are sized by the window, never by their contents, and toggling editing,
+ changing sample, or focusing a field never moves anything - read-only values are shown in the same
+ input boxes as editable ones (just with a transparent border/background), and the edit-only buttons
+ are hidden with `visibility` so their space is always reserved.  Cards and fields flow into as many
+ columns as fit, so the same layout works from phones to wide screens.
+ */
+
+.FileMetaInfoWindow .FileMetaInfoContents
 {
+  padding: 0px;
 }
 
-.SpecFileInfo, .MeasInfo, .SpecSummChoose, .SpecSummAllowEdit
-{
-  border: 1px solid var(--interspec-outline-color);
-}
-
-.SpecSummChoose, .SpecSummAllowEdit
+.FileMetaInfo
 {
   display: flex;
-  flex-direction: row;
-  flex-wrap: nowrap;
-  column-gap: 5px;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px;
+  box-sizing: border-box;
+  min-width: 0;
 }
 
-.SpecSummAllowEdit > button
+.FmiTopBar
+{
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 16px;
+}
+
+.FmiTypeSel
+{
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+}
+
+.FmiTopBar .FmiEditSwitch
 {
   margin-left: auto;
 }
 
-.SpectrumFileSummaryLabel
+.FmiNoSpectrum
 {
-  font-weight:bold;
-}
-
-div.displaySampleDiv
-{
+  padding: 20px;
   text-align: center;
-  padding-top: 5px;
+  color: var(--interspec-fainter-text-color);
+}
+
+.FmiCards
+{
+  display: grid;
+  /* At most two columns (File and Measurement side by side), one when narrow */
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, max(26em, calc(50% - 10px))), 1fr));
+  gap: 10px;
+  align-items: start;
+}
+
+.FmiCard
+{
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 8px 8px 8px;
+  border: 1px solid var(--interspec-border-color);
+  border-radius: 4px;
+}
+
+.FmiCards > .FmiRidCard
+{
+  grid-column: 1 / -1;
+}
+
+.FmiRidCard .AlgoInfoTbl
+{
+  width: auto;
+}
+
+.FmiCardHeader
+{
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 26px;
+}
+
+.FmiCardTitle
+{
+  flex: none;
+  font-weight: bold;
+  color: var(--interspec-label-color);
+}
+
+.FmiCardHeader > .FmiHeaderBtn
+{
+  margin-left: auto;
+}
+
+.FmiFieldGrid
+{
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 17em), 1fr));
+  gap: 3px 14px;
+}
+
+.FmiFieldGrid.FmiFieldStack
+{
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+}
+
+.FmiField
+{
+  display: grid;
+  grid-template-columns: 7.5em minmax(0, 1fr);
+  align-items: center;
+  column-gap: 6px;
+  min-width: 0;
+}
+
+.FmiField.FmiWide
+{
+  grid-column: 1 / -1;
+}
+
+.FmiField > label
+{
+  font-weight: bold;
+  color: var(--interspec-label-color);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.FmiBtnField > button
+{
+  grid-column: 2;
+  justify-self: start;
+}
+
+.FileMetaInfo .FmiField input,
+.FileMetaInfo .FmiField select
+{
+  width: 100%;
+  min-width: 0;
+  height: 24px;
+  margin: 0px;
+  padding: 0px 4px;
+  box-sizing: border-box;
+  font: inherit;
+  border: 1px solid var(--interspec-border-color);
+  border-radius: 3px;
+}
+
+/* Read-only values keep exactly the same box as when editing */
+.FileMetaInfo .FmiField input[readonly]
+{
+  border-color: transparent;
+  background-color: transparent;
+  text-overflow: ellipsis;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.FileMetaInfo .FmiField input[readonly]:focus
+{
+  outline: none;
+}
+
+/* Dark themes force (top/bottom) borders onto every input with !important (see
+   themes/dark/dark.css); only the colour is overridden here, so widths match the editable state.
+ */
+.FileMetaInfo .FmiField input[readonly],
+.FileMetaInfo .FmiRemarkTxt[readonly]
+{
+  border-color: transparent !important;
+}
+
+.FileMetaInfo .FmiField select:disabled
+{
+  opacity: 1;
+  border-color: transparent;
+  background-color: transparent;
+  color: var(--interspec-text-color);
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+.FileMetaInfo input:not([readonly]):focus,
+.FileMetaInfo textarea:not([readonly]):focus
+{
+  /* An outline, not a wider border, so focusing doesnt change any sizes */
+  outline: 1px solid var(--interspec-accent-color);
+  outline-offset: -1px;
 }
 
 
+/* Sample/detector selection */
+.FmiNavRow
+{
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 14px;
+}
+
+.FmiSampleNav, .FmiDetSel
+{
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-variant-numeric: tabular-nums;
+}
+
+.FmiSampleNav > label, .FmiDetSel > label
+{
+  font-weight: bold;
+  color: var(--interspec-label-color);
+}
+
+.FileMetaInfo .FmiSampleEdit
+{
+  width: 6ch;
+  text-align: center;
+}
+
+.FmiSampleOf
+{
+  white-space: nowrap;
+}
+
+.FileMetaInfo .FmiNavBtn
+{
+  width: 24px;
+  height: 22px;
+  padding: 0px;
+  line-height: 18px;
+  font-size: 18px;
+}
+
+.FmiPrevBtn::before
+{
+  content: "\2039";
+}
+
+.FmiNextBtn::before
+{
+  content: "\203A";
+}
+
+.FmiDetSel select
+{
+  width: 12em;
+}
+
+.FmiDisplayedBadge
+{
+  margin-left: auto;
+  min-width: 8em;
+  text-align: center;
+  font-size: 85%;
+  padding: 1px 6px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  border-radius: 8px;
+  border: 1px solid var(--interspec-border-color);
+  color: var(--interspec-secondary-text-color);
+}
+
+/* This measurement is the whole displayed spectrum */
+.FmiDisplayedBadge.FmiIsDisplayed
+{
+  border-color: var(--interspec-success-border-color);
+  background-color: var(--interspec-success-background);
+  color: var(--interspec-success-color);
+}
+
+/* This measurement is one of several summed for the displayed spectrum */
+.FmiDisplayedBadge.FmiIsPartDisplayed
+{
+  border-color: var(--interspec-success-border-color);
+  border-style: dashed;
+  color: var(--interspec-success-color);
+}
+
+
+/* Times/channels to the left of the spectrum thumbnail; same column sizing as .FmiFieldGrid, so
+   when the card is too narrow for two columns, the thumbnail goes below the fields.
+ */
+.FmiPreviewRow
+{
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 17em), 1fr));
+  gap: 3px 14px;
+}
+
+/* Spectrum thumbnail: as tall as the fields beside it, but at least min-height when alone */
+.FmiPreview
+{
+  position: relative;
+  min-height: 130px;
+  overflow: hidden;
+  border: 1px solid var(--interspec-border-color);
+  border-radius: 3px;
+}
+
+.FmiPreview > .FmiPreviewChart,
+.FmiPreview > .FmiPreviewOverlay,
+.FmiPreview > .FmiPreviewMsg
+{
+  position: absolute;
+  top: 0px;
+  left: 0px;
+  right: 0px;
+  bottom: 0px;
+}
+
+.FmiPreviewOverlay
+{
+  z-index: 1;
+  cursor: zoom-in;
+}
+
+.FmiPreviewMsg
+{
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--interspec-fainter-text-color);
+}
+
+.FmiPreview.FmiNoPreview > .FmiPreviewChart
+{
+  visibility: hidden;
+}
+
+.FmiPreview.FmiNoPreview > .FmiPreviewOverlay
+{
+  cursor: default;
+}
+
+.IsPhone .FmiPreview
+{
+  min-height: 100px;
+}
+
+
+/* Remarks and parse warnings */
+.FmiRemarks
+{
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.FmiRemarksHeader
+{
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.FmiRemarksLabel
+{
+  font-weight: bold;
+  color: var(--interspec-label-color);
+}
+
+/* Fixed height, so the card doesnt change size between samples */
+.FmiList
+{
+  height: 7.5em;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 3px;
+  box-sizing: border-box;
+  border: 1px solid var(--interspec-border-color);
+  border-radius: 3px;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.FmiRemarkRow
+{
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 20px;
+  gap: 4px;
+  align-items: start;
+}
+
+.FileMetaInfo .FmiRemarkTxt
+{
+  width: 100%;
+  min-height: 1.6em;
+  margin: 0px;
+  padding: 2px 4px;
+  box-sizing: border-box;
+  resize: none;
+  overflow: hidden;
+  font: inherit;
+  line-height: 1.3;
+  border: 1px solid var(--interspec-border-color);
+  border-radius: 3px;
+}
+
+.FileMetaInfo .FmiRemarkTxt[readonly]
+{
+  border-color: transparent;
+  background-color: transparent;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.FmiWarning
+{
+  padding: 2px 4px;
+  white-space: pre-wrap;
+  color: var(--interspec-warning-color);
+}
+
+.FmiWarning::before
+{
+  content: "\26A0\FE0E\00A0";
+}
+
+.FmiListEmpty
+{
+  padding: 2px 4px;
+  font-style: italic;
+  color: var(--interspec-fainter-text-color);
+}
+
+/* Add/remove remark buttons: only visible (and focusable) when editing, but always take space */
+.FileMetaInfo .FmiAddBtn,
+.FileMetaInfo .FmiDelBtn
+{
+  visibility: hidden;
+  width: 18px;
+  min-width: 18px;
+  height: 18px;
+  margin: 1px 0px 0px 0px;
+  padding: 0px;
+  border: none;
+  background-color: transparent;
+  background-repeat: no-repeat;
+  background-position: center;
+  background-size: 14px 14px;
+  opacity: 0.6;
+  cursor: pointer;
+}
+
+.FileMetaInfo .FmiAddBtn
+{
+  background-image: url('images/plus_min_black.svg');
+}
+
+.FileMetaInfo .FmiDelBtn
+{
+  background-image: url('images/minus_min_black.svg');
+}
+
+.FileMetaInfo .FmiAddBtn:hover,
+.FileMetaInfo .FmiDelBtn:hover
+{
+  opacity: 1;
+}
+
+.FileMetaInfo.FmiEditing .FmiAddBtn,
+.FileMetaInfo.FmiEditing .FmiDelBtn
+{
+  visibility: visible;
+}
+
+
+/* Phones: larger text so iOS doesnt zoom when a field gets focus */
+.IsMobile .FileMetaInfo .FmiField input,
+.IsMobile .FileMetaInfo .FmiField select,
+.IsMobile .FileMetaInfo .FmiRemarkTxt,
+.IsMobile .FileMetaInfo .FmiSampleEdit
+{
+  font-size: 16px;
+}
+
+.IsMobile .FileMetaInfo .FmiField input,
+.IsMobile .FileMetaInfo .FmiField select
+{
+  height: 28px;
+}

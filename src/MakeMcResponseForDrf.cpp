@@ -33,7 +33,8 @@
 #include <stdexcept>
 #include <functional>
 
-#include <boost/asio/io_service.hpp>
+#include <boost/asio/post.hpp>
+#include <boost/asio/io_context.hpp>
 
 #include <Wt/Utils.h>
 #include <Wt/WText.h>
@@ -244,6 +245,11 @@ namespace
       drf.setEfficiencyMultiple( response->efficiency_scale );
     drf.setCeeloResponse( response );
     assert( drf.efficiencyMultiple() == response->efficiency_scale );
+
+    // A seed's curve is quoted against whatever diameter it states (typed for a diameter-only
+    //  characterization, say); put it on the active crystal face the response quotes its intrinsic
+    //  against, so the response, the curve and the flat-disk model share one disk.
+    CeeLoUtils::restateOnActiveFace( drf );
   }//attach_generated_response(...)
 }//namespace
 
@@ -270,21 +276,7 @@ vector<ceelo::GroundingPoint> MakeMcResponseForDrf::groundingPointsForDrf(
     const shared_ptr<const MeasuredDrfPoints> raw = drf->measuredPoints();
     if( raw && !raw->empty() )
     {
-      for( const MeasuredEffPoint &p : raw->points() )
-      {
-        if( (p.distance < 0.0f) || (p.efficiency <= 0.0f) )
-          continue;  //fixed-geometry / invalid points cant anchor a geometry model
-
-        ceelo::GroundingPoint gp;
-        gp.energy_keV = p.energy;
-        gp.measured_eff = p.efficiency;
-        gp.frac_stat_sigma = p.fracStatUncert;
-        gp.frac_cert_sigma = p.fracCertUncert;
-        gp.source_key = p.sourceKey;
-        gp.distance_cm = p.distance / PhysicalUnits::cm;
-        gp.cos_theta = 1.0;  //Make Detector Response sources are on-axis
-        answer.push_back( std::move(gp) );
-      }//for( const MeasuredEffPoint &p : raw->points() )
+      answer = CeeLoUtils::groundingPoints( raw->points() );
 
       if( !answer.empty() )
         return answer;
@@ -395,7 +387,8 @@ MakeMcResponseForDrf::MakeMcResponseForDrf( InterSpec *viewer,
     m_runGeometryKey(),
     m_nodesTotal( 0 ),
     m_priorCumulative(),
-    m_transferAnchors( false )
+    m_transferAnchors( false ),
+    m_nearFieldTotalRun( false )
 {
   assert( m_interspec );
   wApp->useStyleSheet( "InterSpec_resources/MakeMcResponseForDrf.css" );
@@ -1041,38 +1034,7 @@ void MakeMcResponseForDrf::importGeometryFromUpload( const std::string &spool_fi
 
   try
   {
-    const shared_ptr<const string> data = DrfImport::readFile( spool_file );
-    const shared_ptr<const DrfImport::ParsedFile> parsed = DrfImport::parseFile( display_name, data, false );
-    parse_notes = parsed->notes;
-
-    // A DRF that states its shape (a saved geometry, or an attached response's own descriptor).
-    for( const shared_ptr<const DetectorPeakResponse> &drf : parsed->drfs )
-    {
-      geom = drf ? drf->monteCarloGeometry() : nullptr;
-      if( geom )
-      {
-        from_name = drf->name();
-        break;
-      }
-    }//for( const auto &drf : parsed->drfs )
-
-    // A geometry-only file (ANGLE .detx/.outx, GADRAS Detector.dat) has its shape on the seed the
-    //  import would characterize.
-    if( !geom )
-    {
-      //  No companion file is passed, so this can never take the slow .par-grid build (which needs
-      //  its DETECTOR.txt) - hence no DrfImport::isSlow() check or worker thread.
-      const DrfImport::Source src = DrfImport::makeSource( parsed, nullptr, 0 );
-      for( const shared_ptr<const DetectorPeakResponse> &drf : { src.base, src.generic } )
-      {
-        geom = drf ? drf->monteCarloGeometry() : nullptr;
-        if( geom )
-        {
-          from_name = drf->name();
-          break;
-        }
-      }//for( base, generic )
-    }//if( !geom )
+    geom = DrfImport::geometryFromFile( spool_file, display_name, from_name, parse_notes );
   }catch( std::exception &e )
   {
     passMessage( WString::tr("mmr-import-geom-error").arg( Wt::Utils::htmlEncode(display_name) )
@@ -1269,6 +1231,16 @@ void MakeMcResponseForDrf::setOffAxisAnchors( const bool use_off_axis )
   m_anchorAngles->setCurrentIndex( use_off_axis ? 1 : 0 );
   handleOptionChanged();
 }//setOffAxisAnchors(...)
+
+
+void MakeMcResponseForDrf::requireSideBackCoverage()
+{
+  if( m_backCoverage->currentIndex() == 0 )   //None
+  {
+    m_backCoverage->setCurrentIndex( 1 );     //Coarse
+    handleOptionChanged();
+  }
+}//requireSideBackCoverage()
 
 
 void MakeMcResponseForDrf::setChartHidden( const bool hidden )
@@ -1574,7 +1546,7 @@ void MakeMcResponseForDrf::updateResponseChart()
 
   if( !preview )
   {
-    const double a_cm = m_result->transverse_half_extent();
+    const double a_cm = CeeLoUtils::activeFaceRadius( m_result->descriptor );
     preview = make_shared<DetectorPeakResponse>( "preview", "" );
     preview->setIntrinsicEfficiencyFormula( "1.0", 2.0*a_cm*PhysicalUnits::cm,
                     PhysicalUnits::keV, 0.0f, 0.0f,
@@ -1889,6 +1861,8 @@ bool MakeMcResponseForDrf::startGeneration()
   if( m_generating )
     return false;
 
+  m_nearFieldTotalRun = false;
+
   // Whatever the owner's edits currently say - see #setSeedProvider.
   refreshSeedFromProvider();
 
@@ -1979,7 +1953,7 @@ bool MakeMcResponseForDrf::startGeneration()
     m_generating = true;   //handleGenerationFinished clears it, as for the MC methods
     setEditingEnabled( false );
     wApp->enableUpdates( true );
-    WServer::instance()->ioService().boost::asio::io_service::post( worker );
+    boost::asio::post( WServer::instance()->ioService(), worker );
     return true;
   }//if( method == Method::CurveTransfer )
 
@@ -2089,7 +2063,8 @@ bool MakeMcResponseForDrf::startGeneration()
       //  imported grid, k only feeds the consistency figure logged below: attachTotalEfficiency
       //  takes the Monte Carlo's total/FEP ratio, ignoring any grounding.)
       if( response && !ground_pts.empty() )
-        CeeLoUtils::groundResponseToFacePoints( *response, ground_pts, curve_derived );
+        CeeLoUtils::groundResponseToFacePoints( *response, ground_pts, curve_derived,
+                                                CeeLoUtils::measuredPointGroundingOptions() );
 
       // Keep only its total, re-expressed onto the grid, whose FEP stays the file's.
       if( response && grid )
@@ -2138,10 +2113,109 @@ bool MakeMcResponseForDrf::startGeneration()
 
   wApp->enableUpdates( true );
 
-  WServer::instance()->ioService().boost::asio::io_service::post( worker );
+  boost::asio::post( WServer::instance()->ioService(), worker );
 
   return true;
 }//startGeneration()
+
+
+bool MakeMcResponseForDrf::startNearFieldTotal( std::shared_ptr<const ceelo::DetectorResponse> base )
+{
+  // The imported-grid result is the grid itself (see handleGenerationFinished), not a response to
+  //  replace; and an MC grid total is generated fresh, with its near-field table, anyway.
+  if( m_generating || !base || !CeeLoUtils::needsNearFieldTotal( *base )
+      || (selectedMethod() == Method::ImportedGrid) )
+    return false;
+
+  m_nearFieldTotalRun = true;
+  ++m_generationId;
+  const int generation_id = m_generationId;
+
+  // A calibration probe in flight (or waiting) is moot once a run goes.
+  ++m_calibrationId;
+  m_calibrating = false;
+  if( m_calibTimer )
+    m_calibTimer->stop();
+
+  // `m_result` stays: the run only adds to it, and a cancel or failure leaves it as it was.
+
+  ceelo::GenerationOptions opts = generationOptions();   //the precision setting
+  opts.base_seed = 1;  //deterministic, as a generation
+
+  if( m_cancelFlag )
+    m_cancelFlag->store( true );
+  m_cancelFlag = make_shared<std::atomic<bool>>( false );
+  opts.cancel = m_cancelFlag;
+
+  // Progress as for a generation: the worker fills the snapshot, a post repaints on the last node,
+  //  and the timer otherwise.  No node plan to cost, so the prior is a flat ~0.4 s a node (a
+  //  coaxial HPGe on a laptop); the ETA re-scales it from the measured nodes within a few.
+  m_runGeometryKey = base->descriptor.to_xml_string();
+  m_nodesTotal = ceelo::ResponseGenerator::near_field_total_node_count( *base );
+  m_transferAnchors = false;
+  m_priorCumulative.assign( static_cast<size_t>( m_nodesTotal ) + 1, 0.0 );
+  for( size_t i = 1; i < m_priorCumulative.size(); ++i )
+    m_priorCumulative[i] = 0.4 * static_cast<double>( i );
+  m_generationStart = std::chrono::steady_clock::now();
+  m_progressSnapshot = make_shared<McProgressSnapshot>();
+  m_progressSnapshot->nodes_total = m_nodesTotal;
+
+  const string sessionId = wApp->sessionId();
+  const string widgetId = id();
+  const shared_ptr<McProgressSnapshot> snapshot = m_progressSnapshot;
+  opts.node_progress = [sessionId,widgetId,generation_id,snapshot]( const ceelo::NodeProgress &p ){
+    snapshot->nodes_done = p.nodes_done;
+    snapshot->nodes_total = p.nodes_total;
+    snapshot->stage = static_cast<int>( p.stage );
+    if( p.nodes_done < p.nodes_total )
+      return;  //the timer repaints until the last node
+
+    WServer::instance()->post( sessionId, [widgetId,generation_id](){
+      auto *tool = dynamic_cast<MakeMcResponseForDrf *>( wApp->domRoot()->findById(widgetId) );
+      if( tool )
+        tool->updateProgress( generation_id );
+      wApp->triggerUpdate();
+    } );
+  };
+
+  auto worker = [base,opts,sessionId,widgetId,generation_id](){
+    shared_ptr<ceelo::DetectorResponse> response;
+    string errmsg;
+    try
+    {
+      response = CeeLoUtils::withNearFieldTotal( *base, opts );
+    }catch( ceelo::GenerationCancelled & )
+    {
+      errmsg = "cancelled";
+    }catch( std::exception &e )
+    {
+      errmsg = e.what();
+    }
+
+    WServer::instance()->post( sessionId, [widgetId,response,errmsg,generation_id](){
+      auto *tool = dynamic_cast<MakeMcResponseForDrf *>( wApp->domRoot()->findById(widgetId) );
+      if( tool )
+        tool->handleGenerationFinished( response, errmsg, generation_id, nullptr );
+      else
+        wApp->enableUpdates( false );  //balance the enableUpdates(true) below regardless
+      wApp->triggerUpdate();
+    } );
+  };//worker
+
+  m_generate->hide();
+  m_cancelBtn->show();
+  m_progress->setValue( 0.0 );
+  m_progress->show();
+  m_status->setText( WString::tr("mmr-progress-starting").arg( m_nodesTotal ) );
+  m_generating = true;
+  setEditingEnabled( false );
+  m_progressTimer->start();
+
+  wApp->enableUpdates( true );
+  boost::asio::post( WServer::instance()->ioService(), worker );
+
+  return true;
+}//startNearFieldTotal(...)
 
 
 void MakeMcResponseForDrf::cancelGeneration()
@@ -2284,6 +2358,23 @@ ceelo::GenerationOptions MakeMcResponseForDrf::generationOptions() const
     opts.transfer_mode = true;
     opts.n_anchor_angles = (m_anchorAngles->currentIndex() == 0) ? 1 : 3;
   }
+
+  // Over the energies of the measured points the response is corrected to (or of the curve, when the
+  //  detector has no points), as drf_generate_mc_response does - not just CeeLo's default range
+  if( m_seedDrf )
+  {
+    vector<double> energies;
+    const shared_ptr<const MeasuredDrfPoints> points = m_seedDrf->measuredPoints();
+    if( points && !points->empty() )
+    {
+      for( const MeasuredEffPoint &p : points->points() )
+        energies.push_back( p.energy );
+    }else if( m_seedDrf->upperEnergy() > m_seedDrf->lowerEnergy() )
+    {
+      energies = { m_seedDrf->lowerEnergy(), m_seedDrf->upperEnergy() };
+    }
+    CeeLoUtils::coverEnergiesInMonteCarlo( opts, energies );
+  }//if( m_seedDrf )
 
   if( (selectedMethod() == Method::ImportedGrid) && m_gridResponse )
   {
@@ -2429,7 +2520,7 @@ void MakeMcResponseForDrf::startTimeCalibration()
   };//worker
 
   wApp->enableUpdates( true );
-  WServer::instance()->ioService().boost::asio::io_service::post( worker );
+  boost::asio::post( WServer::instance()->ioService(), worker );
 }//startTimeCalibration()
 
 
@@ -2518,6 +2609,9 @@ void MakeMcResponseForDrf::handleGenerationFinished(
     if( grid_mode )
     {
       syncGridResult();  //the grid itself is still there
+    }else if( m_nearFieldTotalRun )
+    {
+      //the response it was adding to is untouched, and still the result
     }else
     {
       m_result.reset();
@@ -2548,7 +2642,10 @@ void MakeMcResponseForDrf::handleGenerationFinished(
   }
 
   const bool grounded = !result->grounding.empty();
-  if( grid_mode )
+  if( m_nearFieldTotalRun )
+  {
+    m_status->setText( WString::tr("mmr-status-nf-total-done") );
+  }else if( grid_mode )
   {
     m_status->setText( WString::tr("mmr-status-grid-total-done") );
   }else if( result->model_transfer.has_value() )
@@ -2561,6 +2658,17 @@ void MakeMcResponseForDrf::handleGenerationFinished(
                     * PhysicalUnits::cm );
     m_status->setText( WString::tr("mmr-status-transfer-done")
                         .arg( min_dist ) );
+  }else if( grounded && !result->grounding.curve_derived && (result->grounding.line_frac_sigma > 0.0) )
+  {
+    // How far the measured lines scatter beyond their own uncertainties, as the grounding found
+    size_t num_aside = 0;
+    for( const ceelo::GroundingPoint &p : result->grounding.points )
+      num_aside += p.scatter_outlier;
+    m_status->setText( WString::tr( num_aside ? "mmr-status-done-grounded-scatter-aside"
+                                              : "mmr-status-done-grounded-scatter" )
+                        .arg( SpecUtils::printCompact( 100.0*result->grounding.line_frac_sigma, 2 ) )
+                        .arg( static_cast<int>(num_aside) )
+                        .arg( static_cast<int>(result->grounding.points.size()) ) );
   }else
   {
     m_status->setText( WString::tr( grounded ? "mmr-status-done-grounded"

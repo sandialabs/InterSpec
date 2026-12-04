@@ -745,6 +745,21 @@ CoarseResolutionType effective_det_type(
 }
 
 
+shared_ptr<const PeakFitDetPrefs> prefs_with_effective_det_type(
+  const shared_ptr<const PeakFitDetPrefs> &prefs,
+  const shared_ptr<const SpecUtils::Measurement> &meas,
+  const shared_ptr<const SpecMeas> &spec )
+{
+  if( prefs && (prefs->m_det_type != CoarseResolutionType::Unknown) )
+    return prefs;
+
+  const shared_ptr<PeakFitDetPrefs> resolved = prefs ? make_shared<PeakFitDetPrefs>( *prefs )
+                                                     : make_shared<PeakFitDetPrefs>();
+  resolved->m_det_type = coarse_det_type( meas, spec );
+  return resolved;
+}//prefs_with_effective_det_type(...)
+
+
 namespace
 {
 /** Lower spectroscopic-extent estimator ("C1"): a resolution-aware, statistically-

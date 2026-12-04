@@ -47,7 +47,7 @@ class InterSpec;
 class LlmToolGui;
 class LlmInterface;
 class LlmConfig;
-class LlmSessionTimer;
+class SessionTimer;
 struct LlmInteraction;
 
 
@@ -400,7 +400,7 @@ private:
   static std::chrono::milliseconds retryDelay( int retryNumber );
 
   // Fires once the wait before a retry is over; null when not waiting.
-  std::unique_ptr<LlmSessionTimer> m_retryTimer;
+  std::unique_ptr<SessionTimer> m_retryTimer;
 
   // Set when every problem has been run; see completed().
   bool m_completed = false;

@@ -212,6 +212,13 @@ namespace WidgetUtils
    */
   void revealAndFocus( Wt::WFormWidget *w );
 
+  /** For a container whose WGridLayout has a resizable row, when built against Wt < 4.13.3: Wt's
+   layout reserves 10px for each row-resize handle but positions with 5px, leaking 5px out of the
+   bottom of the layout (fixed by Wt #14527).  This sets the `wtGetPS` JS member that lets the
+   stretching row absorb it.  Does nothing for newer Wt.
+   */
+  void compensateRowHandleLeak( Wt::WContainerWidget *layoutOwner );
+
 
   /** How #parseLenientDate classified some text. */
   enum class DateParse

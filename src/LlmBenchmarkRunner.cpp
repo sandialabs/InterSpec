@@ -57,9 +57,9 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/LlmConfig.h"
 #include "InterSpec/LlmToolGui.h"
-#include "InterSpec/SimpleDialog.h"
 #include "InterSpec/LlmInterface.h"
-#include "InterSpec/LlmSessionTimer.h"
+#include "InterSpec/SessionTimer.h"
+#include "InterSpec/SimpleDialog.h"
 #include "InterSpec/LlmKnowledgeBase.h"
 #include "InterSpec/SpecMeasManager.h"
 #include "InterSpec/LlmBenchmarkRunner.h"
@@ -1673,7 +1673,7 @@ void LlmBenchmarkRunner::scheduleRetry( const chrono::milliseconds delay, std::f
 
   // The timer is replaced by the next retry, and reset if the run is cancelled, so it never fires
   //  into a run that has moved on.
-  m_retryTimer = std::make_unique<LlmSessionTimer>( [this, resend](){
+  m_retryTimer = std::make_unique<SessionTimer>( [this, resend](){
     if( m_state != State::WaitingToRetry )
       return;
     m_state = State::Idle;

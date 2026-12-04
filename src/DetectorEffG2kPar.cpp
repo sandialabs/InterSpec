@@ -1844,10 +1844,10 @@ std::shared_ptr<DetectorPeakResponse> makeDrf( const ParFile &par, const Detecto
   drf->setDescription( descrip );
   drf->setDrfSource( DetectorPeakResponse::DrfSource::CharacterizationParFile );
 
-  // The crystal sits the endcap-front offset (D7) behind the face - the GADRAS setback convention.  Only
-  //  flat-disk paths read it (the response places the crystal itself); without it they put the
-  //  crystal AT the endcap face.  (setLegacyEfficiencyFromResponse sets the same value.)
-  drf->setDetectorSetback( gd.endcap_front_offset_cm() * PhysicalUnits::cm );
+  // The active crystal face sits the endcap-front offset (D7) plus the front dead layer behind the
+  //  face.  Only flat-disk paths read it (the response places the crystal itself); without it they
+  //  put the crystal AT the endcap face.  (setLegacyEfficiencyFromResponse sets the same value.)
+  drf->setDetectorSetback( CeeLoUtils::activeFaceSetback( gd ) * PhysicalUnits::cm );
 
   // Sample an on-axis far-field legacy curve so the DRF is valid/serializable
   //  even without the CeeLo response (setEfficiencyPoints sets the energy range

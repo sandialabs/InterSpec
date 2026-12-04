@@ -58,12 +58,21 @@ namespace GammaInteractionCalc{ class ShieldScatterAugment; }
  node, so a partner's efficiency is conditional on the primary having escaped from there; the factors are
  full-energy-efficiency weighted averages over the nodes.
 
+ A decay x-ray line (of an electron capture, or an internal conversion, in the source's chain) gets a
+ summing-out factor like a gamma line: each of its vacancy sources is summed out by everything else its decay
+ emits (checked against CeeLo's FullRealization Monte Carlo for Ba-133, Eu-152, I-125 and U-235, HPGe and NaI
+ at 1-2 cm: they agree within that comparison's statistics, about 2% on the strong K lines, |z| at most 1.8).
+ It is found among CeeLo's relaxation lines of its element, which are not the decay data's own x-ray list (see
+ `SourceInput::line_energies`).  X-rays that are not part of a decay - fluorescence of the source material, or
+ of anything else - are not the source's lines, and get no factor.
+
  Not modeled: sums of three or more photons (at most a few percent of a two-photon peak for uranium, but
- up to a fifth of one for a cascade-rich nuclide like Eu-152 touching the detector); summing-out of a line
- that is itself an x-ray (only gammas get a factor, though x-rays are counted as partners); sum peaks of a
- decay whose level scheme CeeLo does not accept (its lines still get summing-out factors, from pairwise
- coincidence data; see `SummingModel::Source::line_complete`); and photons below the energy the detector
- response is characterized from (see `DetectorEfficiencies::lower_energy`), which are taken as not detected.
+ up to a fifth of one for a cascade-rich nuclide like Eu-152 touching the detector); the L x-ray that follows a
+ K x-ray (a summing-out channel of the K x-ray line, a few keV, which an endcap or window normally absorbs);
+ sum peaks of a decay whose level scheme CeeLo does not accept (its gamma lines, and the x-rays of its capture
+ and conversion vacancies, still get summing-out factors, from pairwise coincidence data; see
+ `SummingModel::Source::line_complete`); and photons below the energy the detector response is characterized
+ from (see `DetectorEfficiencies::lower_energy`), which are taken as not detected.
 
  The attenuation enters smoothly except through `A_n`, which is interpolated linearly in a table, so has
  kinks (it is continuous) at the table's atomic numbers and areal densities.
@@ -72,6 +81,13 @@ namespace GammaInteractionCalc{ class ShieldScatterAugment; }
  (`ceelo::SummingOutProgram`); summing-in and coincidence-sum peaks come from the engine's photon-pair table
  (`ceelo::coincidence_sum_pairs`), with the pairs' coincident survival the engine's exact one for pairs of
  level-scheme transitions, and estimated for the rest (see `SummingModel::evaluate`).
+
+ Gammas angularly correlated in the decay data (a2/a4 of their coincidence link) are not independent in
+ direction: a partner removes a line's count with probability eps_tot x g, and a pair sums with its full-energy
+ rate times g, where g = 1 + a2 <P2> + a4 <P4> over the two photons' directions (as CeeLo's engine; see its
+ AngularCorrelation.h).  Those directions are taken as the uniform cone the detector face subtends from the
+ source - the flat-disk model, at the front solid angle - so g goes from the collinear W(0) far away to one at
+ contact (a hemisphere); a geometry-aware response's own (energy-dependent) direction weighting is not used.
 
  Everything is a continuous function of the inputs, and is templated on their type, so it can be evaluated
  inside a Ceres cost function with `ceres::Jet`s.  Units are PhysicalUnits, except energies, which are keV.
@@ -173,7 +189,7 @@ namespace RelActCalcCascade
   };//struct SumRange
 
 
-  /** One source nuclide: the gamma lines to get factors for, and where to look for its sum peaks. */
+  /** One source nuclide: the lines to get factors for, and where to look for its sum peaks. */
   struct SourceInput
   {
     const SandiaDecay::Nuclide *nuclide = nullptr;
@@ -181,7 +197,12 @@ namespace RelActCalcCascade
     /** Age of the nuclide (its progeny are grown in from a pure parent, as RelActCalcAuto ages its lines). */
     double age = 0.0;
 
-    /** Energies (keV) of the gamma lines of this nuclide the caller models. */
+    /** Energies (keV) of the lines of this nuclide the caller models, as SandiaDecay gives them: gammas (and
+     annihilation), and the x-rays of its chain's decays.  An x-ray line stands for the nearest of CeeLo's
+     relaxation lines of the same element (the daughter of a transition that lists it), within 1 keV: the two
+     lists agree to ~0.02 keV for the lines both have, and the decay data's extra weak lines (e.g. K-L1) map to a
+     line of the same shell, whose vacancies - so summing factor - they share.
+     */
     std::vector<double> line_energies;
 
     std::vector<SumRange> sum_ranges;
@@ -194,8 +215,13 @@ namespace RelActCalcCascade
     /** Indices into `SummingModel::energies()` of the two photons (a is the lower energy one). */
     size_t energy_a = 0, energy_b = 0;
 
-    /** Pairs emitted per (current) decay of the source nuclide; includes the angular-correlation factor. */
+    /** Pairs emitted per (current) decay of the source nuclide, without the angular-correlation factor (which
+     depends on the geometry: it is in `SumPairValue`).
+     */
     double weight = 0.0;
+
+    /** The pair's angular-correlation coefficients (two gammas linked in the decay data), else zero. */
+    double a2 = 0.0, a4 = 0.0;
 
     /** P(b emitted | a emitted), and the reverse - without the angular factor. */
     double prob_b_given_a = 0.0, prob_a_given_b = 0.0;
@@ -264,8 +290,9 @@ namespace RelActCalcCascade
   struct SumPairValue
   {
     /** Absolute full-energy efficiency of photon b, averaged over where photon a's detected counts come from,
-     times the probability nothing else of the decay deposits (the pair's coincident survival); and the same
-     with the roles swapped.  A sum peak's counts are then
+     times the probability nothing else of the decay deposits (the pair's coincident survival), times the pair's
+     angular-correlation factor for the geometry; and the same with the roles swapped.  A sum peak's counts are
+     then
 
          (counts of line a per unit yield) * weight * b_given_a  ==  (same for b) * weight * a_given_b
 
@@ -301,9 +328,9 @@ namespace RelActCalcCascade
     {
       SourceInput input;
 
-      /** Whether each line was found among the nuclide's cascade gammas (its factor is 1 if not), and whether
-       its decay branches all have an accepted level scheme (if not, part of its factor uses CeeLo's simpler
-       pairwise form).
+      /** Whether each line was found among the nuclide's cascade gammas or decay x-rays (its factor is 1 if
+       not), and whether its decay branches all have an accepted level scheme (if not, part of its factor uses
+       CeeLo's simpler pairwise form).
        */
       std::vector<char> line_found, line_complete;
 
@@ -312,8 +339,8 @@ namespace RelActCalcCascade
 
       std::vector<SumPeak> sum_peaks;
 
-      /** Summing-out program; its first `input.line_energies.size()` lines are those lines, the rest are
-       gamma members of sum pairs.
+      /** Summing-out program; its first `input.line_energies.size()` lines are those lines (an x-ray at the
+       energy of the CeeLo line it stands for), the rest are gamma members of sum pairs.
        */
       std::shared_ptr<const ceelo::SummingOutProgram> program;
 
@@ -356,8 +383,9 @@ namespace RelActCalcCascade
     /** The front solid angle of a source whose near surface is `distance` from the detector's face: the
      fraction that, times the detector's far-field intrinsic efficiencies, is its absolute efficiency there.
 
-     For a geometry-aware response this is read off the response's own (near-field) total efficiency, at a
-     reference energy; otherwise it is the solid angle of the detector's disk.  A source face that is a disk of
+     For a geometry-aware response this is read off the response's own (near-field) total efficiency - or
+     full-energy efficiency, if it has no total of its own - at a reference energy; otherwise it is the solid
+     angle of the detector's disk.  A source face that is a disk of
      `source_radius` (zero: a point on the detector's axis) sees less of the detector toward its edge; what a
      summing correction then needs is not the mean solid angle `<g>` over the face but `<g^2>/<g>` - a
      coincident partner comes from where the detected photon did - and that is what this returns.
@@ -415,10 +443,15 @@ namespace RelActCalcCascade
 
     std::shared_ptr<const DetectorPeakResponse> m_drf;
 
-    /** For a geometry-aware response: the energy its near-field total efficiency is read at, and its far-field
-     intrinsic total efficiency there (zero if distances are not taken from the response).
+    /** For a geometry-aware response: the energy its near-field efficiency is read at to give a front solid
+     angle, and its far-field intrinsic efficiency there (zero if distances are not taken from the response).
+     The total efficiency when the detector has a total of its own (#m_ref_from_total: TotalEffSource::
+     DetectorResponse - the response's, or the DRF's total-efficiency curve on the response's full-energy
+     efficiency), else the full-energy one: a total from a reference total-to-peak ratio has no near-field
+     behaviour of its own.
      */
-    double m_ref_energy = 0.0, m_ref_total_intrinsic = 0.0;
+    double m_ref_energy = 0.0, m_ref_intrinsic = 0.0;
+    bool m_ref_from_total = false;
 
     /** For a geometry-aware response: how its near-field efficiency, at each of #energies, departs from
      "front solid angle times far-field intrinsic efficiency".  Low-energy photons stop near the crystal's

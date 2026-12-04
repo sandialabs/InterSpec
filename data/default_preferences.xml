@@ -61,4 +61,6 @@
  <pref name="LlmSidePanelPct" type="Integer">33</pref>
  <pref name="LlmSidePanelPct_phone" type="Integer">45</pref>
  <pref name="LlmShowDebugOptions" type="Boolean">false</pref>
+ <!-- Spectrum Manager columns shown (the file name is always shown); see SpectraFileModel::columnKey(...) -->
+ <pref name="SpecMgrColumns" type="String">Title,NumSamples,LiveTime,RealTime,GammaCounts,NeutronCounts,StartTime,NumDets,RidResult,LoadTime</pref>
 </preferences>
