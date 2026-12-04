@@ -963,10 +963,10 @@ InterSpec::InterSpec()
       {
         //The Edge WebView2 doesnt respect the "-webkit-app-region: drag" property, so we will
         //  do a workaround to have wxWidgets capture the mouse when titlebar is clicked on
-        const char* js = "function(el,evt){"
+        const string js = "function(el,evt){"
           // Make sure its left mouse button, and for `m_menuDiv`, make sure element clicked on was not a descendant (like a menu button)
           "if( (evt.button!==0) || (el.id !== evt.target.id)) return;"
-          "window.wx.postMessage('MouseDownInTitleBar');"
+          + wApp->javaScriptClass() + ".StartWindowDrag(evt);" // declared in InterSpecApp.cpp
           "evt.stopPropagation();"
           "evt.preventDefault();"
           "}";
@@ -997,11 +997,17 @@ InterSpec::InterSpec()
 #elif( BUILD_AS_WX_WIDGETS_APP )
         const string js = "function(){window.wx.postMessage('ToggleMaximizeWindow');}";
         maximizeIcon->clicked().connect(js);
-        // None of the below double-click events seem to work
-        appIcon->doubleClicked().connect(js);
-        dragRegion->doubleClicked().connect(js);
-        menuTitle->doubleClicked().connect(js);
-        m_menuDiv->doubleClicked().connect(js);
+        // On Windows none of the below double-click events seem to work (the mouse capture on
+        //  mousedown eats them); on Linux they do, so only the element double-clicked on reacts -
+        //  otherwise the event bubbling up to m_menuDiv would toggle maximization a second time.
+        const string dblclick_js = "function(el,evt){"
+          "if(el.id !== evt.target.id) return;"
+          "window.wx.postMessage('ToggleMaximizeWindow');"
+        "}";
+        appIcon->doubleClicked().connect(dblclick_js);
+        dragRegion->doubleClicked().connect(dblclick_js);
+        menuTitle->doubleClicked().connect(dblclick_js);
+        m_menuDiv->doubleClicked().connect(dblclick_js);
 #endif
       }
       else
@@ -1079,7 +1085,9 @@ InterSpec::InterSpec()
   //  browsers that support it (Chrome 125+, Safari/WKWebView 26+); in others (e.g., the macOS 12-15
   //  WKWebView) it still re-parents a popup into the nearest scrolling panel, which then clips it
   //  (see UnclipSuggestionPopups in js_inline/InterSpec.js).
+#if( WT_VERSION >= 0x040E0000 )
   if( !app->environment().positionAnchorSupported() )
+#endif
   {
     LOAD_JAVASCRIPT(wApp, "src/js_inline/InterSpec.js", "InterSpec", wtjsUnclipSuggestionPopups);
     doJavaScript( "Wt.WT.UnclipSuggestionPopups();" );
@@ -1089,6 +1097,9 @@ InterSpec::InterSpec()
   m_layout->setContentsMargins( 0, 0, 0, 0 );
   m_layout->setHorizontalSpacing( 0 );
   m_layout->setVerticalSpacing( 0 );
+
+  // Wt < 4.13.3 leaks 5px out of the bottom of the layout for the charts/tool-tabs splitter.
+  WidgetUtils::compensateRowHandleLeak( this );
 
   if( m_menuDiv )
     m_layout->addWidget( std::unique_ptr<WWidget>(m_menuDiv), m_layout->rowCount(), 0 );
@@ -1342,9 +1353,11 @@ InterSpec::InterSpec()
 #if( APPLY_OS_COLOR_THEME_FROM_JS && !BUILD_AS_OSX_APP && !BUILD_AS_ELECTRON_APP )
   // Wt reports the browsers preferred color scheme when the session starts, so the dark theme can be
   //  in the first render, instead of switched to once the page asks (see initOsColorThemeChangeDetect()).
+#if( WT_VERSION >= 0x040E0000 )
   const string preferredScheme = app->environment().preferredColorScheme();
   if( !preferredScheme.empty() )
     osThemeChange( preferredScheme );
+#endif
 #endif
 
 #if( APP_MENU_STATELESS_FIX )
@@ -2850,7 +2863,7 @@ void InterSpec::handleRightClick( double energy, double counts,
                       peaks, refLines, detector, det_type, session_id, candidates, updater );
             };
             
-            io.boost::asio::io_service::post( worker );
+            boost::asio::post( io, worker );
           }//if( server )
         }//if( peak && m_rightClickNuclideSuggestMenu )
         
@@ -13291,7 +13304,9 @@ void InterSpec::initOsColorThemeChangeDetect()
   LOAD_JAVASCRIPT(wApp, "src/js_inline/InterSpec.js", "InterSpec", wtjsSetupOsColorThemeChangeJs);
 
   // If Wt got the browsers preferred color scheme at session start, the constructor applies it.
+#if( WT_VERSION >= 0x040E0000 )
   if( wApp->environment().preferredColorScheme().empty() )
+#endif
     doJavaScript( "Wt.WT.DetectOsColorThemeJs('" + id() + "')" );
   doJavaScript( "Wt.WT.SetupOsColorThemeChangeJs('" + id() + "')" );
 }//void initOsColorThemeChangeDetect()
@@ -13624,7 +13639,7 @@ void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
             std::function<void(void)> worker = [drfcopy, userId, sql = worker_sql](){
               DrfSelect::updateLastUsedTimeOrAddToDb( drfcopy, userId, sql );
             };
-            WServer::instance()->ioService().boost::asio::io_service::post( worker );
+            boost::asio::post( WServer::instance()->ioService(), worker );
           }
         }//if( meas->detector() != old_det )
       
@@ -13876,7 +13891,7 @@ void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
         m_preserveCalibWindow->finished().connect( this, [this, propigate_peaks_fcns](){
           deleteEnergyCalPreserveWindow();
           std::shared_ptr<const SpecUtils::Measurement> data = m_spectrum->data();
-          WServer::instance()->ioService().boost::asio::io_service::post( std::bind([=](){ propigate_peaks_fcns(data); }) );
+          boost::asio::post( WServer::instance()->ioService(), std::bind([=](){ propigate_peaks_fcns(data); }) );
         } );
         
         propigate_peaks_fcns = nullptr;
@@ -13891,7 +13906,7 @@ void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
   if( propigate_peaks_fcns )
   {
     std::shared_ptr<const SpecUtils::Measurement> data = m_spectrum->data();
-    WServer::instance()->ioService().boost::asio::io_service::post( std::bind([=](){ propigate_peaks_fcns(data); }) );
+    boost::asio::post( WServer::instance()->ioService(), std::bind([=](){ propigate_peaks_fcns(data); }) );
     propigate_peaks_fcns = nullptr;
   }
   
@@ -14137,7 +14152,7 @@ void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
     std::function<void(void)> worker = [meas, furtherworkers](){
       doFinishupSetSpectrumWork( meas, furtherworkers );
     };
-    WServer::instance()->ioService().boost::asio::io_service::post( worker );
+    boost::asio::post( WServer::instance()->ioService(), worker );
   }//if( meas && furtherworkers.size() )
   
   if( m_mobileBackButton && m_mobileForwardButton )
@@ -15062,7 +15077,7 @@ void InterSpec::checkForDetectorGainMatch( const std::shared_ptr<SpecMeas> &meas
   std::weak_ptr<SpecMeas> weakMeas = meas;
   const std::set<int> samplesCopy = samples;
 
-  server->ioService().boost::asio::io_service::post( [inputs, sessionId, weakMeas, samplesCopy, server](){
+  boost::asio::post( server->ioService(), [inputs, sessionId, weakMeas, samplesCopy, server](){
     // --- worker thread: the CPU-heavy part (match + resolution peak fit) ---
     const GainMatchCalc::DetectorMatchResult result = GainMatchCalc::matchDetectorInputs( inputs );
     if( !result.beneficial )

@@ -40,7 +40,7 @@ if( NOT hasParent )
   add_subdirectory( ${CMAKE_CURRENT_SOURCE_DIR}/../.. ${CMAKE_CURRENT_BINARY_DIR}/LibInterSpec )
 endif( NOT hasParent )
 
-set( sources batch_main.cpp )
+set( sources batch_main.cpp BatchMain.cpp BatchMain.h )
 
 add_executable( InterSpec_batch ${sources} )
 

@@ -10557,7 +10557,7 @@ struct RelActAutoCostFcn
               num_zero_norm_cols += 1;
           }
 
-#if( EIGEN_VERSION_AT_LEAST( 3, 4, 1 ) )
+#if( EIGEN_VERSION_AT_LEAST( 3, 4, 90 ) )
           const Eigen::JacobiSVD<Eigen::MatrixXd,Eigen::ComputeThinV> svd_eq( jacobian_eq );
 #else
           const Eigen::BDCSVD<Eigen::MatrixXd> svd_eq( jacobian_eq, Eigen::ComputeThinV );
@@ -11718,7 +11718,7 @@ struct RelActAutoCostFcn
           }
         }//for( int col = 0; col < jacobian_eq.cols(); ++col )
 
-#if( EIGEN_VERSION_AT_LEAST( 3, 4, 1 ) )
+#if( EIGEN_VERSION_AT_LEAST( 3, 4, 90 ) )
         const Eigen::JacobiSVD<Eigen::MatrixXd,Eigen::ComputeFullV> svd_eq( jacobian_eq );
 #else
         const Eigen::BDCSVD<Eigen::MatrixXd> svd_eq( jacobian_eq, Eigen::ComputeFullV );
@@ -11910,7 +11910,7 @@ struct RelActAutoCostFcn
             // The RAW-spectrum rank (what the Ceres cutoff kept): when raw_rank == num_free the two
             //  computations must agree to ~1e-6 relative (the equilibration algebra is exact); when
             //  raw_rank < rank_kept the difference IS the rescued directions - the point of the change.
-#if( EIGEN_VERSION_AT_LEAST( 3, 4, 1 ) )
+#if( EIGEN_VERSION_AT_LEAST( 3, 4, 90 ) )
             const Eigen::JacobiSVD<Eigen::MatrixXd,Eigen::ComputeThinV> svd_raw( jacobian );
 #else
             const Eigen::BDCSVD<Eigen::MatrixXd> svd_raw( jacobian, Eigen::ComputeThinV );

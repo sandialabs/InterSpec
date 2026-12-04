@@ -2441,7 +2441,7 @@ void ReferencePhotopeakDisplay::updateOtherNucsDisplay()
           Wt::WServer::instance()->post( sessionid, inner_worker );
         };//worker
 
-        Wt::WServer::instance()->ioService().boost::asio::io_service::post( worker );
+        boost::asio::post( Wt::WServer::instance()->ioService(), worker );
         break;
       }//case MoreNuclideInfo::InfoStatus::NotInited:
     }//switch( status )

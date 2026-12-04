@@ -124,7 +124,7 @@ jobs:
       - name: Generate SBOM
         shell: bash
         run: |
-          python3 target/wxWidgets/sbom/make_sbom.py \
+          python3 target/wxwidgets/sbom/make_sbom.py \
             --repo "${GITHUB_WORKSPACE}" \
             --git-sha "${{ github.sha }}" \
             --timestamp "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \

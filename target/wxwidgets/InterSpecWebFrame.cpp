@@ -48,6 +48,10 @@
 #include "wx/filedlg.h"
 #include "wx/wfstream.h"
 
+#if( defined(__WXGTK__) )
+#include <gtk/gtk.h>
+#endif
+
 #ifdef _WIN32
 //#include <wx/mimetype.h>
 #include "wx/msw/registry.h"
@@ -71,6 +75,85 @@
  
 namespace
 {
+#if( defined(__WXGTK__) )
+  /** Whether the window is on an X11 display (else Wayland); avoids <gdk/gdkx.h>, whose X11 macros
+   (None, Status, Bool, ...) clash with other code. */
+  bool is_x11_window( GtkWidget *widget )
+  {
+    GdkDisplay * const display = widget ? gtk_widget_get_display( widget ) : gdk_display_get_default();
+    return display && (g_strcmp0( G_OBJECT_TYPE_NAME( display ), "GdkX11Display" ) == 0);
+  }
+
+
+  /** Hands a move of the window, following the pointer, to the window manager - the only way to
+   move a window on Wayland, and on X11 it gets the window manager's snapping/tiling too.
+
+   Called when the HTML title bar is dragged; does nothing if the left button is no longer down (the
+   message from the page is asynchronous, and X11 window managers would otherwise keep moving the
+   window until the next click).
+   */
+  void begin_window_move( GtkWidget *widget )
+  {
+    GdkWindow * const gdk_win = widget ? gtk_widget_get_window( widget ) : nullptr;
+    GdkSeat * const seat = gdk_win ? gdk_display_get_default_seat( gdk_window_get_display( gdk_win ) ) : nullptr;
+    GdkDevice * const pointer = seat ? gdk_seat_get_pointer( seat ) : nullptr;
+    if( !pointer )
+      return;
+
+    GdkModifierType mask = static_cast<GdkModifierType>( 0 );
+    gdk_window_get_device_position( gdk_win, pointer, nullptr, nullptr, &mask );
+    if( !(mask & GDK_BUTTON1_MASK) )
+    {
+      wxLogMessage( "Not starting window move: button no longer down" );
+      return;
+    }
+
+    // Root coordinates are only used on X11; Wayland uses the serial of the button press.
+    gint root_x = 0, root_y = 0;
+    gdk_device_get_position( pointer, nullptr, &root_x, &root_y );
+
+    gtk_window_begin_move_drag( GTK_WINDOW( widget ), 1, root_x, root_y, gtk_get_current_event_time() );
+  }//void begin_window_move( GtkWidget *widget )
+
+
+  void maximize_after_first_paint( GdkFrameClock *clock, GtkWidget *widget )
+  {
+    g_signal_handlers_disconnect_by_func( clock, reinterpret_cast<gpointer>( &maximize_after_first_paint ), widget );
+    gtk_window_maximize( GTK_WINDOW( widget ) );
+  }
+
+
+  void maximize_on_first_map( GtkWidget *widget, gpointer )
+  {
+    g_signal_handlers_disconnect_by_func( widget, reinterpret_cast<gpointer>( &maximize_on_first_map ), nullptr );
+
+    // GDK commits each frame in its own "after-paint" handler, connected at realization, so ours
+    //  runs once the first frame (at the normal size) has gone to the compositor.
+    GdkWindow * const gdk_win = gtk_widget_get_window( widget );
+    GdkFrameClock * const clock = gdk_win ? gdk_window_get_frame_clock( gdk_win ) : nullptr;
+    if( clock ) //(connect_object: disconnected if the window goes away before its first frame)
+      g_signal_connect_object( clock, "after-paint", G_CALLBACK( &maximize_after_first_paint ), widget, GConnectFlags(0) );
+    else
+      gtk_window_maximize( GTK_WINDOW( widget ) );
+  }
+
+
+  /** Maximizes a not-yet-shown window, once it has been drawn at its normal size.
+
+   A Wayland compositor only learns a window's normal size from a frame drawn at that size; for a
+   window maximized before then, some (e.g., labwc) un-maximize it to full-screen size.  On X11 the
+   window manager knows the size from the X window, so maximizing right away is fine there.
+   */
+  void maximize_when_shown( GtkWidget *widget )
+  {
+    if( is_x11_window( widget ) )
+      gtk_window_maximize( GTK_WINDOW( widget ) );
+    else
+      g_signal_connect( widget, "map", G_CALLBACK( &maximize_on_first_map ), nullptr );
+  }
+#endif //#if( defined(__WXGTK__) )
+
+
 #ifdef _WIN32
   void check_url_association()
   {
@@ -196,8 +279,17 @@ namespace
 }//namespace
 
 
+#if( defined(__WXGTK__) )
+// The box styles add no buttons (we hide the native title bar), but without them wxGTK tells X11
+//  window managers (Motif hints) that the window can't be maximized, minimized, or closed, which
+//  GNOME/mutter and others enforce.
+static const long ns_frame_style = wxRESIZE_BORDER | wxSYSTEM_MENU | wxMINIMIZE_BOX | wxMAXIMIZE_BOX | wxCLOSE_BOX;
+#else
+static const long ns_frame_style = wxRESIZE_BORDER | wxSYSTEM_MENU;
+#endif
+
 InterSpecWebFrame::InterSpecWebFrame(const wxString& input_url, const bool no_restore, const wxString& file_to_open) :
-  wxFrame(NULL, wxID_ANY, "InterSpec", wxDefaultPosition, wxDefaultSize, wxRESIZE_BORDER | wxSYSTEM_MENU),
+  wxFrame(NULL, wxID_ANY, "InterSpec", wxDefaultPosition, wxDefaultSize, ns_frame_style),
   m_url( input_url ),
   m_token( "" ),
   m_dragging_window( false ),
@@ -207,6 +299,23 @@ InterSpecWebFrame::InterSpecWebFrame(const wxString& input_url, const bool no_re
   // set the frame icon
   //SetIcon(wxICON(sample));
   
+#if( defined(__WXGTK__) )
+  // Our frame has no native title bar (the HTML one replaces it).  On Wayland wx gives such a frame
+  //  a hidden GTK header bar, so GTK draws the resize borders and shadow itself (client-side
+  //  decorations); do the same on X11, where window managers otherwise variously add a full native
+  //  title bar (GNOME), or no resize border at all.  Must be done before the window is realized.
+  GtkWindow * const gtk_window = GTK_WINDOW( GetHandle() );
+  if( is_x11_window( GetHandle() ) && !gtk_window_get_titlebar( gtk_window )
+     && !gtk_widget_get_realized( GetHandle() ) )
+  {
+    gtk_window_set_titlebar( gtk_window, gtk_header_bar_new() );
+  }
+
+  // GTK takes the window title from the header bar, whose title is empty, so window lists and
+  //  task bars would show the program name ("interspec"); setting the title sets both.
+  gtk_window_set_title( gtk_window, GetTitle().utf8_str() );
+#endif
+
   m_token = generate_token();
     
   const int add_token_status = InterSpecServer::add_allowed_session_token(m_token.c_str(), InterSpecServer::SessionType::PrimaryAppInstance);
@@ -316,7 +425,12 @@ InterSpecWebFrame::InterSpecWebFrame(const wxString& input_url, const bool no_re
   }
 #endif
 
+#if( defined(__WXGTK__) )
+  // Keep WebKitGTK's own (Linux) user agent: the page uses it to pick platform-specific styling
+  //  and behaviour, e.g. dialog button order.
+#else
   m_browser->SetUserAgent(user_agent);
+#endif
 
   m_browser->Create(this, wxID_ANY, app_url, wxDefaultPosition, wxDefaultSize);
   topsizer->Add(m_browser, wxSizerFlags().Expand().Proportion(1));
@@ -365,7 +479,16 @@ InterSpecWebFrame::InterSpecWebFrame(const wxString& input_url, const bool no_re
   //I'm not sure how/if screen_x and screen_y take into account GetDPIScaleFactor()
   //SetSize(FromDIP(wxSize(0.85*screen_x, 0.85*screen_y)));
   SetSize( wxSize( static_cast<int>(ww), static_cast<int>(wh)) );
+#if( defined(__WXGTK__) )
+  // Wayland doesn't let applications position their windows (the compositor places them).
+  if( is_x11_window( GetHandle() ) )
+    SetPosition( wxPoint(static_cast<int>(wx), static_cast<int>(wy)) );
+
+  if( config->ReadBool( "/WindowMaximized", false ) )
+    maximize_when_shown( GetHandle() );
+#else
   SetPosition( wxPoint(static_cast<int>(wx), static_cast<int>(wy)) );
+#endif
     
   
 #ifdef NDEBUG
@@ -571,16 +694,42 @@ void InterSpecWebFrame::handleOnClose(wxCloseEvent& event)
   // We'll save the window position so the next time we open a window 
   //  it will be in same pos/size.
   const wxPoint win_pos = GetPosition();
+#if( defined(__WXGTK__) )
+  // GetSize() can include the border/shadow of the client-side decorations (always on X11, where wx
+  //  doesn't know about the ones we enable - see constructor; on Wayland with wx 3.3), while the
+  //  SetSize() in the constructor, before they are known, sets GTK's size without them - so the
+  //  window would grow on every relaunch.  Save the size in GTK's own terms instead.
+  wxSize win_size;
+  gtk_window_get_size( GTK_WINDOW( GetHandle() ), &win_size.x, &win_size.y );
+#else
   const wxSize win_size = GetSize();
+#endif
 
-  wxLogMessage("On window close: pos {%i,%i}, and size: {%i,%i}", 
+  wxLogMessage("On window close: pos {%i,%i}, and size: {%i,%i}",
     win_pos.x, win_pos.y, win_size.x, win_size.y );
 
   wxConfigBase* config = wxConfigBase::Get(true);
+#if( defined(__WXGTK__) )
+  // Keep the un-maximized geometry, so restoring from maximized after a relaunch gives a normal
+  //  window; on Wayland the position isn't known (or settable) by the application.
+  const bool is_max = IsMaximized();
+  config->Write( "/WindowMaximized", is_max );
+  if( !is_max )
+  {
+    config->Write("/WindowWidth", static_cast<long>(win_size.x));
+    config->Write("/WindowHeight", static_cast<long>(win_size.y));
+    if( is_x11_window( GetHandle() ) )
+    {
+      config->Write("/WindowX", static_cast<long>(win_pos.x));
+      config->Write("/WindowY", static_cast<long>(win_pos.y));
+    }
+  }//if( !is_max )
+#else
   config->Write("/WindowWidth", static_cast<long>(win_size.x));
   config->Write("/WindowHeight", static_cast<long>(win_size.y));
   config->Write("/WindowX", static_cast<long>(win_pos.x));
   config->Write("/WindowY", static_cast<long>(win_pos.y));
+#endif
   config->Flush();
 
   auto app = dynamic_cast<InterSpecWxApp*>(wxApp::GetInstance());
@@ -588,6 +737,11 @@ void InterSpecWebFrame::handleOnClose(wxCloseEvent& event)
     app->handle_frame_closing(this);
 
   Destroy();
+
+  // Destroy() only queues the deletion (and with it, exiting once the last window is gone) for the
+  //  next idle processing - which wxGTK runs only after some GTK event arrives; when closed from
+  //  the page (our title bar, or `--test-load`) none may, leaving a windowless process behind.
+  wxWakeUpIdle();
 }//OnClose
 
 
@@ -630,8 +784,8 @@ void InterSpecWebFrame::handleWindowMaximizeChange(wxMaximizeEvent& evt)
 {
   evt.Skip();
 
+  // wx only sends this when the window becomes maximized; restoring is caught in handleWinowSizeChange()
   const bool isMax = IsMaximized();
-  assert(isMax == true);
 
   m_currently_maximized = isMax;
   wxLogMessage("Screen maximized changed; max=%s", isMax ? "true" : "false");
@@ -948,6 +1102,12 @@ void InterSpecWebFrame::OnScriptMessage(wxWebViewEvent& evt)
   {
     wxConfigBase* config = wxConfigBase::Get(true);
     config->Write("/NumLoadAttempts", 0);
+    config->Flush(); // (a wxFileConfig, on Linux, only writes on Flush) so a later crash isn't counted
+
+    // A window maximized before its page loaded (restored from last time) shows the page's default
+    //  "maximize" title-bar button; switch it to "restore".
+    if( IsMaximized() )
+      m_browser->RunScriptAsync( "if(Wt.WT.TitleBarChangeMaximized) Wt.WT.TitleBarChangeMaximized(true);" );
 
 #ifdef _WIN32
     check_url_association();
@@ -983,6 +1143,11 @@ void InterSpecWebFrame::OnScriptMessage(wxWebViewEvent& evt)
   else if (msg == "MouseDownInTitleBar")
   {
     wxLogMessage("MouseDownInTitleBar");
+#if( defined(__WXGTK__) )
+    // The page only sends this once the pointer has moved a few pixels with the button down
+    //  (see InterSpecApp's StartWindowDrag JS), so clicks and double-clicks aren't affected.
+    begin_window_move( GetHandle() );
+#else
     CaptureMouse();
     m_dragging_window = true;
     const wxPoint pos = wxGetMousePosition();
@@ -990,6 +1155,7 @@ void InterSpecWebFrame::OnScriptMessage(wxWebViewEvent& evt)
     const int dx = pos.x - origin.x;
     const int dy = pos.y - origin.y;
     m_mouse_down_pos = wxPoint(dx, dy);
+#endif
   }
   else if (msg.StartsWith("DownloadUrl:") || msg.StartsWith("OpenExternal:"))
   {
@@ -1100,6 +1266,17 @@ void InterSpecWebFrame::OnError(wxWebViewEvent& evt)
   wxLogMessage( "%s", message );
 
   auto app = dynamic_cast<InterSpecWxApp *>(wxApp::GetInstance());
+
+#if( defined(__WXGTK__) )
+  // WebKitGTK reports loads we vetoed in OnNavigationRequest (e.g. Ctrl-R) as cancelled.
+  if( evt.GetInt() == wxWEBVIEW_NAV_ERR_USER_CANCELLED )
+    return;
+#endif
+
+  // A modal dialog would hang a headless `--test-load` run; end it with a failure code instead.
+  if( app && app->fail_test_load( message.utf8_string() ) )
+    return;
+
   wxMessageDialog dialog( app->GetTopWindow(), "Error", "WebView Error", wxOK | wxICON_ERROR | wxSTAY_ON_TOP );
   dialog.SetExtendedMessage( message );
   dialog.ShowModal();

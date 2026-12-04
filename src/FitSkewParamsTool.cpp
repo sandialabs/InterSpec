@@ -31,7 +31,8 @@
 #include <algorithm>
 #include <functional>
 
-#include <boost/asio/io_service.hpp>
+#include <boost/asio/post.hpp>
+#include <boost/asio/io_context.hpp>
 
 #include <Wt/WText.h>
 #include <Wt/WLabel.h>
@@ -742,7 +743,7 @@ void FitSkewParamsTool::doFit()
   const string thisid = id();
 
   // Run fit in background thread
-  server->ioService().boost::asio::io_service::post( std::bind( [=](){
+  boost::asio::post( server->ioService(), std::bind( [=](){
     if( cancelFlag->load() )
       return;
 

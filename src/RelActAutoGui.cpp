@@ -7010,7 +7010,7 @@ void RelActAutoGui::startUpdatingCalculation()
   
   m_calc_started.emit();
   
-  WServer::instance()->ioService().boost::asio::io_service::post( worker );
+  boost::asio::post( WServer::instance()->ioService(), worker );
 }//void startUpdatingCalculation()
 
 

@@ -425,7 +425,7 @@ public:
   //  last session with the spectrum.
   //The mutex and bool ptr are to avoid a race condition when this function is
   //  called from outside the event loop
-  //  (e.g. WServer::instance()->ioService().boost::asio::io_service::post(...) ),
+  //  (e.g. boost::asio::post( WServer::instance()->ioService(), ...) ),
   //  where the WApplication could get terminated while the function is executing.
   //  The bool indicates if SpecMeasManager has destructed, and if not the mutex
   //  will keep it from destructing.

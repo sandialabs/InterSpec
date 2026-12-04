@@ -39,7 +39,9 @@ if(BUILD_VOIGT_EXAMPLE)
     target_include_directories(voigt_example PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 endif()
 
-# Installation (optional)
+# Installation (optional) - only when built on its own; as a subproject (e.g. of InterSpec) these
+#  would otherwise land headers and a static library in the parent's install prefix.
+if( CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR )
 install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/
     DESTINATION include
     FILES_MATCHING PATTERN "*.hpp"
@@ -59,3 +61,4 @@ install(TARGETS VoigtDistribution
     RUNTIME DESTINATION bin
     INCLUDES DESTINATION include
 )
+endif( CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR )

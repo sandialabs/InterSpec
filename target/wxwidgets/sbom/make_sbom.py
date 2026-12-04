@@ -201,7 +201,7 @@ def main(argv):
       for p in problems:
         sys.stderr.write("  - {0}\n".format(p))
       sys.stderr.write(
-          "\nUpdate target/wxWidgets/sbom/components.json to match, then re-run.\n")
+          "\nUpdate target/wxwidgets/sbom/components.json to match, then re-run.\n")
       return 1
     sys.stdout.write("SBOM component list OK ({0} components).\n".format(len(load_components())))
     return 0

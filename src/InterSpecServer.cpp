@@ -392,13 +392,13 @@ namespace InterSpecServer
       //  to wait to access the database.
       //  Using the minimized coincidence version of sandia.decay.xml increases parse time
       //  by about 170 ms.
-      ns_server->ioService().boost::asio::io_service::post( [](){
+      boost::asio::post( ns_server->ioService(), [](){
         DecayDataBaseServer::initialize();
         MaterialDB::initialize();
       } );
 
       // Checking for available languages probably doesnt take too long, but lets do it now anyway.
-      ns_server->ioService().boost::asio::io_service::post( [](){
+      boost::asio::post( ns_server->ioService(), [](){
         InterSpecApp::languagesAvailable();
       } );
       
@@ -548,7 +548,7 @@ void startWebServer( string name,
       
     
   // See remarks in startServer() on performance and reason for this next call
-  ns_server->ioService().boost::asio::io_service::post( [](){
+  boost::asio::post( ns_server->ioService(), [](){
     DecayDataBaseServer::initialize();
     MaterialDB::initialize();
 
@@ -563,7 +563,7 @@ void startWebServer( string name,
   } );
 
   // Checking for available languages probably doesnt take too long, but lets do it now anyway.
-  ns_server->ioService().boost::asio::io_service::post( [](){
+  boost::asio::post( ns_server->ioService(), [](){
     InterSpecApp::languagesAvailable();
   } );
       

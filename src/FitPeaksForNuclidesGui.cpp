@@ -1329,7 +1329,7 @@ void FitPeaksAdvancedWidget::startComputation()
     }
   };
 
-  WServer::instance()->ioService().boost::asio::io_service::post( worker );
+  boost::asio::post( WServer::instance()->ioService(), worker );
 }
 
 void FitPeaksAdvancedWidget::updateFromResult( std::shared_ptr<FitPeaksForNuclides::PeakFitResult> result,

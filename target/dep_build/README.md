@@ -56,6 +56,25 @@ ln -s ../external_libs/SpecUtils/d3_resources ./external_libs/
 ```
 
 
+### Boost libraries
+Most of Boost is header-only; of its compiled libraries, these are used:
+- InterSpec: `thread`, `filesystem`, `program_options`, `random`, `date_time` and `regex` (the last two are
+  header-only now, but CMake still looks for their placeholder libraries)
+- Wt: `program_options` and `thread`
+- The unit tests: `test` (Boost.Test)
+- Pulled in by the above: `atomic`, `chrono` and `system` (`system` is a placeholder library, removed in
+  Boost 1.89)
+
+The scripts skip `log` and `wave`, the largest unused ones.  These are also unused, so could be skipped
+the same way (`--without-<name>` to `b2`), but are still built:
+`locale` (only its header-only UTF conversion is used), `iostreams` (only with
+`ALLOW_SAVE_TO_DB_COMPRESSION`, which is off), `serialization`, `json`, `url`, `graph`, `fiber`,
+`context`, `coroutine`, `contract`, `type_erasure`, `timer`, `container`, `exception`, `nowide`,
+`stacktrace`, `cobalt`, and `math` (only its compiled C99/TR1 functions; its headers install either way).
+If any of these turns out to be a dependency of a library that is used, linking InterSpec or Wt fails, so
+check a full build after skipping more.
+
+
 
 # Building on Windows
 You will need to install Visual Studio 2022, or 2019 may work to.
@@ -171,3 +190,29 @@ npm run package-linux
 # (note: you may need to upgrade to a newer version of npm and/or nodejs to
 #        use latest versions of electron)
 ```
+
+### Linux desktop app (wxWidgets)
+The wxWidgets desktop app (`target/wxwidgets`) shows InterSpec in the system's WebKitGTK, so it needs
+GTK 3 and WebKitGTK (`webkit2gtk-4.1`, or `webkit2gtk-4.0` on RHEL 8/9) at run time.
+
+To build it against your distribution's packages (Boost, Eigen, Ceres, zlib or zlib-ng-compat, wxGTK,
+WebKitGTK), use [build_with_system_packages.sh](../wxwidgets/linux/build_with_system_packages.sh); it
+also builds Wt, which distributions don't package in a usable version:
+```bash
+cd /path/to/InterSpec
+# --install-packages: installs the distribution packages first, with sudo (dnf, apt, zypper or pacman)
+# --desktop: adds InterSpec to your applications menu (~/.local/share)
+./target/wxwidgets/linux/build_with_system_packages.sh --install-packages --desktop
+
+# InterSpec is now installed in ~/.local/opt/InterSpec (change with --prefix); run it with:
+~/.local/opt/InterSpec/interspec
+```
+See the top of the script for its other options (e.g., `--jobs`, if the compiler runs out of memory).
+This has been tested on Fedora; the package lists for Debian/Ubuntu, openSUSE and Arch have not been.
+The result uses your system's shared libraries, so rebuild it after a distribution upgrade changes
+their versions.
+
+The portable packages (tar.gz, AppImage, DEB, RPM - what releases are) are built in a container by
+[build_linux_wx_from_container.sh](../wxwidgets/linux/build_linux_wx_from_container.sh); see the
+comments at its top, and [target/wxwidgets/linux/test/README.md](../wxwidgets/linux/test/README.md) for
+doing that with podman or docker (including on macOS).

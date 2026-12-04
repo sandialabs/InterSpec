@@ -696,9 +696,15 @@ void CGPaintDevice::updateFont( const WFont &font )
 }//updateFont(...)
 
 
+#if( WT_VERSION >= 0x040D0000 )
 void CGPaintDevice::drawText( const WRectF &rect, WFlags<AlignmentFlag> flags,
                                TextFlag textFlag, const WTextF &text,
                                const WPointF *clipPoint )
+#else
+void CGPaintDevice::drawText( const WRectF &rect, WFlags<AlignmentFlag> flags,
+                               TextFlag textFlag, const WString &text,
+                               const WPointF *clipPoint )
+#endif
 {
   // Clip-point check: if a clip point is provided and is outside the clip path, skip
   if( clipPoint && m_painter && !m_painter->clipPath().isEmpty() )
@@ -711,7 +717,11 @@ void CGPaintDevice::drawText( const WRectF &rect, WFlags<AlignmentFlag> flags,
   if( !m_ctFont )
     return;
 
+#if( WT_VERSION >= 0x040D0000 )
   const std::string utf8 = text.text().toUTF8();
+#else
+  const std::string utf8 = text.toUTF8();
+#endif
   if( utf8.empty() )
     return;
 

@@ -812,7 +812,9 @@ void MakeDrfChart::updateColorTheme( std::shared_ptr<const ColorTheme> theme )
   else
     m_textPen = WPen( theme->spectrumAxisLines );
   setTextPen( m_textPen );
+#if( WT_VERSION >= 0x040E0000 )
   setLegendStyle( legendFont(), legendBorder(), legendBackground(), m_textPen.color() );
+#endif //Before Wt 4.14 the legend text is always black
   if( m_stripHeight > 0.0 )  //the strip draws the energy labels; see prepareLayout()
     axis(Chart::Axis::X).setTextPen( WPen( WColor(0, 0, 0, 0) ) );
   

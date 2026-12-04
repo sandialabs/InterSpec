@@ -41,7 +41,7 @@ jobs:
       # versions (target/patches/dep_build_msvc2022.bat) or a listed submodule/vendored path.
       - name: Validate SBOM component list
         shell: pwsh
-        run: python "${{ github.workspace }}/target/wxWidgets/sbom/make_sbom.py" --check --repo "${{ github.workspace }}"
+        run: python "${{ github.workspace }}/target/wxwidgets/sbom/make_sbom.py" --check --repo "${{ github.workspace }}"
 
       - name: Cache wxWidgets config/build
         id: cache-wx-build
@@ -63,7 +63,7 @@ jobs:
           #cmake -DInterSpec_FETCH_DEPENDENCIES=OFF -DCMAKE_INSTALL_PREFIX=InterSpec_app_${{runner.os}}_WebView_latest -DCMAKE_PREFIX_PATH="${{runner.temp}}\install" -DNO_CMAKE_SYSTEM_PATH=ON -DCMAKE_FIND_USE_CMAKE_SYSTEM_PATH=OFF -DCMAKE_C_COMPILER_LAUNCHER=sccache "${{github.workspace}}/target/wxwidgets"
           $prefix = "${{runner.temp}}/install"
           $install_dir = "InterSpec_app_Windows_WebView_latest"
-          cmake -DInterSpec_FETCH_DEPENDENCIES=OFF -DUSE_LEAFLET_MAP=ON -DLEAFLET_MAPS_KEY="$env:LEAFLET_KEY" -DUSE_REMOTE_RID=ON -DUSE_REL_ACT_TOOL=ON -DUSE_DETECTION_LIMIT_TOOL=ON -DUSE_LLM_INTERFACE=ON -DCMAKE_INSTALL_PREFIX="$install_dir" -DCMAKE_PREFIX_PATH="${{runner.temp}}\install" -DNO_CMAKE_SYSTEM_PATH=ON -DCMAKE_FIND_USE_CMAKE_SYSTEM_PATH=OFF -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DwxWidgets_ROOT_DIR="$prefix" -DwxWidgets_LIB_DIR="$prefix/lib/vc_x64_lib" -DwxWidgets_CONFIGURATION="msw" -DCMAKE_BUILD_TYPE="Release" -DCMAKE_CONFIGURATION_TYPES="Release" -DCMAKE_CONFIGURATION_TYPES="Release" -G "Ninja" "${{github.workspace}}/target/wxWidgets"
+          cmake -DInterSpec_FETCH_DEPENDENCIES=OFF -DUSE_LEAFLET_MAP=ON -DLEAFLET_MAPS_KEY="$env:LEAFLET_KEY" -DUSE_REMOTE_RID=ON -DUSE_REL_ACT_TOOL=ON -DUSE_DETECTION_LIMIT_TOOL=ON -DUSE_LLM_INTERFACE=ON -DCMAKE_INSTALL_PREFIX="$install_dir" -DCMAKE_PREFIX_PATH="${{runner.temp}}\install" -DNO_CMAKE_SYSTEM_PATH=ON -DCMAKE_FIND_USE_CMAKE_SYSTEM_PATH=OFF -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DwxWidgets_ROOT_DIR="$prefix" -DwxWidgets_LIB_DIR="$prefix/lib/vc_x64_lib" -DwxWidgets_CONFIGURATION="msw" -DCMAKE_BUILD_TYPE="Release" -DCMAKE_CONFIGURATION_TYPES="Release" -DCMAKE_CONFIGURATION_TYPES="Release" -G "Ninja" "${{github.workspace}}/target/wxwidgets"
 
 # The build -j1 is needed for debug builds to avoid error  "fatal error C1041: cannot open program database...", which I think is happening, not because of the "/FS" flag, but because of multiple targets sharing an intermediate directory - maybe
       - name: wxWidgets app build
@@ -81,7 +81,7 @@ jobs:
           echo "The Edge browser runtime is required to be installed to run; this will typically already be installed on Windows 10, and may be installed on Windows 7, but this hasnt been tested." >> $notes
           # Generate a CycloneDX SBOM into the install dir so it ships inside the .zip (and the
           # uploaded install-dir artifact), and thus flows to the "Development Build" release.
-          python "${{ github.workspace }}/target/wxWidgets/sbom/make_sbom.py" `
+          python "${{ github.workspace }}/target/wxwidgets/sbom/make_sbom.py" `
             --repo "${{ github.workspace }}" `
             --git-sha "${{ github.sha }}" `
             --timestamp "$(Get-Date -AsUTC -Format o)" `
@@ -372,7 +372,7 @@ jobs:
         shell: bash
         working-directory: ${{ github.workspace }}/InterSpec_code
         run: |
-          python3 target/wxWidgets/sbom/make_sbom.py \
+          python3 target/wxwidgets/sbom/make_sbom.py \
             --repo "$PWD" \
             --git-sha "${{ github.sha }}" \
             --timestamp "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \

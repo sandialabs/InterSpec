@@ -917,7 +917,7 @@ void MakeFwhmForDrf::startAutomatedPeakSearch()
   std::shared_ptr<const std::atomic<bool>> cancel_flag
     = foreground_meas ? foreground_meas->peak_search_cancel_flag() : nullptr;
 
-  server->ioService().boost::asio::io_service::post( std::bind( [=](){
+  boost::asio::post( server->ioService(), std::bind( [=](){
     // The callback MUST be posted on every path out of here (see `search_error`) - if it isnt,
     //  `m_currently_searching` never gets cleared, and the tool is stuck showing the "searching"
     //  message for the rest of the session.
