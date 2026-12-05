@@ -54,7 +54,9 @@
   <message id="ssd-cb-atten-for-air">Attenuate for air</message>
   <message id="ssd-tt-atten-for-air">When checked attenuation due to air between the source, or outer shielding, and detector will be accounted for in the calculations.</message>
   <message id="ssd-cb-sub-back-peaks">Subtract background peaks</message>
-  <message id="ssd-tt-sub-back-peaks">This forces the isotopes of a element to all be the same age in the fit.</message>
+  <message id="ssd-tt-sub-back-peaks">When checked, the area of any background peak within one sigma of a foreground
+    peak is subtracted from that foreground peak, after scaling the background to the foreground (using the
+    background's display scale factor, or else the ratio of live times).</message>
   <message id="ssd-cb-same-el-same-age">Same Z same age</message>
   <message id="ssd-tt-same-el-same-age">Enforce isotopes for the same element should all have the same age.</message>
   <message id="ssd-cb-corr-for-decay">Correct for decay during meas.</message>

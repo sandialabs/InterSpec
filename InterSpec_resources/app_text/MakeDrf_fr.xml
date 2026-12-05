@@ -27,7 +27,7 @@
     de modifier la distance de détection pour mettre à l'échelle pour 1/r².<br />
     <br />
     Géométrie fixe : lorsque la géométrie et la distance des données de caractérisation correspondent aux mesures,
-    et que vous souhaiterez calculer l'activité totale de la source (par ex. bécher de Marinelli).\n
+    et que vous souhaiterez calculer l'activité totale de la source (par ex. bécher de Marinelli).<br />
     <br />
     Fixe par cm² : similaire à l'activité totale, mais lorsque les données d'étalonnage et les mesures sont
     pour la contamination de surface, avec des valeurs données par centimètre carré.<br />

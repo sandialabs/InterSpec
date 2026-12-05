@@ -31,7 +31,7 @@
     alterar distância de detecção para escalar por 1/r2.<br />
     <br />
     Geometria Fixa: Para quando geometria e distância de dados de caracterização correspondem às medições,
-    e você desejará calcular atividade total da fonte (ex. béquer Marinelli).\n
+    e você desejará calcular atividade total da fonte (ex. béquer Marinelli).<br />
     <br />
     Fixa por cm2: similar à atividade total, mas quando dados de calibração e medições são
     para contaminação de superfície, com valores dados por centímetro quadrado.<br />

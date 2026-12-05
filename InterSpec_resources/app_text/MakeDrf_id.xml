@@ -31,7 +31,7 @@
     mengubah jarak deteksi untuk menskalakan 1/r2.<br />
     <br />
     Geometri Tetap: Untuk ketika geometri data karakterisasi dan jarak sesuai dengan pengukuran,
-    dan Anda ingin menghitung aktivitas total sumber (mis. Marinelli beaker).\n
+    dan Anda ingin menghitung aktivitas total sumber (mis. Marinelli beaker).<br />
     <br />
     Tetap per cm2: mirip dengan aktivitas total, tetapi ketika data kalibrasi dan pengukuran adalah
     untuk kontaminasi permukaan, dengan nilai yang diberikan per sentimeter persegi.<br />

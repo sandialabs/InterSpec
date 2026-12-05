@@ -31,7 +31,7 @@
     a detektálási távolság megváltoztatását 1/r2 skálázáshoz.<br />
     <br />
     Fix geometria: Amikor a karakterizációs adatok geometriája és távolsága megegyezik a mérésekkel,
-    és ki akarja számítani a forrás teljes aktivitását (pl. Marinelli pohár).\n
+    és ki akarja számítani a forrás teljes aktivitását (pl. Marinelli pohár).<br />
     <br />
     Fix per cm2: hasonló a teljes aktivitáshoz, de amikor a kalibrációs adatok és mérések
     felületi szennyeződésre vonatkoznak, négyzetcentiméterenként megadott értékekkel.<br />

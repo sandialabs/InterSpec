@@ -31,7 +31,7 @@
     cambiar distancia de detección para escalar por 1/r2.<br />
     <br />
     Geometría fija: Para cuando la geometría y distancia de datos de caracterización coincide con mediciones,
-    y querrá calcular actividad total de la fuente (ej. vaso Marinelli).\n
+    y querrá calcular actividad total de la fuente (ej. vaso Marinelli).<br />
     <br />
     Fijo por cm2: similar a actividad total, pero cuando datos de calibración y mediciones son
     para contaminación superficial, con valores dados por centímetro cuadrado.<br />
