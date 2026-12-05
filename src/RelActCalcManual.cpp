@@ -4719,7 +4719,10 @@ void RelEffSolution::print_html_report( ostream &output_html_file,
     SpecUtils::ireplace_all( val, ">", "&gt;" );
     SpecUtils::ireplace_all( val, "'", "&#39;" );
     SpecUtils::ireplace_all( val, "\"", "&quot;" );
+    SpecUtils::ireplace_all( val, "$", "&#36;" );  // so "${...}" isn't a template placeholder
   };
+  
+  html_sanitize( spectrum_title );  // goes into the page text and <title>
   
   results_html << "</div>\n";
   
@@ -4981,8 +4984,6 @@ void RelEffSolution::print_html_report( ostream &output_html_file,
     
     SpecUtils::ireplace_all( html, "${SPECTRUM_CHART_DIV}",
                             "<div id=\"specchart\" style=\"height: 30vw; flex: 1 2; overflow: hidden;\" class=\"SpecChart\"></div>" );
-    SpecUtils::ireplace_all( html, "${SPECTRUM_CHART_INIT_JS}", set_js_str.str().c_str() );
-    
     
     const string spectrum_chart_d3_js = load_file_contents( "SpectrumChartD3.js" );
     const string spectrum_chart_d3_css = load_file_contents( "SpectrumChartD3.css" );
@@ -4992,6 +4993,9 @@ void RelEffSolution::print_html_report( ostream &output_html_file,
     
     SpecUtils::ireplace_all( html, "${CHART_SPACER_LEFT}", "" );
     SpecUtils::ireplace_all( html, "${CHART_SPACER_RIGHT}", "" );
+    
+    // Last, so placeholder text in a spectrum title isn't substituted
+    SpecUtils::ireplace_all( html, "${SPECTRUM_CHART_INIT_JS}", set_js_str.str().c_str() );
   }else
   {
     SpecUtils::ireplace_all( html, "${SPECTRUM_CHART_DIV}", "" );

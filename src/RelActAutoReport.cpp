@@ -172,7 +172,7 @@ namespace RelActAutoReport
 
 void html_sanitize( string &val )
 {
-  // Same set of escapes as the legacy print_html_report's local lambda.
+  // The legacy print_html_report's escapes, less its `$` one: inja has no `${...}` placeholders.
   SpecUtils::ireplace_all( val, "&", "&amp;" );
   SpecUtils::ireplace_all( val, "<", "&lt;" );
   SpecUtils::ireplace_all( val, ">", "&gt;" );

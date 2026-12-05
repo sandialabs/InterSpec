@@ -2,7 +2,7 @@
 <html>
 <head>
     <meta charset="UTF-8" />
-    <title>{{ options.spectrum_title }}</title>
+    <title>{{ safe_html(options.spectrum_title) }}</title>
 
     <script>
 {{ assets.D3_JS }}
@@ -128,7 +128,7 @@
 </head>
 
 <body>
-    <h1 class="title">{{ options.spectrum_title }}</h1>
+    <h1 class="title">{{ safe_html(options.spectrum_title) }}</h1>
 
     <div id="chartsdiv" style="display: flex; flex-direction: row; justify-content: space-around; overflow: none;">
 {% if not spectrum_chart.have_spectrum %}

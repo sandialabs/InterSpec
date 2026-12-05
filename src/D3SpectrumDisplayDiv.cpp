@@ -110,6 +110,17 @@ namespace
   {
     return "if(" + jsgraph + "){" + jsgraph + statement + "}";
   }//std::string chart_js_if_built(...)
+
+
+  /** The `var data_<id> = {...};` that `D3SpectrumExport::write_and_set_data_for_chart(...)` writes,
+   without the `spec_chart_<id>.setData(...)` call it ends with; empty if that call is not there.
+   Searches from the end, as a spectrum title can contain the same text.
+   */
+  std::string chart_data_js( const std::string &js, const std::string &div_id )
+  {
+    const size_t index = js.rfind( "spec_chart_" + div_id + ".setData(" );
+    return (index == std::string::npos) ? std::string() : js.substr( 0, index );
+  }//std::string chart_data_js(...)
   
   /** A right-click popup menu that is owned by the widget that pops it up.
 
@@ -1948,16 +1959,18 @@ void D3SpectrumDisplayDiv::renderForegroundToClient()
     
     // Set the data on the JS side
     if ( D3SpectrumExport::write_and_set_data_for_chart(ostr, id(), measurements) ) {
-      string data = ostr.str();
-      size_t index = data.find( "spec_chart_" );
-      data = data.substr( 0, index );
-      js = data + m_jsgraph + ".setSpectrumData(data_" + id() + ", " + resetDomain + ", 'FOREGROUND', 0, 1 );";
+      const string data = chart_data_js( ostr.str(), id() );
+      if( !data.empty() )
+        js = data + m_jsgraph + ".setSpectrumData(data_" + id() + ", " + resetDomain + ", 'FOREGROUND', 0, 1 );";
     }
   } else {
     //js = m_jsgraph + ".removeSpectrumDataByType(" + resetDomain + ", 'FOREGROUND' );";
     js = m_jsgraph + ".setData(null,true);";
   }//if ( data_hist ) / else
   
+  
+  if( js.empty() )
+    return;
   
   if( isRendered() )
     doJavaScript( js );
@@ -2017,10 +2030,9 @@ void D3SpectrumDisplayDiv::renderMultiSpectraToClient()
     std::ostringstream ostr;
     if( D3SpectrumExport::write_and_set_data_for_chart( ostr, id(), measurements ) )
     {
-      string data = ostr.str();
-      const size_t index = data.find( "spec_chart_" );
-      data = data.substr( 0, index );
-      js = data + m_jsgraph + ".setData(data_" + id() + ", " + resetDomain + ");";
+      const string data = chart_data_js( ostr.str(), id() );
+      if( !data.empty() )
+        js = data + m_jsgraph + ".setData(data_" + id() + ", " + resetDomain + ");";
     }
   }//if( m_multiSpectra.empty() ) / else
 
@@ -2065,14 +2077,16 @@ void D3SpectrumDisplayDiv::renderBackgroundToClient()
     
     // Set the data on the JS side
     if ( D3SpectrumExport::write_and_set_data_for_chart(ostr, id(), measurements) ) {
-      string data = ostr.str();
-      size_t index = data.find( "spec_chart_" );
-      data = data.substr( 0, index );
-      js = data + m_jsgraph + ".setSpectrumData(data_" + id() + ", false, 'BACKGROUND', 1, -1);";
+      const string data = chart_data_js( ostr.str(), id() );
+      if( !data.empty() )
+        js = data + m_jsgraph + ".setSpectrumData(data_" + id() + ", false, 'BACKGROUND', 1, -1);";
     }
   } else {
     js = m_jsgraph + ".removeSpectrumDataByType(false, 'BACKGROUND' );";
   }//if ( background )
+  
+  if( js.empty() )
+    return;
   
   if( isRendered() )
     doJavaScript( js );
@@ -2104,14 +2118,16 @@ void D3SpectrumDisplayDiv::renderSecondDataToClient()
     
     // Set the data on the JS side
     if ( D3SpectrumExport::write_and_set_data_for_chart(ostr, id(), measurements) ) {
-      string data = ostr.str();
-      size_t index = data.find( "spec_chart_" );
-      data = data.substr( 0, index );
-      js = data + m_jsgraph + ".setSpectrumData(data_" + id() + ", false, 'SECONDARY', 2, 1);";
+      const string data = chart_data_js( ostr.str(), id() );
+      if( !data.empty() )
+        js = data + m_jsgraph + ".setSpectrumData(data_" + id() + ", false, 'SECONDARY', 2, 1);";
     }
   } else {
     js = m_jsgraph + ".removeSpectrumDataByType(false, 'SECONDARY' );";
   }//if ( hist )
+  
+  if( js.empty() )
+    return;
   
   if( isRendered() )
     doJavaScript( js );
@@ -2226,12 +2242,9 @@ void D3SpectrumDisplayDiv::renderTemplatesToClient()
       //  call.  We want the declaration but have to issue the call against `m_jsgraph`, so strip
       //  from the marker on.  Without the marker there is no declaration to hand over, so emit
       //  nothing rather than a call naming a variable that was never written.
-      string data = ostr.str();
-      const size_t index = data.find( "spec_chart_" );
-      if( index != string::npos )
+      string data = chart_data_js( ostr.str(), id() );
+      if( !data.empty() )
       {
-        data = data.substr( 0, index );
-
         // Rewrite the emitted ids to the fixed per-type slots the per-type renders hard-code
         //  (`setSpectrumData(..., 'FOREGROUND', 0, 1)`, `('BACKGROUND', 1, -1)`,
         //  `('SECONDARY', 2, 1)`).  The writer instead numbers spectra by vector position and

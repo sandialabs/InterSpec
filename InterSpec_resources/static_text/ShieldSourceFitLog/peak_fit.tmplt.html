@@ -3,7 +3,7 @@
 
 <head>
     <meta charset="UTF-8" />
-    <title>{{ Filename }} Results</title>
+    <title>{{ htmlEscape(Filename) }} Results</title>
 
     
     <!-- <script src="https://d3js.org/d3.v3.min.js"></script> -->
@@ -77,7 +77,7 @@
 
 <body>
   <h1 class="title">
-  Results for {{ Filename }}
+  Results for {{ htmlEscape(Filename) }}
   </h1>
 
 
@@ -86,7 +86,7 @@
   <div id="warnings" style="width: 90vw; margin-left: auto; margin-right: auto; margin-bottom: 20px; color: orange; border: solid 1px orange;">
 ## for warning in Warnings
     <div style="width: 90%; margin-left: auto; margin-right: auto; margin-bottom: 5px; margin-bottom: 5px; border: solid 1px grey; padding: 3px;">
-      {{ warning }}
+      {{ htmlEscape(warning) }}
     </div>
 ## endfor
   </div>
@@ -170,24 +170,24 @@
             {% if existsIn(foreground,"SpectrumTitle") %}
             <tr>
                 <th>Title:</th>
-                <td colspan="3"> {{ foreground.SpectrumTitle }} </td>
+                <td colspan="3"> {{ htmlEscape(foreground.SpectrumTitle) }} </td>
             </tr>
             {% endif %}
 
             <tr>
                 <th>Manufacturer:</th>
-                <td> {% if existsIn(foreground,"Manufacturer") %} {{ foreground.Manufacturer }} {% else %} -- {% endif %} </td>
+                <td> {% if existsIn(foreground,"Manufacturer") %} {{ htmlEscape(foreground.Manufacturer) }} {% else %} -- {% endif %} </td>
 
                 <th>Det. Type:</th>
                 <td> {% if existsIn(foreground,"DetectorType") %} {{ foreground.DetectorType }} {% else %} -- {% endif %} </td>
 
                 <th>Inst. Model:</th>
-                <td> {% if existsIn(foreground,"InstrumentModel") %} {{ foreground.InstrumentModel }} {% else %} -- {% endif %} </td>
+                <td> {% if existsIn(foreground,"InstrumentModel") %} {{ htmlEscape(foreground.InstrumentModel) }} {% else %} -- {% endif %} </td>
             </tr>
             
             <tr>
                 <th>Serial Number:</th>
-                <td> {% if existsIn(foreground,"SerialNumber") %} {{ foreground.SerialNumber }} {% else %} -- {% endif %} </td>
+                <td> {% if existsIn(foreground,"SerialNumber") %} {{ htmlEscape(foreground.SerialNumber) }} {% else %} -- {% endif %} </td>
                 {% if foreground.HasGps %}
                 <th>lat/lon:</th>
                 <td colspan="2"> <a target="_blank" rel="noopener noreferrer" href="https://maps.google.com/?q={{ printFixed(foreground.Latitude,7) }},{{ printFixed(foreground.Longitude,7) }}">{{ printFixed(foreground.Latitude,7) }},{{ printFixed(foreground.Longitude,7) }}</a> </td>
@@ -196,7 +196,7 @@
             {% if foreground.HasInstrumentRid %}
             <tr> 
                 <th>Inst. RID:</th>
-                <td colspan="3"> {{ foreground.InstrumentRidSummary }} </td>
+                <td colspan="3"> {{ htmlEscape(foreground.InstrumentRidSummary) }} </td>
             </tr>
             {% endif %}
         </table>
@@ -250,7 +250,7 @@
             {% if existsIn(background,"SpectrumTitle") %}
             <tr>
                 <th>Title:</th>
-                <td colspan="3"> {{ background.SpectrumTitle }} </td>
+                <td colspan="3"> {{ htmlEscape(background.SpectrumTitle) }} </td>
             </tr>
             {% endif %}
 

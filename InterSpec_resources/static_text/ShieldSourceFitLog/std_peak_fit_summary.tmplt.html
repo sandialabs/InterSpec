@@ -104,7 +104,7 @@
 ## for file in Files
 <div class="FileInfo">
   <h1 class="title">
-    Peak Fit Results for {{ file.Filename }}
+    Peak Fit Results for {{ htmlEscape(file.Filename) }}
   </h1>
 
 {% if file.HasWarnings %}
@@ -112,7 +112,7 @@
 <div id="warnings" style="width: 90vw; margin-left: auto; margin-right: auto; margin-bottom: 20px; color: orange; border: solid 1px orange;">
 ## for warning in file.Warnings
   <div style="width: 95%; margin-left: auto; margin-right: auto; margin-top: 5px; margin-bottom: 5px; border: solid 1px grey; padding: 3px;">
-    {{ warning }}
+    {{ htmlEscape(warning) }}
   </div>
 ## endfor
 </div>
@@ -194,24 +194,24 @@
         {% if existsIn(file.foreground,"SpectrumTitle") %}
         <tr>
           <th>Title:</th>
-          <td colspan="3"> {{ file.foreground.SpectrumTitle }} </td>
+          <td colspan="3"> {{ htmlEscape(file.foreground.SpectrumTitle) }} </td>
         </tr>
         {% endif %}
 
         <tr>
           <th>Manufacturer:</th>
-          <td> {% if existsIn(file.foreground,"Manufacturer") %} {{ file.foreground.Manufacturer }} {% else %} -- {% endif %} </td>
+          <td> {% if existsIn(file.foreground,"Manufacturer") %} {{ htmlEscape(file.foreground.Manufacturer) }} {% else %} -- {% endif %} </td>
 
           <th>Det. Type:</th>
           <td> {% if existsIn(file.foreground,"DetectorType") %} {{ file.foreground.DetectorType }} {% else %} -- {% endif %} </td>
 
           <th>Inst. Model:</th>
-          <td> {% if existsIn(file.foreground,"InstrumentModel") %} {{ file.foreground.InstrumentModel }} {% else %} -- {% endif %} </td>
+          <td> {% if existsIn(file.foreground,"InstrumentModel") %} {{ htmlEscape(file.foreground.InstrumentModel) }} {% else %} -- {% endif %} </td>
         </tr>
             
         <tr>
           <th>Serial Number:</th>
-          <td> {% if existsIn(file.foreground,"SerialNumber") %} {{ file.foreground.SerialNumber }} {% else %} -- {% endif %} </td>
+          <td> {% if existsIn(file.foreground,"SerialNumber") %} {{ htmlEscape(file.foreground.SerialNumber) }} {% else %} -- {% endif %} </td>
                 {% if file.foreground.HasGps %}
           <th>lat/lon:</th>
           <td colspan="2"> <a target="_blank" rel="noopener noreferrer" href="https://maps.google.com/?q={{ printFixed(file.foreground.Latitude,7) }},{{ printFixed(file.foreground.Longitude,7) }}">{{ printFixed(file.foreground.Latitude,7) }}{{ printFixed(file.foreground.Longitude,7) }}</a> </td>
@@ -220,7 +220,7 @@
         {% if file.foreground.HasInstrumentRid %}
         <tr> 
           <th>Inst. RID:</th>
-          <td colspan="3"> {{ file.foreground.InstrumentRidSummary }} </td>
+          <td colspan="3"> {{ htmlEscape(file.foreground.InstrumentRidSummary) }} </td>
         </tr>
         {% endif %}
       </table>
