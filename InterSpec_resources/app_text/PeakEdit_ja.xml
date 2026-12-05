@@ -17,11 +17,11 @@
   
   <message id="pe-label-centroid">中心値</message>
   <message id="pe-label-drf-fwhm">DRF予測半値幅</message>
-  <message id="pe-label-amp">振幅</message>
-  <message id="pe-label-skew0">歪度0</message>
-  <message id="pe-label-skew1">歪度1</message>
-  <message id="pe-label-skew2">歪度2</message>
-  <message id="pe-label-skew3">歪度3</message>
+  <message id="pe-label-amp">面積</message>
+  <message id="pe-label-skew0">歪み0</message>
+  <message id="pe-label-skew1">歪み1</message>
+  <message id="pe-label-skew2">歪み2</message>
+  <message id="pe-label-skew3">歪み3</message>
   <message id="pe-label-cont-p0">連続成分P0</message>
   <message id="pe-label-cont-p1">連続成分P1</message>
   <message id="pe-label-cont-p2">連続成分P2</message>
@@ -43,7 +43,7 @@
   <message id="pe-failed-est-lin-cont">ROI端からの連続成分推定に失敗: {1}</message>
 
   <!-- Skew parameter labels for Bortel (Exp*Gauss) -->
-  <message id="pe-label-skew-bortel-tau">歪度 &alpha;</message>
+  <message id="pe-label-skew-bortel-tau">歪み &alpha;</message>
 
   <!-- Skew parameter labels for DoubleBortel -->
   <message id="pe-label-skew-doublebortel-tau1">&tau;<sub>1</sub></message>
@@ -55,21 +55,21 @@
   <message id="pe-label-skew-gaussplusbortel-tau">Bortel &tau;</message>
 
   <!-- Skew parameter labels for GaussExp -->
-  <message id="pe-label-skew-gaussexp-k">歪度 k</message>
+  <message id="pe-label-skew-gaussexp-k">歪み k</message>
 
   <!-- Skew parameter labels for CrystalBall -->
-  <message id="pe-label-skew-crystalball-alpha">歪度 &alpha;</message>
-  <message id="pe-label-skew-crystalball-n">歪度 n</message>
+  <message id="pe-label-skew-crystalball-alpha">歪み &alpha;</message>
+  <message id="pe-label-skew-crystalball-n">歪み n</message>
 
   <!-- Skew parameter labels for ExpGaussExp -->
-  <message id="pe-label-skew-expgaussexp-kl">歪度 k<sub>L</sub></message>
-  <message id="pe-label-skew-expgaussexp-kh">歪度 k<sub>H</sub></message>
+  <message id="pe-label-skew-expgaussexp-kl">歪み k<sub>L</sub></message>
+  <message id="pe-label-skew-expgaussexp-kh">歪み k<sub>H</sub></message>
 
   <!-- Skew parameter labels for DoubleSidedCrystalBall -->
-  <message id="pe-label-skew-dscb-alphalow">歪度 &alpha;<sub>low</sub></message>
-  <message id="pe-label-skew-dscb-nlow">歪度 n<sub>low</sub></message>
-  <message id="pe-label-skew-dscb-alphahigh">歪度 &alpha;<sub>high</sub></message>
-  <message id="pe-label-skew-dscb-nhigh">歪度 n<sub>high</sub></message>
+  <message id="pe-label-skew-dscb-alphalow">歪み &alpha;<sub>low</sub></message>
+  <message id="pe-label-skew-dscb-nlow">歪み n<sub>low</sub></message>
+  <message id="pe-label-skew-dscb-alphahigh">歪み &alpha;<sub>high</sub></message>
+  <message id="pe-label-skew-dscb-nhigh">歪み n<sub>high</sub></message>
 
   <!-- Skew parameter labels for VoigtPlusBortel -->
   <message id="pe-label-skew-voigtplusbortel-gamma">ローレンツ &gamma;</message>

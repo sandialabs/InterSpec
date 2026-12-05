@@ -1,0 +1,143 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<messages>
+  <!-- lcw- is short for LlmConfigWindow -->
+
+  <!-- Window / sections -->
+  <message id="lcw-window-title">LLMプロバイダー設定</message>
+  <message id="lcw-enable-llm">LLM連携を有効にする</message>
+  <message id="lcw-enable-llm-sub">一度に使用できるプロバイダーとモデルはそれぞれ1つです。</message>
+  <message id="lcw-active-prefix">使用中: {1}</message>
+  <message id="lcw-active-fmt">{1} &#183; {2}</message>
+  <message id="lcw-active-none">なし</message>
+  <message id="lcw-providers">プロバイダー</message>
+  <message id="lcw-add-provider">+ プロバイダー追加</message>
+  <message id="lcw-new-provider">新規プロバイダー</message>
+
+  <!-- Provider card -->
+  <message id="lcw-active-label">使用中</message>
+  <message id="lcw-remove-provider">プロバイダー削除</message>
+  <message id="lcw-provider-subtitle">{1} &#183; モデル{2}個 &#183; 使用中: {3}</message>
+  <message id="lcw-api-endpoint">APIエンドポイント</message>
+  <message id="lcw-endpoint-ph">https://&#8230;/v1/chat/completions</message>
+  <message id="lcw-wire-format">通信形式</message>
+  <message id="lcw-fmt-source-auto">（URLから自動検出）</message>
+  <message id="lcw-fmt-source-manual">（手動指定）</message>
+  <message id="lcw-override">手動指定</message>
+  <message id="lcw-fmt-auto">自動検出</message>
+  <message id="lcw-fmt-openai-chat">OpenAI Chat</message>
+  <message id="lcw-fmt-openai-responses">OpenAI Responses</message>
+  <message id="lcw-fmt-anthropic">Anthropic</message>
+  <message id="lcw-cors-fix">CORS回避</message>
+  <message id="lcw-cors-fix-tip"><![CDATA[エンドポイントとキーが正しいのに、アシスタントがこのプロバイダーに接続できない場合にチェックしてください。<br/><br/>通常、リクエストはブラウザを経由して送信されます。ブラウザはプロキシ設定、組織の証明書、サインイン情報をすでに把握しているため、通常はこちらのほうが適しています。しかし一部のプロバイダーはこの方法によるリクエストを拒否し（CORSと呼ばれるブラウザの規則）、その症状はネットワークエラーとしてしか現れません。<br/><br/>チェックすると、代わりにInterSpecが{1}を使用して自らリクエストを送信します。正常に動作するプロバイダーではオフのままにしてください。]]></message>
+  <message id="lcw-cors-fix-unavail"><![CDATA[このビルドでは利用できません（{1}）。<br/><br/>このプロバイダーへのリクエストはブラウザを経由するため、プロバイダーがそれを拒否する場合（CORS）、このインストール環境からは接続できません。]]></message>
+
+  <!-- Network card: applies only to CORS-fix requests -->
+  <message id="lcw-net-title">ネットワーク設定</message>
+  <message id="lcw-net-sub">CORS回避を使うプロバイダーがネットワークを通過できない場合にのみ必要です。</message>
+  <message id="lcw-net-proxy">プロキシ</message>
+  <message id="lcw-net-proxy-ph">このコンピューターのプロキシ設定を使用</message>
+  <message id="lcw-net-proxy-tip"><![CDATA[特に指示がない限り空欄のままにしてください。InterSpecは、自動検出（PAC/WPAD）を含め、システム設定で構成されたプロキシにすでに従っています。<br/><br/>その検出がうまく機能しない場合にのみ設定してください（例: <code>http://proxy.example.com:8080</code>）。]]></message>
+  <message id="lcw-net-proxy-unsupported-ph">このプラットフォームでは非対応</message>
+  <message id="lcw-net-proxy-unsupported"><![CDATA[このプラットフォームのHTTPクライアント（{1}）では、特定のプロキシを指定できません。<br/><br/>代わりにシステム設定でプロキシを設定するか、プロキシが必要かどうかIT部門に問い合わせてください。]]></message>
+  <message id="lcw-net-ca">追加証明書</message>
+  <message id="lcw-net-ca-ph">このコンピューターの証明書ストアを使用</message>
+  <message id="lcw-net-ca-tip"><![CDATA[このコンピューターがすでに信頼している証明書<em>に加えて</em>信頼する、PEMファイル（またはPEMファイルを含むフォルダー）です。<br/><br/>暗号化通信を検査するネットワークで、組織の証明書がシステム全体にインストールされていない場合に必要です。ファイルはIT部門から入手できます。]]></message>
+  <message id="lcw-net-noverify">証明書を検証しない</message>
+  <message id="lcw-net-noverify-tip"><![CDATA[サーバーの身元の検証を無効にします。そのため、接続先が本物のプロバイダーであることを信頼できなくなります。<br/><br/>証明書の問題が原因であることを確認する目的でのみ使用し、その後は代わりに上で証明書を追加してください。]]></message>
+  <message id="lcw-net-noverify-warn">ネットワーク上の誰もが、APIキーを含むこれらのリクエストを読み取ったり改ざんしたりできます。</message>
+
+  <message id="lcw-bearer-token">Bearerトークン</message>
+  <message id="lcw-token-ph">sk-&#8230;</message>
+  <message id="lcw-show">表示</message>
+  <message id="lcw-hide">非表示</message>
+  <message id="lcw-fetch-models">モデル取得</message>
+  <message id="lcw-fetching">取得中&#8230;</message>
+  <message id="lcw-token-warn">トークンが未設定のようです &#8212; キーを貼り付けるか、モデルを取得または手動で入力してください。</message>
+
+  <!-- Fetch results -->
+  <message id="lcw-fetch-found">{1}個のモデルが見つかりました &#183; 名前のみ（APIは機能情報を提供していません）</message>
+  <message id="lcw-fetch-none">エンドポイントからモデルが返されませんでした。</message>
+  <message id="lcw-fetch-http-error">取得に失敗しました（HTTP {1}）。下でモデルを手動で入力してください。</message>
+  <message id="lcw-fetch-network-error">エンドポイントに接続できませんでした（ネットワーク/CORS）。下でモデルを手動で入力してください。</message>
+  <message id="lcw-fetch-parse-error">エンドポイントから返されたモデル一覧を解析できませんでした。</message>
+  <message id="lcw-fetch-need-endpoint">先にAPIエンドポイントを設定してください。</message>
+
+  <!-- Models -->
+  <message id="lcw-models">モデル（{1}）</message>
+  <message id="lcw-add-model">+ モデル追加</message>
+  <message id="lcw-no-models">モデルがまだありません。プロバイダーから取得するか、手動で追加してください。</message>
+  <message id="lcw-remove-model">モデル削除</message>
+  <message id="lcw-select-model">取得したモデルを選択&#8230;</message>
+  <message id="lcw-model-name-ph">モデル識別子（例: gpt-5-mini）</message>
+  <message id="lcw-max-tokens">最大トークン数</message>
+  <message id="lcw-context-limit">コンテキスト上限</message>
+  <message id="lcw-temperature">温度</message>
+  <message id="lcw-api-default">APIデフォルト</message>
+  <message id="lcw-default">デフォルト</message>
+  <message id="lcw-supports-images">画像対応</message>
+  <message id="lcw-force-tool">ツール使用を強制</message>
+  <message id="lcw-force-tool-tip">最終状態以外のステートマシン状態で tool_choice=required を強制します。</message>
+  <message id="lcw-reasoning">推論</message>
+  <message id="lcw-reasoning-off">オフ</message>
+  <message id="lcw-reasoning-on">オン（真偽値）</message>
+  <message id="lcw-reasoning-low">低エフォート</message>
+  <message id="lcw-reasoning-medium">中エフォート</message>
+  <message id="lcw-reasoning-high">高エフォート</message>
+  <message id="lcw-verbosity">指示文</message>
+  <message id="lcw-verbosity-terse">簡潔</message>
+  <message id="lcw-verbosity-normal">標準</message>
+  <message id="lcw-verbosity-verbose">詳細</message>
+  <message id="lcw-verbosity-tip">このモデル向けに生成される指示文の詳しさです。性能の低いモデルには「詳細」が有効で、最先端のモデルは「簡潔」で十分に機能します。この設定に対応した指示テンプレートにのみ影響します。</message>
+  <message id="lcw-anthropic-needs-max"><![CDATA[Anthropicでは<strong>最大トークン数</strong>の指定が必須です。上で値を設定してください。]]></message>
+
+  <!-- MCP -->
+  <message id="lcw-mcp-server">MCPサーバー</message>
+  <message id="lcw-mcp-sub">InterSpecをMCPサーバーとして他のアプリに公開します。</message>
+  <message id="lcw-mcp-token">MCP Bearerトークン</message>
+  <message id="lcw-mcp-token-invalid">有効にする前に、デフォルト値から変更してください。</message>
+
+  <!-- Footer / validation -->
+  <message id="lcw-config-valid">&#10003; 設定は有効です</message>
+  <message id="lcw-to-review">&#9888; 要確認: {1}件</message>
+  <message id="lcw-preview-xml">XMLプレビュー</message>
+  <message id="lcw-hide-xml">XML非表示</message>
+  <message id="lcw-accept">承認</message>
+  <message id="lcw-cancel">キャンセル</message>
+  <message id="lcw-ok">OK</message>
+  <message id="lcw-blocking-tip">保存するには、すべてのプロバイダーに少なくとも1つのモデルが必要です。</message>
+  <message id="lcw-save-unavailable">保存できません: このプラットフォームでは、InterSpecに書き込み可能なデータディレクトリがありません。</message>
+  <message id="lcw-save-failed-title">保存に失敗しました</message>
+  <message id="lcw-save-failed">書き込み可能なデータディレクトリに設定ファイルを書き込めませんでした。</message>
+
+  <!-- Confirmation shown after Accept when there is an active conversation -->
+  <message id="lcw-apply-title">LLM設定を適用しますか？</message>
+  <message id="lcw-apply-reset-msg"><![CDATA[これらの設定はAPI形式を変更するため、現在の会話は引き継ぐことが<strong>できず</strong>、今すぐ適用すると<strong>消去</strong>されます。<br/><br/>適用して新しく始めるか、ファイルの保存のみを行うことができます（次回の起動時、またはLLM設定をリセットしたときに反映されます）。]]></message>
+  <message id="lcw-apply-keep-msg"><![CDATA[会話は保持されます。<br/><br/>使用中のモデルが変更されたため、次のメッセージでアシスタントがエラーになることがあります。その場合は会話を消去して（アシスタントメニュー &rarr; 「Reset LLM Config」）、続けてください。]]></message>
+  <message id="lcw-apply-continue">今すぐ適用</message>
+  <message id="lcw-apply-file-only">ファイルのみ保存</message>
+
+  <!-- Confirmation shown when importing a config file would overwrite the existing one -->
+  <message id="lcw-overwrite-title">LLM設定を上書きしますか？</message>
+  <message id="lcw-overwrite-msg"><![CDATA[LLM設定はすでに保存されています。承認すると、このファイルで<strong>上書き</strong>されます。]]></message>
+  <message id="lcw-overwrite-confirm">上書き</message>
+
+  <!-- Validation warnings (shown in the footer tooltip) -->
+  <message id="lcw-warn-endpoint-empty">使用中のプロバイダー: エンドポイントが空です。</message>
+  <message id="lcw-warn-token-placeholder">使用中のプロバイダー: Bearerトークンが未設定のようです。</message>
+  <message id="lcw-warn-model-empty">使用中のモデル名が空です。</message>
+  <message id="lcw-warn-anthropic-max">使用中のモデル: Anthropicでは最大トークン数が必須です。</message>
+  <message id="lcw-warn-mcp-token">MCPがデフォルトのBearerトークンのまま有効になっています。</message>
+  <message id="lcw-warn-ca-missing">ネットワーク設定: 追加証明書のパスが存在しません。</message>
+  <message id="lcw-warn-proxy-unsupported">ネットワーク設定: プロキシが設定されていますが、このプラットフォームのHTTPクライアントはプロキシを使用できません。</message>
+
+  <!-- Used by the LLM assistant when not configured (LlmToolGui) -->
+  <message id="lcw-configure-menu">LLMプロバイダーを設定&#8230;</message>
+  <message id="lcw-configure-btn">LLMプロバイダーを設定</message>
+  <message id="lcw-not-configured"><![CDATA[LLMアシスタントが設定されていません。<br/>始めるには、APIプロバイダー、モデル、キーを追加してください。]]></message>
+
+  <!-- Getting-started / welcome panel shown in the empty conversation area (LlmToolGui) -->
+  <message id="lcw-welcome-title">InterSpec AIアシスタント</message>
+  <message id="lcw-welcome-summary"><![CDATA[スペクトルについて自然な言葉で質問してください。アシスタントがInterSpecのツールを操作して、核種の同定、ピークのフィット、エネルギー校正の調整、解析の実行、結果の説明を行います。<br/><br/>始めるには、下に質問を入力してください。右上のメニューから、会話の消去、圧縮、エクスポート、再設定ができます。]]></message>
+  <message id="lcw-welcome-learn-more">AIアシスタントについて詳しく</message>
+  <message id="lcw-help-menu">ヘルプ</message>
+</messages>

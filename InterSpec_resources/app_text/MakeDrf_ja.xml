@@ -19,7 +19,7 @@
   <message id="md-eff-type">効率タイプ</message>
   <message id="md-eqn-in-kev">方程式(keV)</message>
   <message id="md-eqn-in-mev">方程式(MeV)</message>
-  <message id="md-geom-intrinsic-eff">内在効率</message>
+  <message id="md-geom-intrinsic-eff">固有効率</message>
   <message id="md-geom-fixed-geom">固定ジオメトリ</message>
   <message id="md-geom-fixed-cm2">固定: per cm2</message>
   <message id="md-geom-fixed-m2">固定: per m2</message>
@@ -89,7 +89,7 @@
   <message id="md-export-quick-ref">簡易参照カードエクスポート</message>
   <message id="md-tt-export-quick-ref">検出器性能の簡潔な要約を含む3x5スタイルのカードをエクスポート。</message>
   <message id="md-det-name-not-valid">検出器名が無効です。</message>
-  <message id="md-eqn-not-valid">内在効率方程式が無効です。</message>
+  <message id="md-eqn-not-valid">固有効率方程式が無効です。</message>
   <message id="md-err-creating-drf">DRF作成エラー: {1}</message>
   <message id="md-err-saving-to-db">DetectorPeakResponseのデータベース保存エラー: {1}</message>
   <message id="md-saved-to-db">'{1}'を内部データベースに保存しました。</message>
@@ -100,10 +100,10 @@
   <message id="md-n-fit-pars">{1}フィットパラメータ</message>
   <message id="md-html-eff-table-caption">全エネルギー検出効率（全ガンマの%）</message>
   <message id="md-html-Intrinsic">内在</message>
-  <message id="md-chart-data-intrinsic-eff-label">データ内在効率</message>
+  <message id="md-chart-data-intrinsic-eff-label">データ固有効率</message>
   <message id="md-chart-data-fwhm-label">データ半値幅</message>
-  <message id="md-chart-fit-intrinsic-eff-label">フィット内在効率</message>
-  <message id="md-chart-intrinsic-eff-plus-label">内在効率+2σ</message>
-  <message id="md-chart-intrinsic-eff-minus-label">フィット内在効率-2σ</message>
+  <message id="md-chart-fit-intrinsic-eff-label">フィット固有効率</message>
+  <message id="md-chart-intrinsic-eff-plus-label">固有効率+2σ</message>
+  <message id="md-chart-intrinsic-eff-minus-label">フィット固有効率-2σ</message>
   <message id="md-chart-fit-fwhm-label">フィット半値幅</message>
 </messages>

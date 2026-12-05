@@ -54,7 +54,9 @@
   <message id="ssd-cb-atten-for-air">空気減衰を考慮</message>
   <message id="ssd-tt-atten-for-air">チェックすると、線源または外側遮蔽と検出器間の空気による減衰が計算に考慮されます。</message>
   <message id="ssd-cb-sub-back-peaks">バックグラウンドピークを差し引く</message>
-  <message id="ssd-tt-sub-back-peaks">同一元素の同位体をフィットにおいて全て同じ年齢にすることを強制します。</message>
+  <message id="ssd-tt-sub-back-peaks">チェックすると、前景ピークの1シグマ以内にあるバックグラウンドピークの面積を、
+    バックグラウンドを前景にスケーリングした後（バックグラウンドの表示スケール係数、なければライブタイムの比を使用）、
+    その前景ピークから差し引きます。</message>
   <message id="ssd-cb-same-el-same-age">同一Z同一年齢</message>
   <message id="ssd-tt-same-el-same-age">同一元素の同位体が全て同じ年齢を持つことを強制します。</message>
   <message id="ssd-cb-corr-for-decay">測定中の壊変を補正</message>
@@ -178,4 +180,17 @@
   <message id="x2g-tt-counts-abbrev">cts</message>
   <message id="x2g-tt-br-abbrev">br</message>
   <message id="x2g-dev-label"><![CDATA[<偏差>]]></message>
+
+  <!-- Pull-trend interpretation messages.  {1} is the confidence qualifier (x2g-trend-conf-*).
+       The trend is fit to (observed-model)/uncert vs energy: a slope indicates the shielding
+       amount is off; curvature (a low-energy hook) indicates the effective atomic number is off. -->
+  <message id="x2g-trend-shield-too-low">ピーク残差は、モデルの遮蔽が少なすぎることを{1}。</message>
+  <message id="x2g-trend-shield-too-high">ピーク残差は、モデルの遮蔽が多すぎることを{1}。</message>
+  <message id="x2g-trend-an-too-low">ピーク残差は、遮蔽の実効原子番号が低すぎることを{1}。</message>
+  <message id="x2g-trend-an-too-high">ピーク残差は、遮蔽の実効原子番号が高すぎることを{1}。</message>
+  <message id="x2g-trend-other-inconsistency">遮蔽をフィットしても残差にエネルギー依存の傾向が残っています — 距離、ジオメトリ、年齢、または検出器を確認してください。</message>
+  <message id="x2g-trend-conf-tentative">示している可能性があります</message>
+  <message id="x2g-trend-conf-weak">示唆しています</message>
+  <message id="x2g-trend-conf-moderate">おそらく示しています</message>
+  <message id="x2g-trend-conf-strong">強く示しています</message>
 </messages>

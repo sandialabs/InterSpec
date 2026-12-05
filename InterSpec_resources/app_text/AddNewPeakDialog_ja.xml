@@ -6,7 +6,7 @@
   <message id="anpd-err-no-foreground-1">フォアグラウンドスペクトルなし</message>
   <message id="anpd-peak-mean">ピーク平均</message>
   <message id="anpd-peak-fwhm">ピーク半値幅</message>
-  <message id="anpd-peak-amp">ピーク振幅</message>
+  <message id="anpd-peak-amp">ピーク面積</message>
   <message id="anpd-roi-lower">ROI下限</message>
   <message id="anpd-roi-upper">ROI上限</message>
   <message id="anpd-tt-more-adv">より詳細なオプションについては、追加後の<em>ピークエディタ</em>をご覧ください。</message>

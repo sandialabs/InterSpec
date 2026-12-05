@@ -59,6 +59,8 @@
   <message id="bgw-no-ana-invalid-output-path">有効な出力ディレクトリを選択してください。</message>
 
   <!-- Analysis progress and results -->
+
+  <message id="bgw-unknown-analysis-error">解析の実行中に不明なエラーが発生しました。</message>
   <message id="bgw-performing-work-title">作業実行中</message>
   <message id="bgw-performing-work-msg">バッチ解析の実行をお待ちください...</message>
   <message id="bgw-error-analysis-title">バッチ解析実行エラー</message>
@@ -91,9 +93,9 @@
 refit-energy-calがtrueに指定された場合、例示エネルギー校正が初期フィットに使用され、その後調整されてピークが再フィットされます。
   </message>
 
-  <message id="bgw-write-n42-with-results-tt">フィットピークを入力スペクトルファイルに追加し、N42として保存します。このオプションを指定する場合は'output_path'を指定する必要があります。また、既存ファイルの上書きは拒否されます。</message>
+  <message id="bgw-write-n42-with-results-tt">フィットピークを入力スペクトルファイルに追加し、N42として保存します。放射能/遮蔽フィットの場合は、フィットされた線源/遮蔽モデルと使用した検出器応答関数も追加されるため、ファイルをInterSpecで開いたり、後のバッチフィットの例示として使用したりできます。このオプションを指定する場合は出力ディレクトリを指定する必要があります。また、既存ファイルの上書きは拒否されます。</message>
   
-  <message id="bgw-show-nonfit-peaks-tt">フィットされないピークを出力CSVピーク結果に含めます。これらのピークは振幅がゼロに設定されます。</message>
+  <message id="bgw-show-nonfit-peaks-tt">フィットされないピークを出力CSVピーク結果に含めます。これらのピークは面積がゼロに設定されます。</message>
   
   <message id="bgw-overwrite-output-files-tt">出力N42、CSV、またはレポートファイルの上書きを許可します。デフォルトではファイルを上書きしません。</message>
   
@@ -131,6 +133,39 @@ InterSpecからのピークがスペクトルファイルに存在する必要�
   <message id="bgw-override-distance">距離を上書き</message>
   <message id="bgw-distance-label">距離:</message>
   
+  <!-- Isotopics-by-nuclides analysis strings -->
+  <message id="bgw-iso-by-nucs-title">「核種別同位体比」のバッチオプション</message>
+  <message id="bgw-rel-eff-config-label">相対効率設定の上書き</message>
+  <message id="bgw-use-rel-eff-config-override">カスタム相対効率設定（XML）を使用</message>
+  <message id="bgw-iso-override-energy-cal">エネルギー校正タイプを上書き</message>
+  <message id="bgw-iso-override-fwhm-form">半値幅形式を上書き</message>
+  <message id="bgw-iso-override-skew-type">歪みタイプを上書き</message>
+  <message id="bgw-no-ana-iso-no-state-or-exemplar">RelActCalcAutoの状態を保存した例示がなく、相対効率設定XMLも指定されていません。</message>
+  <message id="bgw-no-ana-iso-no-state-in-exemplar">例示にRelActCalcAutoの状態が保存されていません。別の例示を使用するか、相対効率設定XMLを指定してください。</message>
+  <message id="bgw-no-ana-iso-state-not-configured">「核種別同位体比」の設定が不完全です: {1} 例示で同位体比解析を設定するか、完全な相対効率設定XMLを指定してください。</message>
+  <message id="bgw-no-ana-iso-need-drf">検出器応答関数が必要です（物理モデルの相対効率曲線、またはDRFから初期化する半値幅推定法のため）が、利用できるものがありません。</message>
+  
   <!-- Error and completion messages -->
   <message id="bgw-no-exemplar-msg">例示スペクトルが利用できません。フォアグラウンドスペクトルを選択するか例示ファイルをアップロードしてください。</message>
+
+  <message id="bgw-multi-sample-label">複数レコードファイル:</message>
+  <message id="bgw-multi-sample-auto">自動検出</message>
+  <message id="bgw-multi-sample-each">各サンプルを解析</message>
+  <message id="bgw-multi-sample-sum">フォアグラウンドサンプルを合計</message>
+  <message id="bgw-multi-sample-tt">入力ファイルに候補となるフォアグラウンドスペクトルが複数ある場合、つまり、バックグラウンド、内在放射能、または校正としてマークされていないサンプル番号が複数ある場合の処理を指定します。パススルー/サーチモードのファイルは影響を受けません。<br />「自動検出」は従来の動作を維持し、どのスペクトルを使用すべきか曖昧な場合はそのファイルをスキップします。<br />「各サンプルを解析」は、サンプルごとに独立した結果を1つと、接尾辞「_sampleN」付きの出力ファイル一式を生成します。<br />「フォアグラウンドサンプルを合計」は、それらを単一のスペクトルに合計し、接尾辞「_summed」付きの出力ファイルで1つの結果を生成します。</message>
+
+  <message id="bgw-mda-method-label">非フィットピークの検出限界:</message>
+  <message id="bgw-mda-method-none">なし</message>
+  <message id="bgw-mda-method-currie">Currie（総カウント）</message>
+  <message id="bgw-mda-method-currie-decon">Currie + 逆畳み込み</message>
+  <message id="bgw-mda-method-tt">スペクトルでフィットできなかった例示ピークの検出限界（MDA）の計算方法。限界はカウントで報告され、放射能/遮蔽フィットの場合は、フィットで決定された遮蔽と距離における放射能としても報告されます。<br />「なし」は限界を計算しません。<br />「Currie（総カウント）」は単純なISO 11929の方法で、ピーク領域のカウントを両側のチャンネルから推定した連続成分と比較します。高速で、スペクトル以外は何も必要としません。<br />「Currie + 逆畳み込み」はさらに、さまざまな線源強度で予想されるピーク形状をフィットします。ピークが構造のある連続成分の上にある場合はより良い限界が得られますが、かなり遅くなります。<br />すべてのピークをフィットする場合は、見逃す例示ピークがないため適用されません。</message>
+
+  <message id="bgw-mda-cl-label">信頼水準:</message>
+  <message id="bgw-mda-cl-tt">検出限界の信頼水準。信頼水準が高いほど限界は大きく（より保守的に）なります。95%では、報告される上限は、測定のわずか5%でしか超えられない放射能です。&quot;1 σ&quot;〜&quot;5 σ&quot;はそれぞれ68.27%、95.45%、99.73%、99.9937%、99.999943%です。通常は95%を選びます。</message>
+
+  <message id="bgw-mda-roi-num-fwhm-label">ピーク領域 (FWHM):</message>
+  <message id="bgw-mda-roi-num-fwhm-tt">検出限界に使用するピーク領域の幅を、ピークのFWHMの倍数で指定します。有効範囲は0.5〜10です。<br />デフォルトの2.5（ピーク平均値&#177;1.25 FWHM）はISO 11929:2010の推奨値で、ガウシアンピークの99.7%を含みます。領域を狭くすると含まれる連続成分が減るため、より小さい（より良い）限界が得られることがあります。最適な値はピーク下の連続成分の強さによって異なります。<br /><b>注意:</b> 計算ではピーク全体が領域内にあると仮定しているため、狭い領域では、ピークの総面積ではなく領域内のカウントに対する限界になります。幅1.0 FWHMの領域にはピークの76%しか含まれず、限界は約3分の1楽観的になります。領域内に含まれるピークの割合が99%未満の場合は、レポートにその割合が記載されます。</message>
+
+  <message id="bgw-mda-side-channels-label">サイドチャンネル数:</message>
+  <message id="bgw-mda-side-channels-tt">Currie型の限界で、ピーク下の連続成分カウントを推定するために使用する、ピーク領域の両側それぞれのチャンネル数。有効範囲は1〜64、典型値は4です。チャンネル数を増やすと連続成分推定の不確かさが減って限界が小さくなりますが、連続成分が直線でない場合や、隣接ピークが両側の領域に入る場合はバイアスが生じるおそれがあります。</message>
 </messages>

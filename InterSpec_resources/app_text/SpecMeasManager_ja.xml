@@ -30,6 +30,8 @@
   <message id="smm-empty-file">おそらく空のファイルです - スペクトルファイルではありません。</message>
   <message id="smm-failed-reading-nonspec-file">非スペクトルファイルの読み取りに失敗。</message>
   <message id="smm-not-spec-file">スペクトルファイルではありません</message>
+  <message id="smm-llm-config-invalid-title">無効なLLM設定ファイル</message>
+  <message id="smm-llm-config-invalid-msg">このファイルはLLMアシスタントの設定ファイルのようですが、読み取れませんでした。形式が不正であるか、互換性のないバージョンのファイルである可能性があります。</message>
   <message id="smm-image-file">画像ファイル選択済み</message>
   <message id="smm-icd2">これは生スペクトルではなく分析結果を含むN42 ICD2ファイルのようです。
     <br />
@@ -111,9 +113,9 @@
   </message>
 
   <!-- Text for dialog that appears when user drag-n-drops a .ECC file onto InterSpec -->
-  <message id="smm-err-load-iso-by-nuc"><em>核種別同位体組成</em>XML設定ファイルの読み込みエラー: {1}</message>
+  <message id="smm-err-load-iso-by-nuc"><em>核種別同位体比</em>XML設定ファイルの読み込みエラー: {1}</message>
   <message id="smm-err-load-xml-iso-by-nuc">設定XMLの解析エラー: {1}{2}</message>
-  <message id="smm-err-iso-by-nuc-window-title">無効な<em>核種別同位体組成</em>XML設定ファイル。</message>
+  <message id="smm-err-iso-by-nuc-window-title">無効な<em>核種別同位体比</em>XML設定ファイル。</message>
   <message id="smm-ecc-curve">ISOCS効率較正曲線DRF</message>
   <message id="smm-ecc-how-to-interpret">解釈方法</message>
   <message id="smm-ecc-far-field">遠距離DRF</message>
@@ -236,6 +238,7 @@
   <message id="smm-multi-cal-it">それ</message>
   <message id="smm-multi-cal-they">それら</message>
   <message id="smm-multi-spectra-using-back">ファイルに複数のスペクトルがあるため、バックグラウンドスペクトルのみが表示されています。</message>
+  <message id="smm-multi-spectra-using-fore-as-back">ファイルに複数のスペクトルがあるため、そのフォアグラウンドのレコードをバックグラウンドスペクトルとして使用しています。</message>
   <message id="smm-multi-spectra-using-first">アップロードファイルには{1}個のサンプルが含まれているため
     <br />
     最初のものを表示します。
@@ -349,6 +352,7 @@
   <message id="uid-err-to-large">アップロードファイルが大きすぎて表示を試行できませんでした。</message>
   <message id="uid-err-reading-upload">アップロードファイルを読み取れませんでした。</message>
   <message id="uid-embed-image-btn">スペクトルファイルに画像を埋め込む</message>
+  <message id="uid-send-to-llm-btn">AIアシスタントに送信</message>
   <message id="uid-no-qr-found">QRコードが見つかりません ⓘ</message>
   <message id="uid-looking-for-qr">QRコードを検索中。</message>
   <message id="uid-check-for-qr-btn">Qrコードをチェック</message>

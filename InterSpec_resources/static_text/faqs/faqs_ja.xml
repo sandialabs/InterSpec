@@ -100,7 +100,7 @@
       <li> 
         <code>ファイルのエクスポート...</code>メニュー項目を介してスペクトルを<code>N42-2012</code>ファイルにエクスポートすると、
         フィットしたすべてのピーク、核種同定、エネルギー校正の変更、および「放射能/遮蔽フィット」
-        の結果、現在の検出器応答関数（DRF）、「ピークからの同位体比」、「核種による同位体比」
+        の結果、現在の検出器応答関数（DRF）、「ピークからの同位体比」、「核種別同位体比」
         の結果、その他いくつかのものが保存されます。<br />
         その後、<code>N42-2012</code>ファイルを<code>InterSpec</code>にロードして、中断したところから再開したり、
         特定の回答を得た方法の記録として保持したりできます。ただし、断面積や
@@ -165,7 +165,7 @@
     </p>
     <p>
       「放射能/遮蔽フィット」、検出器応答関数、「ピークからの同位体比」、
-      「核種による同位体比」、およびその他いくつかのツールの状態は、メモリ内のフォアグラウンドスペクトル
+      「核種別同位体比」、およびその他いくつかのツールの状態は、メモリ内のフォアグラウンドスペクトル
       ファイルに関連付けられています。つまり、スペクトル
       ファイルでフォアグラウンドとして表示されるサンプル番号を変更しても、これらのツールの状態は変更されません。
     </p>
@@ -253,7 +253,7 @@
       ピークの主要な寄与源です。しかし、時には核種が
       観測されたどの光電ピークの主要な線源でもない場合があります。このような場合、
       その核種が寄与するいずれかのピークを選び、そのピークをその核種に割り当てても問題ありません。そうすれば、
-      そのピーク、およびその核種が寄与する他のどのピークについても、（期待される）振幅がすべて
+      そのピーク、およびその核種が寄与する他のどのピークについても、（期待される）面積がすべて
       適切に計算され、問題の核種が含まれるようになります。
     </p>
   </message>
@@ -376,14 +376,14 @@
 
   <p>
     マリネリビーカーの場合、多くの場合、多同位体校正標準線源を使用して
-    検出器のエネルギー依存効率を計算します。この場合、「検出器応答を作成」
+    検出器のエネルギー依存効率を計算します。この場合、「検出器応答作成」
     ツールを使用してDRFを作成できます。ランダムな距離（例：1メートル）を入力し、後で
     放射能をフィットする際に同じ距離を使用する（そして通常は遮蔽なし）か、または
     <code>InterSpec</code> v1.0.12以降では、
     「固定ジオメトリ」オプションをチェックすることができます。
-    <em>検出器応答を作成</em>ツールでこのオプションをチェックすると、このツールと
+    <em>検出器応答作成</em>ツールでこのオプションをチェックすると、このツールと
     「放射能/遮蔽フィット」ツールの両方から距離の入力が削除されます。
-    <em>検出器応答を作成</em>ツールの「固定ジオメトリ」は以下に丸で囲まれています：
+    <em>検出器応答作成</em>ツールの「固定ジオメトリ」は以下に丸で囲まれています：
     <img src="/InterSpec_resources/static_text/faqs/make_drf_fixed_geom.png" style="height: 150px; max-width: 90%; display: block; margin-top: 10px; margin-bottom: 10px; margin-left: auto; margin-right: auto;" />
   </p>
     
@@ -668,7 +668,7 @@
         その後、<code>CSV</code>ファイルをコンピュータ上の場所にエクスポートできます。<br />
         その後、後続のスペクトルをロードするときに、その<code>CSV</code>ファイルを<code>InterSpec</code>に
         ドラッグアンドドロップすると、新しいスペクトルで
-        元の同じピークを関連する核種と共に再フィットするオプションが表示されます。振幅と連続体は
+        元の同じピークを関連する核種と共に再フィットするオプションが表示されます。面積と連続体は
         完全に再フィットされ、元々使用したのと同じ連続体モデルとROI範囲が使用されます。FWHMとピーク平均は、
         わずかなエネルギー校正や温度のドリフトを考慮して少し変動することが許されます。
       </li>
@@ -686,9 +686,9 @@
   <message id="peak-area" title="ピーク面積はどのように決定されますか">
     <p>
     <code>InterSpec</code>によって報告されるピーク面積は、実際には非線形最適化ルーチンから
-    決定されるガウス振幅です。
+    決定されるガウス成分の面積です。
     デフォルトでは、ピークは連続体にガウス関数を加えたものとしてモデル化され、連続体のパラメータ化は
-    ガウス振幅と幅と同時にフィットされます。<br />
+    ガウス成分の面積および幅と同時にフィットされます。<br />
     一部のソフトウェアパッケージでは、まず連続体を決定し、その後ガウス関数
     または残りのデータの面積を決定しますが、<code>InterSpec</code>ではそのようには行いません。
     </p>
@@ -711,7 +711,7 @@
       データに対するピークのχ<sup>2</sup>への影響を観察することでこれを行います。
     </p>
     <p>
-     不確かさは統計的なものだけであり、ピークスキューモデルや連続体モデルが
+     不確かさは統計的なものだけであり、ピーク歪みモデルや連続体モデルが
      正しくないといった系統的な効果は含まれません。もし必要なら、
      「ピークエディタ」を使用してピーク面積の不確かさを手動で編集できます。
     </p>
@@ -934,7 +934,7 @@
           作成され、表示されるフォアグラウンドとして設定されます（例：元の
           フォアグラウンドに戻ることもできます - それはメモリに変更されずに保持されます）。すべてのさらなる操作は、
           統計が減少したスペクトルに対して実行されますが、各チャネルのポアソン不確かさが
-          まだその振幅の平方根であると仮定しています。これは正しくありません（しかし、ほとんどの場合、十分に近いです）。
+          まだその計数の平方根であると仮定しています。これは正しくありません（しかし、ほとんどの場合、十分に近いです）。
         </li>
       </ol>
     </p>
@@ -1052,7 +1052,7 @@
     これをチェックして経過時間をフィットできます。<br />
     選択したピークがすべて同じ子孫からのものであるか、そうでなければ
     経過時間をフィットする見込みがない場合、このチェックボックスは表示されないことがあります。<br />
-    しかし、多くの場合、経過時間をフィットする能力がないか、
+    しかし、多くの場合、経過時間をフィットするだけの検出力が<em>ない</em>か、
     または良い推定ができない可能性があることに注意してください。<br />
     または、核種が平衡状態にある場合、ランダムで比較的大きな経過時間がフィットされ、
     通常は大きな不確かさの値が伴います。<br />
@@ -1103,15 +1103,100 @@
     <p>
       <code>InterSpec</code>は、いくつかの形式の検出器応答関数（DRF）を受け入れます。<br />
       <ul>
-        <li>「検出器応答を作成」を使用して作成されたDRF（<code>CSV</code>、<code>XML</code>、<code>URI</code>、または<code>QRコード</code>形式）</li>
+        <li>「検出器応答作成」を使用して作成されたDRF（<code>CSV</code>、<code>XML</code>、<code>URI</code>、または<code>QRコード</code>形式）</li>
         <li><a target="_blank" href="https://rsicc.ornl.gov/PackageDetail.aspx?p=GADRAS-DRF-18.8.13&amp;id=P00610&amp;cpu=PCX86&amp;v=04&amp;t=Gamma%20Detector%20Response%20and%20Analysis%20Software–Detector%20Response%20Function.">GADRAS-DRF</a>から</li>
-        <li>いくつかの<code>CSV</code>/<code>TSV</code>形式で</li>
+        <li>いくつかの<code>CSV</code>/<code>TSV</code>形式で
+          <ul>
+            <li>少なくとも「Energy」と「Efficiency」の列ヘッダー（またはその変形）を持つファイル</li>
+            <li>複数の検出器を保持できる形式については、<code>data/common_drfs.tsv</code>を参照してください</li>
+          </ul>
+        </li>
+        <li><a target="_blank" href="https://www.angle.me">Angle</a>によって生成された<code>.outx</code>ファイル</li>
         <li><a target="_blank" href="https://www.mirion.com/products/technologies/spectroscopy-scientific-analysis/gamma-spectroscopy/gamma-spectroscopy-software/lab-applications/s573-isocs-calibration-software">Mirion ISOCS</a>によって生成された<code>.ECC</code>ファイル
         </li>
         <li>「検出器応答関数選択」ツールで数式を直接入力することによる</li>
       </ul>
       
       詳細については、「検出器応答関数選択」ツールの<em>ヘルプ</em>ページを参照してください。
+    </p>
+  </message>
+<!--
+  <message id="how-peak-fitter-works" title="How does the peak fitter work.">
+    ...
+  </message>
+-->
+  <message id="customize-ref-photopeak-sources" title="参照光電ピークタブへの独自の線源の追加">
+    <p>
+      「<b>参照光電ピーク</b>」タブで入力できる線源は、
+      組み込みの核種、X線、反応に限られません。<code>InterSpec</code>には
+      <a target="_blank" href="https://github.com/sandialabs/InterSpec/blob/master/data/add_ref_line.xml">data/add_ref_line.xml</a>
+      というファイルが同梱されており、このタブの「<b>核種</b>」フィールドに直接入力できる
+      名前付きの線源を追加で定義しています。デフォルトでは、
+      「<b>Pu low burnup</b>」、「<b>Pu high burnup</b>」、
+      「<b>Pu heat source</b>」、「<b>U depleted</b>」、
+      「<b>U natural</b>」、「<b>U 3% enriched</b>」、
+      「<b>U 93.3% enriched</b>」、「<b>U-iso</b>」、「<b>Pu-iso</b>」
+      などの便利な項目が含まれています。
+    </p>
+    <p>
+      独自の線源を定義することもできます。そのためには、同梱のファイルをアプリのユーザーデータ
+      ディレクトリ（この場所については<b>ヘルプ</b>&rarr;<b>InterSpecについて...</b>&rarr;<b>データ</b>
+      を参照してください）にコピーして編集し、<code>InterSpec</code>を再起動します。ユーザーデータ内の
+      コピーは組み込みのファイルの<em>後に</em>読み込まれるため、独自の線源は既存のリストを
+      置き換えるのではなく、既存のリストに追加されます。組み込みの線源と同じ名前を使用すると、
+      その組み込みの項目が上書きされます。
+    </p>
+    <p>
+      次の2種類の線源タイプがサポートされています：
+      <ul>
+        <li><code>SourceLines</code>：エネルギーと分岐比のペアを明示的に列挙した
+          名前付きリストです。個々のラインには、必要に応じて核種を関連付けたり（ラインの近くで
+          フィットされたピークにその核種が割り当てられます）、ラインごとの色を指定したり、
+          ライン表示の際に検出器効率／遮蔽を無視するよう指定したりできます。
+        </li>
+        <li><code>NucMixture</code>：指定した相対放射能の核種からなる名前付きの混合物で、
+          核種ごとの色と、任意で経過時間のオフセットを指定できます。
+          「<b>参照光電ピーク</b>」タブに入力すると、混合物を構成する核種のラインが
+          表示され、その近くでフィットされたピークには（混合物の名前ではなく）
+          構成核種が関連付けられます。
+        </li>
+      </ul>
+    </p>
+    <p>
+      属性の完全な一覧（<em>default-age</em>、<em>reference-age</em>、
+      <em>age-offset</em>、<em>color</em>、<em>atten</em>、<em>info</em>、<em>nuc</em>
+      など）と具体例については、同梱の
+      <a target="_blank" href="https://github.com/sandialabs/InterSpec/blob/master/data/add_ref_line.xml">data/add_ref_line.xml</a>
+      ファイル内のコメントを参照してください。
+    </p>
+  </message>
+
+  <message id="customize-dynamic-ref-lines" title="動的参照線のカスタマイズ">
+    <p>
+      「<b>参照光電ピーク</b>」タブで明示的に入力する参照光電ピークラインに加えて、
+      <code>InterSpec</code>は、スペクトル上でマウスを動かすのに合わせて自動的に更新される
+      <em>動的参照線</em>も表示できます。
+      これらのラインは、特に多くの線源が存在する場合に、ピークを素早く同定するための優れた方法です。<br />
+      <b>メニュー</b>&rarr;<b>表示</b>&rarr;「<b>動的参照線表示</b>」で表示を切り替えます
+      （オフにするには「<b>動的参照線非表示</b>」を選択します）。
+    </p>
+    <p>
+      動的参照線に使用される線源のセットは、<code>InterSpec</code>に同梱されている
+      <a target="_blank" href="https://github.com/sandialabs/InterSpec/blob/master/data/dynamic_ref_lines.xml">data/dynamic_ref_lines.xml</a>
+      ファイルによって部分的に定義されています。このセットをカスタマイズするには（例えば、
+      業務に関係する核種の追加、デフォルトの経過時間の変更、線源ごとの色の設定、
+      独自の混合物の定義など）、同梱のファイルをアプリのユーザーデータディレクトリ
+      （この場所については<b>ヘルプ</b>&rarr;<b>InterSpecについて...</b>&rarr;<b>データ</b>を
+      参照してください）にコピーして編集し、<code>InterSpec</code>を再起動します。ユーザーデータ
+      ディレクトリにコピーが存在する場合は、組み込みのファイルの代わりにそのコピーが読み込まれるため、
+      カスタマイズした内容がデフォルトのリストを完全に置き換えます。
+    </p>
+    <p>
+      <code>IndividualSource</code>、<code>SourceLines</code>、<code>NucMixture</code>の作成や、
+      <em>default-age</em>、<em>color</em>、
+      <em>shield-material</em>、<em>shield-thickness</em>、<em>weight</em>、
+      <em>is-background</em>などの線源ごとの属性に関する追加情報については、
+      <a target="_blank" href="https://github.com/sandialabs/InterSpec/blob/master/data/add_ref_line.xml">data/add_ref_line.xml</a>ファイルを参照してください。
     </p>
   </message>
 <message id="multi-ref-lines" title="複数の参照光電ピーク参照ラインを一度に表示する">
@@ -1152,7 +1237,7 @@
     <p>
       「放射能/遮蔽フィット」ツールのチャートは、
       各ピークの統計的偏差と、重み付き平均値と比較した
-      各ピークの振幅の不一致を表示するように切り替えることができます。このチャートは、
+      各ピークの面積の不一致を表示するように切り替えることができます。このチャートは、
       各ピークがどれだけ一貫して放射能を推定しているかを示す良い指標となり、
       遮蔽、DRF、および核種の経過時間がすべてうまくモデル化されていれば、チャートは
       ピークが互いに一致していることを示します。
@@ -1166,12 +1251,162 @@
     どの放射能をフィットできるかが決まります。
   </message>
 
-  <message id="zero-amp-fit" title="振幅ゼロのピークをフィットする">
-    低い、またはゼロ振幅のピークをフィットしたい場合は、<b>CTRL</b>キーを押しながら
+  <message id="zero-amp-fit" title="面積ゼロのピークをフィットする">
+    面積が小さい、またはゼロのピークをフィットしたい場合は、<b>CTRL</b>キーを押しながら
     マウスで関心領域（ROI）をドラッグすると、ピークが強制的にフィットされます。
     スペクトルをダブルクリックした場合のように、統計的有意性の閾値は適用されません。<br/>
     代わりに、「ピークマネージャ」タブの「追加...」ボタンを
     使用してピークを強制的に追加することもできます。
+  </message>
+
+  <message id="customize-nuclide-search-categories" title="「核種検索」のカテゴリのカスタマイズ">
+    <p>
+      「<b>核種検索</b>」タブで結果をカテゴリ（例：「<b>核種 + X線</b>」、
+      「<b>核種、X線、反応</b>」、「<b>蛍光X線</b>」、
+      「<b>核反応</b>」、「<b>医用核種</b>」、
+      「<b>工業核種</b>」、「<b>SNM</b>」、
+      「<b>NORM</b>」、「<b>野外遭遇線源</b>」など）に絞り込むためのドロップダウンは、
+      <code>InterSpec</code>に同梱されている
+      <a target="_blank" href="https://github.com/sandialabs/InterSpec/blob/master/data/NuclideSearchCatagories.xml">data/NuclideSearchCatagories.xml</a>
+      ファイルから作成されます。（最初の項目である
+      「<b>核種 + X線</b>」は<code>InterSpec</code>自体に
+      組み込まれており、常に存在します。）
+    </p>
+    <p>
+      独自のカテゴリを追加することもできます。例えば、関心のある少数の核種に限定した
+      「<b>お気に入り</b>」リスト、特定の反応のセットに限定したカテゴリ、より厳しい半減期／
+      分岐比の閾値を持つカテゴリなどです。そのためには、同梱の<code>XML</code>ファイルを
+      アプリのユーザーデータディレクトリ（この場所については
+      <b>ヘルプ</b>&rarr;<b>InterSpecについて...</b>&rarr;<b>データ</b>を参照してください）に
+      コピーして編集し、<code>InterSpec</code>を再起動します。ユーザーデータ内のコピーは
+      組み込みのファイルの<em>後に</em>読み込まれるため、独自のカテゴリは既存のドロップダウンを
+      置き換えるのではなく、その末尾に<em>追加</em>されます。
+    </p>
+    <p>
+      各<code>&lt;NucSearchCategory&gt;</code>項目では、次のことができます：
+      <ul>
+        <li>検索対象を選択します：核種のガンマ線／崩壊X線
+          （<code>AllowNucGammas</code>）、元素の蛍光X線
+          （<code>AllowFluorXrays</code>）、核反応（<code>AllowReactions</code>）、
+          アルファ線エネルギー（<code>AllowAlphas</code>）、またはベータ線の終点エネルギー
+          （<code>AllowBetas</code>）。
+        </li>
+        <li>最小相対分岐比（<code>MinBr</code>）および／または最小半減期
+          （<code>MinHl</code>）を設定します。
+        </li>
+        <li><code>&lt;Nuclides&gt;</code>、<code>&lt;Elements&gt;</code>、
+          <code>&lt;Reactions&gt;</code>の各サブ要素を使用して、特定の核種、元素、または反応の
+          リストに限定します。「参照光電ピーク」ツールに入力するのと同じ名前を使用してください。
+        </li>
+        <li>必要に応じて子孫核種を除外し（<code>NoProgeny</code>）、親核種のみを
+          対象にします。
+        </li>
+      </ul>
+    </p>
+    <p>
+      詳細と具体例については、同梱の
+      <a target="_blank" href="https://github.com/sandialabs/InterSpec/blob/master/data/NuclideSearchCatagories.xml">data/NuclideSearchCatagories.xml</a>
+      ファイル内のコメントを参照してください。
+    </p>
+  </message>
+
+  <message id="customize-rel-act-auto-presets" title="独自の「核種別同位体比」プリセットの追加">
+    <p>
+      「<b>核種別同位体比</b>」ツールの上部にある「<b>プリセット</b>」ドロップダウンは、
+      <a target="_blank" href="https://github.com/sandialabs/InterSpec/tree/master/data/rel_act">data/rel_act/</a>
+      に同梱されているXMLファイル（例：
+      <a target="_blank" href="https://github.com/sandialabs/InterSpec/blob/master/data/rel_act/HPGe%20Pu%20(120-420%20keV).xml">HPGe Pu (120-420 keV).xml</a>）
+      から作成されます。
+      組み込みの項目は、いくつかの一般的なエネルギー範囲でのHPGeによるプルトニウムおよびウランの
+      分析をカバーしており、それぞれ妥当な核種、経過時間、エネルギー範囲、
+      相対効率／半値幅のオプションがあらかじめ設定されています。
+    </p>
+    <p>
+      独自のプリセットを追加することもできます。アプリのユーザーデータディレクトリ
+      （この場所については<b>ヘルプ</b>&rarr;<b>InterSpecについて...</b>&rarr;<b>データ</b>を
+      参照してください）内に<code>rel_act</code>という名前のサブディレクトリを作成し、
+      1つ以上の<code>.xml</code>プリセットファイルをそこに置いて、
+      <code>InterSpec</code>を再起動します。各ファイルは
+      「<b>プリセット</b>」ドロップダウンの追加項目となり、
+      「<b>ユーザー:</b>」に続けてファイル名が表示されます。ユーザープリセットは組み込みのものの
+      <em>後に</em>読み込まれるため、既存のリストを置き換えるのではなく、
+      その末尾に追加されます。
+    </p>
+    <p>
+      これらのXMLファイルを作成する最も簡単な方法は、ツールを希望どおりに設定し
+      （相対効率曲線のタイプ、エネルギー範囲、核種、経過時間、
+      半値幅の関数形、オプションなど）、
+      「<b>XML設定</b>」エクスポートボタンをクリックして現在の状態を保存することです。
+      <a target="_blank" href="https://github.com/sandialabs/InterSpec/tree/master/data/rel_act">data/rel_act/</a>
+      に同梱されているファイルのいずれかのコピーから始めて編集することもできます。トップレベルの
+      任意の<code>&lt;Description&gt;</code>要素は、プリセットが選択されたときにユーザーに
+      表示されるため、プリセットの用途や制約（例：必要な検出器の種類や
+      エネルギー範囲）についての短い説明を記入しておくことをお勧めします。
+    </p>
+  </message>
+
+  <message id="customize-report-templates" title="出力／レポート形式のカスタマイズ">
+    <p>
+      「<b>放射能/遮蔽フィット</b>」ツールの<em>計算ログ</em>ダイアログ、
+      「<b>核種別同位体比</b>」ツールの<em>エクスポート</em>メニュー、およびバッチ
+      コマンドラインツール（<code>--batch-act-fit</code>と<code>--batch-peak-fit</code>）は、
+      いずれもフィット結果から構築されたJSONデータモデルを入力とする
+      <a target="_blank" href="https://github.com/pantor/inja">Inja</a>テンプレートから
+      レポートを生成します。組み込みのテンプレートと同じ場所に独自のテンプレートファイルを置くことで、
+      希望どおりの形式のレポートを作成できます &mdash; 好みの順序に並べたCSV列、
+      他の研究所の書式に合わせたプレーンテキストのログ、報告書用のMarkdownの要約、
+      独自のブランディングを施したHTMLなどです。
+    </p>
+
+    <p>
+      独自のテンプレートファイルを置く場所（サブディレクトリが存在しない場合は作成してください。
+      親の「ユーザーデータディレクトリ」は
+      <b>ヘルプ</b>&rarr;<b>InterSpecについて...</b>&rarr;<b>データ</b>で確認できます）：
+    </p>
+    <ul>
+      <li>
+        「<b>放射能/遮蔽フィット</b>」ツール（およびバッチピークフィットツール）の場合：
+        <code>.tmplt.*</code>ファイルを
+        <code>&lt;user data&gt;/act_shield_fit_templates/</code>に置きます。ここに置いたファイルは、
+        次にツールを開いたときに<em>計算ログ</em>のテンプレートのドロップダウンに自動的に
+        表示されます。認識されるファイル名のトークンは<code>tmplt.</code>、
+        <code>template.</code>、または<code>inja.</code>です（例：<code>my_report.tmplt.csv</code>）。
+      </li>
+      <li>
+        「<b>核種別同位体比</b>」ツールの場合：<code>.tmplt.*</code>ファイルを
+        <code>&lt;user data&gt;/IsotopicsByNuclidesReportTmplts/</code>に置きます。これらは
+        バッチCLIで<code>--file-report-template</code>および
+        <code>--summary-report-template</code>を介して使用されます。
+      </li>
+    </ul>
+
+    <p>
+      InterSpecリポジトリ内の各テンプレートディレクトリには<code>README.md</code>が含まれており、
+      完全なJSONデータモデル、使用できるInja構文（および使用できない注意点）、
+      独自の書式設定コールバック、およびいくつかのテンプレート例が記載されています：
+    </p>
+    <ul>
+      <li>
+        <a target="_blank" href="https://github.com/sandialabs/InterSpec/blob/master/InterSpec_resources/static_text/ShieldSourceFitLog/README.md"><code>InterSpec_resources/static_text/ShieldSourceFitLog/README.md</code></a>
+        &mdash; 放射能／遮蔽フィットおよびバッチピークフィット。
+      </li>
+      <li>
+        <a target="_blank" href="https://github.com/sandialabs/InterSpec/blob/master/InterSpec_resources/static_text/IsotopicsByNuclidesReportTmplts/README.md"><code>InterSpec_resources/static_text/IsotopicsByNuclidesReportTmplts/README.md</code></a>
+        &mdash; 核種別同位体比（相対効率／相対放射能）。
+      </li>
+    </ul>
+
+    <p>
+      <b>ヒント &mdash; AIチャットボットの利用。</b>どちらのREADMEファイルも、Webベースの
+      AIチャットボット（ChatGPT、Claude、Geminiなど）に、希望するレポートを平易な言葉で説明した
+      文章と一緒に渡して、そのまま使える完全なInjaテンプレートを作成させられるように書かれています。
+      チャットボットの出力を上記の適切なディレクトリに保存すると、次回のレポート生成時に使用されます
+      （<b>放射能/遮蔽フィット</b>ツールでは、テンプレートのドロップダウンに自動的に表示されます。
+      バッチCLIで実行する場合は、ファイル名を<code>--file-report-template</code>に渡してください）。
+      チャットボットがWebにアクセスできる場合は、上記のREADMEのGitHub URLを示しても同様に
+      機能します。各ディレクトリに同梱されている<code>*.tmplt.*</code>ファイルのいずれかから始めて、
+      手作業で編集することもできます。
+    </p>
   </message>
 
   

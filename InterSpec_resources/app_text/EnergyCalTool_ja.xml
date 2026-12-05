@@ -72,6 +72,11 @@
   <message id="ect-set-dev-pair-err">この検出器の偏差ペア設定中にエラーが発生しました。</message>
   <message id="ect-dev-applied-dets-samples">偏差ペアは '{1}' 検出器のみに適用されましたが、全てのサンプル番号{2}に適用されました。</message>
   <message id="ect-dev-applied-to-samples">偏差ペアは全てのサンプル番号{1}に適用されました。</message>
+  <message id="ect-dev-pairs-applied-scope">偏差ペアは「変更を適用」で選択されたスペクトル・検出器・サンプルに適用されました。</message>
+  <message id="ect-lce-gain-label">ゲイン</message>
+  <message id="ect-tt-lce-offset">全てのチャンネル境界に加算されるエネルギー（keV）で、ファイル本来のチャンネルエネルギーに対する値です（E_new = offset + gain&#215;E_orig）。&#10;調整は常にこのセッションにおける元のチャンネルエネルギーを基準に行われるため、編集を繰り返しても変更が累積することはありません。</message>
+  <message id="ect-tt-lce-gain">エネルギー軸に掛ける無次元の倍率で、公称値は1.0です（例: 2.0では全チャンネルのエネルギーが2倍になります）。E_new = offset + gain&#215;E_orig で、ファイル本来のチャンネルエネルギーに対する値です。&#10;調整は常にこのセッションにおける元のチャンネルエネルギーを基準に行われるため、編集を繰り返しても変更が累積することはありません。</message>
+  <message id="ect-calp-dev-pairs-dropped">表示中の検出器が現在複数のエネルギー校正を使用しているため、CALpファイルの偏差ペアは適用されませんでした。適用するには、検出器を1つずつ表示してください。</message>
   <message id="ect-of-the-fore"> フォアグラウンドの。</message>
   <message id="ect-of-the-sec"> セカンダリの。</message>
   <message id="ect-of-the-back"> バックグラウンドの。</message>

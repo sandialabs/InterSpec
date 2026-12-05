@@ -22,9 +22,11 @@
   <message id="raag-back-sub">バックグラウンド減算</message>
   <message id="raag-fwhm-est">半値幅推定</message>
   <message id="raag-fwhm-form">半値幅形式</message>
-  <message id="raag-peak-skew">ピーク歪度</message>
+  <message id="raag-peak-skew">ピーク歪み</message>
   <message id="raag-lorentzian-xrays">Lorentzian X線</message>
-  <message id="raag-add-uncert">追加不確実性</message>
+  <message id="raag-add-uncert">追加不確かさ</message>
+  <message id="raag-auto-simplify">モデル自動簡略化</message>
+  <message id="raag-auto-simplify-dchi2">最大&#967;&#178;増加</message>
   <message id="raag-yield-info">収率情報</message>
   
   <!-- FWHM estimation methods -->
@@ -48,6 +50,11 @@
   <message id="raag-rel-eff">相対効率</message>
   <message id="raag-result">結果</message>
   
+  <!-- Phone sub-tab labels -->
+  <message id="raag-subtab-options">オプション</message>
+  <message id="raag-subtab-nucs">核種</message>
+  <message id="raag-subtab-rois">エネルギー範囲</message>
+  
   <!-- Menu Items -->
   <message id="raag-apply-energy-cal">エネルギー較正適用</message>
   <message id="raag-show-ref-lines">参照ガンマ線表示</message>
@@ -69,9 +76,25 @@
     </ul>
   </message>
   <message id="raag-tt-fwhm-form">エネルギーの関数としてピークFWHMをモデル化する方程式タイプ。</message>
-  <message id="raag-tt-skew-type">ピークに適用するスキュータイプ；スキューパラメータがフィットされます。</message>
-  <message id="raag-tt-lorentzian-xrays">チェックすると、X線ピークは自然X線線幅に設定されたLorentzian幅を持つVoigtプロファイルを使用します。これはX線ラインの固有のLorentzian形状を考慮します。NoSkewまたはGaussPlusBortelピークスキュータイプとのみ互換性があります。</message>
+  <message id="raag-tt-skew-type">ピークに適用する歪みタイプ；歪みパラメータがフィットされます。</message>
+  <message id="raag-tt-lorentzian-xrays">チェックすると、X線ピークは自然X線線幅に設定されたLorentzian幅を持つVoigtプロファイルを使用します。これはX線ラインの固有のLorentzian形状を考慮します。NoSkewまたはGaussPlusBortelピーク歪みタイプとのみ互換性があります。</message>
+  <message id="raag-tt-auto-simplify">チェックすると、初期フィットの後、ソルバーがほぼ縮退した、または冗長な自由度を除去します（経験的補正、次に外部減衰体、次に高次の多項式項の順）。各除去は、フィットの&#967;&#178;の悪化が設定値以下の場合にのみ採用されます。データが実際には制約できないパラメータを除くことで、より堅牢で正確な結果が得られます。自己減衰と線源は除去されません。</message>
+  <message id="raag-tt-auto-simplify-dchi2">1つのパラメータの除去で&#967;&#178;が増加しても採用される上限値です。小さい値（~1）は「&#967;&#178;の1〜2程度の差は物理的に意味がないので、より単純なモデルを優先する」ことを意味し、値が大きいほど積極的に除去します。</message>
   <message id="raag-tt-u-pu-data-source">ウランとプルトニウムのガンマ分岐比の核データソース。</message>
+
+  <!-- Multi-curve separation status (shown appended to the chi2/dof status line; the tooltip carries
+       the interpretation, matching RelActAutoSolution::finalize_curve_separation_status() /
+       curve_separation_verdict()).  Detection evidence (enrichment-difference z, single-vs-multi
+       curve delta-chi2) takes priority: a clearly-detected distinct pair never reads
+       "indistinguishable". -->
+  <message id="raag-curve-sep-well">曲線は分離</message>
+  <message id="raag-curve-sep-distinct">曲線は異なる（注記参照）</message>
+  <message id="raag-curve-sep-poor">曲線の分離が不十分</message>
+  <message id="raag-curve-sep-degen">曲線を区別できず</message>
+  <message id="raag-tt-curve-sep-well">相対効率曲線は、データによって互いに比較的独立に制約されています。曲線ごとの結果は、報告された不確かさとともに使用できます。曲線が実際に異なるかどうかは、結果タブの分離ブロックにある検出に関する項目（濃縮度差のz、および単一曲線対複数曲線の&#916;&#967;&#178;）で判断されます。</message>
+  <message id="raag-tt-curve-sep-distinct">データは、相対効率曲線が実際に異なることを示しています（濃縮度差のz &#8805; 3、または単一に統合した曲線のフィットが有意に悪い）。ただし、曲線ごとの値の一部は、個別に分離されたピークからは決まっていません。それらの核種が共有するエネルギー領域では、フィットされた減衰物理/曲線形状を通じて、フィットが計数を曲線間に配分します（帰属割合 &lt; 0.3 は個別に分離されたピークがないこと、&gt; 0.8 は核種が固有のピークを持つことを意味します）。この配分はスペクトル全体に制約された有効なフィット結果であり、報告される（既に拡大された）不確かさがその精度を表します。統計的な事前分布は適用されません（遮蔽の任意設定「ADバイアス」がチェックされている場合を除く）。各核種の計数が曲線間でどう配分されるかを含む分離の詳細は、結果タブを参照してください。</message>
+  <message id="raag-tt-curve-sep-poor">このデータでは相対効率曲線が十分に分離されていません。いずれかの曲線に、個別に分離されたピークを持つ核種がない（その曲線のすべての核種で帰属割合 &lt; 0.3。&gt; 0.8 なら核種が固有のピークを持つことを意味します）、かつ/または、ランク落ちしたフィットで曲線の規格化が互いにトレードオフしています。共有ピークの曲線間の配分は、ピークごとに分離されるのではなく、減衰物理/曲線形状を通じてフィットされます &#8212; 統計的な事前分布は適用されません（遮蔽の任意設定「ADバイアス」がチェックされている場合を除く）。合算/合計の量を優先してください。濃縮度などの曲線内の比は依然として制約されている可能性があり、残りは（既に拡大された）不確かさが反映します。分離の詳細は結果タブを参照してください。</message>
+  <message id="raag-tt-curve-sep-degen">データは相対効率曲線を区別できません。単一に統合した曲線でも実質的に同等にフィットでき、かつ/または、曲線間の放射能の配分がフィットで制約されない方向になっています。積層ジオメトリでは、これはまさに単一濃縮度の単一材料と同じ見え方です（同じ材料の積層は1枚の厚い層と同一です）。したがって、エラーではなく単に正しい答えである可能性があります。合算した量を報告してください。報告される曲線ごとの配分はフィットモデルから得られたもので、それに応じた大きな不確かさを持ちます。統計的な事前分布は適用されません（遮蔽の任意設定「ADバイアス」がチェックされている場合を除く）。分離の詳細は結果タブを参照してください。</message>
   <message id="raag-tt-add-source">ソースを追加。</message>
   <message id="raag-tt-add-energy-range">エネルギー範囲を追加。</message>
 
@@ -79,7 +102,9 @@
   <message id="raag-add-free-peaks">フリーピーク追加</message>
   <message id="raag-clear-all-ranges">全範囲クリア</message>
   <message id="raag-html-report">HTMLレポート</message>
+  <message id="raag-html-report-short">HTML</message>
   <message id="raag-xml-config">XML設定</message>
+  <message id="raag-xml-config-short">XML</message>
   
   <!-- Dialog titles and messages -->
   <message id="raag-clear-energy-ranges-title">エネルギー範囲をクリア？</message>
@@ -103,10 +128,10 @@
   <message id="raag-sort-energy-ranges-tt">エネルギー範囲をソート。</message>
   <message id="raag-remove-all-ranges-tt">すべてのエネルギー範囲を削除。</message>
   <message id="raag-remove-free-peaks-tt">すべてのフリーピークを削除し、フリーピーク入力を非表示。</message>
-  <message id="raag-free-peaks-tt">「フリーピーク」は特定のエネルギーを持ち、核種に関連付けられておらず、振幅がデータに最適な値にフィットされるピークです。ピークは任意で関数半値幅制約からも解放される場合があります。<br />フリーピークは反応のピークや未識別核種のピークを処理するのに有用です。</message>
+  <message id="raag-free-peaks-tt">「フリーピーク」は特定のエネルギーを持ち、核種に関連付けられておらず、面積がデータに最適な値にフィットされるピークです。ピークは任意で関数半値幅制約からも解放される場合があります。<br />フリーピークは反応のピークや未識別核種のピークを処理するのに有用です。</message>
   
   <!-- Peak uncertainty dialog -->
-  <message id="raag-peaks-uncert-based-on-fit">ピーク不確実性は、再フィットを選択しない限り、全相対効率フィット（例：ピークが互いに協力して不確実性を減少）に基づきます。再フィットを選択した場合、相対効率曲線や半値幅関数形式に制約されません。</message>
+  <message id="raag-peaks-uncert-based-on-fit">ピークの不確かさは、再フィットを選択しない限り、全相対効率フィット（例：ピークが互いに協力して不確かさを減少）に基づきます。再フィットを選択した場合、相対効率曲線や半値幅関数形式に制約されません。</message>
   
   <!-- User messages with energy formatting -->
   <message id="raag-energy-already-in-range">{1} keVは既にエネルギー範囲[{2}, {3}] keV内にあります - 操作は行われません。</message>

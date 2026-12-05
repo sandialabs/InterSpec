@@ -36,7 +36,7 @@
   <message id="rpd-opt-xray">X線表示</message>
   <message id="rpd-opt-alphas">アルファ表示</message>
   <message id="rpd-opt-betas">ベータ表示</message>
-  <message id="rpd-opt-cascade">カスケード和</message>
+  <message id="rpd-opt-cascade">カスケードサム</message>
   <message id="rpd-opt-escapes">エスケープピーク</message>
   <message id="rpd-prev-nucs">前の核種</message>
   <message id="rpd-det-nucs">検出器RID核種</message>
@@ -71,7 +71,7 @@
   <message id="rpd-tbl-xray">X線</message>
   <message id="rpd-tbl-reaction">反応</message>
   <message id="rpd-tbl-norm">NORM</message>
-  <message id="rpd-tbl-cascade-sum">カスケード和</message>
+  <message id="rpd-tbl-cascade-sum">カスケードサム</message>
 
   <message id="rpd-tbl-hdr-energy">エネルギー (keV)</message>
   <message id="rpd-tbl-hdr-br">分岐比</message> <!-- branching ratio -->

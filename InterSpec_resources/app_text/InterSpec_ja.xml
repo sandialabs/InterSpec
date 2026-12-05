@@ -59,7 +59,7 @@
   <message id="Use">使用</message>
   <message id="Mean">平均</message>
   <message id="FWHM">半値幅</message>
-  <message id="Amp.">振幅</message>
+  <message id="Amp.">面積</message>
   <message id="Area">面積</message>
   <message id="Age">年齢</message>
   <message id="Add">追加</message>
@@ -68,7 +68,7 @@
   <message id="Photopeak">光電ピーク</message>
   <message id="Nuclide">核種</message>
   <message id="Nuc.">核種</message>
-  <message id="Skew">歪度</message>
+  <message id="Skew">歪み</message>
   <message id="CPS">CPS</message>
   <message id="CSV">CSV</message>
   <message id="True">真</message>
@@ -247,6 +247,8 @@
   <message id="app-mi-edit-redo">やり直し</message>
   <message id="app-mi-edit-save-png">スペクトルをPNGで保存</message>
   <message id="app-mi-edit-save-svg">スペクトルをSVGで保存</message>
+  <message id="app-mi-edit-save-tc-png">時間チャートをPNGで保存</message>
+  <message id="app-mi-edit-save-tc-svg">時間チャートをSVGで保存</message>
   <message id="app-mi-edit-enter-url">URL入力</message>
 
   <!-- Items in the "View" menu -->
@@ -406,7 +408,7 @@
   <message id="rclick-mi-use-drf-fwhm">DRF半値幅使用</message>
   <message id="rclick-mi-tt-use-drf-fwhm">ピークの半値幅を検出器応答関数が予測する値に固定し、ピークを再フィット。</message>
   <message id="rclick-mi-fix-mean">平均を光電ピークに設定</message>
-  <message id="rclick-mi-tt-fix-mean">ピーク重心を割り当てられたガンマエネルギーに固定、または線源が割り当てられていない場合は、可能性の高い参照光電ピーク線に固定。重心を設定後、他のピークパラメータが再フィットされます</message>
+  <message id="rclick-mi-tt-fix-mean">ピーク中心値を割り当てられたガンマエネルギーに固定、または線源が割り当てられていない場合は、可能性の高い参照光電ピーク線に固定。中心値を設定後、他のピークパラメータが再フィットされます</message>
   
   
   <message id="rclick-mi-refit-roi">ROI再フィット</message>
@@ -416,7 +418,7 @@
   <message id="rclick-mi-delete-peak">ピーク削除</message>
   <message id="rclick-mi-change-nuc">核種変更</message>
   <message id="rclick-mi-change-cont">連続成分変更</message>
-  <message id="rclick-mi-skew-type">歪度タイプ変更</message>
+  <message id="rclick-mi-skew-type">歪みタイプ変更</message>
   <message id="rclick-mi-add-peak">ピーク追加</message>
   <message id="rclick-mi-combine-cont-left">左の連続成分結合</message>
   <message id="rclick-mi-combine-cont-right">右の連続成分結合</message>
@@ -470,8 +472,8 @@
   <message id="pct-flat-step">平坦ステップ</message>
   <message id="pct-linear-step">線形ステップ</message>
   <message id="pct-bilinear-step">双線形ステップ</message>
-  <message id="pct-flat-step-cdf">Flat Step (CDF)</message>
-  <message id="pct-linear-step-cdf">Linear Step (CDF)</message>
+  <message id="pct-flat-step-cdf">平坦ステップ (CDF)</message>
+  <message id="pct-linear-step-cdf">線形ステップ (CDF)</message>
   <message id="pct-bilinear-step-cdf">双線形ステップ (CDF)</message>
   <message id="pct-global">グローバル連続成分</message>
 
@@ -490,10 +492,10 @@
 
       ハードバックグラウンド減算を行う副作用には以下が含まれます：
       <ul style="list-style-type: square; margin-top: 4px;">
-        <li>各チャンネルの統計的不確実性である分散が正しくなくなります。</li>
+        <li>各チャンネルの統計的不確かさである分散が正しくなくなります。</li>
         <li>スペクトル間の小さなエネルギー校正差がデータに人工的な特徴を作り出す可能性があります。</li>
         <li>
-          フォアグラウンドのピークがバックグラウンドのピークと重複する場合、フィットされたフォアグラウンドピークの統計的不確実性が正しくなくなります
+          フォアグラウンドのピークがバックグラウンドのピークと重複する場合、フィットされたフォアグラウンドピークの統計的不確かさが正しくなくなります
         </li>
       </ul>
 

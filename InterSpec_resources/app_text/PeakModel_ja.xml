@@ -17,7 +17,7 @@
   <message id="pm-hdr-rel-act">相対放射能</message>
   <message id="pm-hdr-label">ラベル</message>
   <message id="pm-hdr-color">色</message>
-  <message id="pm-hdr-skew-amp">歪度振幅</message>
+  <message id="pm-hdr-skew-amp">歪み量</message>
   <message id="pm-hdr-peak-type">ピークタイプ</message>
   <message id="pm-hdr-low-energy">下限エネルギー</message>
   <message id="pm-hdr-up-energy">上限エネルギー</message>

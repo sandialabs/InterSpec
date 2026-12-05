@@ -4,7 +4,7 @@
   -->
   <message id="ftw-qr-tool-state-title">フラックスツール状態</message>
   <message id="ftw-qr-tool-state-text">フラックスツールの現在の状態。</message>
-  <message id="ftw-hdr-intrinsic-eff">内在効率</message>
+  <message id="ftw-hdr-intrinsic-eff">固有効率</message>
   <message id="ftw-hdr-geom-eff">幾何効率</message>
   <message id="ftw-hdr-flux-on-det">検出器上フラックス (ɣ/s)</message>
   <message id="ftw-hdr-flux-cm">フラックス (ɣ/cm²/s)</message>

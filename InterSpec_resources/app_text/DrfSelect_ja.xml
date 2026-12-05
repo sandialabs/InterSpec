@@ -43,7 +43,7 @@
       効率CSVの場合、第1列はkeV単位のエネルギー、第2列は効率%（0〜100）です。
     </div>
     <div>
-      内在効率は検出器表面に当たるガンマの効率、絶対効率は一定距離での効率です。
+      固有効率は検出器表面に当たるガンマの効率、絶対効率は一定距離での効率です。
     </div>
   </message>
   <message id="ds-det-diam">検出器直径:</message>
@@ -70,7 +70,7 @@
   <message id="ds-(optional)">(オプション)</message>
   <message id="ds-min.">最小</message>
   <message id="ds-max.">最大</message>
-  <message id="ds-intrinsic-eff">内在効率</message>
+  <message id="ds-intrinsic-eff">固有効率</message>
   <message id="ds-abs-eff">絶対効率</message>
   <message id="ds-fixed-geom-total">固定ジオメトリ - 総放射能</message>
   <message id="ds-fixed-geom-cm2">固定ジオメトリ - cm²あたりの放射能</message>
@@ -79,7 +79,7 @@
 
   <message id="ds-tt-manual-drf-type">この効率をどう解釈すべきか。<br />
     <br />
-    内在効率: 検出器面に衝突するX線またはガンマ線が
+    固有効率: 検出器面に衝突するX線またはガンマ線が
     全エネルギー検出イベントを記録する確率。<br />
     <br />
     絶対効率: 線源からのX線またはガンマ線が

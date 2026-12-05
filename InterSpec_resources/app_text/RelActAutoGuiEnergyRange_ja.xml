@@ -7,6 +7,9 @@
   <message id="raager-upper-energy">上限</message>
   <message id="raager-continuum-type">連続成分:</message>
   
+  <!-- Phone uses an empty continuum-type label since space is tight. -->
+  <message id="raager-continuum-type-short"></message>
+  
   <!-- Checkboxes -->
   <message id="raager-force-full-range">全範囲強制</message>
   
