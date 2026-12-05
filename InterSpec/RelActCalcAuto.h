@@ -129,6 +129,13 @@ namespace RelActCalcAuto
 
 int run_test();
 
+#if( PERFORM_DEVELOPER_CHECKS )
+/** For tests: how many Jacobian passes restricted to branching-ratio parameters (see
+ `Options::additional_br_uncert`) the developer checks have compared with a complete pass, and how many of those
+ differed, in this process so far. */
+std::pair<size_t,size_t> restricted_br_pass_check_counts();
+#endif
+
 /** A typdef for passing either Nuclide, Element, or Reaction to functions.
  
  Note that it also includes using a monostate, because we would like to semi-enforse that if a pointer is

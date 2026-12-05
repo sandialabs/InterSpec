@@ -998,6 +998,14 @@ struct OptionRuleProbe
 };//struct OptionRuleProbe
 
 
+#if( PERFORM_DEVELOPER_CHECKS )
+/** The developer checks of restricted branching-ratio Jacobian passes made, and how many found a difference (see
+ `RelActCalcAuto::restricted_br_pass_check_counts()`). */
+std::atomic<size_t> sm_num_restricted_br_pass_checks{ 0 };
+std::atomic<size_t> sm_num_restricted_br_pass_mismatches{ 0 };
+#endif
+
+
 // Forward declaration
 struct RelActAutoCostFcn;
 
@@ -1104,38 +1112,60 @@ double eval_berstein_fwhm( double energy, const double * const pars, const size_
  The log of the power-law term is quadratic in `u = ln(E/661)` inside the range, with slopes `s_lo`
  and `s_hi` at its ends, and continues on those end slopes outside it - so the curve is C1 and,
  for non-negative slopes, non-decreasing everywhere.
+
+ The quantities that depend only on the parameters are computed on construction, so evaluating the curve at
+ many energies (every line of a cost-function evaluation) does not repeat them.
  */
+template<typename T>
+struct NoiseCurvedPowerFwhm
+{
+  NoiseCurvedPowerFwhm( const T * const pars, const size_t num_pars )
+  {
+    using std::log;
+
+    if( num_pars != 6 )
+      throw std::runtime_error( "noise_curved_power_fwhm(): expected 6 parameters" );
+
+    noise = pars[0];
+    const T stat_661 = (pars[1] > T(1.0E-9)) ? pars[1] : T(1.0E-9);
+    log_stat_661 = log( stat_661 );
+    slope_lo = pars[2];
+    slope_hi = pars[3];
+    u_lo = log( ((pars[4] > T(1.0)) ? pars[4] : T(1.0)) / 661.0 );
+    u_hi = log( ((pars[5] > T(1.0)) ? pars[5] : T(1.0)) / 661.0 );
+
+    const T span = u_hi - u_lo;
+    curvature = (span > T(1.0E-6)) ? ((slope_hi - slope_lo) / (2.0*span)) : T(0.0);
+    slope_661 = slope_lo - 2.0*curvature*u_lo;
+  }//NoiseCurvedPowerFwhm constructor
+
+  T operator()( const T &energy ) const
+  {
+    using std::log;
+    using std::exp;
+    using std::sqrt;
+
+    const T u = log( ((energy > T(1.0)) ? energy : T(1.0)) / 661.0 );
+
+    T log_stat;
+    if( u < u_lo )
+      log_stat = log_stat_661 + slope_661*u_lo + curvature*u_lo*u_lo + slope_lo*(u - u_lo);
+    else if( u > u_hi )
+      log_stat = log_stat_661 + slope_661*u_hi + curvature*u_hi*u_hi + slope_hi*(u - u_hi);
+    else
+      log_stat = log_stat_661 + slope_661*u + curvature*u*u;
+
+    return sqrt( noise*noise + exp( 2.0*log_stat ) );
+  }//operator()
+
+  T noise, log_stat_661, slope_lo, slope_hi, u_lo, u_hi, curvature, slope_661;
+};//struct NoiseCurvedPowerFwhm
+
+
 template<typename T>
 T noise_curved_power_fwhm( const T &energy, const T * const pars, const size_t num_pars )
 {
-  using std::log;
-  using std::exp;
-  using std::sqrt;
-
-  if( num_pars != 6 )
-    throw std::runtime_error( "noise_curved_power_fwhm(): expected 6 parameters" );
-
-  const T &noise = pars[0];
-  const T stat_661 = (pars[1] > T(1.0E-9)) ? pars[1] : T(1.0E-9);
-  const T &slope_lo = pars[2];
-  const T &slope_hi = pars[3];
-  const T u_lo = log( ((pars[4] > T(1.0)) ? pars[4] : T(1.0)) / 661.0 );
-  const T u_hi = log( ((pars[5] > T(1.0)) ? pars[5] : T(1.0)) / 661.0 );
-  const T u = log( ((energy > T(1.0)) ? energy : T(1.0)) / 661.0 );
-
-  const T span = u_hi - u_lo;
-  const T curvature = (span > T(1.0E-6)) ? ((slope_hi - slope_lo) / (2.0*span)) : T(0.0);
-  const T slope_661 = slope_lo - 2.0*curvature*u_lo;
-
-  T log_stat;
-  if( u < u_lo )
-    log_stat = log(stat_661) + slope_661*u_lo + curvature*u_lo*u_lo + slope_lo*(u - u_lo);
-  else if( u > u_hi )
-    log_stat = log(stat_661) + slope_661*u_hi + curvature*u_hi*u_hi + slope_hi*(u - u_hi);
-  else
-    log_stat = log(stat_661) + slope_661*u + curvature*u*u;
-
-  return sqrt( noise*noise + exp( 2.0*log_stat ) );
+  return NoiseCurvedPowerFwhm<T>( pars, num_pars )( energy );
 }//T noise_curved_power_fwhm(...)
 
 
@@ -2875,6 +2905,9 @@ struct RoiRangeChannels : public RelActCalcAuto::RoiRange
   // TODO: currently if the energy calibration is adjusted - we have to keep the total number of channels (i.e. the number of residuals constant) we have to move the first/last channel the same number of channels
   size_t num_channels;
 
+  /** The most peaks `peaks_for_energy_range_imp(...)` has made for this ROI, so it reserves that many up front - a
+   Jet peak is ~2.7 kB, so re-growing the vector is costly.  Only a hint; shared by copies of this ROI. */
+  std::shared_ptr<std::atomic<uint32_t>> max_num_peaks = std::make_shared<std::atomic<uint32_t>>( 0 );
 
 
   /** Returns the the channel range corresponding to the desired energy range.
@@ -14042,28 +14075,6 @@ struct RelActAutoCostFcn
   }//make_fwhm_resolvable(...)
 
 
-  template<typename T>
-  T fwhm( const T energy, const std::vector<T> &x ) const
-  {
-    const auto drf_start = x.data() + m_fwhm_par_start_index;
-    const size_t num_drf_par = num_parameters(m_options.fwhm_form);
-    assert( (m_dev_pair_par_start_index + m_num_fitted_dev_pair_params) == m_fwhm_par_start_index );
-    assert( (m_fwhm_par_start_index + num_drf_par) == m_rel_eff_par_start_index );
-    
-#ifndef NDEBUG
-    // Make sure the scale factors are 1.0 for all FWHM parameters that are not FWHM parameters
-    for( size_t i = 0; i < num_drf_par; ++i )
-    {
-      const double scale_factor = this->parameter_scale_factor( i + m_fwhm_par_start_index );
-      assert( scale_factor == 1.0 );
-    }
-#endif
-
-    const T raw_fwhm = eval_fwhm( energy, m_options.fwhm_form, drf_start, num_drf_par, m_drf );
-    return make_fwhm_resolvable( raw_fwhm, energy );
-  }//float fwhm(...)
-  
-  
   /** Skew parameters for a peak at `energy` before any fit is done: the fixed values from the
    options where given, otherwise the starting values from the options where given (either
    interpolated in energy, for an energy-dependent parameter with both lower and upper values), and
@@ -16082,6 +16093,9 @@ struct RelActAutoCostFcn
     /** The cascade-summing outputs of each curve that has the correction (see #cascade_outputs); empty for
      the others. */
     std::vector<std::vector<T>> cascade;
+
+    /** The FWHM curve, prepared for evaluating at each line's energy; set for FwhmForm::NoisePlusCurvedPower. */
+    std::optional<NoiseCurvedPowerFwhm<T>> fwhm_curve;
   };//struct PerEvalValues
 
 
@@ -17526,7 +17540,7 @@ struct RelActAutoCostFcn
         per_decay = cascade_line_per_decay( *cascade, cascade_vals, cascade_ln, rel_eff, yield, re, x, per_eval );
     }//if( the curve has the cascade-summing correction )
 
-    return src_vals.rel_act * static_cast<double>(m_live_time) * per_decay * br_uncert_adjustment( line.energy, x );
+    return src_vals.rel_act * static_cast<double>(m_live_time) * per_decay * br_uncert_factor( line.energy, x );
   }//random_sum_line_counts(...)
 
 
@@ -17734,30 +17748,6 @@ struct RelActAutoCostFcn
   {
     return 3.0*starting_sigma( energy );
   }
-
-
-  /** The factor the "additional branching ratio uncertainty" parameters put on the lines at `energy`; one
-   if there are none (see `Options::additional_br_uncert`).
-   */
-  template<typename T>
-  T br_uncert_adjustment( const double energy, const std::vector<T> &x ) const
-  {
-    if( !(m_options.additional_br_uncert > 0.0) || m_peak_ranges_with_uncert.empty() )
-      return T(1.0);
-
-    for( size_t range_index = 0; range_index < m_peak_ranges_with_uncert.size(); ++range_index )
-    {
-      const std::pair<double,double> &range = m_peak_ranges_with_uncert[range_index];
-      if( (energy >= range.first) && (energy <= range.second) )
-      {
-        const T num_sigma = (x[m_add_br_uncert_start_index + range_index] - sm_peak_range_uncert_offset)
-                            / sm_peak_range_uncert_par_scale;
-        return 1.0 + num_sigma*m_options.additional_br_uncert;
-      }
-    }//for( loop over the ranges )
-
-    return T(1.0);
-  }//br_uncert_adjustment(...)
 
 
   /** Whether parameter `index` is a curve's cascade-summing solid-angle parameter. */
@@ -18340,8 +18330,37 @@ struct RelActAutoCostFcn
         answer.sources[rel_eff_index].push_back( source_eval_values( rel_eff_index, source_index, x, &answer ) );
     }
 
+    if( m_options.fwhm_form == RelActCalcAuto::FwhmForm::NoisePlusCurvedPower )
+      answer.fwhm_curve.emplace( x.data() + m_fwhm_par_start_index, num_parameters(m_options.fwhm_form) );
+
     return answer;
   }//per_eval_values(...)
+
+
+  /** The peak FWHM at `energy`, for parameters `x`.  If `per_eval` has prepared the FWHM curve for these parameters,
+   that is used - the same computation as `eval_fwhm`'s, with its parameter-only terms done once per evaluation. */
+  template<typename T>
+  T fwhm( const T energy, const std::vector<T> &x, const PerEvalValues<T> * const per_eval = nullptr ) const
+  {
+    const auto drf_start = x.data() + m_fwhm_par_start_index;
+    const size_t num_drf_par = num_parameters(m_options.fwhm_form);
+    assert( (m_dev_pair_par_start_index + m_num_fitted_dev_pair_params) == m_fwhm_par_start_index );
+    assert( (m_fwhm_par_start_index + num_drf_par) == m_rel_eff_par_start_index );
+
+#ifndef NDEBUG
+    // Make sure the scale factors are 1.0 for all FWHM parameters that are not FWHM parameters
+    for( size_t i = 0; i < num_drf_par; ++i )
+    {
+      const double scale_factor = this->parameter_scale_factor( i + m_fwhm_par_start_index );
+      assert( scale_factor == 1.0 );
+    }
+#endif
+
+    const T raw_fwhm = (per_eval && per_eval->fwhm_curve)
+                       ? (*per_eval->fwhm_curve)( energy )
+                       : eval_fwhm( energy, m_options.fwhm_form, drf_start, num_drf_par, m_drf );
+    return make_fwhm_resolvable( raw_fwhm, energy );
+  }//fwhm(...)
 
 
   /** The value parts of an evaluation's inputs, from which `peaks_for_energy_range_imp(...)` decides which lines
@@ -18383,42 +18402,82 @@ struct RelActAutoCostFcn
   }//source_line_rel_eff(...)
 
 
-  /** The branching-ratio nuisance factor (see `Options::additional_br_uncert`) of a line at `energy`; 1 if none. */
+  /** The index, in `m_peak_ranges_with_uncert`, of the branching-ratio range a line at `energy` is in (its nuisance
+   parameter is `m_add_br_uncert_start_index` plus this); `std::numeric_limits<size_t>::max()` if none. */
+  size_t br_uncert_range_index( const double energy ) const
+  {
+    if( !(m_options.additional_br_uncert > 0.0) )
+      return std::numeric_limits<size_t>::max();
+
+    // TODO: we could use std::lower_bound to find the applicable `m_peak_ranges_with_uncert` element
+    for( size_t range_index = 0; range_index < m_peak_ranges_with_uncert.size(); ++range_index )
+    {
+      const pair<double,double> &range = m_peak_ranges_with_uncert[range_index];
+      if( (energy >= range.first) && (energy <= range.second) )
+        return range_index;
+    }//for( find range this gamma belongs to, if any )
+
+    return std::numeric_limits<size_t>::max();
+  }//br_uncert_range_index(...)
+
+
+  /** While `eval`'s first Jacobian pass records which branching-ratio ranges each ROI uses (for the passes after it;
+   see `evaluate_packed_jacobian`), the list of the ROI being computed on this thread; otherwise null.  Per thread, as a
+   multi-threaded evaluation computes its ROIs on several. */
+  static inline thread_local std::vector<size_t> *sm_br_ranges_record = nullptr;
+
+  /** Points `sm_br_ranges_record`, on this thread, at `record` for its lifetime. */
+  struct BrRangesRecording
+  {
+    explicit BrRangesRecording( std::vector<size_t> * const record )
+      : m_previous( sm_br_ranges_record )
+    {
+      sm_br_ranges_record = record;
+    }
+
+    ~BrRangesRecording()
+    {
+      sm_br_ranges_record = m_previous;
+    }
+
+    std::vector<size_t> * const m_previous;
+  };//struct BrRangesRecording
+
+
+  /** The branching-ratio nuisance factor (see `Options::additional_br_uncert`) of a line at `energy`; 1 if none.
+
+   The one place these factors are computed, so the record `sm_br_ranges_record` keeps is complete (only Jet values
+   are recorded: the `double` values that screen lines are the same in every pass).
+   */
   template<typename U>
   U br_uncert_factor( const double energy, const std::vector<U> &x ) const
   {
-    U br_uncert_adj(1.0);
-    if( (m_options.additional_br_uncert > 0.0) && !m_peak_ranges_with_uncert.empty() )
+    const size_t range_index = br_uncert_range_index( energy );
+    if( range_index == std::numeric_limits<size_t>::max() )
+      return U(1.0);
+
+    if constexpr ( !std::is_same_v<U, double> )
     {
-      assert( m_add_br_uncert_start_index != std::numeric_limits<size_t>::max() );
-      assert( (m_add_br_uncert_start_index + m_peak_ranges_with_uncert.size()) == number_parameters() );
+      if( sm_br_ranges_record )
+        sm_br_ranges_record->push_back( range_index );
+    }
 
-      // TODO: we could use std::lower_bound to find the applicable `m_peak_ranges_with_uncert` element
-      for( size_t range_index = 0; range_index < m_peak_ranges_with_uncert.size(); ++range_index )
-      {
-        const pair<double,double> &range = m_peak_ranges_with_uncert[range_index];
+    assert( m_add_br_uncert_start_index != std::numeric_limits<size_t>::max() );
+    assert( (m_add_br_uncert_start_index + m_peak_ranges_with_uncert.size()) == number_parameters() );
 
-        if( (energy >= range.first) && (energy <= range.second) )
-        {
-          const U par_value = x[m_add_br_uncert_start_index + range_index];
-          const U num_sigma_from_nominal = (par_value - sm_peak_range_uncert_offset)/sm_peak_range_uncert_par_scale;
+    const U par_value = x[m_add_br_uncert_start_index + range_index];
+    const U num_sigma_from_nominal = (par_value - sm_peak_range_uncert_offset)/sm_peak_range_uncert_par_scale;
 
-          // This parameter has a Ceres lower bound at (by default exactly) zero yield.  Do not clamp the
-          // expression here: at equality, max(U(0), expression) selects the constant Jet and
-          // erases the feasible inward derivative that lets the solver leave the bound.
-          br_uncert_adj = 1.0 + num_sigma_from_nominal*m_options.additional_br_uncert;
-
-          break;
-        }//
-      }//for( find range this gamma belongs to, if any )
-    }//if( m_options.additional_br_uncert > 0.0 && !m_peak_ranges_with_uncert.empty() )
-
-    return br_uncert_adj;
+    // This parameter has a Ceres lower bound at (by default exactly) zero yield.  Do not clamp the
+    // expression here: at equality, max(U(0), expression) selects the constant Jet and
+    // erases the feasible inward derivative that lets the solver leave the bound.
+    return 1.0 + num_sigma_from_nominal*m_options.additional_br_uncert;
   }//br_uncert_factor(...)
 
 
   /** Sets the mean, sigma, and skew of the peak of a source line of true `energy`, for parameters `x` - with
-   the line's Lorentzian width for an x-ray, under `Options::lorentzian_xrays`. */
+   the line's Lorentzian width for an x-ray, under `Options::lorentzian_xrays`.  `per_eval`, if given, is
+   `per_eval_values(x)`. */
   template<typename U>
   void set_source_line_shape( RelActCalcAuto::PeakDefImp<U> &peak, const double energy,
                               const PeakDef::SourceGammaType gamma_type,
@@ -18426,10 +18485,11 @@ struct RelActAutoCostFcn
                               const SandiaDecay::Transition * const transition,
                               const SandiaDecay::Element * const el,
                               const std::vector<U> &x,
-                              const RelActCalcAutoImp::CachedEnergyCalSplines<U> &splines ) const
+                              const RelActCalcAutoImp::CachedEnergyCalSplines<U> &splines,
+                              const PerEvalValues<U> * const per_eval = nullptr ) const
   {
     peak.m_mean = apply_energy_cal_adjustment( energy, x, splines );
-    peak.m_sigma = fwhm( U(energy), x ) / 2.35482;
+    peak.m_sigma = fwhm( U(energy), x, per_eval ) / 2.35482;
     set_peak_skew( peak, x );
 
     // Add in Lorentzian widths for X-rays
@@ -18483,13 +18543,15 @@ struct RelActAutoCostFcn
   }//set_source_line_shape(...)
 
 
-  /** Sets the mean, sigma, and skew of an iodine-escape peak, at the energy actually deposited. */
+  /** Sets the mean, sigma, and skew of an iodine-escape peak, at the energy actually deposited.  `per_eval`, if
+   given, is `per_eval_values(x)`. */
   template<typename U>
   void set_escape_shape( RelActCalcAuto::PeakDefImp<U> &peak, const double escape_energy, const std::vector<U> &x,
-                         const RelActCalcAutoImp::CachedEnergyCalSplines<U> &splines ) const
+                         const RelActCalcAutoImp::CachedEnergyCalSplines<U> &splines,
+                         const PerEvalValues<U> * const per_eval = nullptr ) const
   {
     peak.m_mean = apply_energy_cal_adjustment( escape_energy, x, splines );
-    peak.m_sigma = fwhm( U(escape_energy), x ) / 2.35482;
+    peak.m_sigma = fwhm( U(escape_energy), x, per_eval ) / 2.35482;
     set_peak_skew( peak, x );
   }//set_escape_shape(...)
 
@@ -18630,12 +18692,12 @@ struct RelActAutoCostFcn
     //  trial (thrown, so Ceres rejects the step).
     RelActCalcAuto::PeakDefImp<T> lower_range_peak, upper_range_peak;
     lower_range_peak.m_mean = T(range.lower_energy);
-    lower_range_peak.m_sigma = fwhm( T(range.lower_energy), x ) / 2.35482;
+    lower_range_peak.m_sigma = fwhm( T(range.lower_energy), x, per_eval ) / 2.35482;
     lower_range_peak.m_amplitude = T(1.0);
     set_peak_skew( lower_range_peak, x );
 
     upper_range_peak.m_mean = T(range.upper_energy);
-    upper_range_peak.m_sigma = fwhm( T(range.upper_energy), x ) / 2.35482;
+    upper_range_peak.m_sigma = fwhm( T(range.upper_energy), x, per_eval ) / 2.35482;
     upper_range_peak.m_amplitude = T(1.0);
     set_peak_skew( upper_range_peak, x );
 
@@ -18681,6 +18743,7 @@ struct RelActAutoCostFcn
     answer.no_gammas_in_range = false;
     
     vector<RelActCalcAuto::PeakDefImp<T>> &peaks = answer.peaks;
+    peaks.reserve( range.max_num_peaks->load( std::memory_order_relaxed ) );
 
     // The energy span the ROIs cover; lines outside it are left out unless
     //  Options::model_lines_outside_roi_span.
@@ -18727,8 +18790,8 @@ struct RelActAutoCostFcn
     const double upper_noise = LineWindow::edge_noise( &(m_channel_count_uncerts[first_channel]), num_channels, false );
 
     // Lines further below or above the ROI than these have a cap weight of zero, so are not looked at.
-    const auto scalar_sigma = [this,xs]( const double energy ) -> double {
-      return fwhm( energy, *xs ) / 2.35482;
+    const auto scalar_sigma = [this,xs,per_eval_s]( const double energy ) -> double {
+      return fwhm( energy, *xs, per_eval_s ) / 2.35482;
     };
     const double reach_below = LineWindow::reach_beyond_edge( scalar_sigma, range.lower_energy, -1, below_cap_nsigma,
                                   std::isfinite(span_lower) ? (range.lower_energy - span_lower) : range.lower_energy );
@@ -18868,7 +18931,28 @@ struct RelActAutoCostFcn
           src_vals_s = &(per_eval_s->sources[rel_eff_index][source_index]);
         assert( src_vals_s );
 
-        for( size_t gamma_index = 0; gamma_index < gammas->size(); ++gamma_index )
+        // The stretch of the source's lines that can matter to this ROI: those in it or its window (or a Lorentzian
+        //  x-ray's reach), and those with an escape that is; every other line is passed over by the tests below
+        //  anyway.  A nuclide's lines are in increasing energy (see `decay_gammas`); an element's or reaction's
+        //  are few, and all looked at.
+        size_t first_gamma = 0, end_gamma = gammas->size();
+        const double scan_lower = (std::min)( window_lower, range.lower_energy - sm_lorentzian_xray_reach_kev ) - 1.0;
+        const double scan_upper = (std::max)( window_upper, range.upper_energy + sm_lorentzian_xray_reach_kev )
+                                  + PeakFitUtils::sm_iodine_kbeta_escape_kev + 1.0;
+        if( nuc && std::isfinite(scan_lower) && std::isfinite(scan_upper) )
+        {
+          const auto by_energy = []( const NucInputGamma::EnergyYield &lhs, const NucInputGamma::EnergyYield &rhs ){
+            return lhs.energy < rhs.energy;
+          };
+          assert( std::is_sorted( begin(*gammas), end(*gammas), by_energy ) );
+          NucInputGamma::EnergyYield lower, upper;
+          lower.energy = scan_lower;
+          upper.energy = scan_upper;
+          first_gamma = std::lower_bound( begin(*gammas), end(*gammas), lower, by_energy ) - begin(*gammas);
+          end_gamma = std::upper_bound( begin(*gammas) + first_gamma, end(*gammas), upper, by_energy ) - begin(*gammas);
+        }//if( a nuclide )
+
+        for( size_t gamma_index = first_gamma; gamma_index < end_gamma; ++gamma_index )
         {
           // TODO: gammas right next to eachother may have exactly, or really close energies that we could combine into a single peak to save a little time - should consider doing this
           const NucInputGamma::EnergyYield &gamma = (*gammas)[gamma_index];
@@ -18876,12 +18960,6 @@ struct RelActAutoCostFcn
           if( (energy < span_lower) || (energy > span_upper) )
             continue;
 
-          // The line's iodine escape companions (see Options::iodine_escape_peaks), which can reach
-          // this ROI when the line itself does not.
-          double escape_fractions[2] = { 0.0, 0.0 };
-          if( m_options.iodine_escape_peaks
-             && std::binary_search( begin(src_info.escape_parent_energies), end(src_info.escape_parent_energies), energy ) )
-            PeakFitUtils::nai_iodine_escape_fractions( energy, escape_fractions[0], escape_fractions[1] );
           const double escape_energies[2] = { energy - PeakFitUtils::sm_iodine_kalpha_escape_kev,
                                               energy - PeakFitUtils::sm_iodine_kbeta_escape_kev };
 
@@ -18891,14 +18969,31 @@ struct RelActAutoCostFcn
           const bool lorentzian = m_options.lorentzian_xrays && (gamma.gamma_type == PeakDef::SourceGammaType::XrayGamma);
           const bool line_inside = in_roi( energy );
           const bool line_outside_may_reach = !line_inside && may_reach( energy, lorentzian );
+
+          // The line's iodine escape companions (see Options::iodine_escape_peaks), which can reach this ROI when the
+          //  line itself does not; their fractions are only looked up for a line with an escape that can.
+          double escape_fractions[2] = { 0.0, 0.0 };
           bool escape_inside[2] = { false, false }, escape_outside_may_reach[2] = { false, false };
-          for( size_t i = 0; i < 2; ++i )
+          if( m_options.iodine_escape_peaks )
           {
-            if( !(escape_fractions[i] > 0.0) )
-              continue;
-            escape_inside[i] = in_roi( escape_energies[i] );
-            escape_outside_may_reach[i] = !escape_inside[i] && may_reach( escape_energies[i], false );
-          }
+            bool escape_may_reach = false;
+            for( size_t i = 0; i < 2; ++i )
+            {
+              escape_inside[i] = in_roi( escape_energies[i] );
+              escape_outside_may_reach[i] = !escape_inside[i] && may_reach( escape_energies[i], false );
+              escape_may_reach = escape_may_reach || escape_inside[i] || escape_outside_may_reach[i];
+            }
+
+            if( escape_may_reach
+               && std::binary_search( begin(src_info.escape_parent_energies), end(src_info.escape_parent_energies), energy ) )
+              PeakFitUtils::nai_iodine_escape_fractions( energy, escape_fractions[0], escape_fractions[1] );
+
+            for( size_t i = 0; i < 2; ++i )
+            {
+              if( !(escape_fractions[i] > 0.0) )
+                escape_inside[i] = escape_outside_may_reach[i] = false;
+            }
+          }//if( m_options.iodine_escape_peaks )
 
           if( !line_inside && !line_outside_may_reach
              && !escape_inside[0] && !escape_outside_may_reach[0]
@@ -18934,7 +19029,8 @@ struct RelActAutoCostFcn
               if( (line_cap > 0.0) && may_matter( energy, amplitude_s ) )
               {
                 RelActCalcAuto::PeakDefImp<double> shape;
-                set_source_line_shape( shape, energy, gamma.gamma_type, nuc, gamma.transition, el, *xs, *splines_s );
+                set_source_line_shape( shape, energy, gamma.gamma_type, nuc, gamma.transition, el, *xs, *splines_s,
+                                       per_eval_s );
                 line_weight_s = line_cap * content_weight_s( shape, energy, amplitude_s );
               }//if( line_cap > 0.0 )
 
@@ -18943,7 +19039,7 @@ struct RelActAutoCostFcn
                 if( !(escape_cap[i] > 0.0) || !may_matter( escape_energies[i], amplitude_s * escape_fractions[i] ) )
                   continue;
                 RelActCalcAuto::PeakDefImp<double> shape;
-                set_escape_shape( shape, escape_energies[i], *xs, *splines_s );
+                set_escape_shape( shape, escape_energies[i], *xs, *splines_s, per_eval_s );
                 escape_weight_s[i] = escape_cap[i] * content_weight_s( shape, escape_energies[i],
                                                                         amplitude_s * escape_fractions[i] );
               }//for( size_t i = 0; i < 2; ++i )
@@ -19015,7 +19111,7 @@ struct RelActAutoCostFcn
           }//if( cascade_ln.valid() )
 
           RelActCalcAuto::PeakDefImp<T> peak;
-          set_source_line_shape( peak, gamma.energy, gamma_type, nuc, transition, el, x, cached_splines );
+          set_source_line_shape( peak, gamma.energy, gamma_type, nuc, transition, el, x, cached_splines, per_eval );
 
           // The line identity is frozen.  Reject an invalid trial through the ordinary Ceres
           // evaluation-failure path instead of silently removing the line and changing the physical
@@ -19071,8 +19167,10 @@ struct RelActAutoCostFcn
             if( !(escape_weight_s[i] > 0.0) )
               continue;
 
-            RelActCalcAuto::PeakDefImp<T> escape = peak;
-            set_escape_shape( escape, escape_energies[i], x, cached_splines );
+            // Made in place, as a Jet peak is large.
+            peaks.push_back( peak );
+            RelActCalcAuto::PeakDefImp<T> &escape = peaks.back();
+            set_escape_shape( escape, escape_energies[i], x, cached_splines, per_eval );
             escape.m_amplitude = peak_amplitude * escape_fractions[i];
             escape.m_line_amplitude = escape.m_amplitude;
             escape.m_is_iodine_escape = true;
@@ -19084,8 +19182,6 @@ struct RelActAutoCostFcn
 
             if( escape_weight_s[i] < 1.0 )
               escape.m_amplitude *= outside_weight( escape, escape_energies[i], false );
-
-            peaks.push_back( std::move(escape) );
           }//for( the K-alpha and K-beta escapes )
 
           if( line_weight_s > 0.0 )
@@ -19275,8 +19371,12 @@ struct RelActAutoCostFcn
       
       peaks.push_back( std::move(peak) );
     }//if( peaks.empty() )
-    
-    
+
+    // Only a hint, so a concurrent evaluation of this ROI storing a smaller count does not matter.
+    if( peaks.size() > range.max_num_peaks->load( std::memory_order_relaxed ) )
+      range.max_num_peaks->store( static_cast<uint32_t>( peaks.size() ), std::memory_order_relaxed );
+
+
     answer.continuum.m_type = range.continuum_type;
 #if( ROI_CHANNELS_DEFINED_BY_INITIAL_ENERGY_CAL )
     // Anchor continuum to the unadjusted ROI bounds so its reference
@@ -19655,8 +19755,17 @@ struct RelActAutoCostFcn
   }//PeaksForEnergyRange peaks_for_energy_range( const double lower_energy, const double upper_energy ) const
 
 
+  /** Computes the residuals at `x`.
+
+   For `evaluate_packed_jacobian`: if `compute_roi` is given, only the ROIs it marks non-zero are computed, the
+   others' residuals being left zero (the prior rows are always computed); if `roi_br_ranges` is given, it is set
+   to, for each ROI computed, the sorted `m_peak_ranges_with_uncert` indices of the branching-ratio factors its Jet
+   values used (as `br_uncert_factor` records them) - or left empty if the evaluation is cancelled.
+   */
   template<typename T>
-  void eval( const std::vector<T> &x, T *residuals ) const
+  void eval( const std::vector<T> &x, T *residuals,
+             const std::vector<uint8_t> * const compute_roi = nullptr,
+             std::vector<std::vector<size_t>> * const roi_br_ranges = nullptr ) const
   {
     m_ncalls += 1;
     
@@ -19731,13 +19840,22 @@ struct RelActAutoCostFcn
     std::string exception_msg;
     const size_t num_energy_ranges = m_energy_ranges.size();
 
+    // Filled by `br_uncert_factor` as each ROI is computed, if `roi_br_ranges` was asked for; one element per ROI, so
+    //  ROIs computed on different threads each write their own.
+    std::vector<std::vector<size_t>> br_ranges_used( roi_br_ranges ? num_energy_ranges : size_t(0) );
+    const bool record_br_ranges = !br_ranges_used.empty();
+
     if( m_num_solve_threads <= 1 )
     {
       // A single solve thread: computing each ROI here saves handing it to, and waiting on, the pool.
       for( size_t i = 0; i < num_energy_ranges; ++i )
       {
+        if( compute_roi && !(*compute_roi)[i] )
+          continue;
+
         try
         {
+          const BrRangesRecording recording( record_br_ranges ? &br_ranges_used[i] : nullptr );
           peaks_in_ranges_imp[i] = peaks_for_energy_range_imp( m_energy_ranges[i], x, energy_deviation_splines,
                                                                multhread_each_roi, false, &per_eval, scalar_inputs_ptr );
         }catch( std::exception &e )
@@ -19747,12 +19865,18 @@ struct RelActAutoCostFcn
       }//for( size_t i = 0; i < num_energy_ranges; ++i )
     }else
     {
+      size_t num_tasks = 0;
       for( size_t i = 0; i < num_energy_ranges; ++i )
       {
+        if( compute_roi && !(*compute_roi)[i] )
+          continue;
+
+        num_tasks += 1;
         boost::asio::post( m_pool,
-                          [i,&peaks_in_ranges_imp,this,&x,multhread_each_roi,&cv,&cv_mutex,&tasks_completed,&exception_msg,&energy_deviation_splines,&per_eval,scalar_inputs_ptr](){
+                          [i,&peaks_in_ranges_imp,this,&x,multhread_each_roi,&cv,&cv_mutex,&tasks_completed,&exception_msg,&energy_deviation_splines,&per_eval,scalar_inputs_ptr,record_br_ranges,&br_ranges_used](){
           try
           {
+            const BrRangesRecording recording( record_br_ranges ? &br_ranges_used[i] : nullptr );
             peaks_in_ranges_imp[i] = peaks_for_energy_range_imp( m_energy_ranges[i], x, energy_deviation_splines,
                                                                  multhread_each_roi, false, &per_eval, scalar_inputs_ptr );
           }catch( std::exception &e )
@@ -19770,8 +19894,8 @@ struct RelActAutoCostFcn
 
       {//begin wait for things to finish
         std::unique_lock<std::mutex> lock(cv_mutex);
-        cv.wait(lock, [num_energy_ranges,&tasks_completed]() -> bool {
-            return tasks_completed == num_energy_ranges;
+        cv.wait(lock, [num_tasks,&tasks_completed]() -> bool {
+            return tasks_completed == num_tasks;
         } );
       }//end wait for things to finish
     }//if( m_num_solve_threads <= 1 ) / else
@@ -19790,13 +19914,30 @@ struct RelActAutoCostFcn
 
     
     assert( peaks_in_ranges_imp.size() == m_energy_ranges.size() );
-    
+
+    // Handed back only now, complete: an evaluation that threw or was cancelled leaves `roi_br_ranges` empty.
+    if( roi_br_ranges )
+    {
+      for( std::vector<size_t> &ranges : br_ranges_used )
+      {
+        std::sort( begin(ranges), end(ranges) );
+        ranges.erase( std::unique( begin(ranges), end(ranges) ), end(ranges) );
+      }
+      *roi_br_ranges = std::move( br_ranges_used );
+    }//if( roi_br_ranges )
+
     size_t residual_index = 0;
 
     for( size_t roi_index = 0; roi_index < m_energy_ranges.size(); ++roi_index )
     {
       const RoiRangeChannels &energy_range = m_energy_ranges[roi_index];
       const RelActCalcAuto::PeaksForEnergyRangeImp<T> &info = peaks_in_ranges_imp[roi_index];
+
+      if( compute_roi && !(*compute_roi)[roi_index] )
+      {
+        residual_index += energy_range.num_channels;  //Left zero
+        continue;
+      }
 
       assert( info.peaks.size() );
       assert( info.first_channel < m_channel_counts.size() );
@@ -19810,6 +19951,7 @@ struct RelActAutoCostFcn
       residual_index += nchannels_roi;
       
       assert( info.peak_counts.size() == nchannels_roi );
+      assert( nchannels_roi == energy_range.num_channels );
       
       T * const this_residual = residuals + residual_start_index;
       for( size_t index = 0; index < nchannels_roi; ++index )
@@ -19940,7 +20082,12 @@ struct RelActAutoCostFcn
    Every lane is computed independently of which lane it is, so the free parameters' derivatives are
    those `DynamicAutoDiffCostFunction` gives (checked bit-for-bit on arm64; elsewhere a vectorized
    product could conceivably round one lane differently).  One difference: a non-finite derivative
-   with respect to a held-constant parameter no longer makes Ceres reject the evaluation. */
+   with respect to a held-constant parameter no longer makes Ceres reject the evaluation.
+
+   A branching-ratio nuisance parameter (see `Options::additional_br_uncert`; these are the last parameters)
+   scales only the lines in its energy range, so a pass whose lanes are all such parameters computes only the
+   ROIs that used one of those ranges' factors in the first (complete) pass, as `br_uncert_factor` records;
+   the other ROIs' derivatives on its lanes are zero. */
   bool evaluate_packed_jacobian( const double *x, const std::vector<int> &free_parameters,
                                  double *residuals, double *jacobian ) const
   {
@@ -19957,9 +20104,28 @@ struct RelActAutoCostFcn
     }
     std::fill( jacobian, jacobian + nres*npar, 0.0 );
 
-    const JetT *input_ptr = input.data();
+    // As `operator()` does, but with `eval`'s ROI-subset arguments.
+    const auto eval_pass = [this,&input]( JetT * const output, const std::vector<uint8_t> * const compute_roi,
+                                          std::vector<std::vector<size_t>> * const roi_br_ranges ) -> bool {
+      try
+      {
+        eval( input, output, compute_roi, roi_br_ranges );
+      }catch( std::exception &e )
+      {
+        cerr << "RelActAutoCostFcn::evaluate_packed_jacobian caught: " << e.what() << endl;
+        return false; //An un-evaluable trial; see `operator()`
+      }
+      return true;
+    };//eval_pass lambda
+
     const size_t nfree = free_parameters.size();
     const size_t npasses = (std::max)( size_t(1), (nfree + sm_auto_diff_stride_size - 1) / sm_auto_diff_stride_size );
+    assert( std::is_sorted( begin(free_parameters), end(free_parameters) ) );
+
+    const bool restrict_br_passes = (npasses > 1) && !m_peak_ranges_with_uncert.empty();
+    std::vector<std::vector<size_t>> roi_br_ranges;
+    std::vector<uint8_t> compute_roi;
+
     for( size_t pass = 0; pass < npasses; ++pass )
     {
       const size_t first = pass*sm_auto_diff_stride_size;
@@ -19967,8 +20133,56 @@ struct RelActAutoCostFcn
       for( size_t k = first; k < last; ++k )
         input[free_parameters[k]].v[k - first] = 1.0;
 
-      if( !(*this)( &input_ptr, output.data() ) )
+      // (A cancelled first pass records nothing, and the passes after it compute everything.)
+      const std::vector<uint8_t> *pass_rois = nullptr;
+      if( restrict_br_passes && (pass > 0)
+         && (static_cast<size_t>( free_parameters[first] ) >= m_add_br_uncert_start_index)
+         && (roi_br_ranges.size() == m_energy_ranges.size()) )
+      {
+        // `free_parameters` is ascending, so the lanes are BR parameters of ranges `lo` through `hi`.
+        const size_t lo = free_parameters[first] - m_add_br_uncert_start_index;
+        const size_t hi = free_parameters[last - 1] - m_add_br_uncert_start_index;
+        compute_roi.assign( roi_br_ranges.size(), 0 );
+        for( size_t roi_index = 0; roi_index < roi_br_ranges.size(); ++roi_index )
+        {
+          for( const size_t range_index : roi_br_ranges[roi_index] )
+            compute_roi[roi_index] |= ((range_index >= lo) && (range_index <= hi));
+        }
+        pass_rois = &compute_roi;
+      }//if( a pass of only branching-ratio parameters )
+
+      if( !eval_pass( output.data(), pass_rois, (restrict_br_passes && (pass == 0)) ? &roi_br_ranges : nullptr ) )
         return false;
+
+#if( PERFORM_DEVELOPER_CHECKS )
+      // Now and then, check a restricted pass against a complete one.
+      static std::atomic<size_t> sm_num_restricted_passes{ 0 };
+      if( pass_rois && ((sm_num_restricted_passes++ % 16) == 0) )
+      {
+        std::vector<JetT> full_output( nres );
+        if( eval_pass( full_output.data(), nullptr, nullptr ) )
+        {
+          sm_num_restricted_br_pass_checks += 1;
+          for( size_t r = 0; r < nres; ++r )
+          {
+            for( size_t k = first; k < last; ++k )
+            {
+              const double restricted = output[r].v[k - first], full = full_output[r].v[k - first];
+              if( (restricted != full) && !(std::isnan(restricted) && std::isnan(full)) )
+              {
+                const std::string msg = "Restricted branching-ratio pass derivative " + std::to_string(restricted)
+                                        + " != " + std::to_string(full) + " for residual " + std::to_string(r)
+                                        + ", parameter " + std::to_string(free_parameters[k]);
+                log_developer_error( __func__, msg.c_str() );
+                sm_num_restricted_br_pass_mismatches += 1;
+                r = nres;
+                break;
+              }
+            }//for( loop over this pass's lanes )
+          }//for( loop over residuals )
+        }//if( the complete pass evaluated )
+      }//if( check this restricted pass )
+#endif
 
       if( pass == 0 )
       {
@@ -21908,6 +22122,15 @@ SrcVariant source_from_string( const std::string &name )
 
   return std::monostate();
 }//source_from_string()
+
+
+#if( PERFORM_DEVELOPER_CHECKS )
+std::pair<size_t,size_t> restricted_br_pass_check_counts()
+{
+  return { RelActCalcAutoImp::sm_num_restricted_br_pass_checks.load(),
+           RelActCalcAutoImp::sm_num_restricted_br_pass_mismatches.load() };
+}
+#endif
 
 
 int run_test()

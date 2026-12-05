@@ -27,6 +27,7 @@
 #include <string>
 #include <vector>
 #include <cstdlib>
+#include <utility>
 #include <iostream>
 
 #define BOOST_TEST_MODULE test_RelActCalcAuto_GradientCheck
@@ -41,6 +42,7 @@
 
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/InterSpec.h"
+#include "InterSpec/RelActCalc.h"
 #include "InterSpec/PeakFitUtils.h"
 #include "InterSpec/RelActCalcAuto.h"
 #include "InterSpec/DecayDataBaseServer.h"
@@ -112,10 +114,44 @@ static void set_data_dir()
 }//void set_data_dir()
 
 
-/** Solves `n42_basename` (from `test_data/RelActAutoReport/`, with its embedded GUI state and DRF)
- using `cal_type`, with solve_ceres's derivative oracle (RELACT_GRADIENT_CHECK) turned on.  The
- oracle throws on a significant auto-diff vs finite-difference disagreement, at the start point and
- at convergence.
+/** `n42_basename` from `test_data/RelActAutoReport/`: a file with an embedded GUI state and DRF. */
+struct ReportSpectrum
+{
+  shared_ptr<SpecMeas> meas;
+  shared_ptr<const SpecUtils::Measurement> foreground, background;
+};
+
+static ReportSpectrum load_report_spectrum( const string &n42_basename )
+{
+  set_data_dir();
+
+  const string spec_path = SpecUtils::append_path(
+      SpecUtils::append_path( g_test_file_dir, "RelActAutoReport" ), n42_basename );
+  BOOST_REQUIRE_MESSAGE( SpecUtils::is_file( spec_path ), "Test spectrum not at '" << spec_path << "'" );
+
+  ReportSpectrum spectrum;
+  spectrum.meas = make_shared<SpecMeas>();
+  BOOST_REQUIRE( spectrum.meas->load_file( spec_path, SpecUtils::ParserType::Auto ) );
+
+  for( const shared_ptr<const SpecUtils::Measurement> &m : spectrum.meas->measurements() )
+  {
+    if( !m )
+      continue;
+    if( m->source_type() == SpecUtils::SourceType::Background )
+      spectrum.background = m;
+    else if( !spectrum.foreground )
+      spectrum.foreground = m;
+  }
+  BOOST_REQUIRE( spectrum.foreground );
+  BOOST_REQUIRE( spectrum.meas->detector() );
+
+  return spectrum;
+}//load_report_spectrum(...)
+
+
+/** Solves `n42_basename` (see `load_report_spectrum`) using `cal_type`, with solve_ceres's derivative
+ oracle (RELACT_GRADIENT_CHECK) turned on.  The oracle throws on a significant auto-diff vs
+ finite-difference disagreement, at the start point and at convergence.
 
  A non-zero `cubic_term` re-expresses the file's linear polynomial calibration as {c0, c1, 0,
  cubic_term}: practically the same energies, but four terms, so channels are found numerically
@@ -125,27 +161,9 @@ static void solve_with_gradient_check( const string &n42_basename,
                                        const RelActCalcAuto::EnergyCalFitType cal_type,
                                        const float cubic_term = 0.0f )
 {
-  set_data_dir();
-
-  const string spec_path = SpecUtils::append_path(
-      SpecUtils::append_path( g_test_file_dir, "RelActAutoReport" ), n42_basename );
-  BOOST_REQUIRE_MESSAGE( SpecUtils::is_file( spec_path ), "Test spectrum not at '" << spec_path << "'" );
-
-  auto meas = make_shared<SpecMeas>();
-  BOOST_REQUIRE( meas->load_file( spec_path, SpecUtils::ParserType::Auto ) );
-
-  shared_ptr<const SpecUtils::Measurement> foreground, background;
-  for( const shared_ptr<const SpecUtils::Measurement> &m : meas->measurements() )
-  {
-    if( !m )
-      continue;
-    if( m->source_type() == SpecUtils::SourceType::Background )
-      background = m;
-    else if( !foreground )
-      foreground = m;
-  }
-  BOOST_REQUIRE( foreground );
-  BOOST_REQUIRE( meas->detector() );
+  const ReportSpectrum spectrum = load_report_spectrum( n42_basename );
+  const shared_ptr<SpecMeas> &meas = spectrum.meas;
+  shared_ptr<const SpecUtils::Measurement> foreground = spectrum.foreground, background = spectrum.background;
 
   if( cubic_term != 0.0f )
   {
@@ -234,3 +252,61 @@ BOOST_AUTO_TEST_CASE( FittedEnergyCal_FourTermCalibration )
   solve_with_gradient_check( "U235_Unshielded_6000.n42", RelActCalcAuto::EnergyCalFitType::NonLinearFit, 1.0e-16f );
   solve_with_gradient_check( "U235_Unshielded_6000.n42", RelActCalcAuto::EnergyCalFitType::LinearFit, 1.0e-16f );
 }
+
+
+#if( PERFORM_DEVELOPER_CHECKS )
+// With `Options::additional_br_uncert`, every clustered photopeak range gets a nuisance parameter, which can take a
+//  fit past the 32 derivative lanes of one Jet pass (this one: 49 parameters, the last 7 of them these); a pass of
+//  only those parameters then computes only the ROIs that used them in the first pass.  Developer builds compare the
+//  first, and every 16th, such pass with a complete one.  Make sure this fit makes some, and that every one matches:
+//  with one solve thread (ROIs share line values) and with several (ROIs are computed on pool threads), and with
+//  random-sum peaks, whose amplitudes carry the factors of the lines that sum.
+BOOST_AUTO_TEST_CASE( RestrictedBranchingRatioPasses )
+{
+  const ReportSpectrum spectrum = load_report_spectrum( "U235_Unshielded_6000.n42" );
+
+  unique_ptr<RelActCalcAuto::RelActAutoGuiState> state = spectrum.meas->getRelActAutoGuiState();
+  BOOST_REQUIRE( state );
+  state->options.additional_br_uncert = 0.05;
+
+  const PeakFitUtils::CoarseResolutionType det_type
+      = PeakFitUtils::effective_det_type( spectrum.meas->peakFitDetPrefs(), spectrum.foreground, spectrum.meas );
+
+  for( const bool random_sums : {false, true} )
+  {
+    state->options.random_sum_peaks = random_sums;
+
+    for( const unsigned num_threads : {1u, 4u} )
+    {
+      RelActCalc::set_max_solve_threads( num_threads );
+      const pair<size_t,size_t> before = RelActCalcAuto::restricted_br_pass_check_counts();
+
+      RelActCalcAuto::RelActAutoSolution sol;
+      string error_msg;
+      try
+      {
+        sol = RelActCalcAuto::solve( state->options, spectrum.foreground, spectrum.background,
+                                     spectrum.meas->detector(), {}, det_type, nullptr );
+      }catch( std::exception &e )
+      {
+        error_msg = e.what();
+      }
+
+      const pair<size_t,size_t> after = RelActCalcAuto::restricted_br_pass_check_counts();
+      const string desc = std::to_string( num_threads ) + " solve thread(s)"
+                          + (random_sums ? string(", random sums") : string());
+      BOOST_TEST_MESSAGE( desc << ": " << (after.first - before.first)
+                          << " restricted branching-ratio passes checked" );
+      BOOST_CHECK_MESSAGE( error_msg.empty(), desc << ": solve threw: " << error_msg );
+      BOOST_CHECK_MESSAGE( sol.m_status == RelActCalcAuto::RelActAutoSolution::Status::Success,
+                           desc << ": solve did not succeed (status=" << static_cast<int>(sol.m_status)
+                           << ", error='" << sol.m_error_message << "')" );
+      BOOST_CHECK_MESSAGE( after.first > before.first, desc << ": no restricted branching-ratio pass was checked" );
+      BOOST_CHECK_MESSAGE( after.second == before.second,
+                           desc << ": " << (after.second - before.second) << " restricted passes differed" );
+    }//for( one, then several, solve threads )
+  }//for( without, then with, random sums )
+
+  RelActCalc::set_max_solve_threads( 0 );
+}//BOOST_AUTO_TEST_CASE( RestrictedBranchingRatioPasses )
+#endif

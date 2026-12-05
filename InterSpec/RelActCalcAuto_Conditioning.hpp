@@ -6,6 +6,7 @@
 #define RelActCalcAuto_Conditioning_hpp
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <limits>
@@ -271,17 +272,21 @@ public:
     if( !orthogonal || (count != m_num_coefficients) )
       throw std::runtime_error( "Wrong number of empirical orthogonal coefficients." );
 
+    // The centered legacy basis at `energy`, which every conditioned column combines.
     const size_t num_shape = m_num_coefficients - 1;
+    std::array<double,16> local_centered;
+    std::vector<double> heap_centered;
+    double * const centered_legacy = (num_shape <= local_centered.size()) ? local_centered.data()
+                                         : (heap_centered.resize( num_shape ), heap_centered.data());
+    for( size_t row = 0; row < num_shape; ++row )
+      centered_legacy[row] = empirical_legacy_basis_value(m_form,row + 1,energy) - m_pivot_basis[row + 1];
+
     T answer = empirical_form_is_exponential(m_form) ? T(0.0) : T(1.0);
     for( size_t col = 0; col < num_shape; ++col )
     {
       double conditioned_basis = 0.0;
       for( size_t row = 0; row < num_shape; ++row )
-      {
-        const double centered_legacy
-          = empirical_legacy_basis_value(m_form,row + 1,energy) - m_pivot_basis[row + 1];
-        conditioned_basis += centered_legacy*m_shape_from_orthogonal[row][col];
-      }
+        conditioned_basis += centered_legacy[row]*m_shape_from_orthogonal[row][col];
       answer += T(conditioned_basis)*orthogonal[col + 1];
     }
     return answer;
