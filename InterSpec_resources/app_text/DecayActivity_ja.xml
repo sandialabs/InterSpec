@@ -18,6 +18,7 @@
   <message id="dad-mi-decay-chain">崩壊連鎖</message>
   <message id="dad-mi-calc">計算機</message>
   <message id="dad-arbitrary">任意</message>
+  <message id="dad-batch-decay">一括崩壊計算...</message>
   <message id="dad-time-span-label">時間スパン:</message>
   <message id="dad-tt-age">
     <div>
@@ -43,6 +44,10 @@
   <message id="dad-alpha-rate">アルファ線放出率</message>
   <message id="dad-click-for-more-info">詳細情報をクリック</message>
   <message id="dad-tt-double-click">この線源核種を編集するにはダブルクリック。この核種を表示する崩壊連鎖を作成するにはシングルクリック</message>
+  <message id="dad-tt-edit-nuclide">この核種を編集</message>
+  <message id="dad-tt-remove-nuclide">この核種を削除</message>
+  <message id="dad-no-nuclides">核種が追加されていません</message>
+  <message id="dad-remove-all-confirm">追加した全ての核種を削除しますか？</message>
   <message id="dad-summary-at-time">t={1}での要約</message>
   <message id="dad-hdr-date">日付 ({1})</message>
   <message id="dad-hdr-total-act">総放射能</message>
@@ -52,6 +57,56 @@
   <message id="dad-yaxis-title-total-betas">ベータ線/秒</message>
   <message id="dad-hdr-total-alphas">総アルファ線</message>
   <message id="dad-yaxis-title-total-alphas">アルファ線/秒</message>
+
+  <!-- Calculator tab -->
+  <message id="dad-calc-date-format">yyyy/MM/dd</message>
+  <message id="dad-calc-initial-date">開始日</message>
+  <message id="dad-calc-end-date">終了日</message>
+  <message id="dad-calc-time-span">時間スパン</message>
+  <message id="dad-calc-err-begin-date">開始日が無効です</message>
+  <message id="dad-calc-err-end-date">終了日が無効です</message>
+  <message id="dad-calc-err-too-long">{1}の期間は{2}（半減期 {3}）に対して長すぎます</message>
+  <message id="dad-calc-for-nuc">{1}について:</message>
+  <message id="dad-calc-initial-act">初期放射能</message>
+  <message id="dad-calc-final-act">最終放射能</message>
+  <message id="dad-calc-initial-age">初期年齢</message>
+  <message id="dad-calc-before">{1}前:</message>
+  <message id="dad-calc-after">{1}後:</message>
+
+  <!-- CSV export dialog -->
+  <message id="dad-csv-window-title">CSVエクスポート</message>
+  <message id="dad-csv-tt-time-span">崩壊データを求める期間を入力してください。例えば '5.2 y'、'52.3 s'、'00:01:2.1'、'3.2d 15h' はいずれも有効な期間です。'3.2hl' や '3.2 halflife' のように、最初の核種の半減期の倍数で期間を入力することもできます。</message>
+  <message id="dad-csv-num-rows">行数</message>
+  <message id="dad-csv-tt-num-rows">データを出力する時点（行）の数。</message>
+  <message id="dad-csv-include">含める:</message>
+  <message id="dad-csv-cb-act">放射能</message>
+  <message id="dad-csv-cb-xrays">X線</message>
+  <message id="dad-csv-cb-gammas">ガンマ線</message>
+  <message id="dad-csv-cb-alphas">アルファ線</message>
+  <message id="dad-csv-cb-betas">ベータ線</message>
+  <message id="dad-csv-export">CSVエクスポート</message>
+
+  <!-- Summary shown when the activity chart is clicked -->
+  <message id="dad-summary-starting-from">初期状態:</message>
+  <message id="dad-summary-nucs-present">{1}後に存在する核種は以下のとおりです:</message>
+  <message id="dad-summary-gammas">存在するガンマ線:</message>
+  <message id="dad-summary-alphas">存在するアルファ線:</message>
+  <message id="dad-summary-betas">存在するベータ線:</message>
+  <message id="dad-summary-beta-plus">存在するβ+線:</message>
+  <message id="dad-summary-per-second">/秒</message>
+  <message id="dad-summary-further-info">核種に関する詳細情報:</message>
+
+  <!-- Problems with an "interspec://decay/..." URL -->
+  <message id="dad-url-err-path">崩壊ウィンドウに表示する要素 '{1}' を認識できません。</message>
+  <message id="dad-url-err-act-units">放射能単位 '{1}' を認識できません。'becquerel'、'bq'、'curie'、'ci' のいずれかである必要があります。</message>
+  <message id="dad-url-err-disp-units">表示単位 '{1}' を認識できません。</message>
+  <message id="dad-url-err-chart-type">チャートタイプ '{1}' を認識できません。Activity、Gamma、Beta、Alpha のいずれかである必要があります。</message>
+  <message id="dad-url-err-unknown-key">クエリキー '{1}' を認識できません。</message>
+  <message id="dad-url-err-bad-nuc">'{1}' は有効な核種ではありません。</message>
+  <message id="dad-url-err-stable-nuc">'{1}' は安定核種です。</message>
+  <message id="dad-url-err-bad-act">{2}の放射能 '{1}' は無効です。{3}を使用します。</message>
+  <message id="dad-url-err-bad-age">{2}の年齢 '{1}' は無効です。ゼロを使用します。</message>
+  <message id="dad-url-err-bad-time-span">時間スパン '{1}' は無効です。デフォルト値を使用します。</message>
 
   <message id="dcc-window-title-decay-chain">{1} 崩壊連鎖</message>
   <message id="dcc-window-title-decay-through">{1}を通る崩壊</message>
@@ -69,6 +124,13 @@
   <message id="dcc-particle">粒子</message>
   <message id="dcc-intensity">強度</message>
   <message id="dcc-decay-through-window-title">{1}を通る崩壊</message>
+  <message id="dcc-particle-alpha">アルファ</message>
+  <message id="dcc-particle-ec">電子捕獲</message>
+  <message id="dcc-particle-beta">ベータ</message>
+  <message id="dcc-particle-gamma">ガンマ</message>
+  <message id="dcc-particle-positron">陽電子</message>
+  <message id="dcc-particle-xray">X線</message>
+  <message id="dcc-particle-unknown">不明</message>
 
   <!-- The following variables are for the decay chain chart, and will be passed to the JavScript as part of a string, so cant have any single quote (') characters! -->
   <message id="dcc-xAxisTitle">原子質量の減少</message>

@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<messages>
+  <!-- pfdpg is short for PeakFitDetPrefsGui -->
+
+  <message id="pfdpg-collapsed-label">ピークフィット設定</message>
+
+  <!-- One-line summary of the settings, shown where the controls are collapsed away -->
+  <message id="pfdpg-summary">{1} · 半値幅: {2} · {3}</message>
+  <message id="pfdpg-summary-no-skew">歪みなし</message>
+  <message id="pfdpg-summary-no-fg">フォアグラウンドスペクトルなし</message>
+
+  <message id="pfdpg-det-type-label">検出器タイプ</message>
+  <message id="pfdpg-skew-type-label">歪みタイプ</message>
+  <message id="pfdpg-skew-params-label">歪みパラメータ</message>
+  <message id="pfdpg-roi-indep-skew">ROI独立歪み</message>
+  <message id="pfdpg-source-label">取得元: </message>
+
+  <!-- Detector type combo box items -->
+  <message id="pfdpg-det-nai">NaI/CsI</message>
+  <message id="pfdpg-det-labr">LaBr3</message>
+  <message id="pfdpg-det-czt">CZT</message>
+  <message id="pfdpg-det-medres">中分解能</message>
+  <message id="pfdpg-det-lowormedres">低/中分解能</message>
+  <message id="pfdpg-det-hpge">HPGe</message>
+  <message id="pfdpg-det-unknown">不明</message>
+
+  <!-- FWHM method combo box items -->
+  <message id="pfdpg-fwhm-method-label">半値幅方式</message>
+  <message id="pfdpg-fwhm-normal">通常</message>
+  <message id="pfdpg-fwhm-det">DRF半値幅を使用</message>
+  <message id="pfdpg-fwhm-det-refine">DRF + 精密化</message>
+
+  <!-- Dialog for missing FWHM info -->
+  <message id="pfdpg-no-fwhm-title">半値幅情報なし</message>
+  <message id="pfdpg-no-fwhm-content">現在の検出器応答関数には半値幅（分解能）情報がありません。現在のピークから半値幅をフィットするか、キャンセルしてください。</message>
+  <message id="pfdpg-no-fwhm-cancel">キャンセル</message>
+  <message id="pfdpg-no-fwhm-fit">半値幅をフィット...</message>
+
+  <!-- Loading source display strings -->
+  <message id="pfdpg-src-default">デフォルト</message>
+  <message id="pfdpg-src-user">ユーザー設定</message>
+  <message id="pfdpg-src-drf">DRFから</message>
+  <message id="pfdpg-src-det-type">検出器タイプから</message>
+  <message id="pfdpg-src-spectral">スペクトルから</message>
+
+  <!-- Fit skew params link -->
+  <message id="pfdpg-fit-skew-link">歪みパラメータをフィット</message>
+
+  <!-- Undo/redo descriptions -->
+  <message id="pfdpg-undo-det-type">検出器タイプを変更</message>
+  <message id="pfdpg-undo-skew-type">歪みタイプを変更</message>
+  <message id="pfdpg-undo-skew-param">歪みパラメータを変更</message>
+  <message id="pfdpg-undo-roi-indep">ROI独立歪みを切替</message>
+  <message id="pfdpg-undo-fwhm-method">半値幅方式を変更</message>
+</messages>

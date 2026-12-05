@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<messages>
+  <!-- Reasons a relative efficiency data point is not shown on the chart; these are listed in the charts
+       "omitted points" panel.  Kept in sync with RelActCalcAuto::RelActAutoSolution::ObsEff::ExclusionReason. -->
+  <message id="rec-excl-no-counts">この相対効率曲線には、このエネルギーのガンマがありません。</message>
+  <message id="rec-excl-non-pos-eff">自由にフィットしたピーク面積が負になったため、表示する効率がありません。</message>
+  <message id="rec-excl-insignificant">不確かさと比べて統計的に有意ではありません。</message>
+  <message id="rec-excl-tail-leakage">ここの計数の大部分は隣接ピークの裾によるものであるため、わずかなピーク形状の不一致が値を支配してしまいます。</message>
+  <message id="rec-excl-outside-roi">ピークがROI内に完全に収まっていないため、面積が完全には測定されていません。</message>
+
+  <!-- The "omitted points" affordance on the chart -->
+  <message id="rec-omitted-title">非表示の点</message>
+  <message id="rec-omitted-explain">以下のピークは、測定された効率に意味がないため、グラフから除外されました:</message>
+
+  <!-- Tooltip line for a point whose counts are shared with another relative efficiency curve -->
+  <message id="rec-blended-tooltip">共有領域: フィットはここの計数の{1}%をこの曲線に帰属させています。曲線間の配分は、スペクトルの他の部分に制約された減衰物理/曲線形状を通じてフィットされたもので、このピーク単独で分離されたものではありません。</message>
+</messages>

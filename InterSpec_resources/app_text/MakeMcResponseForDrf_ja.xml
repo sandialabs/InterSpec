@@ -1,0 +1,323 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<messages>
+  <!-- mmr- is short for MakeMcResponseForDrf
+       dgi- is short for DetectorGeometryInput
+  -->
+
+  <message id="mmr-geometry-title">検出器ジオメトリ</message>
+  <message id="mmr-options-title">線源位置への対応</message>
+  <message id="mmr-method">手法:</message>
+  <message id="mmr-method-full-mc">完全MC特性評価</message>
+  <message id="mmr-method-quick-mc">簡易MC（転送）</message>
+  <message id="mmr-method-curve-transfer">MCなし（即時、測定曲線から）</message>
+  <message id="mmr-method-imported-grid">インポートした効率グリッド</message>
+  <message id="mmr-tt-method"><p>軸外、近距離、およびその他の距離での問い合わせに答える応答を
+    どのように構築するかを選びます。いずれの手法も、この検出器の測定効率があればそれを使用します。
+    違いは、距離と角度の依存性をどの程度モンテカルロで裏付けるかです。</p>
+    <ul>
+    <li><b>完全MC特性評価</b> - 選択したプロファイルのエネルギー&#215;角度(&#215;距離)グリッド
+    全体にわたってモンテカルロ計算を行い、その後、測定効率に合わせて補正します
+    （下の「測定効率」を参照）。特に検出器近傍や軸外で最も正確ですが、
+    実行時間は最も長くなります。</li>
+    <li><b>簡易MC（転送）</b> - モンテカルロ計算は軸上のエネルギー骨格
+    （必要に応じて数個の線源角度アンカーを追加）のみで行い、その後、レイトレーシングによる
+    厳密なジオメトリ計算で応答を他の距離や角度へ転送します
+    （EFFTRAN 方式の効率転送）。完全MCと同様に測定効率に合わせて補正されます。
+    モンテカルロ計算量はおよそ10分の1で、通常1分程度です。軸上の精度は、検出器幅の数倍以上の距離で
+    約1%です。接触に近い位置や大きく軸外の問い合わせにはフラグが付けられ、
+    相応に拡大された不確かさが付与されます。</li>
+    <li><b>MCなし</b> - モンテカルロ計算は一切行いません。測定効率点（または
+    フィットした曲線）をその測定距離でアンカーとし、レイトレーシングによるジオメトリ計算で
+    他の距離・角度へ転送します。つまりここでは、測定効率は計算した応答に適用する補正ではなく、
+    それ自体がアンカーです。即時かつ決定論的で、
+    ジオメトリを編集すると自動的に再構築されます。従来のラボでの効率転送の手順を、
+    3次元化しレイリー散乱を考慮したものです。基になる測定効率が必要です。</li>
+    <li><b>インポートした効率グリッド</b> - Genie/ISOCS の .par ファイルからインポートした
+    検出器でのみ表示されます。ファイルの効率グリッド（エネルギー &#215; 距離 &#215; 角度）をそのまま使用し、
+    ノード間はレイトレーシングによるジオメトリ計算で補間します。このグリッド自体には全効率が
+    含まれないため、カスケードサム補正にはモンテカルロで生成した全効率が必要です
+    （「全効率を生成」）。これは表示中のジオメトリで実行され、ジオメトリは編集できます。
+    たとえば DETECTOR.txt では記述できない中心孔を追加できます。いずれの場合も、グリッドの全エネルギーピーク
+    効率はインポートしたジオメトリに結び付いたままです。</li>
+    </ul>
+    <p>手法を何も選ばない場合、検出器はすべての距離に対して軸上効率を立体角でスケールした値で答え、
+    軸外にはまったく答えられません。</p></message>
+  <message id="mmr-upgrade-note">現在は簡易転送応答です。完全MC特性評価の方が、
+    近距離および軸外でより正確です。</message>
+  <message id="mmr-profile">プロファイル:</message>
+  <message id="mmr-profile-general">汎用（デフォルト）</message>
+  <message id="mmr-profile-farfield">遠距離場のみ</message>
+  <message id="mmr-profile-contact">近距離詳細</message>
+  <message id="mmr-tt-profile"><p>応答が検出器にどこまで近い位置まで正確であるか、
+    すなわち近距離場の特性評価にどれだけ追加のモンテカルロ計算を費やすかを
+    制御します。3つのプロファイルはいずれも<b>前方半球全体</b>
+    （線源角度 0&#176; の軸上から 90&#176; のかすめ入射まで）と検出器の
+    エネルギー範囲全体をカバーし、違いはモデル化する最短距離のみです。（検出器の
+    <i>側方または後方</i>にある線源、すなわち 90&#176; を超える角度は、
+    別の<b>側方・後方</b>オプションで扱います。これを有効にすると、「汎用」と「近距離詳細」では
+    そこでの近距離場もモデル化されます。）</p>
+    <ul>
+    <li><b>遠距離場のみ</b> - 近距離場モデルを一切持ちません。
+    検出器幅のおよそ数倍より外側で正確です。それより近い問い合わせにはフラグが付けられます
+    （黙って補正されることはありません）。最も低コストです。離隔距離の大きい固定設置や
+    探索用検出器に使用します。</li>
+    <li><b>汎用（デフォルト）</b> - 検出器の横方向寸法程度（数 cm）まで
+    近距離場モデルを追加します。一般的な実験台での測定や手持ちでの
+    測定をカバーします。追加コストは中程度です。</li>
+    <li><b>近距離詳細</b> - 近距離場をより密に、接触位置
+    （検出器寸法の約半分、~0.5 cm）までスキャンし、近接部では細かい角度で
+    カバーします。接触測定、井戸型、スミア試料の計数、またはエンドキャップに直接当てた
+    あらゆる測定に使用します。モンテカルロ計算は最も多くなりますが、
+    接触位置の軸外で正確な唯一のプロファイルです。</li>
+    </ul></message>
+  <message id="mmr-back-coverage">側方・後方:</message>
+  <message id="mmr-back-coverage-none">なし（前方のみ）</message>
+  <message id="mmr-back-coverage-coarse">粗い（デフォルト）</message>
+  <message id="mmr-back-coverage-fine">細かい</message>
+  <message id="mmr-tt-back-coverage"><p>検出器の<i>側方または後方</i>にある線源、
+    すなわち軸から 90&#176; を超える線源角度についても応答を特性評価するかどうか。たとえば
+    放射能/遮蔽フィットで検出器の横に配置した線源などです。</p>
+    <ul>
+    <li><b>なし</b> - 前方半球のみ。検出器の横にある線源は大きな不確かさで外挿され、
+    結晶の後方にある線源はモデル化されません。</li>
+    <li><b>粗い（デフォルト）</b> - 各形状エネルギーで 93&#176; から 180&#176; までの6角度を、
+    前方ノードの半分の精度で計算します。汎用プロファイルでは、近距離場を含めて
+    実行時間がおよそ1割増えます。</li>
+    <li><b>細かい</b> - 11角度。検出器の横や後方に線源をよく配置する場合に使用します。</li>
+    </ul>
+    <p>汎用または近距離詳細プロファイルでは、そこでの近距離場も計算されます。検出器の横では
+    ハウジングに接する位置まで、真後ろでは結晶前面から 15 cm 後方の位置からです。
+    これは実際の検出器のクライオスタット、光電子増倍管、または電子回路が通常終わる位置です。
+    真後ろでそれより近くに線源を置くこともできますが、その場合（および遠距離場のみでは側方・後方のすべての位置）、
+    距離依存性はレイトレーシングによるジオメトリ計算が担い、
+    不確かさは大きくなります。結晶の後方では、応答の良否はそこに記述されたハウジング次第です。
+    ジオメトリでハウジング層に背面厚さを指定してください。応答の前方の値は、
+    どのオプションを選んでも同じです。</p></message>
+  <message id="mmr-back-no-structure">ジオメトリには結晶の後方に何も記述されていないため、
+    検出器の後方にある線源からは結晶の裸の背面が見えることになります。ハウジングに背面厚さを指定すると、
+    実際の検出器の背面が反映されます。</message>
+  <message id="mmr-precision">MC精度:</message>
+  <message id="mmr-precision-fast">高速（ノード毎1%）</message>
+  <message id="mmr-precision-normal">標準（ノード毎0.3%）</message>
+  <message id="mmr-precision-balanced">バランス（高エネルギー緩和）</message>
+  <message id="mmr-precision-thorough">精密（ノード毎0.1%）</message>
+  <message id="mmr-precision-custom">カスタム...</message>
+  <message id="mmr-tt-precision"><p>ノード毎のモンテカルロ統計精度の目標値、すなわち応答の各点を
+    どれだけ精密に計算するかです。厳しくするほど、保存される応答に含まれる統計
+    ノイズは減りますが、実行時間は長くなります（コストはおおよそ
+    1 / 精度&#178; に比例し、目標値を半分にすると約 4&#215; の計算量になります）。</p>
+    <ul>
+    <li><b>高速（1%）</b> - 簡易プレビュー、または小型/高効率の検出器向け。</li>
+    <li><b>標準（0.3%）</b> - ほとんどの検出器に適したバランスです（デフォルト）。</li>
+    <li><b>バランス（高エネルギー緩和）</b> - 低エネルギー点の精度は保ちつつ、
+    計算コストの高い高エネルギー点を緩和し、ほぼ同じ正確さで約 2&#215; 速く実行します。</li>
+    <li><b>精密（0.1%）</b> - 高品質な参照用。明らかに遅くなります。</li>
+    <li><b>カスタム</b> - ノード毎の目標値を自分で入力します（例: 0.2%）。</li>
+    </ul>
+    <p>これは<i>統計的</i>精度のみです。応答全体の正確さは、
+    エネルギー/角度/距離グリッドの配置の細かさにも依存するため、
+    精度を厳しくすることは有効ですが、効果は次第に小さくなります。</p></message>
+  <message id="mmr-grounding">測定効率:</message>
+  <message id="mmr-grounding-cb">この検出器の測定効率に合わせて補正</message>
+  <message id="mmr-tt-grounding"><p>モンテカルロ応答は、この<em>形状</em>の検出器が
+    どう応答するかを示し、測定効率は<em>この</em>検出器が実際にどう応答するかを示します。
+    チェックすると、生成された応答はエネルギー依存の係数（およびその
+    共分散）で補正されて測定効率を再現し、距離と角度の依存性は
+    引き続きモンテカルロが与えます。</p>
+    <p>チェックを外すと、補正されていない計算そのままの応答が得られます。
+    ジオメトリだけで測定をどの程度再現できるかを判断するのに役立ちます。</p></message>
+  <message id="mmr-ground-points">この検出器が持つ {1} 個の測定効率点に合わせて補正されます。</message>
+  <message id="mmr-ground-curve">この検出器の効率曲線を {1} 個のエネルギーでサンプリングしたものに合わせて補正されます（生の測定点より品質は劣ります）。</message>
+  <message id="mmr-ground-grid">この検出器のインポートした効率グリッドを、軸上の {1} 個のエネルギーでサンプリングしたものに合わせて補正されます。</message>
+  <message id="mmr-ground-none">この検出器には測定効率がないため、応答は完全にモンテカルロによるものになります。</message>
+  <message id="mmr-ground-off">応答は完全にモンテカルロによるもので、測定効率への補正は行われません。</message>
+  <message id="mmr-anchor-angles">軸外アンカー:</message>
+  <message id="mmr-anchor-angles-1">軸上のみ（最速）</message>
+  <message id="mmr-anchor-angles-3">3角度（推奨）</message>
+  <message id="mmr-tt-anchor-angles"><p>簡易モンテカルロで転送のアンカーとする
+    線源角度の数。</p>
+    <ul>
+    <li><b>軸上のみ</b> - 角度依存性はジオメトリカーネルのみが担います。
+    軸外の全エネルギーピーク効率の精度はおよそ 3-4% で、
+    HPGe では<i>全</i>効率（カスケードサム補正で使用）が
+    軸外でずれることがあります。軸上の測定には十分です。</li>
+    <li><b>3角度</b> - 軸上のみに比べて数個の MC アンカーを追加します。
+    軸外の全エネルギーピーク効率の精度を約 1% 未満にし、実際の全効率の
+    角度依存形状を表にします（推奨、特に HPGe）。</li>
+    </ul></message>
+  <message id="mmr-ref-distance">曲線の基準距離:</message>
+  <message id="mmr-tt-ref-distance"><p>効率曲線が有効な線源-検出器間距離で、
+    転送で固定されるアンカーです。空欄の場合は灰色で表示されている距離が使用されます。
+    曲線に測定距離が記載されていればその距離、なければ遠距離場の距離です。
+    別の距離を使うには、その距離を入力してください。</p>
+    <p>距離は検出器前面（エンドキャップの前面）から測ります。</p></message>
+  <message id="mmr-anchor-src-points">{2} での {1} 個の測定効率点をアンカーとします。</message>
+  <message id="mmr-anchor-src-curve">{2} での DRF 効率曲線を {1} 個のエネルギーでサンプリングしてアンカーとします。</message>
+  <message id="mmr-anchor-src-curve-cov">DRF 効率曲線とその不確かさをアンカーとします。</message>
+  <message id="mmr-anchor-src-grid">{2} でのインポートした効率グリッドを {1} 個のエネルギーでサンプリングしてアンカーとします。</message>
+  <message id="mmr-anchor-unusable">この DRF は転送のアンカーにできません: {1}</message>
+  <message id="mmr-anchor-no-curve">効率曲線ができ次第、それをアンカーとします。</message>
+  <!-- The pre-run estimate: "About 814 Monte-Carlo nodes (40 on-axis energies + 14 angles x 9
+       energies + 72 near-field positions x 9 energies); roughly 7 minutes."  {2} of the estimate keys is the per-stage breakdown, {3} the duration phrase. -->
+  <message id="mmr-estimate-v2">モンテカルロノード約 {1} 個（{2}）、所要時間は{3}です。</message>
+  <message id="mmr-estimate-transfer-v2">モンテカルロノード約 {1} 個（{2}）、所要時間は{3}です。
+    このジオメトリを完全に特性評価するには約 {4} ノードが必要です。</message>
+  <message id="mmr-estimate-instant">モンテカルロなし - 測定曲線から即座に構築します。</message>
+  <message id="mmr-est-part-backbone">軸上エネルギー {1} 点</message>
+  <message id="mmr-est-part-angular">{1} 角度 × {2} エネルギー</message>
+  <message id="mmr-est-part-angular-box">{1} 角度 × {2} 方位角 × {3} エネルギー</message>
+  <message id="mmr-est-part-anchors">{1} 角度アンカー × {2} エネルギー</message>
+  <message id="mmr-est-part-near">近距離場 {1} 位置 × {2} エネルギー</message>
+  <message id="mmr-est-part-back">側方・後方 {1} 角度 × {2} エネルギー</message>
+  <message id="mmr-est-part-back-near">側方・後方の近距離場 {1} 位置 × {2} エネルギー</message>
+  <message id="mmr-est-part-join">{1} + {2}</message>
+  <message id="mmr-est-dur-model">ごく大まかに {1}</message>
+  <message id="mmr-est-dur-measuring">ごく大まかに {1}（短いテスト実行で計時中...）</message>
+  <message id="mmr-est-dur-calibrated">およそ {1}</message>
+  <message id="mmr-est-dur-from-run">およそ {1}（前回の実行から）</message>
+  <message id="mmr-est-minutes">{1} 分</message>
+  <message id="mmr-est-under-minute">1 分未満</message>
+  <message id="mmr-est-hours">{1} 時間</message>
+
+  <!-- Status while a generation runs: "312/814 nodes - working on the near field - 5.2 of ~7 min". -->
+  <message id="mmr-progress-starting">モンテカルロを開始中（{1} ノード）...</message>
+  <message id="mmr-progress">{1}/{2} ノード - 計算中: {3} - {4} / 約 {5} 分</message>
+  <message id="mmr-stage-backbone">軸上エネルギー骨格</message>
+  <message id="mmr-stage-angular">角度応答</message>
+  <message id="mmr-stage-anchors">角度アンカー</message>
+  <message id="mmr-stage-near">近距離場</message>
+  <message id="mmr-stage-back">側方・後方の応答</message>
+  <message id="mmr-stage-back-near">側方・後方の近距離場</message>
+  <message id="mmr-stage-finishing">仕上げ</message>
+  <message id="mmr-err-no-backbone">生成した応答から効率曲線を構築できなかったため、検出器は変更されませんでした: {1}</message>
+  <message id="mmr-generate-btn">応答を生成</message>
+  <message id="mmr-generate-total-btn">全効率を生成</message>
+  <message id="mmr-use-response-btn">応答を使用</message>
+  <message id="mmr-status-cancelling">キャンセル中（現在のノード終了後に停止）...</message>
+  <message id="mmr-status-cancelled">生成をキャンセルしました。</message>
+  <message id="mmr-status-error">生成に失敗しました: {1}</message>
+  <message id="mmr-status-done">応答を生成しました（測定効率への補正なし）。</message>
+  <message id="mmr-status-nf-total-done">近距離場の全効率を追加しました。補正を含め、応答のその他の部分は変更されていません。</message>
+  <message id="mmr-status-done-grounded">応答を生成し、測定効率に合わせて補正しました。</message>
+  <message id="mmr-status-done-grounded-scatter">応答を生成し、測定効率に合わせて補正しました。各測定点は自身の不確かさを超えて約 {1}% ばらついており、補正ではこれを考慮しています。</message>
+  <message id="mmr-status-done-grounded-scatter-aside">応答を生成し、測定効率に合わせて補正しました。各測定点は自身の不確かさを超えて約 {1}% ばらついており、補正ではこれを考慮しています（{3} 点のうち {2} 点は外れが大きすぎるため、この評価には含めていません）。</message>
+  <message id="mmr-status-transfer-building">転送応答を構築中...</message>
+  <message id="mmr-status-transfer-done">転送応答を構築しました。軸上で {1} より遠い距離で
+    最も正確です。それより近い、または大きく軸外の問い合わせにはフラグが付けられ、
+    相応に拡大された不確かさが付与されます。</message>
+  <message id="mmr-status-stale">ジオメトリが変更されました - 応答を更新するには再度生成してください。</message>
+  <message id="mmr-status-grid">.par ファイルからインポートした効率グリッドを使用しています。</message>
+  <message id="mmr-status-grid-total-done">全効率を生成しました: インポートしたグリッドの全エネルギーピーク効率に、モンテカルロによる全効率/ピーク効率比を掛けたものです。</message>
+  <message id="mmr-grid-total-none">全効率がないため、カスケードサム補正は利用できません。
+    「全効率を生成」で上のジオメトリのモンテカルロ計算により全効率を求めます。
+    グリッドの全エネルギーピーク効率はそのまま保持されます。</message>
+  <message id="mmr-grid-total-current">上のジオメトリのモンテカルロ計算による全効率:
+    その全効率/ピーク効率比を、グリッドの全エネルギーピーク効率に適用しています。</message>
+  <message id="mmr-grid-total-stale">全効率の生成後にジオメトリが変更されたため、
+    全効率は使用されません。このジオメトリで再度生成してください。</message>
+  <message id="mmr-grid-geom-edited">このジオメトリは、効率グリッドと共にインポートしたものと異なります。
+    グリッドの全エネルギーピーク効率は変更されません。このジオメトリは、
+    モンテカルロによる全効率と固定ジオメトリの計算に使用されます。</message>
+  <message id="mmr-grid-geom-revert">インポートしたジオメトリに戻す</message>
+  <message id="mmr-import-geom-btn">ファイルからジオメトリをインポート...</message>
+  <message id="mmr-tt-import-geom">別の検出器ファイルから検出器ジオメトリを取り込みます。
+    ジオメトリを含む InterSpec 検出器 (.drf.xml)、ANGLE の .outx/.detx、または GADRAS の Detector.dat が使用できます。
+    使用されるのはジオメトリのみで、この検出器の効率曲線やその他の設定は保持されます。</message>
+  <message id="mmr-import-geom-title">検出器ジオメトリのインポート</message>
+  <message id="mmr-import-geom-body">検出器の物理的なジオメトリを記述した検出器ファイルを選択してください:
+    ジオメトリを含む InterSpec 検出器 (.drf.xml)、ANGLE の .outx または .detx ファイル、または
+    GADRAS の Detector.dat。インポートされるのはジオメトリのみです。</message>
+  <message id="mmr-import-geom-none">「{1}」は検出器ジオメトリを記述していません。</message>
+  <message id="mmr-import-geom-none-why">「{1}」は検出器ジオメトリを記述していません: {2}</message>
+  <message id="mmr-import-geom-error">「{1}」から検出器ジオメトリを読み取れませんでした: {2}</message>
+  <message id="mmr-import-geom-too-large">選択したファイルは大きすぎるため、アップロードできません。</message>
+  <message id="mmr-grid-replaced-note">別の応答を構築または生成すると、.par ファイルからインポートした
+    効率グリッドが置き換えられます。保持するには「インポートした効率グリッド」を選択してください。</message>
+  <message id="mmr-status-existing">この検出器に既に付属している応答を表示しています。</message>
+  <message id="mmr-status-geom-incomplete">応答を生成する前に、結晶の寸法と材料を入力してください（インポートされた長さは推測値にすぎません）。</message>
+
+  <message id="mmr-chart-title">応答プレビュー</message>
+  <message id="mmr-chart-mode">表示:</message>
+  <message id="mmr-chart-mode-absolute">絶対効率</message>
+  <message id="mmr-chart-mode-intrinsic">固有効率</message>
+  <message id="mmr-chart-distance">距離:</message>
+  <message id="mmr-tt-chart-distance"><p><b>絶対</b>効率曲線（放出ガンマ線あたり）の
+    線源-検出器間距離。各曲線は、検出器軸からの線源角度 0&#176;、22.5&#176;、45&#176;、
+    および応答がモデル化する最大角度（かすめ入射付近）における、
+    全エネルギーピーク効率のエネルギー依存性です。
+    <b>固有</b>効率表示では、破線は角度に依存しない遠距離場
+    （無限平面）の参照です。各曲線の周りの網掛け帯は 1σ
+    不確かさで、凡例に注記のある曲線
+    （例: &quot;near-field unmodeled&quot;）は、この距離では応答の検証済み
+    範囲外です。固有効率（検出器面に入射するガンマ線あたり）は、
+    遠距離場では距離に依存しません。</p></message>
+
+  <message id="dgi-shape">形状:</message>
+  <message id="dgi-shape-cyl">円柱</message>
+  <message id="dgi-shape-coax">同軸型 HPGe</message>
+  <message id="dgi-shape-box">直方体</message>
+  <message id="dgi-crystal-material">結晶:</message>
+  <message id="dgi-dim-diameter">結晶直径:</message>
+  <message id="dgi-dim-length">結晶長さ:</message>
+  <message id="dgi-dim-width">結晶幅:</message>
+  <message id="dgi-dim-height">結晶高さ:</message>
+  <message id="dgi-bullet">前縁の丸み:</message>
+  <message id="dgi-bullet-ph">半径</message>
+  <message id="dgi-bore">中心孔（直径、深さ）:</message>
+  <message id="dgi-bore-diam-ph">直径</message>
+  <message id="dgi-bore-depth-ph">深さ</message>
+  <message id="dgi-bore-rounded">先端を丸める</message>
+  <message id="dgi-dead-layer">不感層（前面、側面）:</message>
+  <message id="dgi-dead-front-ph">前面</message>
+  <message id="dgi-dead-side-ph">側面</message>
+  <message id="dgi-layers-label">エンドキャップ/ハウジング層（内側から順に）:</message>
+  <message id="dgi-layer-material">材料</message>
+  <message id="dgi-layer-material-ph">空欄 = 真空</message>
+  <message id="dgi-layer-front">前面厚さ</message>
+  <message id="dgi-layer-side">側面厚さ</message>
+  <message id="dgi-layer-back">背面厚さ</message>
+  <message id="dgi-layer-back-ph">開放</message>
+  <message id="dgi-add-layer">層を追加</message>
+  <message id="dgi-remove-layer">層を削除</message>
+  <message id="dgi-collimator-cb">コリメータ（側面遮蔽）</message>
+  <message id="dgi-collimator-thickness">厚さ</message>
+  <message id="dgi-collimator-extension">前面からの突出</message>
+  <message id="dgi-seeded-note">この検出器にはジオメトリが記録されておらず、直径のみが分かっています。応答を生成する前に、結晶の長さを入力し、結晶の材料を確認してください。</message>
+  <message id="dgi-more-geometry">詳細ジオメトリ（不感層、中心孔、丸み）...</message>
+  <message id="dgi-fewer-geometry">ジオメトリ項目を減らす</message>
+  <message id="dgi-err-missing">{1}を入力してください。</message>
+  <message id="dgi-err-crystal">結晶の材料を選択してください。</message>
+  <message id="dgi-tt-dist-format">距離（例: 7.62 cm、3 in）</message>
+  <!-- Names of the geometry inputs, for "Please enter the {1}." and "The {1} is not a valid distance." -->
+  <message id="dgi-fld-width">幅</message>
+  <message id="dgi-fld-height">高さ</message>
+  <message id="dgi-fld-length">長さ</message>
+  <message id="dgi-fld-diameter">直径</message>
+  <message id="dgi-fld-fillet">前縁の丸み半径</message>
+  <message id="dgi-fld-bore-diam">中心孔の直径</message>
+  <message id="dgi-fld-bore-depth">中心孔の深さ</message>
+  <message id="dgi-fld-dead-front">前面不感層</message>
+  <message id="dgi-fld-dead-side">側面不感層</message>
+  <message id="dgi-fld-layer-front">層の前面厚さ</message>
+  <message id="dgi-fld-layer-side">層の側面厚さ</message>
+  <message id="dgi-fld-layer-back">層の背面厚さ</message>
+  <message id="dgi-fld-coll-thick">コリメータ厚さ</message>
+  <message id="dgi-fld-coll-ext">コリメータの突出長</message>
+  <message id="dgi-err-invalid">{1}が有効な距離ではありません。</message>
+  <message id="dgi-err-bore">中心孔の直径と深さは両方とも指定してください（または両方とも空欄にしてください）。</message>
+  <message id="dgi-err-bore-size">中心孔は結晶より小さくなければなりません。</message>
+  <message id="dgi-err-bore-shape">中心孔は円柱形の結晶にのみ適用されます。</message>
+  <message id="dgi-err-bore-invalid">中心孔の直径と深さが有効な距離ではありません。</message>
+  <message id="dgi-err-bore-round">中心孔の先端を丸めるには、中心孔の深さがその半径以上である必要があります。</message>
+  <message id="dgi-err-bore-fillet">中心孔が丸みを帯びた前縁の内側で終わっており、そこでは結晶が中心孔より細くなっています。中心孔の直径、中心孔の深さ、または丸み半径を小さくしてください。</message>
+  <message id="dgi-err-bore-dead">中心孔が有効結晶より広くなっています。中心孔の直径または側面不感層を小さくしてください。</message>
+  <message id="dgi-err-dims">結晶の寸法を入力してください。</message>
+  <message id="dgi-err-dead-thick">不感層が結晶と同じ厚さです。小さくしてください。</message>
+  <message id="dgi-err-bullet-shape">前縁の丸みは円柱形の結晶にのみ適用されます。</message>
+  <message id="dgi-err-bullet-invalid">前縁の丸み半径が有効な距離ではありません。</message>
+  <message id="dgi-err-bullet-wide">前縁の丸み半径は結晶の半径より小さくなければなりません。</message>
+  <message id="dgi-err-bullet-long">前縁の丸み半径は結晶の長さより小さくなければなりません。</message>
+  <message id="dgi-err-bullet-dead">不感層のため前縁の丸みの余地がありません。丸み半径または不感層を小さくしてください。</message>
+  <message id="dgi-err-layer">各層には前面、側面、背面のいずれかの厚さが必要です（材料が空欄の場合は真空の隙間を意味します）。</message>
+  <message id="dgi-err-material">材料「{1}」が材料データベースに見つかりません。</message>
+</messages>

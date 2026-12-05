@@ -30,6 +30,8 @@
   <message id="d3sdd-singleEscape">シングルエスケープ</message>
   <message id="d3sdd-doubleEscape">ダブルエスケープ</message>
   <message id="d3sdd-eraseInRange">範囲内のピークを消去します</message>
+  <message id="d3sdd-eraseBackgroundInRange">範囲内のバックグラウンドピークを消去します</message>
+  <message id="d3sdd-eraseSecondaryInRange">範囲内のセカンダリピークを消去します</message>
   <message id="d3sdd-zoomInY">Y軸をズームイン</message>
   <message id="d3sdd-zoomOutY">Y軸をズームアウト</message>
   <message id="d3sdd-touchDefineRoi">ROIを定義するには2本の指を右に動かしてください</message>

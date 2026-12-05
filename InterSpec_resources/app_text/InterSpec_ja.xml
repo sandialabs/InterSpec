@@ -35,6 +35,9 @@
   <message id="nuclide-label">核種:</message>
   <message id="age-label">年齢:</message>
   <message id="distance-label">距離:</message>
+  <message id="app-tt-distance-from-face">線源の中心から検出器の前面（エンドキャップの前端）までの距離。
+    結晶がその前面からどれだけ奥に位置するかは、
+    検出器応答で考慮されます。</message>
   <message id="activity-label">活動:</message>
   <message id="dose-label">線量:</message>
   <message id="shielding-label">遮蔽:</message>
@@ -59,7 +62,7 @@
   <message id="Use">使用</message>
   <message id="Mean">平均</message>
   <message id="FWHM">半値幅</message>
-  <message id="Amp.">振幅</message>
+  <message id="Amp.">面積</message>
   <message id="Area">面積</message>
   <message id="Age">年齢</message>
   <message id="Add">追加</message>
@@ -68,7 +71,7 @@
   <message id="Photopeak">光電ピーク</message>
   <message id="Nuclide">核種</message>
   <message id="Nuc.">核種</message>
-  <message id="Skew">歪度</message>
+  <message id="Skew">歪み</message>
   <message id="CPS">CPS</message>
   <message id="CSV">CSV</message>
   <message id="True">真</message>
@@ -96,6 +99,7 @@
   <message id="QR Code">QRコード</message>
   <message id="Dose">線量</message>
   <message id="Shielding">遮蔽</message>
+  <message id="app-drf-modify-already-open">「検出器応答変更」ウィンドウは、別の検出器ですでに開いています。先にそれを閉じてから、もう一度お試しください。</message>
   <message id="app-qr-err">QRコード作成エラー: {1}</message>
   <message id="intrinsic-activity">内在放射能</message>
   <message id="Calibration">校正</message>
@@ -157,6 +161,8 @@
   <message id="window-title-nuc-decay">核種崩壊情報</message>
   <message id="window-title-select-det-eff-fcn">検出器応答関数選択</message>
   <message id="window-title-add-fwhm">検出器応答関数に半値幅追加</message>
+  <message id="window-title-mc-response">モンテカルロによる検出器応答の特性評価</message>
+  <message id="window-title-modify-drf">検出器応答変更</message>
   <message id="window-title-create-drf">検出器応答関数作成</message>
   <message id="window-title-file-meta-info">ファイルのメタ情報</message>
   <message id="window-title-energy-range-sum">エネルギー範囲和</message>
@@ -175,6 +181,7 @@
   <message id="app-tab-spec-files">スペクトルファイル</message>
   <message id="app-tab-terminal">ターミナル</message>
   <message id="app-tab-isotopics">同位体比</message>
+  <message id="app-tab-llm-assistant">LLMアシスタント</message>
 
   <message id="app-tab-tt-ref-photopeak">X線、ガンマ線、または核反応からの参照光電ピーク線を表示できます。
     <br />
@@ -198,6 +205,11 @@
   <message id="app-tab-tt-auto-search">自動ピーク検索</message>
   <message id="app-tab-tt-terminal">数値、代数、テキストベースのスペクトル相互作用ターミナル。</message>
   <message id="app-tab-tt-rel-eff">フィットしたピークからの相対効率分析。</message>
+  <message id="app-tab-tt-llm-assistant">スペクトル解析を支援する大規模言語モデル（LLM）アシスタントとチャットします。</message>
+  <message id="app-llm-side-to-tabs-tt">アシスタントをスペクトルの下のツールタブに移動</message>
+  <message id="app-llm-side-to-window-tt">アシスタントを独立したウィンドウに移動</message>
+  <message id="app-llm-side-to-full-tt">アシスタントを全画面表示</message>
+  <message id="app-llm-side-close-tt">アシスタントを閉じる</message>
 
 
   <!-- App-level menu names -->
@@ -248,6 +260,8 @@
   <message id="app-mi-edit-redo">やり直し</message>
   <message id="app-mi-edit-save-png">スペクトルをPNGで保存</message>
   <message id="app-mi-edit-save-svg">スペクトルをSVGで保存</message>
+  <message id="app-mi-edit-save-tc-png">時間チャートをPNGで保存</message>
+  <message id="app-mi-edit-save-tc-svg">時間チャートをSVGで保存</message>
   <message id="app-mi-edit-enter-url">URL入力</message>
 
   <!-- Items in the "View" menu -->
@@ -339,6 +353,7 @@
   <message id="app-mi-tools-make-drf">検出器応答作成</message>
   <message id="app-mi-tt-tools-make-drf">特性評価データから検出器応答関数を作成。</message>
   <message id="app-mi-tools-en-sum">エネルギー範囲和</message>
+  <message id="app-mi-tt-tools-llm">スペクトル解析を支援する大規模言語モデル（LLM）アシスタントを開きます。</message>
   <message id="app-mi-tt-tools-en-sum">関心領域（ROI）内のガンマ数を合計。<kbd><b>ALT</b></kbd>と<kbd><b>SHIFT</b></kbd>キーを両方押しながらROI上で左クリックドラッグすることでもアクセス可能。</message>
   <message id="app-mi-tools-query">ファイル検索ツール</message>
   <message id="app-mi-tt-tools-query">指定された条件に一致するスペクトルファイルをディレクトリ内で（再帰的に）検索。</message>
@@ -359,12 +374,14 @@
   <message id="app-mi-help-pref-show-tt">ツールチップ表示</message>
   <message id="app-mi-help-pref-prop-peak">ピーク伝播を確認</message>
   <message id="app-mi-help-pref-preserve-ene-cal">エネルギー校正保持を確認。</message>
-  <message id="app-mi-help-pref-auto-accept-fit-sources">フィット結果を自動的に受け入れる</message>
+  <message id="app-mi-help-pref-auto-accept-fit-sources">「ソースをフィット」結果を自動承認</message>
   <message id="app-mi-help-pref-disp-bq">ベクレル単位で表示</message>
   <message id="app-mi-help-pref-def-drfs">デフォルトDRF使用</message>
   <message id="app-mi-help-pref-desktop">デスクトップインターフェース</message>
   <message id="app-mi-help-pref-auto-dark">「ダーク」テーマ自動適用</message>
   <message id="app-mi-help-pref-theme">カラーテーマ...</message>
+  <message id="app-mi-help-pref-packages">パッケージ...</message>
+  <message id="app-mi-tt-help-pref-packages">検出器効率、プリセット、レポートテンプレート、その他のデータのパッケージをインストール・管理・作成して、他のユーザーと共有できます。</message>
   <message id="app-mi-help-pref-prompt-prev">前の状態読込を確認</message>
   <message id="app-mi-help-pref-load-prev">開始時に前の状態を読込</message>
   <message id="app-mi-help-language">言語</message>
@@ -407,7 +424,7 @@
   <message id="rclick-mi-use-drf-fwhm">DRF半値幅使用</message>
   <message id="rclick-mi-tt-use-drf-fwhm">ピークの半値幅を検出器応答関数が予測する値に固定し、ピークを再フィット。</message>
   <message id="rclick-mi-fix-mean">平均を光電ピークに設定</message>
-  <message id="rclick-mi-tt-fix-mean">ピーク重心を割り当てられたガンマエネルギーに固定、または線源が割り当てられていない場合は、可能性の高い参照光電ピーク線に固定。重心を設定後、他のピークパラメータが再フィットされます</message>
+  <message id="rclick-mi-tt-fix-mean">ピーク中心値を割り当てられたガンマエネルギーに固定、または線源が割り当てられていない場合は、可能性の高い参照光電ピーク線に固定。中心値を設定後、他のピークパラメータが再フィットされます</message>
   
   
   <message id="rclick-mi-refit-roi">ROI再フィット</message>
@@ -417,7 +434,7 @@
   <message id="rclick-mi-delete-peak">ピーク削除</message>
   <message id="rclick-mi-change-nuc">核種変更</message>
   <message id="rclick-mi-change-cont">連続成分変更</message>
-  <message id="rclick-mi-skew-type">歪度タイプ変更</message>
+  <message id="rclick-mi-skew-type">歪みタイプ変更</message>
   <message id="rclick-mi-add-peak">ピーク追加</message>
   <message id="rclick-mi-combine-cont-left">左の連続成分結合</message>
   <message id="rclick-mi-combine-cont-right">右の連続成分結合</message>
@@ -438,6 +455,7 @@
     <p style="font-size: x-small;">{1}</p>
   </message>
   <message id="err-save-to-large-for-db">ファイルがデータベースに保存できる許可サイズより大きい（{1} kb、許可は{2} kb）。</message>
+  <message id="err-save-file-to-large-for-db">ファイル'{1}'は、データベースに保存できるサイズを超えています（{2} kb、上限 {3} kb）。</message>
   <message id="err-no-roi-to-add-peak">ピークを追加するROIがありませんでした。</message>
   <message id="err-no-add-peak-to-data-roi">申し訳ございませんが、データ定義ピークを持つROIにはピークを追加できません。</message>
   <message id="err-add-peak-no-improve">ピークの追加がROI全体のフィットを改善しませんでした - 追加しません。</message>
@@ -449,7 +467,12 @@
   <!-- Messages for saving/updating/deleting from internal state DB -->
   <message id="db-new-tag">スナップショット'{2}'の下に新しいタグ'{1}'を作成しました。</message>
   <message id="db-new-snapshot">新しいスナップショット'{1}'を作成しました。</message>
+  <message id="db-updated-state">現在の作業を'{1}'に保存しました。</message>
   <message id="db-error-no-name">名前を指定する必要があります</message>
+  <message id="db-newer-auto-saved-work">この状態には、より新しい未保存の作業があります（{1}に自動保存）。</message>
+  <message id="db-load-auto-saved-work">自動保存された作業を読込</message>
+  <message id="db-no-auto-saved-work">自動保存された作業はもう利用できません。</message>
+  <message id="db-err-loading-auto-saved-work">自動保存された作業の読み込みに失敗しました。</message>
   <message id="db-name-empty-txt">(保存する名前)</message>
   <message id="db-dec-empty-txt">(オプションの説明)</message>
   <message id="db-dec-export-msg">
@@ -458,6 +481,14 @@
     個別のファイルとして「ファイルエクスポート」メニューオプションを使用してください
   </message>
   <message id="db-Tag">タグ</message>
+  <message id="db-save-other-files-cb">開いている他のファイルも保存 ({1})</message>
+  <message id="db-save-other-files-tt">開いているが表示されていない、選択したスペクトルファイルも状態と一緒に保存します。状態を読み込むと、それらは開いている（表示されていない）ファイルとして復元されます。</message>
+  <message id="db-other-files-all">すべて</message>
+  <message id="db-other-files-none">なし</message>
+  <message id="db-other-file-label">{1} ({2}サンプル)</message>
+  <message id="db-err-other-file-unreadable">状態と一緒に保存するためのファイル'{1}'を読み取れませんでした。</message>
+  <message id="db-err-too-many-other-files">1つの状態に保存できるスペクトルファイルは最大{1}個です。</message>
+  <message id="db-err-loading-other-files">状態に含まれる次のファイルを読み込めませんでした: {1}</message>
   <message id="db-saved-state-msg">状態'{1}'を保存しました</message>
 
 
@@ -471,8 +502,8 @@
   <message id="pct-flat-step">平坦ステップ</message>
   <message id="pct-linear-step">線形ステップ</message>
   <message id="pct-bilinear-step">双線形ステップ</message>
-  <message id="pct-flat-step-cdf">Flat Step (CDF)</message>
-  <message id="pct-linear-step-cdf">Linear Step (CDF)</message>
+  <message id="pct-flat-step-cdf">平坦ステップ (CDF)</message>
+  <message id="pct-linear-step-cdf">線形ステップ (CDF)</message>
   <message id="pct-bilinear-step-cdf">双線形ステップ (CDF)</message>
   <message id="pct-global">グローバル連続成分</message>
 
@@ -491,10 +522,10 @@
 
       ハードバックグラウンド減算を行う副作用には以下が含まれます：
       <ul style="list-style-type: square; margin-top: 4px;">
-        <li>各チャンネルの統計的不確実性である分散が正しくなくなります。</li>
+        <li>各チャンネルの統計的不確かさである分散が正しくなくなります。</li>
         <li>スペクトル間の小さなエネルギー校正差がデータに人工的な特徴を作り出す可能性があります。</li>
         <li>
-          フォアグラウンドのピークがバックグラウンドのピークと重複する場合、フィットされたフォアグラウンドピークの統計的不確実性が正しくなくなります
+          フォアグラウンドのピークがバックグラウンドのピークと重複する場合、フィットされたフォアグラウンドピークの統計的不確かさが正しくなくなります
         </li>
       </ul>
 
@@ -565,6 +596,7 @@
 
   <!-- The detector display.  Defined here so we dont have to load a whole new XML file for just these few entries. -->
   <message id="app-tt-det-disp">現在選択されている検出器。クリックして異なる検出器を選択するか、これを変更します。</message>
+  <message id="app-det-none">検出器効率なし – 選択…</message>
   <message id="app-default-manual-det-name">ユーザー定義検出器</message>
 
 
