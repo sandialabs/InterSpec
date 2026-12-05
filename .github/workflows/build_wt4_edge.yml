@@ -8,7 +8,8 @@
 #
 # On every push to the branch it builds, and publishes to the `wt4-bleeding-edge` release:
 #   - the apps: the macOS .dmg (build_macos.yml), the Windows .zip (below), and the Linux .deb,
-#     .rpm, AppImage and tarball (build_linux.yml);
+#     .rpm, AppImage and tarball of both the Electron app (build_linux.yml) and the wxWidgets app
+#     that is to replace it (build_linux_wx.yml);
 #   - the stdio MCP server for all three (build_mcp_stdio.yml).
 # The dependency prefixes are cached (.github/actions/{macos,linux}_deps_prefix and setup_dev_env),
 # and so are the compiled objects (ccache/sccache), so a normal run is the time to compile what
@@ -196,8 +197,7 @@ jobs:
     secrets: inherit
 
   # The wxWidgets Linux app (to replace the Electron one there): tar.gz/AppImage/DEB/RPM for x86_64
-  #  and aarch64, plus a build from Fedora's packages.  Its packages are run artifacts only, not yet
-  #  published by the release job below, which therefore doesn't wait on it.
+  #  and aarch64, plus a build from Fedora's packages.
   linux-wx-build:
     name: Linux wxWidgets app
     needs: guard
@@ -211,12 +211,12 @@ jobs:
     # For the macOS signing and notarization secrets.
     secrets: inherit
 
-  # Publishes whatever built, as long as all three apps did: a stdio MCP server failure leaves the
-  # run red, but does not hold back the apps.  An asset is only replaced by a new one of the same
-  # kind, so a platform that failed keeps its previous (dated) build on the release.
+  # Publishes whatever built, as long as all three apps did: a stdio MCP server or Linux wxWidgets
+  # failure leaves the run red, but does not hold back the apps.  An asset is only replaced by a new
+  # one of the same kind, so a platform that failed keeps its previous (dated) build on the release.
   release:
     name: Publish
-    needs: [guard, macos-build, windows-build, linux-build, mcp-stdio]
+    needs: [guard, macos-build, windows-build, linux-build, linux-wx-build, mcp-stdio]
     if: >-
       ${{ !cancelled() && needs.guard.result == 'success'
           && needs.macos-build.result == 'success'
@@ -231,9 +231,9 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       RELEASE_TAG: wt4-bleeding-edge
       # Every asset this workflow publishes carries this - the apps' (INSTALL_DIR_NAME above, the .dmg
-      # name in build_macos.yml, the packages in build_linux.yml) and the stdio MCP server's (which
-      # deliberately do not start with "InterSpec_", so no one downloads one mistaking it for the
-      # app) - which is the only reason one pattern can match them all.
+      # name in build_macos.yml, the packages in build_linux.yml and build_linux_wx.yml) and the
+      # stdio MCP server's (which deliberately do not start with "InterSpec_", so no one downloads
+      # one mistaking it for the app) - which is the only reason one pattern can match them all.
       ASSET_PATTERN: '*_Dangerously_Experimental_*'
     steps:
       # EndBug/latest-tag below runs git commands against the workspace, so this job needs a
@@ -344,6 +344,13 @@ jobs:
             | `InterSpec_macOS_Dangerously_Experimental_<date>.dmg` | Requires macOS 13.3 (Ventura) or later. Universal (Intel + Apple silicon), signed and notarized. |
             | `InterSpec_Win32_Dangerously_Experimental_<date>.zip` | 64-bit. Requires Windows 10 or 11, and the Edge browser runtime (normally already installed). Unzip and run `InterSpec.exe`. |
             | `InterSpec_Linux_x64_Dangerously_Experimental_<date>.deb` / `.rpm` / `.AppImage` / `.tar.gz` | x86_64, glibc 2.28 or later (RHEL 8, Debian 10, Ubuntu 20.04, Fedora 29, or newer). |
+            | `InterSpec_Linux_wx_<arch>_Dangerously_Experimental_<date>.deb` / `.rpm` / `.AppImage` / `.tar.gz` | The new Linux app, which is to replace the Electron one above; it shows InterSpec in the system's WebKitGTK (webkit2gtk-4.1). x86_64 or aarch64. Ubuntu 22.04, Debian 12, Fedora 37, RHEL/Alma/Rocky 10, openSUSE Tumbleweed or Leap 16, Arch, or newer. |
+            | `InterSpec_Linux_wx_EL8-9_<arch>_Dangerously_Experimental_<date>.rpm` / `.tar.gz` | The same new app for RHEL, Alma, Rocky and Oracle Linux 8 and 9 (webkit2gtk-4.0). x86_64 or aarch64. |
+
+            The new Linux app's `.deb` and `.rpm` have the same package name as the Electron ones and
+            install to the same place, so installing one replaces the other (to go back to the
+            Electron app, uninstall the new one first).  The `.tar.gz` runs from wherever it is
+            unpacked; its `install-desktop-integration.sh` adds it to your applications menu.
 
             ### The stdio MCP server
 

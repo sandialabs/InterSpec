@@ -14,8 +14,8 @@
 # Also builds the app from Fedora's own packages (target/wxwidgets/linux/build_with_system_packages.sh),
 # so that path - what a distribution packager would do - keeps working.
 #
-# The packages are uploaded as run artifacts (linux-wx-*), deliberately not named *-build, so the
-# wt4-bleeding-edge release in build_wt4_edge.yml does not publish them (yet).
+# The packages are uploaded as linux-wx-<flavor>-<arch>-build artifacts, named for the
+# wt4-bleeding-edge release that build_wt4_edge.yml publishes them to.
 #
 # Deliberately no workflow-level `concurrency`: the caller's group already covers it.
 # ------------------------------------------------------------------------------------------------
@@ -241,13 +241,42 @@ jobs:
             '
           done
 
+      # The release (build_wt4_edge.yml) publishes the *-build artifacts and replaces its assets by
+      #  their names with the date taken out, so every name has to say what the build is; renamed
+      #  only now, so the checks above use the packages' own names.
+      - name: Rename packages for the release
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "${{ matrix.flavor }}" in
+            modern) KIND="Linux_wx_${{ matrix.arch }}";       EXPECTED=4 ;;
+            el8)    KIND="Linux_wx_EL8-9_${{ matrix.arch }}"; EXPECTED=2 ;;
+          esac
+          BUILD_DATE=$(date +%Y-%m-%d)
+          REL="${RUNNER_TEMP}/wx_release"
+          mkdir -p "${REL}"
+          for f in "${OUT_DIR}"/*; do
+            case "${f}" in
+              *.tar.gz)   ext=tar.gz ;;
+              *.AppImage) ext=AppImage ;;
+              *.deb)      ext=deb ;;
+              *.rpm)      ext=rpm ;;
+              *) echo "::error::Unexpected file in the package output: ${f}"; exit 1 ;;
+            esac
+            dest="${REL}/InterSpec_${KIND}_Dangerously_Experimental_${BUILD_DATE}.${ext}"
+            [ ! -e "${dest}" ] || { echo "::error::More than one .${ext} package"; exit 1; }
+            cp "${f}" "${dest}"
+          done
+          ls -lh "${REL}"
+          [ "$(ls "${REL}" | wc -l)" -eq "${EXPECTED}" ] || { echo "::error::Expected ${EXPECTED} packages"; exit 1; }
+
       - name: Upload packages
         uses: actions/upload-artifact@v4
         with:
-          name: linux-wx-${{ matrix.flavor }}-${{ matrix.arch }}
+          name: linux-wx-${{ matrix.flavor }}-${{ matrix.arch }}-build
           if-no-files-found: error
           overwrite: true
-          path: ${{ env.OUT_DIR }}/*
+          path: ${{ runner.temp }}/wx_release/*
 
   # The build a distribution packager (or a user with only distro packages) would do: Fedora's
   #  Boost, Eigen, Ceres, zlib-ng and wxGTK (3.2, shared), with Wt built by the script (Fedora
