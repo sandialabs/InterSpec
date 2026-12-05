@@ -11329,7 +11329,7 @@ std::set<int> InterSpec::validForegroundSamples() const
     sample_nums.erase( s );
   
   // If we have "derived" and non-derived data, then don't let derived data be a valid foreground.
-  const bool hasDerivedData = m_dataMeasurement->contains_derived_data();
+  const bool hasDerivedData = SpecMeas::contains_derived_sample_data( *m_dataMeasurement );
   const bool hasNonDerivedData = m_dataMeasurement->contains_non_derived_data();
   
   set<int> to_rm;
@@ -11339,7 +11339,7 @@ std::set<int> InterSpec::validForegroundSamples() const
     
     for( const std::shared_ptr<const SpecUtils::Measurement> &m : meass )
     {
-      if( hasDerivedData && hasNonDerivedData && m->derived_data_properties() )
+      if( hasDerivedData && hasNonDerivedData && SpecMeas::is_derived_sample_data( *m ) )
         to_rm.insert( samplenum );
       
       switch( m->source_type() )
@@ -13220,7 +13220,7 @@ vector<pair<float,int> > InterSpec::passthroughTimeToSampleNumber() const
   /* If we have both "derived" data and non-derived data, we dont want to count the derived data
      spectra as background, because then weird things happen.
    */
-  const bool hasDerivedData = m_dataMeasurement->contains_derived_data();
+  const bool hasDerivedData = SpecMeas::contains_derived_sample_data( *m_dataMeasurement );
   const bool hasNonDerivedData = m_dataMeasurement->contains_non_derived_data();
   
   // We'll first grab foreground, background, and derived samples separately, then combine them
@@ -13243,7 +13243,7 @@ vector<pair<float,int> > InterSpec::passthroughTimeToSampleNumber() const
     
     for( const std::shared_ptr<const SpecUtils::Measurement> &m : meass )
     {
-      if( hasDerivedData && hasNonDerivedData && m->derived_data_properties() )
+      if( hasDerivedData && hasNonDerivedData && SpecMeas::is_derived_sample_data( *m ) )
       {
         isDerived = true;
         continue;

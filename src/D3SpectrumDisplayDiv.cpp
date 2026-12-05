@@ -492,6 +492,14 @@ void D3SpectrumDisplayDiv::defineJavaScript()
   
   setJavaScriptMember( "chart", "new SpectrumChartD3(" + jsRef() + "," + options + ");");
   
+  // Holding B or S on SpectrumChartD3 sends a Ctrl-drag peak fit, or Shift-drag erase, to the
+  //  background or secondary spectrum - but this build only handles these drags for the foreground
+  //  (Wt 3 signals are limited to six arguments, and the drag-fit signal has seven), so we remove
+  //  the charts B/S key listeners, so it cant show one spectrum being acted on, while we act on
+  //  another.  Alt/Shift + double-click still fit peaks in the background/secondary.
+  doJavaScript( "d3.select(window).on('keydown.speckey" + id() + "',null)"
+                ".on('keyup.speckey" + id() + "',null).on('blur.speckey" + id() + "',null);" );
+  
   setJavaScriptMember( "resizeObserver",
     "new ResizeObserver(entries => {"
       "for (let entry of entries) {"
@@ -517,7 +525,9 @@ void D3SpectrumDisplayDiv::defineJavaScript()
                                             boost::placeholders::_3, boost::placeholders::_4,
                                             boost::placeholders::_5) );
     
-    m_shiftKeyDraggJS.reset( new JSignal<double,double>( this, "shiftkeydragged", true ) );
+    // The third argument is the spectrum type to erase peaks from - always the foreground here, as
+    //  we disable the charts B/S keys (see above)
+    m_shiftKeyDraggJS.reset( new JSignal<double,double,std::string>( this, "shiftkeydragged", true ) );
     m_shiftKeyDraggJS->connect( boost::bind( &D3SpectrumDisplayDiv::chartShiftKeyDragCallback, this,
                                             boost::placeholders::_1, boost::placeholders::_2 ) );
     

@@ -1465,6 +1465,8 @@ void add_basic_src_details( const GammaInteractionCalc::SourceDetails &src,
                                                          & static_cast<uint32_t>(SpecUtils::Measurement::DerivedDataProperties::BackgroundSubtracted));
     spec_obj["DerivedIsBackground"] = static_cast<bool>(spec.derived_data_properties()
                                                         & static_cast<uint32_t>(SpecUtils::Measurement::DerivedDataProperties::IsBackground));
+    spec_obj["DerivedSumOfOtherDetectors"] = static_cast<bool>(spec.derived_data_properties()
+                                                        & static_cast<uint32_t>(SpecUtils::Measurement::DerivedDataProperties::SumOfOtherDetectors));
     
     add_energy_cal_json( spec_obj["EnergyCal"], spec.energy_calibration() );
     

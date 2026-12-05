@@ -169,7 +169,19 @@ public:
   
   //guessDetectorTypeFromFileName(...): not called by default
   static SpecUtils::DetectorType guessDetectorTypeFromFileName( std::string name );
-  
+
+  /** Returns if `m` is "derived data" that is separate from the raw data, like N42-2012
+   <DerivedData>, and so shouldnt be used along with the raw data.
+
+   Spectra that are just the sum of other detectors in the same sample (e.g., an RSI "VD3" that is
+   VD1 + VD2; see SpecUtils::Measurement::DerivedDataProperties::SumOfOtherDetectors) are not
+   counted, as these are handled as a choice of which detectors to display.
+   */
+  static bool is_derived_sample_data( const SpecUtils::Measurement &m );
+
+  /** Returns if any measurement in `file` is #is_derived_sample_data. */
+  static bool contains_derived_sample_data( const SpecUtils::SpecFile &file );
+
   std::shared_ptr<DetectorPeakResponse> detector();
   std::shared_ptr<const DetectorPeakResponse> detector() const;
 

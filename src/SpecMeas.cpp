@@ -2689,6 +2689,29 @@ void SpecMeas::set_energy_calibration( const std::shared_ptr<const SpecUtils::En
 }//set_energy_calibration(...)
 
 
+bool SpecMeas::is_derived_sample_data( const SpecUtils::Measurement &m )
+{
+  typedef SpecUtils::Measurement::DerivedDataProperties DerivedProps;
+  const uint32_t props = m.derived_data_properties();
+  return props && !(props & static_cast<uint32_t>(DerivedProps::SumOfOtherDetectors));
+}//bool is_derived_sample_data( const SpecUtils::Measurement &m )
+
+
+bool SpecMeas::contains_derived_sample_data( const SpecUtils::SpecFile &file )
+{
+  if( !file.contains_derived_data() )
+    return false;
+
+  for( const shared_ptr<const SpecUtils::Measurement> &m : file.measurements() )
+  {
+    if( m && is_derived_sample_data( *m ) )
+      return true;
+  }
+
+  return false;
+}//bool contains_derived_sample_data( const SpecUtils::SpecFile &file )
+
+
 SpecUtils::DetectorType SpecMeas::guessDetectorTypeFromFileName( std::string name )
 {
   SpecUtils::to_lower_ascii( name );

@@ -112,6 +112,7 @@ const std::vector<std::pair<SpecUtils::SaveSpectrumAsType,std::string>> sm_file_
   { SpecUtils::SaveSpectrumAsType::Csv, "CSV" },
   { SpecUtils::SaveSpectrumAsType::Txt, "TXT" },
   { SpecUtils::SaveSpectrumAsType::Pcf, "PCF" },
+  { SpecUtils::SaveSpectrumAsType::Asc, "ASC" },
   { SpecUtils::SaveSpectrumAsType::Cnf, "CNF" },
   { SpecUtils::SaveSpectrumAsType::SpcBinaryInt, "SPC-int" },
   { SpecUtils::SaveSpectrumAsType::SpcBinaryFloat, "SPC-float" },
@@ -721,6 +722,7 @@ namespace ExportSpecFileTool_imp
         case SpecUtils::SaveSpectrumAsType::SpeIaea:
         case SpecUtils::SaveSpectrumAsType::Cnf:
         case SpecUtils::SaveSpectrumAsType::Tka:
+        case SpecUtils::SaveSpectrumAsType::Asc:
           response.setMimeType( "application/octet-stream" );
         break;
           
@@ -803,7 +805,11 @@ namespace ExportSpecFileTool_imp
       case SpecUtils::SaveSpectrumAsType::Pcf:
         measurement->write_pcf( output );
         break;
-        
+
+      case SpecUtils::SaveSpectrumAsType::Asc:
+        measurement->write_asc( output );
+        break;
+
       case SpecUtils::SaveSpectrumAsType::N42_2006:
         if( strip_interspec_info )
           measurement->SpecUtils::SpecFile::write_2006_N42( output );
@@ -1228,6 +1234,7 @@ void ExportSpecFileTool::init()
   addFormatItem( "CSV", SpecUtils::SaveSpectrumAsType::Csv );
   addFormatItem( "TXT", SpecUtils::SaveSpectrumAsType::Txt );
   addFormatItem( "PCF", SpecUtils::SaveSpectrumAsType::Pcf );
+  addFormatItem( "ASC", SpecUtils::SaveSpectrumAsType::Asc );
   addFormatItem( "CNF", SpecUtils::SaveSpectrumAsType::Cnf );
   addFormatItem( "SPC (int)", SpecUtils::SaveSpectrumAsType::SpcBinaryInt );
   addFormatItem( "SPC (float)", SpecUtils::SaveSpectrumAsType::SpcBinaryFloat );
@@ -2329,6 +2336,7 @@ uint16_t ExportSpecFileTool::maxRecordsInCurrentSaveType( const SpecUtils::SaveS
     case SpecUtils::SaveSpectrumAsType::Txt:
     case SpecUtils::SaveSpectrumAsType::Csv:
     case SpecUtils::SaveSpectrumAsType::Pcf:
+    case SpecUtils::SaveSpectrumAsType::Asc:
     case SpecUtils::SaveSpectrumAsType::N42_2006:
     case SpecUtils::SaveSpectrumAsType::N42_2012:
     case SpecUtils::SaveSpectrumAsType::ExploraniumGr130v0:

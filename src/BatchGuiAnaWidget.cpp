@@ -129,6 +129,7 @@ namespace
       case SpecUtils::SaveSpectrumAsType::Txt:
       case SpecUtils::SaveSpectrumAsType::Csv:
       case SpecUtils::SaveSpectrumAsType::Pcf:
+      case SpecUtils::SaveSpectrumAsType::Asc:
       case SpecUtils::SaveSpectrumAsType::N42_2006:
       case SpecUtils::SaveSpectrumAsType::N42_2012:
       case SpecUtils::SaveSpectrumAsType::ExploraniumGr130v0:
@@ -2612,6 +2613,7 @@ FileConvertOpts::FileConvertOpts( Wt::WContainerWidget *parent )
   addFormatItem( "CSV", SpecUtils::SaveSpectrumAsType::Csv );
   addFormatItem( "TXT", SpecUtils::SaveSpectrumAsType::Txt );
   addFormatItem( "PCF", SpecUtils::SaveSpectrumAsType::Pcf );
+  addFormatItem( "ASC", SpecUtils::SaveSpectrumAsType::Asc );
   addFormatItem( "CNF", SpecUtils::SaveSpectrumAsType::Cnf );
   addFormatItem( "SPC (int)", SpecUtils::SaveSpectrumAsType::SpcBinaryInt );
   addFormatItem( "SPC (float)", SpecUtils::SaveSpectrumAsType::SpcBinaryFloat );

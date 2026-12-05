@@ -5116,7 +5116,7 @@ bool SpecMeasManager::checkForAndPromptUserForDisplayOptions( std::shared_ptr<Sp
   
   bool derivedData = false, energyCal = false;
   if( viewingChecks == VariantChecksToDo::DerivedDataAndMultiEnergyAndMultipleVirtualDets )
-    derivedData = (meas->contains_derived_data() && meas->contains_non_derived_data());
+    derivedData = (SpecMeas::contains_derived_sample_data( *meas ) && meas->contains_non_derived_data());
   
   set<string> cals;
   
@@ -5541,7 +5541,7 @@ void SpecMeasManager::displayFile( int row,
 
       if( passthrough )
       {
-        const bool hasDerived = measement_ptr ? measement_ptr->contains_derived_data() : false;
+        const bool hasDerived = measement_ptr ? SpecMeas::contains_derived_sample_data( *measement_ptr ) : false;
         const bool hasNonDerived = measement_ptr ? measement_ptr->contains_non_derived_data() : true;
         
         int nspectra_header = static_cast<int>( header->m_samples.size() );

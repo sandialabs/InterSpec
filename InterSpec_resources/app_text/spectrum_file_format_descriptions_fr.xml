@@ -67,6 +67,14 @@
     Ce format est le plus couramment utilisé pour importer des données dans GADRAS.
   </message>
 
+  <message id="ASC">
+    Le format ASC est l'équivalent texte du format PCF de GADRAS, et est écrit de la même manière que GADRAS l'écrit.
+
+    Plusieurs spectres peuvent être écrits dans un seul fichier.  La calibration en énergie (sans les paires de déviation), le premier plan/fond, les temps actif et réel, l'heure de début, le titre (jusqu'à 128 caractères), les comptages de neutrons et les comptages par canal seront préservés, ainsi que les informations sur l'instrument conservées par GADRAS.  Toutes les autres informations, y compris les paires de déviation, le GPS et les informations spécifiques à InterSpec (DRFs, pics ajustés, activités ajustées, etc.), seront perdues.
+
+    Ce format est le plus couramment utilisé pour importer des données dans GADRAS.
+  </message>
+
   <message id="CNF">
     Les fichiers CNF Mirion/Canberra sont des fichiers binaires à spectre unique.
 

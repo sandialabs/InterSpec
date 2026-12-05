@@ -606,7 +606,7 @@ protected:
   // JSignals
   //for all the bellow, the doubles are all the <x,y> coordinated of the action
   //  where x is in energy, and y is in counts.
-  std::unique_ptr<Wt::JSignal<double, double> > m_shiftKeyDraggJS;
+  std::unique_ptr<Wt::JSignal<double, double, std::string /*spectrum type*/> > m_shiftKeyDraggJS;
   std::unique_ptr<Wt::JSignal<double, double> > m_shiftAltKeyDraggJS;
   std::unique_ptr<Wt::JSignal<double, double> > m_rightMouseDraggJS;
   /** The rel-line name std::string below is the ReferenceLine (including for dynamic ref lines) cooresponding to what the mouse is over at click time.
