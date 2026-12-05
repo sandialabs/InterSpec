@@ -10118,6 +10118,47 @@ struct RelActAutoCostFcn
         summary = bound_polish.cancel_summary;
     }//if( main solve converged )
 
+    // Multi-curve solves get no bound polish, and the cross-curve normalization ridge they navigate
+    //  leaves the solver stalled short of the optimum often enough to cost detections.  So a converged
+    //  multi-curve solve is restarted from its own solution, up to five times, keeping the better point
+    //  each time and stopping once a restart no longer improves the cost.
+    if( !allow_bound_polish
+        && ((summary.termination_type == ceres::CONVERGENCE) || (summary.termination_type == ceres::USER_SUCCESS)) )
+    {
+      const int max_restarts = 5;
+      for( int restart = 0; restart < max_restarts; ++restart )
+      {
+        if( cancel_calc && cancel_calc->load() )
+          break;
+
+        const vector<double> pre_restart_pars = parameters;
+        const double pre_restart_cost = (*cost_functor)(pre_restart_pars);
+
+        ceres::Solver::Summary restart_summary;
+        solve_stopping_creep( ceres_options, problem, restart_summary, false );
+        primary_solve_iterations += restart_summary.iterations.size();
+
+        const bool restart_converged = ((restart_summary.termination_type == ceres::CONVERGENCE)
+                                        || (restart_summary.termination_type == ceres::USER_SUCCESS));
+        const double restart_cost = restart_converged ? (*cost_functor)(parameters)
+                                                      : std::numeric_limits<double>::quiet_NaN();
+        const double rel_improve = (pre_restart_cost > 0.0) ? (pre_restart_cost - restart_cost)/pre_restart_cost : 0.0;
+
+        if( !restart_converged || !std::isfinite(restart_cost) || (rel_improve < 0.0) )
+        {
+          if( cancel_calc && cancel_calc->load() )
+            summary = restart_summary;
+          else
+            parameters = pre_restart_pars;
+          break;
+        }
+
+        summary = restart_summary;
+        if( rel_improve <= ceres_options.function_tolerance )
+          break;
+      }//for( int restart = 0; restart < max_restarts; ++restart )
+    }//if( multi-curve and main solve converged )
+
     // Ceres' `FunctionToleranceReached()` is the one convergence test it does NOT gate on an
     // accepted step (`ParameterToleranceReached()` is gated on `atleast_one_successful_step`,
     // `GradientToleranceReached()` on `step_is_successful`), and it measures the cost change against
@@ -26695,7 +26736,7 @@ std::ostream &RelActAutoSolution::print_summary( std::ostream &out ) const
         out << "  Single-curve comparison: merging all sources onto one curve "
             << (merged_better ? "lowers" : "raises") << " χ² by "
             << SpecUtils::printCompact(std::fabs(merged.delta_chi2), 4) << " for "
-            << merged.extra_dof_of_multi << " fewer effective parameters ("
+            << merged.extra_dof_of_multi << " fewer free parameters ("
             // Branch on the SIGN first: `single_curve_adequate` requires delta_chi2 >= 0 by
             //  construction, so testing it first made both negative-delta sentences unreachable and
             //  printed the "one merged curve cannot describe this data" verdict for the one case
@@ -27490,7 +27531,7 @@ void RelActAutoSolution::print_html_report( std::ostream &out ) const
             " determined).\">Single-curve comparison: merging all sources onto one curve "
             << (merged_better ? "lowers" : "raises") << " &chi;<sup>2</sup> by "
             << SpecUtils::printCompact(std::fabs(merged.delta_chi2), 4) << " for "
-            << merged.extra_dof_of_multi << " fewer effective parameters ("
+            << merged.extra_dof_of_multi << " fewer free parameters ("
             // Sign first - see the note on the same wording in print_summary().
             << (merged_better
                  ? (merged.message.empty()
@@ -29913,6 +29954,16 @@ size_t RelActAutoSolution::fit_parameters_index_for_source( const SrcVariant &sr
 }//size_t fit_parameters_index_for_source(...)
 
 
+/** True when a mass fraction's 1-sigma band reaches 0 or 1.  The local Gaussian is then truncated by
+ the physical limit, so its sigma does not describe the value, and a z built from it is not a
+ measurement - e.g. a curve whose U238 fit to ~zero, leaving U235 at 97-100 % with a sigma the
+ covariance cannot honestly give (seen as homogeneous single disks "detected" at z = 3-8). */
+static bool enrichment_band_reaches_limit( const double enrichment, const double sigma )
+{
+  return !((std::min)( enrichment, 1.0 - enrichment ) >= sigma);
+}
+
+
 void RelActAutoSolution::compute_curve_separation_metrics()
 {
   // Curve-separation diagnostics for multi-curve fits - see the member doc-comments in
@@ -30253,9 +30304,15 @@ void RelActAutoSolution::compute_curve_separation_metrics()
         unreliable_curves.insert( diff.curve_b );
     }
 
+    // A row also needs both values inside [0,1] by more than their own sigma (see
+    //  `enrichment_band_reaches_limit`).  This is per row only: a trace isotope whose band reaches
+    //  zero must not disqualify its curve's other isotopes (see above).  For a collapsed curve the
+    //  complementary rows (U235 near 1, U238 near 0) each fail it on their own.
     for( EnrichmentDiffZ &diff : m_enrichment_diff_z )
     {
       diff.reliable = !at_limit(diff.enrichment_a) && !at_limit(diff.enrichment_b)
+                      && !enrichment_band_reaches_limit(diff.enrichment_a, diff.sigma_a)
+                      && !enrichment_band_reaches_limit(diff.enrichment_b, diff.sigma_b)
                       && !unreliable_curves.count(diff.curve_a)
                       && !unreliable_curves.count(diff.curve_b);
     }
@@ -30342,6 +30399,13 @@ std::string RelActAutoSolution::z_row_annotation( const EnrichmentDiffZ &diff ) 
     if( unconstrained )
       return "  [NOT USABLE: this curve's composition is unconstrained (uncertainty spans the whole"
              " range), so this z is meaninglessly small]";
+    const bool near_limit = (diff.enrichment_a >= 1.0E-6) && (diff.enrichment_a <= (1.0 - 1.0E-6))
+                            && (diff.enrichment_b >= 1.0E-6) && (diff.enrichment_b <= (1.0 - 1.0E-6))
+                            && (enrichment_band_reaches_limit(diff.enrichment_a, diff.sigma_a)
+                                || enrichment_band_reaches_limit(diff.enrichment_b, diff.sigma_b));
+    if( near_limit )
+      return "  [NOT USABLE: a value's 1-sigma band reaches 0 or 100%, so its Gaussian uncertainty is"
+             " cut off by that limit and this z is not reliable]";
     return "  [NOT USABLE: a value is pinned at a limit, so its uncertainty is understated and this"
            " z is inflated]";
   }
@@ -31236,7 +31300,7 @@ std::string RelActAutoSolution::curve_separation_verdict( const bool html ) cons
       ? (string(delta_txt) + chi2_txt + " = "
          + SpecUtils::printCompact(m_merged_single_curve_comparison->delta_chi2, 4) + " for "
          + std::to_string(m_merged_single_curve_comparison->extra_dof_of_multi)
-         + " fewer effective parameters")
+         + " fewer free parameters")
       : string();
 
   const CurveDistinctBasis distinct_basis = curves_distinct_basis();
@@ -31261,7 +31325,7 @@ std::string RelActAutoSolution::curve_separation_verdict( const bool html ) cons
                " the same " + tied_names + "/" + RelActCalcAuto::to_name(tied.controlling_source)
                + " ratio raises " + chi2_txt + " by "
                + SpecUtils::printCompact(tied.delta_chi2, 4) + " for "
-               + std::to_string(tied.extra_dof_of_free) + " fewer effective parameters."
+               + std::to_string(tied.extra_dof_of_free) + " fewer free parameters."
                "  Unlike the single-curve comparison, this test changes nothing but the"
                " enrichment - same curves, same shielding, same shape freedom - so it is not"
                " inflated by overall model error.";
@@ -31323,7 +31387,7 @@ std::string RelActAutoSolution::curve_separation_verdict( const bool html ) cons
                " sources onto one curve raises ") + chi2_txt + " by "
                + SpecUtils::printCompact(m_merged_single_curve_comparison->delta_chi2, 4) + " for "
                + std::to_string(m_merged_single_curve_comparison->extra_dof_of_multi)
-               + " fewer effective parameters.";
+               + " fewer free parameters.";
 
         // Guard the likely misreading: this sentence is about the efficiency CURVES, not about
         //  composition.  Objects of equal enrichment that differ only by a trace isotope (or only
@@ -31493,7 +31557,7 @@ std::string RelActAutoSolution::curve_separation_verdict( const bool html ) cons
                   + RelActCalcAuto::to_name(tied.controlling_source) + " ratio costs only "
                   + string(delta_txt) + chi2_txt + " = "
                   + SpecUtils::printCompact(tied.delta_chi2, 4) + " for "
-                  + std::to_string(tied.extra_dof_of_free) + " fewer effective parameters, which is"
+                  + std::to_string(tied.extra_dof_of_free) + " fewer free parameters, which is"
                   " within what that extra freedom explains by chance.";
       }else if( merged_valid )
       {
@@ -33876,6 +33940,70 @@ static void add_nested_source_guard( RelActAutoSolution &sol,
 }//add_nested_source_guard(...)
 
 
+/** The number of free parameters the options give the relative-efficiency curves: each source's
+ activity, each fitted age (once per element when a curve's nuclides of an element share an age), each
+ fitted physical-model shielding parameter (the external shieldings once when all curves share them), the
+ two coefficients of each correction function (once when all curves share it), and the coefficients of
+ each non-physical rel-eff equation.
+
+ Counted from the configuration alone, so a parameter that ends at a limit, or a source whose activity is
+ fitted to zero, still counts.  The energy calibration, peak widths and shapes, and other parameters that
+ two models fit to the same ROIs have in common are not counted.
+ */
+static size_t num_configured_curve_parameters( const Options &options )
+{
+  const auto num_shield_pars = []( const std::shared_ptr<const RelActCalc::PhysicalModelShieldInput> &shield ) -> size_t {
+    return shield ? (static_cast<size_t>(shield->fit_atomic_number) + static_cast<size_t>(shield->fit_areal_density))
+                  : size_t(0);
+  };
+
+  size_t num_pars = 0;
+  bool counted_shared_ext_atten = false, counted_shared_corr = false;
+  for( const RelEffCurveInput &curve : options.rel_eff_curves )
+  {
+    num_pars += curve.nuclides.size();
+
+    set<short> same_age_elements;
+    for( const NucInputInfo &nuc : curve.nuclides )
+    {
+      if( !nuc.fit_age )
+        continue;
+
+      const SandiaDecay::Nuclide * const nuclide = RelActCalcAuto::nuclide( nuc.source );
+      if( curve.nucs_of_el_same_age && nuclide )
+        same_age_elements.insert( nuclide->atomicNumber );
+      else
+        num_pars += 1;
+    }//for( const NucInputInfo &nuc : curve.nuclides )
+    num_pars += same_age_elements.size();
+
+    if( curve.rel_eff_eqn_type != RelActCalc::RelEffEqnForm::FramPhysicalModel )
+    {
+      num_pars += curve.rel_eff_eqn_order + 1;
+      continue;
+    }
+
+    num_pars += num_shield_pars( curve.phys_model_self_atten );
+
+    if( !options.same_external_shielding_for_all_rel_eff_curves || !counted_shared_ext_atten )
+    {
+      for( const std::shared_ptr<const RelActCalc::PhysicalModelShieldInput> &shield : curve.phys_model_external_atten )
+        num_pars += num_shield_pars( shield );
+      counted_shared_ext_atten = true;
+    }
+
+    if( curve.uses_phys_model_correction()
+        && (!options.same_corr_fcn_for_all_rel_eff_curves || !counted_shared_corr) )
+    {
+      num_pars += 2;
+      counted_shared_corr = true;
+    }
+  }//for( const RelEffCurveInput &curve : options.rel_eff_curves )
+
+  return num_pars;
+}//size_t num_configured_curve_parameters( const Options &options )
+
+
 static void add_merged_single_curve_comparison( RelActAutoSolution &sol,
                          const Options &orig_options,
                          const std::shared_ptr<const SpecUtils::Measurement> &foreground,
@@ -34226,8 +34354,16 @@ static void add_merged_single_curve_comparison( RelActAutoSolution &sol,
       if( merged_out )
         *merged_out = std::make_shared<const RelActAutoSolution>( merged_sol );
       comparison.delta_chi2 = merged_sol.m_chi2_data - sol.m_chi2_data;
-      comparison.extra_dof_of_multi = static_cast<int>(merged_sol.m_dof_data)
-                                      - static_cast<int>(sol.m_dof_data);
+      // The multi-curve model's added freedom, counted structurally from the two configurations: the
+      //  curve parameters the multi-curve model has beyond those of the merged model.  The effective
+      //  counts behind `m_dof_data` drop parameters that end at a limit, trace nuclides fitted to zero,
+      //  and near-degenerate directions, and drop different ones in the two fits (as do the solves'
+      //  own simplifications), so their difference undercounts the added freedom - lowering the bar,
+      //  e.g. 2 instead of 4 when one curve's U238 is fitted to zero - and can even come out negative.
+      //  Overstating the extra freedom raises the bar, the safe direction; the tied comparison counts
+      //  its constraints the same way.
+      comparison.extra_dof_of_multi = static_cast<int>( num_configured_curve_parameters(orig_options) )
+                                      - static_cast<int>( num_configured_curve_parameters(merged) );
       comparison.valid = (merged_sol.m_dof_data > 0) && (comparison.extra_dof_of_multi > 0);
       //comparison.single_curve_adequate is decided in finalize_curve_separation_status()
       if( !comparison.valid )

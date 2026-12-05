@@ -780,6 +780,39 @@ nlohmann::json solution_to_json( const RelActCalcAuto::RelActAutoSolution &sol )
     //  which suppresses the multi-curve distinctness verdict.
     curve["self_atten_ad_railed"] = sol.self_atten_ad_railed( i );
 
+    // What the cascade-summing correction came to (Physical Model curves with it enabled only).
+    if( (i < sol.m_phys_model_results.size()) && sol.m_phys_model_results[i].has_value()
+        && sol.m_phys_model_results[i]->cascade_summing.has_value() )
+    {
+      const RelActCalcAuto::RelActAutoSolution::PhysicalModelFitInfo::CascadeSummingInfo &cs
+                                                         = *sol.m_phys_model_results[i]->cascade_summing;
+      json cs_json = {
+        { "distance_cm",                    cs.distance / PhysicalUnits::cm },
+        { "distance_was_fit",               cs.distance_was_fit },
+        { "distance_lower_cm",              cs.distance_lower / PhysicalUnits::cm },
+        { "distance_upper_cm",              cs.distance_upper / PhysicalUnits::cm },
+        { "solid_angle",                    cs.solid_angle },
+        { "solid_angle_uncert",             cs.solid_angle_uncert.has_value() ? json( *cs.solid_angle_uncert ) : json() },
+        { "source_radius_cm",               cs.source_radius / PhysicalUnits::cm },
+        { "total_efficiency_from_response", cs.total_efficiency_from_response },
+        { "num_sum_peaks",                  static_cast<int64_t>(cs.sum_peaks.size()) }
+      };
+
+      // The most-corrected lines (`lines` is sorted strongest correction first).
+      json lines = json::array();
+      for( size_t j = 0; (j < cs.lines.size()) && (j < 12); ++j )
+      {
+        const RelActCalcAuto::RelActAutoSolution::PhysicalModelFitInfo::CascadeSummingInfo::LineFactor &lf = cs.lines[j];
+        string src_name;
+        try{ src_name = RelActCalcAuto::to_name( lf.source ); }catch( const std::exception & ){ }
+        lines.push_back( { { "source", src_name }, { "energy", lf.energy }, { "factor", lf.factor },
+                           { "from_level_scheme", lf.from_level_scheme } } );
+      }
+      cs_json["lines"] = lines;
+
+      curve["cascade_summing"] = cs_json;
+    }//if( cascade summing was modeled for this curve )
+
     data["rel_eff_curves"].push_back( curve );
   }
 
@@ -1539,6 +1572,43 @@ nlohmann::json solution_to_json( const RelActCalcAuto::RelActAutoSolution &sol )
       { "duration_str",             format_duration( sol.m_num_microseconds_eval ) }
     };
   }
+
+  // ---- Option rule applied (see `Options::option_rules`) ----
+  if( sol.m_applied_option_rule.has_value() )
+  {
+    data["applied_option_rule"] = {
+      { "rule_index",       static_cast<int64_t>(sol.m_applied_option_rule->rule_index) },
+      { "name",             sol.m_applied_option_rule->name },
+      { "condition_values", sol.m_applied_option_rule->condition_values }
+    };
+  }
+
+  // ---- Random-sum (pile-up) model (see `Options::random_sum_peaks`) ----
+  if( sol.m_random_sums.has_value() )
+  {
+    const RelActCalcAuto::RelActAutoSolution::RandomSumInfo &rs = *sol.m_random_sums;
+    const auto opt_json = []( const std::optional<double> &v ) -> json { return v.has_value() ? json( *v ) : json(); };
+
+    json peaks = json::array();
+    for( size_t j = 0; (j < rs.peaks.size()) && (j < 12); ++j )
+    {
+      const RelActCalcAuto::RelActAutoSolution::RandomSumInfo::Peak &p = rs.peaks[j];
+      peaks.push_back( { { "energy", p.energy }, { "energy_a", p.energy_a }, { "energy_b", p.energy_b },
+                         { "with_xray", p.with_xray }, { "counts", p.counts } } );
+    }
+
+    data["random_sums"] = {
+      { "pileup_time_s",         rs.pileup_time },
+      { "pileup_time_was_fit",   rs.pileup_time_was_fit },
+      { "pileup_time_uncert",    opt_json( rs.pileup_time_uncert ) },
+      { "xray_fraction",         rs.xray_fraction },
+      { "xray_fraction_was_fit", rs.xray_fraction_was_fit },
+      { "xray_fraction_uncert",  opt_json( rs.xray_fraction_uncert ) },
+      { "xray_element",          rs.xray_element ? rs.xray_element->symbol : string() },
+      { "num_peaks",             static_cast<int64_t>(rs.peaks.size()) },
+      { "peaks",                 peaks }
+    };
+  }//if( sol.m_random_sums.has_value() )
 
   // ---- Timestamps ----
   string utc_time, local_time;

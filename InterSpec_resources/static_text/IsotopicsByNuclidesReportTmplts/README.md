@@ -27,7 +27,7 @@
 > Pass a custom-template filename or absolute path on either flag/uploader and InterSpec will
 > resolve it the same way it resolves the built-in shorthands (see §2).
 >
-> **Last updated:** 2026-09-29
+> **Last updated:** 2026-12-04
 
 ## 1. What this is
 
@@ -208,8 +208,9 @@ The `include_dir` parameter is purely a search root for relative `tmplt` paths a
 ## 3. The JSON data model
 
 The data passed to the template is documented by example. Every key listed below is *always*
-present in a real JSON object used to render a template; §3.9 shows a complete payload
-with the heaviest blobs elided for readability.
+present in a real JSON object used to render a template, unless its entry says it is only
+present under some condition - test for those with `existsIn(obj, "key")`; §3.9 shows a complete
+payload with the heaviest blobs elided for readability.
 
 ### 3.1 Top-level keys
 
@@ -234,6 +235,8 @@ with the heaviest blobs elided for readability.
 | `enrichment_diff_z` | array | Per shared nuclide + curve pair: `nuclide`, `curve_a/b`, `enrichment_a/b` (mass fraction), `sigma_a/b`, `z` + `_str` variants.  z≥3 clearly different compositions; 1.5–3 marginal.  **`reliable`** (bool) is false when a value sits at a bound — its uncertainty is then understated and the z is inflated (values of 90+ occur), so it is NOT used for the verdict: a template rendering `z_str` must also render a "not usable" note when `reliable` is false.  The `enrichment_*_str` strings read "(uncertainty unconstrained)" instead of a ± when σ spans the whole [0,100] wt% range |
 | `merged_curve_comparison` | object\|null | Single-vs-multi-curve Δχ² check: `valid` (bool), `message`, `multi_chi2`/`multi_dof`, `merged_chi2`/`merged_dof`, `delta_chi2` (+`_str`, and `delta_chi2_abs_str` = magnitude), `extra_dof_of_multi`, `single_curve_adequate` (bool), `merged_fits_better` (bool).  Δχ² ≫ extra DOF ⇒ more than one curve is needed — this does NOT mean the per-curve split is well determined.  `merged_fits_better` (Δχ² < 0) cannot happen at a proper solution, since merging only removes freedom: it means the multi-curve fit is not at its own optimum.  `message` is meaningful in the valid branch too (e.g. a dropped constraint) and should be rendered there |
 | `rel_eff_curves` | array | Per-curve equation info (see §3.2) |
+| `applied_option_rule` | object | **Only present when an option rule was applied** (see `RelActCalcAuto::Options::option_rules`): `rule_index` (int, index into the rules the solve was given), `name` (string, e.g. `"Highly enriched uranium"`), and `condition_values` (array of number - this fit's values of the rule's condition quantities, in the order of the conditions).  At most one rule is applied |
+| `random_sums` | object | **Only present when the random-sum (pile-up) model was enabled** (`Options::random_sum_peaks`): `pileup_time_s` (number, effective pulse-pair resolving time in seconds), `pileup_time_was_fit` (bool; false means a typical value was assumed), `pileup_time_uncert` (number\|null; only for a fitted value), `xray_fraction` (number; counts in the sum of a gamma with the strongest fluorescence K x-ray, per count in the gamma's peak - zero, and those sums not modeled, unless fit), `xray_fraction_was_fit` (bool), `xray_fraction_uncert` (number\|null), `xray_element` (string, element symbol, empty if none), `num_peaks` (int, total modeled sum peaks), and `peaks` (array, the up to 12 largest: `energy`, `energy_a`, `energy_b` (keV; the summed energies, `energy_b` is the x-ray when `with_xray`), `with_xray` (bool), `counts`) |
 | `rel_eff_chart_json` | string | JSON literal interpolated into `<script>` to drive the bundled `RelEffPlot` widget; HTML reports only |
 | `relative_activities` | array | Per-curve activity rows; nested `pu` and `ratios` (see §3.3) |
 | `pu_corrections` | array | Same Pu rows as `relative_activities[i].pu`; convenience for templates that iterate Pu data without nesting through `relative_activities` |
@@ -286,6 +289,8 @@ Each entry has these fields (see §1.2 for what the equation forms mean):
 | `equation_html` | HTML-escaped rendering, with Greek letters / sub/superscript markup as appropriate |
 | `js_rel_eff_eqn` | JavaScript function literal — interpolate **raw** into a `<script>` tag (Inja does not auto-escape; this is intentional) |
 | `equation_error` | **Only present when the equation could not be built** (see below) |
+| `self_atten_ad_railed` | bool: true when a Physical-model self-attenuator's areal density reached half or more of its upper limit - an unphysical shield absorbing composition freedom; this suppresses the multi-curve distinctness verdict.  Always present (false for non-Physical curves) |
+| `cascade_summing` | **Only present for Physical-model curves with the cascade-summing correction enabled** - see §3.2.1 |
 
 `equation_text`, `equation_html` and `js_rel_eff_eqn` are **always present**, so templates may
 reference them unconditionally. When a fit fails before the curve is fitted (`status.success` is
@@ -305,6 +310,27 @@ For Physical-model curves, `equation_text` / `equation_html` are the only human-
 of the fitted self/external attenuators and Hoerl coefficients (see §1.2.2). The numeric
 parameters are packed into `coefficients` in an internal order; do not try to parse them in a
 template.
+
+#### 3.2.1 `rel_eff_curves[i].cascade_summing`
+
+What the true-coincidence (cascade) summing correction came to for this curve.  Lengths are in cm,
+energies in keV.
+
+| Field | Meaning |
+|---|---|
+| `distance_cm` | Detector face to the near side of the source |
+| `distance_was_fit` | bool; false if the entered distance was used as is |
+| `distance_lower_cm`, `distance_upper_cm` | One-sigma range of a fitted distance; equal to `distance_cm` if not fit or no uncertainty was available.  The upper end is 1000 cm when the data do not exclude "far away" |
+| `solid_angle` | Fraction of all directions in which the source's front sees the detector - the quantity actually fit |
+| `solid_angle_uncert` | number\|null |
+| `source_radius_cm` | Source face radius used to turn the solid angle into a distance (0 for a point source) |
+| `total_efficiency_from_response` | bool; false if the detector response had no usable total efficiency and a generic one was used - a fitted distance is then unreliable |
+| `num_sum_peaks` | int; coincidence-sum peaks in the model |
+| `lines` | array, the up to 12 most-corrected lines, strongest correction first: `source` (string), `energy`, `factor` (what the line's full-energy counts were multiplied by; < 1 for summing-out), `from_level_scheme` (bool; false means the factor is approximated from tabulated pairwise coincidences) |
+
+```
+{% if existsIn(curve, "cascade_summing") %}Cascade summing: {{ printCompact(curve.cascade_summing.distance_cm, 3) }} cm{% if curve.cascade_summing.distance_was_fit %} (fit){% endif %}{% endif %}
+```
 
 ### 3.3 `relative_activities[i]` (per curve)
 
