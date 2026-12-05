@@ -16401,7 +16401,18 @@ void RelActAutoSolution::print_html_report( std::ostream &out ) const
   SpecUtils::ireplace_all( html, "${SPECTRUM_CHART_JS}", spectrum_chart_d3_js.c_str() );
   SpecUtils::ireplace_all( html, "${SPECTRUM_CHART_CSS}", spectrum_chart_d3_css.c_str() );
   
+  auto html_sanitize = []( string &val ){
+    // We'll do some really stupid/simple sanitization
+    SpecUtils::ireplace_all( val, "&", "&amp;" );
+    SpecUtils::ireplace_all( val, "<", "&lt;" );
+    SpecUtils::ireplace_all( val, ">", "&gt;" );
+    SpecUtils::ireplace_all( val, "'", "&#39;" );
+    SpecUtils::ireplace_all( val, "\"", "&quot;" );
+    SpecUtils::ireplace_all( val, "$", "&#36;" );  // so "${...}" isn't a template placeholder
+  };
+  
   string html_title = m_options.spectrum_title;
+  html_sanitize( html_title );
   SpecUtils::ireplace_all( html, "${TITLE}", html_title.c_str() );
   
   const string rel_eff_plot_js = load_file_contents( "RelEffPlot.js" );
@@ -17238,16 +17249,6 @@ void RelActAutoSolution::print_html_report( std::ostream &out ) const
     }//if( m_fit_energy_cal[0] || m_fit_energy_cal[1] )
     
     
-    auto html_sanitize = []( string &val ){
-      // We'll do some really stupid/simple sanitization
-      SpecUtils::ireplace_all( val, "&", "&amp;" );
-      SpecUtils::ireplace_all( val, "<", "&lt;" );
-      SpecUtils::ireplace_all( val, ">", "&gt;" );
-      SpecUtils::ireplace_all( val, "'", "&#39;" );
-      SpecUtils::ireplace_all( val, "\"", "&quot;" );
-    };
-    
-    
     results_html << "<div class=\"anacommand\">\n";
     results_html << "<table class=\"optionstable\">\n";
     results_html << "  <caption>Options used for analysis.</caption>\n";
@@ -17475,11 +17476,11 @@ void RelActAutoSolution::print_html_report( std::ostream &out ) const
     
     SpecUtils::ireplace_all( html, "${SPECTRUM_CHART_DIV}",
                             "<div id=\"specchart\" style=\"height: 30vw; flex: 1 2; overflow: hidden;\" class=\"SpecChart\"></div>" );
-    SpecUtils::ireplace_all( html, "${SPECTRUM_CHART_INIT_JS}", set_js_str.str().c_str() );
-    
-    
     SpecUtils::ireplace_all( html, "${CHART_SPACER_LEFT}", "" );
     SpecUtils::ireplace_all( html, "${CHART_SPACER_RIGHT}", "" );
+    
+    // Last, so placeholder text in a spectrum title isn't substituted
+    SpecUtils::ireplace_all( html, "${SPECTRUM_CHART_INIT_JS}", set_js_str.str().c_str() );
   }else
   {
     SpecUtils::ireplace_all( html, "${SPECTRUM_CHART_DIV}", "" );

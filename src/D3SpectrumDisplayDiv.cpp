@@ -77,6 +77,17 @@ namespace
     
     return val ? t : f;
   };
+
+
+  /** The `var data_<id> = {...};` that `D3SpectrumExport::write_and_set_data_for_chart(...)` writes,
+   without the `spec_chart_<id>.setData(...)` call it ends with; empty if that call is not there.
+   Searches from the end, as a spectrum title can contain the same text.
+   */
+  std::string chart_data_js( const std::string &js, const std::string &div_id )
+  {
+    const size_t index = js.rfind( "spec_chart_" + div_id + ".setData(" );
+    return (index == std::string::npos) ? std::string() : js.substr( 0, index );
+  }//std::string chart_data_js(...)
   
   //DeleteOnClosePopupMenu is a PopupDivMenu that deletes itself on close.
   //  Necassary because (with Wt 3.3.4 at least) using the aboutToHide() signal
@@ -2075,16 +2086,18 @@ void D3SpectrumDisplayDiv::renderForegroundToClient()
     
     // Set the data on the JS side
     if ( D3SpectrumExport::write_and_set_data_for_chart(ostr, id(), measurements) ) {
-      string data = ostr.str();
-      size_t index = data.find( "spec_chart_" );
-      data = data.substr( 0, index );
-      js = data + m_jsgraph + ".setSpectrumData(data_" + id() + ", " + resetDomain + ", 'FOREGROUND', 0, 1 );";
+      const string data = chart_data_js( ostr.str(), id() );
+      if( !data.empty() )
+        js = data + m_jsgraph + ".setSpectrumData(data_" + id() + ", " + resetDomain + ", 'FOREGROUND', 0, 1 );";
     }
   } else {
     //js = m_jsgraph + ".removeSpectrumDataByType(" + resetDomain + ", 'FOREGROUND' );";
     js = m_jsgraph + ".setData(null,true);";
   }//if ( data_hist ) / else
   
+  
+  if( js.empty() )
+    return;
   
   if( isRendered() )
     doJavaScript( js );
@@ -2124,14 +2137,16 @@ void D3SpectrumDisplayDiv::renderBackgroundToClient()
     
     // Set the data on the JS side
     if ( D3SpectrumExport::write_and_set_data_for_chart(ostr, id(), measurements) ) {
-      string data = ostr.str();
-      size_t index = data.find( "spec_chart_" );
-      data = data.substr( 0, index );
-      js = data + m_jsgraph + ".setSpectrumData(data_" + id() + ", false, 'BACKGROUND', 1, -1);";
+      const string data = chart_data_js( ostr.str(), id() );
+      if( !data.empty() )
+        js = data + m_jsgraph + ".setSpectrumData(data_" + id() + ", false, 'BACKGROUND', 1, -1);";
     }
   } else {
     js = m_jsgraph + ".removeSpectrumDataByType(false, 'BACKGROUND' );";
   }//if ( background )
+  
+  if( js.empty() )
+    return;
   
   if( isRendered() )
     doJavaScript( js );
@@ -2163,14 +2178,16 @@ void D3SpectrumDisplayDiv::renderSecondDataToClient()
     
     // Set the data on the JS side
     if ( D3SpectrumExport::write_and_set_data_for_chart(ostr, id(), measurements) ) {
-      string data = ostr.str();
-      size_t index = data.find( "spec_chart_" );
-      data = data.substr( 0, index );
-      js = data + m_jsgraph + ".setSpectrumData(data_" + id() + ", false, 'SECONDARY', 2, 1);";
+      const string data = chart_data_js( ostr.str(), id() );
+      if( !data.empty() )
+        js = data + m_jsgraph + ".setSpectrumData(data_" + id() + ", false, 'SECONDARY', 2, 1);";
     }
   } else {
     js = m_jsgraph + ".removeSpectrumDataByType(false, 'SECONDARY' );";
   }//if ( hist )
+  
+  if( js.empty() )
+    return;
   
   if( isRendered() )
     doJavaScript( js );

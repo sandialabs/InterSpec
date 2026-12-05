@@ -32,10 +32,7 @@
 #include <boost/math/special_functions/erf.hpp>
 #include <boost/math/distributions/poisson.hpp>
 
-#include <Wt/Json/Value>
-#include <Wt/Json/Object>
 #include <Wt/WApplication>
-#include <Wt/Json/Serializer>
 
 #include "rapidxml/rapidxml.hpp"
 #include "rapidxml/rapidxml_utils.hpp"
@@ -43,6 +40,7 @@
 
 #include "SpecUtils/SpecFile.h"
 #include "SpecUtils/StringAlgo.h"
+#include "SpecUtils/D3SpectrumExport.h"
 #include "SpecUtils/EnergyCalibration.h"
 
 #include "SandiaDecay/SandiaDecay.h"
@@ -3249,27 +3247,7 @@ std::string PeakDef::gaus_peaks_to_json(const std::vector<std::shared_ptr<const 
     answer << (i ? "," : "") << "{";
 
     if( !p.userLabel().empty() )
-    {
-      string label = p.userLabel();
-      
-      // TODO: Implement better JSON escaping with a custom function, or move to using nlohmann JSON (which is now in SpecUtils anyway).  See also https://stackoverflow.com/questions/7724448/simple-json-string-escape-for-c
-      if( label.find_first_of( "\"\\\b\f\n\r\t" ) != string::npos ) //not exact, but close enough
-      {
-        Wt::Json::Object val( {{"userLabel", Wt::Json::Value( Wt::WString::fromUTF8(label) )} } );
-        label = Wt::Json::serialize( val );
-        SpecUtils::trim(label);
-        if( label.size() && label.front() == '{' )
-          label = label.substr(1);
-        if( label.size() && label.back() == '}' )
-          label = label.substr(0,label.size()-1);
-        SpecUtils::trim(label);
-        
-        answer << label << ",";
-      }else
-      {
-        answer << q << "userLabel" << q << ":" << q << label << q << ",";
-      }
-    }
+      answer << q << "userLabel" << q << ":" << q << D3SpectrumExport::escape_json_text( p.userLabel() ) << q << ",";
 
     if( !p.lineColor().isDefault() || (use_alpha && !defaultPeakColor.isDefault()) )
     {
@@ -3352,7 +3330,7 @@ std::string PeakDef::gaus_peaks_to_json(const std::vector<std::shared_ptr<const 
         }
       }//if( !use_alpha ) / else
         
-      answer << q << "lineColor" << q << ":" << q << color_str << q << ",";
+      answer << q << "lineColor" << q << ":" << q << D3SpectrumExport::escape_json_text( color_str ) << q << ",";
     }//if( !p.lineColor().isDefault() )
     
     answer << q << "type" << q << ":" << q << PeakDef::to_str(p.type()) << q << ",";

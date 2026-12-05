@@ -1605,8 +1605,8 @@ void ReferenceLineInfo::toJson( string &json ) const
   vector<string> decay_strs;
   map<string,size_t> decay_str_indexs;
   
-  jsons << "{\"color\":\"" << (m_input.m_color.isDefault() ? "#0000FF" : m_input.m_color.cssText(false)) << "\","
-  << "\"parent\":\"" << m_input.m_input_txt << "\",";
+  jsons << "{\"color\":" << jsQuote( m_input.m_color.isDefault() ? string("#0000FF") : m_input.m_color.cssText(false) ) << ","
+  << "\"parent\":" << jsQuote( m_input.m_input_txt ) << ",";
   
   if( m_input.m_promptLinesOnly )
     jsons << "\"prompt\":true,";

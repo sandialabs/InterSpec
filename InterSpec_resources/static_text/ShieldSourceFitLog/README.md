@@ -19,10 +19,10 @@
 >   peaks, continua, optional energy-cal refit, and peak-source assignments.
 >
 > The two families share infrastructure (`foreground` / `background`, `EnergyCal`, chart
-> assets, application metadata, the Inja env, the two custom callbacks `printFixed` /
-> `printCompact`); see §5.4 / §5.5 / §5.14 / §5.15 / §7 / §8 / §9.
+> assets, application metadata, the Inja env, the custom callbacks `printFixed` /
+> `printCompact` / `htmlEscape`); see §5.4 / §5.5 / §5.14 / §5.15 / §7 / §8 / §9.
 >
-> **Last updated:** 2026-05-20
+> **Last updated:** 2026-12-04
 
 ## 1. What this is
 
@@ -1740,7 +1740,7 @@ into a syntax error by adding text starting with `##`.
 
 ## 9. Custom callbacks
 
-`BatchInfoLog::get_default_inja_env()` registers two callbacks for this tool. (The
+`BatchInfoLog::get_default_inja_env()` registers three callbacks for this tool. (The
 Isotopics-by-Nuclides tool has additional callbacks like `pct`, `safe_html`,
 `scientific`, etc. — those are **not** registered for ShieldSourceFitLog and must not
 be used.)
@@ -1749,6 +1749,7 @@ be used.)
 |---|---|---|---|
 | `printFixed(value, decimals)`     | (number, int) | string | Format `value` with fixed-point notation and exactly `decimals` digits after the decimal point. E.g. `printFixed(3.14159, 2)` → `"3.14"`. |
 | `printCompact(value, sig_figs)`   | (number, int) | string | Format `value` with `sig_figs` significant figures, using whichever of fixed or scientific notation is more compact. Backed by `SpecUtils::printCompact`. E.g. `printCompact(1.23456e5, 4)` → `"1.234E5"`; `printCompact(0.0042, 3)` → `"0.00420"`. |
+| `htmlEscape(text)`                | (string)      | string | Escapes `&`, `<`, `>`, `"` and `'` as HTML entities. Use it in HTML templates for text from the input files or the user — `Filename`, `SpectrumTitle`, `SerialNumber`, shielding and detector names, warnings, etc. — so it can not be taken as markup. E.g. `htmlEscape("A&B <x>")` → `"A&amp;B &lt;x&gt;"`. A non-string value is printed as JSON first. |
 
 Prefer these callbacks over Inja expression arithmetic for any formatting that
 involves a decimal point or scientific notation.

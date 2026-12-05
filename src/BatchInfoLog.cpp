@@ -121,6 +121,7 @@ namespace BatchInfoLog
     // Add some callbacks incase people want more control over the precision of their printouts
     env.add_callback( "printFixed", 2, &BatchInfoLog::printFixed );
     env.add_callback( "printCompact", 2, &BatchInfoLog::printCompact );
+    env.add_callback( "htmlEscape", 1, &BatchInfoLog::htmlEscape );
     
     try
     {
@@ -130,6 +131,7 @@ namespace BatchInfoLog
       inja::Environment sub_env;
       sub_env.add_callback( "printFixed", 2, &BatchInfoLog::printFixed );
       sub_env.add_callback( "printCompact", 2, &BatchInfoLog::printCompact );
+      sub_env.add_callback( "htmlEscape", 1, &BatchInfoLog::htmlEscape );
       
       const string default_tmplt_dir = BatchInfoLog::default_template_dir();
       
@@ -362,6 +364,7 @@ namespace BatchInfoLog
         inja::Environment sub_env;
         sub_env.add_callback( "printFixed", 2, &BatchInfoLog::printFixed );
         sub_env.add_callback( "printCompact", 2, &BatchInfoLog::printCompact );
+        sub_env.add_callback( "htmlEscape", 1, &BatchInfoLog::htmlEscape );
         injatmplt = sub_env.parse_template( tmplt );
       }//
       
@@ -508,6 +511,30 @@ namespace BatchInfoLog
     }
     return "";
   };
+  
+  
+  std::string htmlEscape( std::vector<const nlohmann::json *> &args )
+  {
+    if( args.empty() || args[0]->is_null() )
+      return "";
+    const string txt = args[0]->is_string() ? args[0]->get<string>() : args[0]->dump();
+    
+    string answer;
+    answer.reserve( txt.size() );
+    for( const char c : txt )
+    {
+      switch( c )
+      {
+        case '&':  answer += "&amp;";  break;
+        case '<':  answer += "&lt;";   break;
+        case '>':  answer += "&gt;";   break;
+        case '"':  answer += "&quot;"; break;
+        case '\'': answer += "&#39;";  break;
+        default:   answer += c;        break;
+      }
+    }
+    return answer;
+  }//htmlEscape(...)
   
   
   // Adds the basic direct info on a source (nuclide name, activity, age, etc), but does not

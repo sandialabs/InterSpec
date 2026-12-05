@@ -164,6 +164,12 @@ namespace BatchInfoLog
   /** Callback from inja templating to print a floating point number using `SpecUtils::printCompact(...)`. */
   std::string printCompact( std::vector<const nlohmann::json *> &args );
   
+  /** Callback from inja templating to escape text for HTML: `&`, `<`, `>`, `"` and `'` become
+   entities.  For text from the input files or the user (file names, spectrum titles, ...), so it
+   cannot be taken as markup.
+   */
+  std::string htmlEscape( std::vector<const nlohmann::json *> &args );
+  
   void add_basic_src_details( const GammaInteractionCalc::SourceDetails &src,
                             const std::shared_ptr<const DetectorPeakResponse> &drf,
                             const bool useBq,
