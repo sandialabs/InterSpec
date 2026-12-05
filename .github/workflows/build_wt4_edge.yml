@@ -290,8 +290,9 @@ jobs:
             exit 0
           fi
 
+          # per_page: the default page is only 30 assets.
           curl -sS -H "Authorization: token ${GH_TOKEN}" \
-            "https://api.github.com/repos/${{ github.repository }}/releases/${RELEASE_ID}/assets" \
+            "https://api.github.com/repos/${{ github.repository }}/releases/${RELEASE_ID}/assets?per_page=100" \
             | jq -c '.[]?' | while read -r asset; do
               NAME=$(echo "${asset}" | jq -r '.name')
               ID=$(echo "${asset}" | jq -r '.id')
@@ -310,6 +311,111 @@ jobs:
                 *) echo "Keeping: ${NAME}" ;;
               esac
             done
+
+      # GitHub always lists a release's assets alphabetically, so the notes carry the download links,
+      #  in the order people look for them: Windows, macOS, Linux, then the stdio MCP server.  The
+      #  names carry their build date, so the links are made from the assets the release has once
+      #  this run publishes: this run's files, plus any previous build the step above kept.
+      - name: Write the release notes
+        run: |
+          set -euo pipefail
+          NEW="${RUNNER_TEMP}/new_assets.txt"
+          NAMES="${RUNNER_TEMP}/all_assets.txt"
+          find ./artifacts -type f -printf '%f\n' | sort -u > "${NEW}"
+          RELEASE_ID=$(curl -sS -H "Authorization: token ${GH_TOKEN}" \
+            "https://api.github.com/repos/${{ github.repository }}/releases/tags/${RELEASE_TAG}" \
+            | jq -r '.id // empty')
+          {
+            cat "${NEW}"
+            if [ -n "${RELEASE_ID}" ]; then
+              curl -sS -H "Authorization: token ${GH_TOKEN}" \
+                "https://api.github.com/repos/${{ github.repository }}/releases/${RELEASE_ID}/assets?per_page=100" \
+                | jq -r '.[]?.name'
+            fi
+          } | sort -u > "${NAMES}"
+
+          URL="https://github.com/${{ github.repository }}/releases/download/${RELEASE_TAG}"
+          INFIX="${ASSET_PATTERN//\*/}"
+
+          # Links to the assets named <$1><INFIX><date>.<type>, one per file type; one kept from an
+          #  earlier run (this run's build of it failed) is marked with its date.
+          links() {
+            local out="" ext name date
+            for ext in zip dmg deb rpm AppImage tar.gz; do
+              name=$(awk -v p="$1${INFIX}" -v e=".${ext}" \
+                       'index($0, p) == 1 && substr($0, length($0) - length(e) + 1) == e' "${NAMES}" | tail -n 1)
+              [ -n "${name}" ] || continue
+              out="${out:+${out} · }[${ext}](${URL}/${name})"
+              if ! grep -qxF "${name}" "${NEW}"; then
+                date="${name#"$1${INFIX}"}"
+                out="${out} (previous build, ${date%".${ext}"})"
+              fi
+            done
+            printf '%s' "${out:-*not available*}"
+          }
+          arches() { printf 'x86_64: %s<br>aarch64: %s' "$(links "$1_x86_64")" "$(links "$1_aarch64")"; }
+          row() { printf '| %s | %s | %s |\n' "$1" "$2" "$3"; }
+
+          {
+          cat <<'EOF'
+          ## Expect this to be broken
+
+          These are automated builds of the `upgrade/Wt4` development branch. It is **far less
+          stable than anything else published here** and has many known issues. It is what will
+          eventually become v1.1, but it is not that yet, and no testing whatsoever has been
+          performed on these builds.
+
+          If you want a build that is merely *untested* rather than actively broken, use the
+          [Development Build](https://github.com/sandialabs/InterSpec/releases/tag/bleeding-edge)
+          instead. If you want something dependable, use the latest stable release.
+
+          Please do not use these builds for any analysis you care about.
+
+          | Platform | Download | Notes |
+          | --- | --- | --- |
+          EOF
+          row "**Windows**" "$(links InterSpec_Win32)" \
+              "64-bit. Requires Windows 10 or 11, and the Edge browser runtime (normally already installed). Unzip and run \`InterSpec.exe\`."
+          row "**macOS**" "$(links InterSpec_macOS)" \
+              "Requires macOS 13.3 (Ventura) or later. Universal (Intel + Apple silicon), signed and notarized."
+          row "**Linux** (Electron)" "x86_64: $(links InterSpec_Linux_Electron_x64)" \
+              "glibc 2.28 or later (RHEL 8, Debian 10, Ubuntu 20.04, Fedora 29, or newer). Rendered using Electron."
+          row "**Linux** (webkit2gtk-4.1)" "$(arches InterSpec_Linux_webkit2gtk-4.1)" \
+              "Rendered using wxWidgets, which in turn uses the system's WebKitGTK (webkit2gtk-4.1). Ubuntu 22.04, Debian 12, Fedora 37, RHEL/Alma/Rocky 10, openSUSE Tumbleweed or Leap 16, Arch, or newer. Where both webkit2gtk-4.0 and 4.1 are available (e.g., Ubuntu 22.04, Debian 12), either build works; prefer this one."
+          row "**Linux** (webkit2gtk-4.0)" "$(arches InterSpec_Linux_webkit2gtk-4.0)" \
+              "Rendered using wxWidgets, which in turn uses the system's WebKitGTK (webkit2gtk-4.0). RHEL, Alma, Rocky and Oracle Linux 8 and 9; may also work on other distributions with webkit2gtk-4.0 and glibc 2.28 or later (untested)."
+          cat <<'EOF'
+
+          The Electron and wxWidgets `.deb` and `.rpm` packages have the same package name and
+          install to the same place, so only one of them can be installed at a time; to switch from
+          the wxWidgets package to the Electron one, uninstall the wxWidgets one first.  The
+          wxWidgets `.tar.gz` runs from wherever it is unpacked; its `install-desktop-integration.sh`
+          adds it to your applications menu.
+
+          ### The stdio MCP server
+
+          The `MCP_stdio_*` assets are not the InterSpec app: if you just want to run InterSpec, you do
+          not need them.
+
+          `InterSpec-mcp-stdio` lets LLM coding or productivity tools use InterSpec's analysis tools:
+          loading spectra, fitting peaks, identifying sources, activity and shielding fits, isotopics,
+          and so on. It runs with no window, launched by the tool.
+          Unpack the archive anywhere and follow `InterSpec-mcp-stdio/share/interspec/README.md`.
+
+          | Platform | Download | Notes |
+          | --- | --- | --- |
+          EOF
+          row "**Windows**" "$(links MCP_stdio_Win64)" "64-bit Windows 10 or 11. Not code-signed."
+          row "**macOS**" "$(links MCP_stdio_macOS_arm64)" "Apple silicon, macOS 13.3 or later. Signed and notarized."
+          row "**Linux**" "x86_64: $(links MCP_stdio_Linux_x64)" "glibc 2.28 or later."
+          cat <<'EOF'
+
+          If a platform's build failed, its link is to its previous build, marked with that build's date.
+          Every file is also listed under Assets below.  Each archive contains a `build_info.txt`
+          recording the exact commit it was built from.
+          EOF
+          } > "${RUNNER_TEMP}/release_notes.md"
+          cat "${RUNNER_TEMP}/release_notes.md"
 
       # softprops/action-gh-release creates a missing tag, but never MOVES an existing one - so
       # without this the tag would stay pinned to the first commit ever released.  It has to run
@@ -333,52 +439,7 @@ jobs:
           make_latest: false
           fail_on_unmatched_files: true
           files: "./artifacts/**"
-          body: |
-            ## Expect this to be broken
-
-            These are automated builds of the `upgrade/Wt4` development branch. It is **far less
-            stable than anything else published here** and has many known issues. It is what will
-            eventually become v1.1, but it is not that yet, and no testing whatsoever has been
-            performed on these builds.
-
-            If you want a build that is merely *untested* rather than actively broken, use the
-            [Development Build](https://github.com/sandialabs/InterSpec/releases/tag/bleeding-edge)
-            instead. If you want something dependable, use the latest stable release.
-
-            Please do not use these builds for any analysis you care about.
-
-            | Asset | Notes |
-            | --- | --- |
-            | `InterSpec_macOS_experimental_v1.1.0_preview_<date>.dmg` | Requires macOS 13.3 (Ventura) or later. Universal (Intel + Apple silicon), signed and notarized. |
-            | `InterSpec_Win32_experimental_v1.1.0_preview_<date>.zip` | 64-bit. Requires Windows 10 or 11, and the Edge browser runtime (normally already installed). Unzip and run `InterSpec.exe`. |
-            | `InterSpec_Linux_Electron_x64_experimental_v1.1.0_preview_<date>.deb` / `.rpm` / `.AppImage` / `.tar.gz` | x86_64, glibc 2.28 or later (RHEL 8, Debian 10, Ubuntu 20.04, Fedora 29, or newer). Rendered using Electron. |
-            | `InterSpec_Linux_webkit2gtk-4.1_<arch>_experimental_v1.1.0_preview_<date>.deb` / `.rpm` / `.AppImage` / `.tar.gz` | Rendered using wxWidgets, which in turn uses the system's WebKitGTK (webkit2gtk-4.1). x86_64 or aarch64. Ubuntu 22.04, Debian 12, Fedora 37, RHEL/Alma/Rocky 10, openSUSE Tumbleweed or Leap 16, Arch, or newer. Where both webkit2gtk-4.0 and 4.1 are available (e.g., Ubuntu 22.04, Debian 12), either build works; prefer this one. |
-            | `InterSpec_Linux_webkit2gtk-4.0_<arch>_experimental_v1.1.0_preview_<date>.rpm` / `.tar.gz` | Rendered using wxWidgets, which in turn uses the system's WebKitGTK (webkit2gtk-4.0). x86_64 or aarch64. RHEL, Alma, Rocky and Oracle Linux 8 and 9; may also work on other distributions with webkit2gtk-4.0 and glibc 2.28 or later (untested). |
-
-            The Electron and wxWidgets `.deb` and `.rpm` packages have the same package name and
-            install to the same place, so only one of them can be installed at a time; to switch from
-            the wxWidgets package to the Electron one, uninstall the wxWidgets one first.  The
-            wxWidgets `.tar.gz` runs from wherever it is unpacked; its `install-desktop-integration.sh`
-            adds it to your applications menu.
-
-            ### The stdio MCP server
-
-            The `MCP_stdio_*` assets are not the InterSpec app: if you just want to run InterSpec, you do
-            not need them.
-
-            `InterSpec-mcp-stdio` lets LLM coding or productivity tools use InterSpec's analysis tools:
-            loading spectra, fitting peaks, identifying sources, activity and shielding fits, isotopics,
-            and so on. It runs with no window, launched by the tool.
-            Unpack the archive anywhere and follow `InterSpec-mcp-stdio/share/interspec/README.md`.
-
-            | Asset | Notes |
-            | --- | --- |
-            | `MCP_stdio_macOS_arm64_experimental_v1.1.0_preview_<date>.zip` | Apple silicon, macOS 13.3 or later. Signed and notarized. |
-            | `MCP_stdio_Win64_experimental_v1.1.0_preview_<date>.zip` | 64-bit Windows 10 or 11. Not code-signed. |
-            | `MCP_stdio_Linux_x64_experimental_v1.1.0_preview_<date>.tar.gz` | x86_64, glibc 2.28 or later. |
-
-            If one platform's build failed, its asset is the previous one - check the date in its name.
-            Each archive contains a `build_info.txt` recording the exact commit it was built from.
+          body_path: ${{ runner.temp }}/release_notes.md
 
   # Each compiler-cache family (see the `ccache`/`sccache` steps and the Linux `Restore ccache`
   # steps) saves a new, timestamped entry every run, and restores the newest.  Delete the rest, so
