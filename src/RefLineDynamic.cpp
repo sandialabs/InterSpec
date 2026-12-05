@@ -2105,5 +2105,5 @@ void RefLineDynamic::startUpdateLines()
 #endif
   };//do_work_lambda
 
-  WServer::instance()->ioService().boost::asio::io_service::post( std::move(do_work) );
+  boost::asio::post( WServer::instance()->ioService(), std::move(do_work) );
 }//void startUpdateLines()

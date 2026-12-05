@@ -6826,7 +6826,7 @@ void ShieldingSourceDisplay::computeFixedGeomDrfRequested()
   };//worker
 
   wApp->enableUpdates( true );
-  WServer::instance()->ioService().boost::asio::io_service::post( worker );
+  boost::asio::post( WServer::instance()->ioService(), worker );
 }//void computeFixedGeomDrfRequested()
 
 
@@ -11927,7 +11927,7 @@ std::shared_ptr<ShieldingSourceFitCalc::ModelFitResults> ShieldingSourceDisplay:
       m_currentFitFuture = task->get_future().share();
     }
 
-    server->ioService().boost::asio::io_service::post( [task](){ (*task)(); } );
+    boost::asio::post( server->ioService(), [task](){ (*task)(); } );
   }else
   {
     ShieldingSourceFitCalc::fit_model( sessionid, chi2Fcn, inputPrams, progress, progress_updater, results, gui_updater );

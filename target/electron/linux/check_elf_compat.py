@@ -15,7 +15,7 @@ The release build uses quay.io/pypa/manylinux_2_28_x86_64, whose compiler is Red
 gcc-toolset-14; Developer Toolset links the *base* AlmaLinux 8 runtime and pulls only newer
 ABI bits from libstdc++_nonshared.a, so the ceilings below are what that base provides.
 
-Usage:  check_elf_compat.py [--static-cxx-runtime] <directory-or-file> [...]
+Usage:  check_elf_compat.py [--static-cxx-runtime | --profile <name>] <directory-or-file> [...]
 
 --static-cxx-runtime is for the stdio MCP server (target/mcp_stdio), a stand-alone executable that
 links libstdc++ and libgcc statically on purpose (-static-libstdc++ -static-libgcc), so it needs
@@ -23,6 +23,12 @@ nothing from the system but glibc.  Issue #51 was static libstdc++ inside a dlop
 object; an executable is less exposed, but its smoke test (which runs the installed binary) is the
 guard.  In this mode libstdc++/libgcc_s must NOT be linked, and no GLIBCXX/CXXABI/GCC version may
 be required; the GLIBC ceiling is the same.
+
+--profile wx-gtk-4.1 / wx-gtk-4.0 are for the wxWidgets desktop app (target/wxwidgets/linux), which
+links GTK 3 and WebKitGTK, so those (and what they bring in) are allowed too.  wx-gtk-4.0 is the EL8/9
+build (manylinux_2_28, webkit2gtk-4.0), with the same runtime ceilings as the Electron build;
+wx-gtk-4.1 is the build for everything else (Ubuntu 22.04 image, webkit2gtk-4.1), whose ceilings are
+what Ubuntu 22.04 provides - no distribution with webkit2gtk-4.1 has less.
 
 Only binaries InterSpec builds are checked.  Electron's own prebuilt binaries are reported for
 information but never failed on - we do not control how they were linked.
@@ -73,6 +79,33 @@ ALLOWED_NEEDED = {
 # something is genuinely linking the system zlib and that deserves a look rather than an
 # allowlist entry.
 
+# The wxWidgets desktop app (target/wxwidgets) also links GTK 3 and WebKitGTK, which can not be linked
+#  statically.  Everything else it uses (wx, Wt, Boost, ...) is static; this is the list of what GTK
+#  and WebKitGTK bring in that wx and InterSpec call directly.
+GTK_NEEDED = {
+  "libgtk-3.so.0", "libgdk-3.so.0", "libpangocairo-1.0.so.0", "libpango-1.0.so.0",
+  "libpangoft2-1.0.so.0", "libharfbuzz.so.0", "libatk-1.0.so.0", "libcairo-gobject.so.2",
+  "libcairo.so.2", "libgdk_pixbuf-2.0.so.0", "libgio-2.0.so.0", "libgobject-2.0.so.0",
+  "libgmodule-2.0.so.0", "libgthread-2.0.so.0", "libglib-2.0.so.0", "libfontconfig.so.1",
+  "libfreetype.so.6", "libX11.so.6", "libXext.so.6", "libSM.so.6", "libICE.so.6",
+  "libxkbcommon.so.0", "libwayland-client.so.0",
+}
+
+PROFILES = {
+  "electron": { "max": MAX_VERSIONS, "allowed": ALLOWED_NEEDED },
+  # EL8/EL9: the manylinux_2_28 toolchain, so the same ceilings as the Electron build.
+  "wx-gtk-4.0": { "max": MAX_VERSIONS,
+                  "allowed": ALLOWED_NEEDED | GTK_NEEDED
+                             | { "libwebkit2gtk-4.0.so.37", "libjavascriptcoregtk-4.0.so.18",
+                                 "libsoup-2.4.so.1" } },
+  # Ubuntu 22.04 (glibc 2.35, gcc 12's libstdc++), the oldest distribution with webkit2gtk-4.1.
+  "wx-gtk-4.1": { "max": { "GLIBC": (2, 35), "GLIBCXX": (3, 4, 30), "CXXABI": (1, 3, 13),
+                           "GCC": (12, 0, 0) },
+                  "allowed": ALLOWED_NEEDED | GTK_NEEDED
+                             | { "libwebkit2gtk-4.1.so.0", "libjavascriptcoregtk-4.1.so.0",
+                                 "libsoup-3.0.so.0" } },
+}
+
 # Must be dynamically linked, not absorbed into the binary - this is the issue #51 guard.
 REQUIRED_NEEDED = { "libstdc++.so.6" }
 
@@ -82,7 +115,7 @@ STATIC_CXX_FORBIDDEN_NEEDED = { "libstdc++.so.6", "libgcc_s.so.1" }
 STATIC_CXX_FORBIDDEN_VERSIONS = { "GLIBCXX", "CXXABI", "GCC" }
 
 # Binaries InterSpec builds, as opposed to the Electron runtime we merely redistribute.
-OURS = re.compile( r"(^InterSpecAddOn\.node$)|(^libInterSpec\.so)|(^InterSpec_batch$)|(^InterSpec-mcp-stdio$)" )
+OURS = re.compile( r"(^InterSpecAddOn\.node$)|(^libInterSpec\.so)|(^InterSpec_batch$)|(^InterSpec-mcp-stdio$)|(^interspec$)" )
 
 VERSION_RE = re.compile( r"\b(GLIBC|GLIBCXX|CXXABI|GCC)_(\d+(?:\.\d+)*)\b" )
 NEEDED_RE = re.compile( r"\(NEEDED\).*\[([^\]]+)\]" )
@@ -151,7 +184,7 @@ def fmt( prefix, ver ):
   return "%s_%s" % (prefix, ".".join( str(p) for p in ver ))
 
 
-def check( path, strict, static_cxx=False ):
+def check( path, strict, static_cxx=False, profile=PROFILES["electron"] ):
   """Return a list of problem strings; empty means the binary is fine."""
   problems = []
   name = os.path.basename( path )
@@ -171,7 +204,7 @@ def check( path, strict, static_cxx=False ):
       problems.append( "%s requires %s, but its C++ runtime is supposed to be linked statically"
                        % (name, fmt(prefix, ver)) )
       continue
-    ceiling = MAX_VERSIONS.get( prefix )
+    ceiling = profile["max"].get( prefix )
     if ceiling and ver > ceiling:
       problems.append( "%s requires %s but the floor allows at most %s"
                        % (name, fmt(prefix, ver), fmt(prefix, ceiling)) )
@@ -187,7 +220,7 @@ def check( path, strict, static_cxx=False ):
 
   # (With static_cxx, a linked libstdc++/libgcc_s was reported just above; it is in the allowlist,
   #  so is not reported twice.)
-  for lib in sorted( needed - ALLOWED_NEEDED ):
+  for lib in sorted( needed - profile["allowed"] ):
     problems.append( "%s depends on %s, which is not in the allowlist" % (name, lib) )
 
   return problems
@@ -198,8 +231,11 @@ def main():
                                     formatter_class=argparse.RawDescriptionHelpFormatter )
   parser.add_argument( "--static-cxx-runtime", action="store_true",
                        help="Require libstdc++/libgcc to be linked statically (the stdio MCP server)" )
+  parser.add_argument( "--profile", choices=sorted( PROFILES ), default="electron",
+                       help="Which build's runtime floor and library allowlist to check against" )
   parser.add_argument( "paths", nargs="+", help="Files, or directories to search recursively" )
   args = parser.parse_args()
+  profile = PROFILES[args.profile]
 
   candidates = []
   for path in args.paths:
@@ -222,13 +258,13 @@ def main():
 
   if not ours:
     sys.exit( "error: none of the %d ELF binaries found look like InterSpec's own"
-              " (expected InterSpecAddOn.node or InterSpec-mcp-stdio); wrong directory?" % len(candidates) )
+              " (expected InterSpecAddOn.node, InterSpec-mcp-stdio or interspec); wrong directory?" % len(candidates) )
 
   problems = []
 
   print( "InterSpec binaries (enforced):" )
   for path in ours:
-    problems += check( path, strict=True, static_cxx=args.static_cxx_runtime )
+    problems += check( path, strict=True, static_cxx=args.static_cxx_runtime, profile=profile )
 
   if theirs:
     print( "\nRedistributed Electron binaries (informational only):" )

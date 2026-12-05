@@ -104,9 +104,15 @@ public:
   void drawLine( double x1, double y1, double x2, double y2 ) override;
   void drawPath( const Wt::WPainterPath &path ) override;
   void drawRect( const Wt::WRectF &rectangle ) override;
+#if( WT_VERSION >= 0x040D0000 ) // Wt 4.13 replaced WString with WTextF here
   void drawText( const Wt::WRectF &rect, Wt::WFlags<Wt::AlignmentFlag> flags,
                  Wt::TextFlag textFlag, const Wt::WTextF &text,
                  const Wt::WPointF *clipPoint ) override;
+#else
+  void drawText( const Wt::WRectF &rect, Wt::WFlags<Wt::AlignmentFlag> flags,
+                 Wt::TextFlag textFlag, const Wt::WString &text,
+                 const Wt::WPointF *clipPoint ) override;
+#endif
   Wt::WTextItem measureText( const Wt::WString &text, double maxWidth = -1,
                               bool wordWrap = false ) override;
   Wt::WFontMetrics fontMetrics() override;

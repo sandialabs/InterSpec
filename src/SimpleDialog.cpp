@@ -37,6 +37,7 @@
 #include <string>
 #include <cassert>
 #include <algorithm>
+#include <functional>
 
 #include "InterSpec/InterSpec.h"  //for InterSpec::instance()
 #include "InterSpec/WidgetUtils.h"
@@ -187,8 +188,23 @@ void SimpleDialog::render( Wt::WFlags<Wt::RenderFlag> flags )
       }
     }//for( loop over footer children )
 
+#if( WT_VERSION >= 0x040D0000 )
     const std::string focusId = WApplication::instance()->focus();
     const bool focusIsInside = !focusId.empty() && findById( focusId );
+#else
+    // WApplication::focus() is private before Wt 4.13; ask the widgets instead.
+    const std::function<bool(const Wt::WWidget *)> hasFocusWithin = [&hasFocusWithin]( const Wt::WWidget *w ) -> bool {
+      if( w->hasFocus() )
+        return true;
+      for( const Wt::WWidget * const kid : w->children() )
+      {
+        if( hasFocusWithin( kid ) )
+          return true;
+      }
+      return false;
+    };
+    const bool focusIsInside = hasFocusWithin( this );
+#endif
     if( (numActions == 1) && soleButton && soleButton->isEnabled() && !focusIsInside )
       soleButton->setFocus();
   }//if( flags.test( Wt::RenderFlag::Full ) )

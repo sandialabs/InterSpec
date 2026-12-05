@@ -357,9 +357,13 @@ void fit_rel_eff_eqn_lls_imp( const RelActCalc::RelEffEqnForm fcn_form,
 
   // deprecated way to compute the BDCSVD matrix
   //const Eigen::BDCSVD<Eigen::MatrixX<T>> bdc = A.bdcSvd(Eigen::ComputeThinU | Eigen::ComputeThinV);
-  // What I think is the updated way.
-  Eigen::BDCSVD<Eigen::MatrixX<T>,Eigen::ComputeThinU | Eigen::ComputeThinV> bdc;
-  bdc.compute(A);
+  // What I think is the updated way.  (The Options template parameter arrived in the 3.4.90
+  //  development series that became Eigen 5; the 3.4.1 release still has the old API.)
+#if( EIGEN_VERSION_AT_LEAST( 3, 4, 90 ) )
+  const Eigen::BDCSVD<Eigen::MatrixX<T>,Eigen::ComputeThinU | Eigen::ComputeThinV> bdc( A );
+#else
+  const Eigen::BDCSVD<Eigen::MatrixX<T>> bdc( A, Eigen::ComputeThinU | Eigen::ComputeThinV );
+#endif
   const Eigen::VectorX<T> solution = bdc.solve(b);
   
   assert( solution.size() == (order + 1) );
@@ -2452,7 +2456,7 @@ size_t equilibrated_covariance( const vector<double> &jacobian,
     jacobian_eq.col(col) *= inv_col_norm(col);
   }//for( Eigen::Index col = 0; col < num_free; ++col )
 
-#if( EIGEN_VERSION_AT_LEAST( 3, 4, 1 ) )
+#if( EIGEN_VERSION_AT_LEAST( 3, 4, 90 ) )
   const Eigen::JacobiSVD<Eigen::MatrixXd,Eigen::ComputeFullV> svd( jacobian_eq );
 #else
   const Eigen::JacobiSVD<Eigen::MatrixXd> svd( jacobian_eq, Eigen::ComputeFullV );
@@ -3155,7 +3159,7 @@ void fit_act_to_rel_eff( const std::function<double(double)> &eff_fcn,
   //const Eigen::VectorXd solution = A.colPivHouseholderQr().solve(b);
   
   //const Eigen::BDCSVD<Eigen::MatrixX<double>> bdc = A.bdcSvd(Eigen::ComputeThinU | Eigen::ComputeThinV); //depreciated.
-#if( EIGEN_VERSION_AT_LEAST( 3, 4, 1 ) )
+#if( EIGEN_VERSION_AT_LEAST( 3, 4, 90 ) )
     const Eigen::JacobiSVD<Eigen::MatrixX<double>,Eigen::ComputeThinU | Eigen::ComputeThinV> bdc(A); //slow, but best decomposition
 #else
     const Eigen::BDCSVD<Eigen::MatrixX<double>> bdc(A, Eigen::ComputeThinU | Eigen::ComputeThinV );

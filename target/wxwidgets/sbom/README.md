@@ -36,14 +36,14 @@ small generator (`make_sbom.py`) turns into standard CycloneDX, plus a CI drift-
 
 ```sh
 # Generate the SBOM
-python target/wxWidgets/sbom/make_sbom.py \
+python target/wxwidgets/sbom/make_sbom.py \
   --repo . \
   --git-sha "$(git rev-parse HEAD)" \
   --timestamp "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
   --output InterSpec_sbom.cdx.json
 
 # Drift guard (run in CI; fails the build if the list is stale)
-python target/wxWidgets/sbom/make_sbom.py --check --repo .
+python target/wxwidgets/sbom/make_sbom.py --check --repo .
 ```
 
 The generator resolves submodule commit SHAs from the checked-out tree, so run it **after**

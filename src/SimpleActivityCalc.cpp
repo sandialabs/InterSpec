@@ -740,7 +740,7 @@ SimpleActivityCalc::SimpleActivityCalc( InterSpec *specViewer )
     throw logic_error( "SimpleActivityCalc requires a valid MaterialDB." );
  
   // Start loading the scatter table if it isnt already loaded
-  WServer::instance()->ioService().boost::asio::io_service::post( [](){
+  boost::asio::post( WServer::instance()->ioService(), [](){
     get_scatter_table();  //Takes about 2 or 3 milliseconds on M1 macbook pro; this beats time until `render()` function is called
   } );
   

@@ -5848,7 +5848,7 @@ double fit_to_polynomial( const float *x, const float *data, const size_t nbin,
       A(row,col) = std::pow( double(x[row]), double(col)) / uncert;
   }//for( int col = 0; col < poly_terms; ++col )
   
-#if( EIGEN_VERSION_AT_LEAST( 3, 4, 1 ) )
+#if( EIGEN_VERSION_AT_LEAST( 3, 4, 90 ) )
   const Eigen::JacobiSVD<Eigen::MatrixX<double>,Eigen::ComputeThinU | Eigen::ComputeThinV> svd(A);
 #else
   const Eigen::BDCSVD<Eigen::MatrixX<double>> svd(A, Eigen::ComputeThinU | Eigen::ComputeThinV );

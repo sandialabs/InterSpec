@@ -239,7 +239,7 @@ bool browse_for_directory( const std::string &window_title,
   //  open - which would stall every other posted job (including send_nodejs_message) until they
   //  dismiss it.
   Wt::WIOService &io = server->ioService();
-  io.boost::asio::io_service::post( worker );
+  boost::asio::post( io, worker );
   
   return true;
 }//bool browse_for_directory(...)

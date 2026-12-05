@@ -1,0 +1,304 @@
+# ------------------------------------------------------------------------------------------------
+# The Linux wxWidgets desktop app (target/wxwidgets), which is to replace the Electron one on Linux.
+#
+# Two flavors, because WebKitGTK can't be linked statically and distributions ship one of two
+# incompatible APIs of it:
+#   modern - webkit2gtk-4.1 (libsoup 3), built on Ubuntu 22.04 (glibc 2.35): Ubuntu 22.04+,
+#            Debian 12+, Fedora 37+, RHEL/Alma/Rocky 10, openSUSE Tumbleweed/Leap 16, Arch, ...
+#            tar.gz, AppImage, DEB and RPM.
+#   el8    - webkit2gtk-4.0 (libsoup 2), built on manylinux_2_28 (AlmaLinux 8, glibc 2.28): RHEL,
+#            Alma, Rocky and Oracle Linux 8 and 9, which have no webkit2gtk-4.1.  tar.gz and RPM.
+# Each for x86_64 and aarch64.  Everything but GTK/WebKitGTK and the C/C++ runtimes is linked
+# statically (see target/electron/linux/check_elf_compat.py, which checks it).
+#
+# Also builds the app from Fedora's own packages (target/wxwidgets/linux/build_with_system_packages.sh),
+# so that path - what a distribution packager would do - keeps working.
+#
+# The packages are uploaded as linux-wx-<flavor>-<arch>-build artifacts, named for the
+# wt4-bleeding-edge release that build_wt4_edge.yml publishes them to.
+#
+# Deliberately no workflow-level `concurrency`: the caller's group already covers it.
+# ------------------------------------------------------------------------------------------------
+name: Build Linux wxWidgets App
+
+on:
+  workflow_call:
+    secrets:
+      LEAFLET_KEY:
+        required: false
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.flavor }} ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        flavor: [ modern, el8 ]
+        arch: [ x86_64, aarch64 ]
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+          - flavor: modern
+            containerfile: ubuntu2204.containerfile
+            base_image: ''
+          - flavor: el8
+            containerfile: el8.containerfile
+          - flavor: el8
+            arch: x86_64
+            base_image: 'quay.io/pypa/manylinux_2_28_x86_64:2026.10.10-1@sha256:4131ddd7acb9c6c966af02fe7e71edc51e078c2d41f475966697676430bfa2ae'
+          - flavor: el8
+            arch: aarch64
+            base_image: 'quay.io/pypa/manylinux_2_28_aarch64:2026.10.10-1@sha256:abd1230aa9e4058a74b89d27cd14ba18c0db036d7bfe6e6f219a29ea63c24eb6'
+    runs-on: ${{ matrix.runner }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Define build paths
+        shell: bash
+        run: |
+          {
+            echo "DEPS_WORK_DIR=${RUNNER_TEMP}/wx_deps_build"
+            echo "DEPS_PREFIX_DIR=${RUNNER_TEMP}/wx_deps_prefix"
+            echo "APP_BUILD_DIR=${RUNNER_TEMP}/wx_app_build"
+            echo "OUT_DIR=${RUNNER_TEMP}/wx_out"
+            echo "IMAGE=interspec-wx-${{ matrix.flavor }}"
+          } >> "${GITHUB_ENV}"
+
+      - name: Build the build image
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${DEPS_WORK_DIR}" "${DEPS_PREFIX_DIR}" "${APP_BUILD_DIR}" "${OUT_DIR}"
+          BUILD_ARGS=()
+          if [ -n "${{ matrix.base_image }}" ]; then
+            BUILD_ARGS=( --build-arg "BASE_IMAGE=${{ matrix.base_image }}" )
+          fi
+          docker build "${BUILD_ARGS[@]}" -t "${IMAGE}" \
+            -f "target/wxwidgets/linux/containers/${{ matrix.containerfile }}" target/wxwidgets/linux/containers
+
+      # The prefix (boost, zlib, Wt, Eigen, Abseil, Ceres and wxWidgets, all static) is ABI-bound to
+      #  the image's toolchain, so the key covers the containerfile (which pins the base image) as well
+      #  as the scripts that build it.  Same rules as .github/actions/linux_deps_prefix: no
+      #  restore-keys, and only a verified prefix is saved.
+      - name: Compute the dependency cache key
+        id: deps-key
+        shell: bash
+        env:
+          DEPS_HASH: ${{ hashFiles('target/dep_build/dep_build_linux.sh', 'target/dep_build/patches/**', 'target/electron/build_linux_deps_from_docker.sh', format('target/wxwidgets/linux/containers/{0}', matrix.containerfile)) }}
+        run: |
+          set -euo pipefail
+          [ -n "${DEPS_HASH}" ] || { echo "::error::hashFiles() matched nothing"; exit 1; }
+          # The el8 base image is pinned here rather than in its containerfile, so its tag goes in the key.
+          BASE="${{ matrix.base_image }}"
+          BASE_TAG="${BASE##*/}"
+          BASE_TAG=$(printf '%s' "${BASE_TAG%%@*}" | tr -c 'A-Za-z0-9._-' '_')
+          KEY="linux-wx-deps-v1-${{ matrix.flavor }}-${{ matrix.arch }}-${BASE_TAG:-pinned}-${DEPS_HASH}"
+          echo "key=${KEY}" >> "${GITHUB_OUTPUT}"
+          echo "Dependency cache key: ${KEY}"
+
+      - name: Restore the dependency prefix
+        id: deps-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.DEPS_PREFIX_DIR }}
+          key: ${{ steps.deps-key.outputs.key }}
+
+      - name: Build the dependency prefix
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          time docker run --rm \
+            -v "${GITHUB_WORKSPACE}:/interspec:ro" \
+            -v "${DEPS_WORK_DIR}:/deps_build" \
+            -v "${DEPS_PREFIX_DIR}:/deps_prefix" \
+            -e BUILD_WXWIDGETS=1 \
+            "${IMAGE}" \
+            bash -lc '/interspec/target/electron/build_linux_deps_from_docker.sh /interspec /deps_build /deps_prefix'
+          sudo chown -R "$(id -u):$(id -g)" "${DEPS_PREFIX_DIR}"
+          sudo rm -rf "${DEPS_WORK_DIR}"
+
+      - name: Verify the dependency prefix
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat "${DEPS_PREFIX_DIR}/.interspec_deps_complete"
+          grep -qx 'build_wxwidgets=1' "${DEPS_PREFIX_DIR}/.interspec_deps_complete"
+          test "$(sed -n 's/^prefix_path=//p' "${DEPS_PREFIX_DIR}/.interspec_deps_complete")" = /deps_prefix
+          test -x "${DEPS_PREFIX_DIR}/bin/wx-config"
+          du -sh "${DEPS_PREFIX_DIR}"
+
+      - name: Save the dependency prefix
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.DEPS_PREFIX_DIR }}
+          key: ${{ steps.deps-key.outputs.key }}
+
+      # Compiles, checks the binary (runtime floor, library allowlist, no exported static symbols),
+      #  and makes the packages.  The source is mounted read-write: the build copies a few generated
+      #  files into InterSpec_resources/.
+      - name: Build and package the app
+        shell: bash
+        env:
+          LEAFLET_KEY: ${{ secrets.LEAFLET_KEY }}
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}:/interspec" \
+            -v "${DEPS_PREFIX_DIR}:/deps_prefix:ro" \
+            -v "${APP_BUILD_DIR}:/build_app" \
+            -v "${OUT_DIR}:/out" \
+            -e LEAFLET_KEY \
+            "${IMAGE}" \
+            bash -lc '/interspec/target/wxwidgets/linux/build_linux_wx_from_container.sh /interspec /build_app /deps_prefix /out ${{ matrix.flavor }}'
+          sudo chown -R "$(id -u):$(id -g)" "${OUT_DIR}" "${GITHUB_WORKSPACE}"
+          sudo rm -rf "${APP_BUILD_DIR}"
+          ls -la "${OUT_DIR}"
+
+      - name: Validate desktop entry and AppStream metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends desktop-file-utils appstream rpm2cpio cpio
+          CHECK="${RUNNER_TEMP}/pkg_check"
+          mkdir -p "${CHECK}"
+          ( cd "${CHECK}" && rpm2cpio "$(ls "${OUT_DIR}"/*.rpm)" | cpio -idm --quiet )
+          desktop-file-validate "${CHECK}/usr/share/applications/interspec.desktop"
+          appstreamcli validate --no-net "${CHECK}/usr/share/metainfo/gov.sandia.InterSpec.metainfo.xml"
+          test -x "${CHECK}/opt/InterSpec/interspec"
+          test -f "${CHECK}/usr/share/mime/packages/gov.sandia.InterSpec.xml"
+          test -f "${CHECK}/usr/share/icons/hicolor/512x512/apps/interspec.png"
+
+      # Install each package into a clean container of a distribution it is for, and launch it.
+      - name: Smoke test (modern) - DEB on Ubuntu 24.04 and Debian 13
+        if: matrix.flavor == 'modern'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for img in ubuntu:24.04 debian:13; do
+            echo "=== ${img} ==="
+            docker run --rm -v "${OUT_DIR}:/dist:ro" -v "${GITHUB_WORKSPACE}/target/wxwidgets/linux/test:/t:ro" "${img}" bash -c '
+              set -euo pipefail
+              apt-get update -qq
+              DEBIAN_FRONTEND=noninteractive apt-get install -y -qq xvfb dbus-daemon /dist/*.deb > /dev/null
+              test "$(readlink -f /usr/bin/interspec)" = /opt/InterSpec/interspec
+              /t/smoke_test.sh interspec
+            '
+          done
+
+      - name: Smoke test (modern) - RPM on Fedora
+        if: matrix.flavor == 'modern'
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm -v "${OUT_DIR}:/dist:ro" -v "${GITHUB_WORKSPACE}/target/wxwidgets/linux/test:/t:ro" fedora:latest bash -c '
+            set -euo pipefail
+            dnf install -y -q xorg-x11-server-Xvfb dbus-daemon /dist/*.rpm
+            test "$(readlink -f /usr/bin/interspec)" = /opt/InterSpec/interspec
+            /t/smoke_test.sh interspec
+          '
+
+      - name: Smoke test (modern) - tar.gz and AppImage on Ubuntu 22.04
+        if: matrix.flavor == 'modern'
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm -v "${OUT_DIR}:/dist:ro" -v "${GITHUB_WORKSPACE}/target/wxwidgets/linux/test:/t:ro" ubuntu:22.04 bash -c '
+            set -euo pipefail
+            apt-get update -qq
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+              xvfb dbus-daemon libgtk-3-0 libwebkit2gtk-4.1-0 > /dev/null
+            mkdir /app && tar -C /app -xzf /dist/*.tar.gz
+            /t/smoke_test.sh /app/*/interspec
+            cp /dist/*.AppImage /tmp/InterSpec.AppImage && chmod +x /tmp/InterSpec.AppImage
+            APPIMAGE_EXTRACT_AND_RUN=1 /t/smoke_test.sh /tmp/InterSpec.AppImage
+          '
+
+      - name: Smoke test (el8) - RPM on AlmaLinux 8 and 9
+        if: matrix.flavor == 'el8'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for img in almalinux:8 almalinux:9; do
+            echo "=== ${img} ==="
+            docker run --rm -v "${OUT_DIR}:/dist:ro" -v "${GITHUB_WORKSPACE}/target/wxwidgets/linux/test:/t:ro" "${img}" bash -c '
+              set -euo pipefail
+              dnf install -y -q xorg-x11-server-Xvfb dbus-daemon /dist/*.rpm
+              test "$(readlink -f /usr/bin/interspec)" = /opt/InterSpec/interspec
+              /t/smoke_test.sh interspec
+            '
+          done
+
+      # The release (build_wt4_edge.yml) publishes the *-build artifacts and replaces its assets by
+      #  their names with the date taken out, so every name has to say what the build is; renamed
+      #  only now, so the checks above use the packages' own names.
+      - name: Rename packages for the release
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "${{ matrix.flavor }}" in
+            modern) KIND="Linux_webkit2gtk-4.1_${{ matrix.arch }}"; EXPECTED=4 ;;
+            el8)    KIND="Linux_webkit2gtk-4.0_${{ matrix.arch }}"; EXPECTED=2 ;;
+          esac
+          BUILD_DATE=$(date +%Y-%m-%d)
+          REL="${RUNNER_TEMP}/wx_release"
+          mkdir -p "${REL}"
+          for f in "${OUT_DIR}"/*; do
+            case "${f}" in
+              *.tar.gz)   ext=tar.gz ;;
+              *.AppImage) ext=AppImage ;;
+              *.deb)      ext=deb ;;
+              *.rpm)      ext=rpm ;;
+              *) echo "::error::Unexpected file in the package output: ${f}"; exit 1 ;;
+            esac
+            dest="${REL}/InterSpec_${KIND}_experimental_v1.1.0_preview_${BUILD_DATE}.${ext}"
+            [ ! -e "${dest}" ] || { echo "::error::More than one .${ext} package"; exit 1; }
+            cp "${f}" "${dest}"
+          done
+          ls -lh "${REL}"
+          [ "$(ls "${REL}" | wc -l)" -eq "${EXPECTED}" ] || { echo "::error::Expected ${EXPECTED} packages"; exit 1; }
+
+      - name: Upload packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-wx-${{ matrix.flavor }}-${{ matrix.arch }}-build
+          if-no-files-found: error
+          overwrite: true
+          path: ${{ runner.temp }}/wx_release/*
+
+  # The build a distribution packager (or a user with only distro packages) would do: Fedora's
+  #  Boost, Eigen, Ceres, zlib-ng and wxGTK (3.2, shared), with Wt built by the script (Fedora
+  #  doesn't package it).
+  fedora-system-packages:
+    name: Fedora system packages
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Build and smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker build -t interspec-fedora-sys \
+            -f target/wxwidgets/linux/containers/fedora_system_packages.containerfile target/wxwidgets/linux/containers
+          docker run --rm -v "${GITHUB_WORKSPACE}:/interspec" interspec-fedora-sys bash -c '
+            set -euo pipefail
+            /interspec/target/wxwidgets/linux/build_with_system_packages.sh \
+              --work-dir /tmp/work --prefix /tmp/InterSpec --jobs "$(nproc)"
+            /interspec/target/wxwidgets/linux/test/smoke_test.sh /tmp/InterSpec/interspec
+          '

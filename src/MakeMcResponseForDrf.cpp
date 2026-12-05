@@ -33,7 +33,8 @@
 #include <stdexcept>
 #include <functional>
 
-#include <boost/asio/io_service.hpp>
+#include <boost/asio/post.hpp>
+#include <boost/asio/io_context.hpp>
 
 #include <Wt/Utils.h>
 #include <Wt/WText.h>
@@ -1952,7 +1953,7 @@ bool MakeMcResponseForDrf::startGeneration()
     m_generating = true;   //handleGenerationFinished clears it, as for the MC methods
     setEditingEnabled( false );
     wApp->enableUpdates( true );
-    WServer::instance()->ioService().boost::asio::io_service::post( worker );
+    boost::asio::post( WServer::instance()->ioService(), worker );
     return true;
   }//if( method == Method::CurveTransfer )
 
@@ -2112,7 +2113,7 @@ bool MakeMcResponseForDrf::startGeneration()
 
   wApp->enableUpdates( true );
 
-  WServer::instance()->ioService().boost::asio::io_service::post( worker );
+  boost::asio::post( WServer::instance()->ioService(), worker );
 
   return true;
 }//startGeneration()
@@ -2211,7 +2212,7 @@ bool MakeMcResponseForDrf::startNearFieldTotal( std::shared_ptr<const ceelo::Det
   m_progressTimer->start();
 
   wApp->enableUpdates( true );
-  WServer::instance()->ioService().boost::asio::io_service::post( worker );
+  boost::asio::post( WServer::instance()->ioService(), worker );
 
   return true;
 }//startNearFieldTotal(...)
@@ -2519,7 +2520,7 @@ void MakeMcResponseForDrf::startTimeCalibration()
   };//worker
 
   wApp->enableUpdates( true );
-  WServer::instance()->ioService().boost::asio::io_service::post( worker );
+  boost::asio::post( WServer::instance()->ioService(), worker );
 }//startTimeCalibration()
 
 

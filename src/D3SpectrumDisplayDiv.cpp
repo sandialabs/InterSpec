@@ -3822,7 +3822,7 @@ void D3SpectrumDisplayDiv::performDragCreateRoiWork( double lower_energy, double
   if( allowAsync )
   {
     //Wt::WServer::instance()->post( wApp->sessionId(), fcnworker );
-    WServer::instance()->ioService().boost::asio::io_service::post( fcnworker );
+    boost::asio::post( WServer::instance()->ioService(), fcnworker );
   }else
   {
     fcnworker();

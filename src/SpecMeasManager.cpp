@@ -3022,7 +3022,7 @@ bool SpecMeasManager::tryFitPeaksFromCsv( const NonSpecFileKind kind,
       shared_ptr<const PeakFitDetPrefs> csvFitPrefs = fgMeas ? fgMeas->peakFitDetPrefs() : nullptr;
       if( !csvFitPrefs && fgMeas && fgMeas->detector() )
         csvFitPrefs = fgMeas->detector()->peakFitDetPrefs();
-      Wt::WServer::instance()->ioService().boost::asio::io_service::post(
+      boost::asio::post( Wt::WServer::instance()->ioService(),
         [currdata, candidate_peaks, orig_peaks, csvFitPrefs, sessionid,
          destruct_mutex, destructed]()
       {
@@ -3044,7 +3044,7 @@ bool SpecMeasManager::tryFitPeaksFromCsv( const NonSpecFileKind kind,
       const shared_ptr<const DetectorPeakResponse> gadrasDrf = gadrasFgMeas ? gadrasFgMeas->detector() : nullptr;
       if( !gadrasFitPrefs && gadrasDrf )
         gadrasFitPrefs = gadrasDrf->peakFitDetPrefs();
-      Wt::WServer::instance()->ioService().boost::asio::io_service::post(
+      boost::asio::post( Wt::WServer::instance()->ioService(),
         [currdata, candidate_peaks, orig_peaks, gadrasFitPrefs, gadrasDrf, sessionid,
          destruct_mutex, destructed]()
       {
@@ -6898,7 +6898,7 @@ void SpecMeasManager::userCanceledResumeFromPreviousOpened( shared_ptr<SpectraFi
     f = [header](){ if( header ) header->saveToDatabaseFromTempFileWorker(); };
   
   WServer::instance()->post( wApp->sessionId(), f );
-  //WServer::instance()->ioService().boost::asio::io_service::post( f );
+  //boost::asio::post( WServer::instance()->ioService(), f );
 }//userCanceledResumeFromPreviousOpened(..)
 
 

@@ -269,7 +269,10 @@ set(MAX_SPECTRUM_MEMMORY_SIZE_MB 256
 # If we are creating the command-line batch exe, or macOS Quick Look extensions, we will compile
 # LibInterSpec as a shared library, so all exe's can use it.  Otherwise we'll statically link everything.
 #  (Electron doesnt need a separate exe for batch, and we dont care about disk space for unit tests)
-if( (USE_BATCH_CLI_TOOLS OR USE_MACOS_QUICK_LOOK) AND NOT BUILD_AS_ELECTRON_APP AND NOT BUILD_AS_UNIT_TEST_SUITE AND NOT BUILD_AS_MCP_STDIO_SERVER )
+#  The Linux wxWidgets app is one executable that also runs the batch commands (like Electron's
+#  `interspec` did), so it links InterSpecLib statically too.
+if( (USE_BATCH_CLI_TOOLS OR USE_MACOS_QUICK_LOOK) AND NOT BUILD_AS_ELECTRON_APP AND NOT BUILD_AS_UNIT_TEST_SUITE AND NOT BUILD_AS_MCP_STDIO_SERVER
+    AND NOT (BUILD_AS_WX_WIDGETS_APP AND UNIX AND NOT APPLE) )
   set( INTERSPEC_LIB_TYPE SHARED )
   set( BUILD_LibInterSpec_SHARED ON )
 else()
@@ -328,15 +331,31 @@ find_package( Threads REQUIRED )
 if( InterSpec_FETCH_DEPENDENCIES )
   set( Wt_INCLUDE_DIR "${wt_SOURCE_DIR}/src" )
 else( InterSpec_FETCH_DEPENDENCIES )
-  set( Boost_USE_STATIC_LIBS ON )
+  # Static Boost (what the dependency prefixes provide), unless overridden - e.g.
+  #  `-DBoost_USE_STATIC_LIBS=OFF` to link a distribution's shared Boost.
+  if( NOT DEFINED Boost_USE_STATIC_LIBS )
+    set( Boost_USE_STATIC_LIBS ON )
+  endif()
   set( Boost_USE_MULTITHREADED ON )
-  find_package( Boost 1.78 REQUIRED COMPONENTS thread date_time system filesystem program_options regex random )
+  # Boost.System has been header-only since 1.69, and 1.89 removed its stub library (so asking for
+  #  the `system` component fails there); Boost::headers covers it.
+  find_package( Boost 1.78 REQUIRED COMPONENTS thread date_time filesystem program_options regex random )
 
   find_package( Eigen3 REQUIRED NO_MODULE )
   find_package( Ceres REQUIRED )
 
-  # Find Wt 4 via its installed CMake config (4.15 or newer; see the static_assert in InterSpecApp.cpp)
-  find_package( wt 4.15 CONFIG REQUIRED )
+  # Find Wt 4 via its installed CMake config.  Wt's version file only matches the version as
+  #  precisely as it is asked for (`find_package(wt 4.15)` would reject 4.16), so check it here.
+  #  Releases are built and tested against 4.15; 4.12.2 is the oldest that compiles (see the
+  #  `WT_VERSION` guards, and the static_assert in InterSpecApp.cpp; 4.12.0/4.12.1 can't connect a
+  #  lambda of more than three arguments to a signal, WT-9864).
+  find_package( wt CONFIG REQUIRED )
+  if( wt_VERSION VERSION_LESS 4.12.2 )
+    message( FATAL_ERROR "InterSpec requires Wt 4.12.2 or newer (found ${wt_VERSION}); 4.15 is recommended." )
+  elseif( wt_VERSION VERSION_LESS 4.15 )
+    message( WARNING "Building against Wt ${wt_VERSION}: InterSpec is developed and tested with Wt 4.15,"
+                     " and older versions have known bugs (some fixed in 4.13, others in 4.15)." )
+  endif()
 
   # Set Wt_INCLUDE_DIR for backward compatibility with downstream references
   get_target_property( _wt_inc Wt::Wt INTERFACE_INCLUDE_DIRECTORIES )
@@ -1184,7 +1203,8 @@ target_link_libraries(
     muparserx
     Boost::thread
     Boost::date_time
-    Boost::system
+    $<TARGET_NAME_IF_EXISTS:Boost::system>
+    $<TARGET_NAME_IF_EXISTS:Boost::headers>
     Boost::filesystem
     Boost::program_options
     Boost::regex
@@ -1420,8 +1440,11 @@ if(TRY_TO_STATIC_LINK)
     endif( USE_MYSQL_DB AND TARGET Wt::DboMySQL )
 
     if(("${CMAKE_SYSTEM}" MATCHES "Linux") AND (NOT ANDROID))
-        find_library( RT_LIB rt REQUIRES )
-        target_link_libraries(InterSpecLib PUBLIC ${RT_LIB})
+        # librt is folded into libc since glibc 2.34 (where it may exist only as an empty archive)
+        find_library( RT_LIB rt )
+        if( RT_LIB )
+          target_link_libraries(InterSpecLib PUBLIC ${RT_LIB})
+        endif()
 
         # libstdc++/libgcc linkage is handled by cmake/CxxRuntimePolicy.cmake
         #Next line statically links to pthread, copying whole archive into exe
@@ -1596,17 +1619,34 @@ if(INCLUDE_ANALYSIS_TEST_SUITE)
     endif(WIN32)
 endif()
 
-configure_file(
-    ${PROJECT_SOURCE_DIR}//external_libs/SandiaDecay/sandia.decay.min.xml
-    ${PROJECT_BINARY_DIR}/data/sandia.decay.xml
-    COPYONLY
-)
+if( IS_SYMLINK "${PROJECT_BINARY_DIR}/data" )
+  # data/ in the build directory is the source data/ (symlinked above), so this writes the decay
+  #  data into the source tree, for running from the build directory; if the source is read-only
+  #  (e.g., a packaging build) that is skipped - installs get it from their own install() rules.
+  execute_process(
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            ${PROJECT_SOURCE_DIR}/external_libs/SandiaDecay/sandia.decay.min.xml
+            ${PROJECT_BINARY_DIR}/data/sandia.decay.xml
+    RESULT_VARIABLE _sandia_decay_copy_rc
+    ERROR_QUIET
+  )
+  if( NOT _sandia_decay_copy_rc EQUAL 0 )
+    message( STATUS "Could not write ${PROJECT_SOURCE_DIR}/data/sandia.decay.xml (read-only source?);"
+                    " running from the build directory will not find the decay data." )
+  endif()
+else()
+  configure_file(
+      ${PROJECT_SOURCE_DIR}//external_libs/SandiaDecay/sandia.decay.min.xml
+      ${PROJECT_BINARY_DIR}/data/sandia.decay.xml
+      COPYONLY
+  )
 
-configure_file(
-    ${PROJECT_SOURCE_DIR}/data/xray_widths.xml
-    ${PROJECT_BINARY_DIR}/data/xray_widths.xml
-    COPYONLY
-)
+  configure_file(
+      ${PROJECT_SOURCE_DIR}/data/xray_widths.xml
+      ${PROJECT_BINARY_DIR}/data/xray_widths.xml
+      COPYONLY
+  )
+endif()
 
 # Only create an install target if this is a top-level project (e.g., not Electron, or iOS, etc);
 #  target/mcp_http installs its own executable, but these same resources.

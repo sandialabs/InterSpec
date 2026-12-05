@@ -13,7 +13,7 @@
  * only way to be independent of the working directory electron-builder happens to run fpm in.
  *
  * Windows and macOS: these paths are for development only.  Released Windows builds come from
- * target/wxWidgets and released macOS builds from target/osx (see .github/workflows/), so the
+ * target/wxwidgets and released macOS builds from target/osx (see .github/workflows/), so the
  * sections below are a convenience for building/trying the Electron variant, not a release path.
  *
  * The app directory itself is produced by CMake (`cmake-js ... --target install`, see
@@ -199,7 +199,7 @@ module.exports = {
   },
 
   win: {
-    // Development convenience only - released Windows builds come from target/wxWidgets.
+    // Development convenience only - released Windows builds come from target/wxwidgets.
     target: [ 'dir', 'zip' ],
     icon: 'windows/icon.ico',
     legalTrademarks: 'Sandia National Laboratories',

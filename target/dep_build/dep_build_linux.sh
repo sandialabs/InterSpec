@@ -249,10 +249,15 @@ else
       echo "Boost bootstrap looks to be done - not doing again"
     else
       # build the b2 executable
-      ./bootstrap.sh --prefix="${MY_WT_PREFIX}"
+      ./bootstrap.sh --prefix="${MY_WT_PREFIX}" --without-icu
     fi # if b2 already built / else
 
-    ./b2 -j${_ncore} --without-python -q cxxflags="-std=c++20 -fPIC -fvisibility=default" linkflags="-std=c++20 -fPIC -fvisibility=default" cflags=-fPIC link=static variant=release threading=multi --build-dir=linux_build --prefix="${MY_WT_PREFIX}" -a install
+    # No ICU: b2 otherwise builds Boost.Regex and Boost.Locale against any system ICU it finds (the
+    #  WebKitGTK dev packages the wx build images need pull it in), and their CMake configs then link
+    #  libicu*.so - whose soname changes with every ICU release, so the binary would only run on
+    #  the distro version it was built on.
+    # Boost.Log and Boost.Wave aren't used; see README.md ("Boost libraries") for others that aren't.
+    ./b2 -j${_ncore} --without-python --without-log --without-wave --disable-icu boost.locale.icu=off -q cxxflags="-std=c++20 -fPIC -fvisibility=default" linkflags="-std=c++20 -fPIC -fvisibility=default" cflags=-fPIC link=static variant=release threading=multi --build-dir=linux_build --prefix="${MY_WT_PREFIX}" -a install
 
     touch "${working_directory}/boost.built"
   fi
@@ -467,3 +472,89 @@ fi #if Ceres.installed exists / else
 cd "${working_directory}"
 
 echo "Have successfully installed all libraries to ${install_directory}"
+
+## Build wxWidgets 3.3.4 (optional; only the target/wxwidgets desktop app needs it).
+#  Static, GTK 3, with the WebKitGTK webview backend: wx's CMake uses webkit2gtk-4.1 when its
+#  development files are installed, else webkit2gtk-4.0 (e.g., EL8/EL9), and the app follows
+#  whichever it was built against.  png/jpeg/expat/regex are wx's built-in copies, so the only
+#  shared libraries this adds are GTK/WebKitGTK and what they need; zlib is the static one above.
+#  Optional features that would pull in more shared libraries (GStreamer, libnotify, libsecret,
+#  OpenGL, libcurl, XTest, ...) are off; the app doesn't use them.
+#  (Windows stays on wx 3.2.1 - see dep_build_msvc2022.bat.)
+if [ "${BUILD_WXWIDGETS}" != "1" ]; then
+    echo "Skipping wxWidgets build (set BUILD_WXWIDGETS=1 to enable)."
+elif [ -f "${working_directory}/wxWidgets.installed" ]; then
+    echo "wxWidgets already installed (as indicated by existence of wxWidgets.installed file) - skipping."
+else
+  _src_dir="wxWidgets-3.3.4"
+  _git_tag="v3.3.4"
+  _git_hash="6a42a4b999b127cf28a8b5fe686da6b8ca93a9b8"
+  # wx's source tree has its own top-level build/ directory, so the CMake binary dir is beside it.
+  _build_dir="wxWidgets-3.3.4-build"
+
+  if [ -d "${_src_dir}" ]; then
+    echo "wxWidgets cloned - not doing it again."
+  else
+    git clone https://github.com/wxWidgets/wxWidgets.git --branch ${_git_tag} --single-branch --depth 1 "${_src_dir}"
+    # Only the submodules of the built-in libraries used below.
+    git -C "${_src_dir}" submodule update --init --depth 1 src/png src/jpeg src/expat 3rdparty/pcre 3rdparty/nanosvg
+  fi
+
+  if [ "$(git -C "${_src_dir}" rev-parse HEAD)" != "${_git_hash}" ]; then
+    echo "wxWidgets ${_git_tag} is not at the expected commit ${_git_hash}"
+    exit 1
+  fi
+
+  if [ -d "${_build_dir}" ]; then
+    rm -r "${_build_dir}"
+    echo "Deleted previous wxWidgets build directory."
+  fi
+
+  mkdir "${_build_dir}"
+  cd "${_build_dir}"
+
+  cmake -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_PREFIX_PATH="${MY_WT_PREFIX}" \
+        -DCMAKE_INSTALL_PREFIX="${MY_WT_PREFIX}" \
+        -DCMAKE_INSTALL_LIBDIR=lib \
+        -DwxBUILD_SHARED=OFF \
+        -DwxBUILD_TOOLKIT=gtk3 \
+        -DwxBUILD_PIC=ON \
+        -DwxBUILD_TESTS=OFF \
+        -DwxBUILD_SAMPLES=OFF \
+        -DwxBUILD_DEMOS=OFF \
+        -DwxBUILD_BENCHMARKS=OFF \
+        -DwxUSE_WEBVIEW=ON \
+        -DwxUSE_WEBVIEW_CHROMIUM=OFF \
+        -DwxUSE_WEBREQUEST=OFF \
+        -DwxUSE_STC=OFF \
+        -DwxUSE_MEDIACTRL=OFF \
+        -DwxUSE_LIBNOTIFY=OFF \
+        -DwxUSE_SECRETSTORE=OFF \
+        -DwxUSE_SPELLCHECK=OFF \
+        -DwxUSE_OPENGL=OFF \
+        -DwxUSE_GLCANVAS_EGL=OFF \
+        -DwxUSE_LIBSDL=OFF \
+        -DwxUSE_LIBMSPACK=OFF \
+        -DwxUSE_LIBGNOMEVFS=OFF \
+        -DwxUSE_XTEST=OFF \
+        -DwxUSE_UIACTIONSIMULATOR=OFF \
+        -DwxUSE_LIBLZMA=OFF \
+        -DwxUSE_LIBTIFF=OFF \
+        -DwxUSE_LIBWEBP=OFF \
+        -DwxUSE_LUNASVG=OFF \
+        -DwxUSE_NANOSVG=builtin \
+        -DwxUSE_LIBPNG=builtin \
+        -DwxUSE_LIBJPEG=builtin \
+        -DwxUSE_EXPAT=builtin \
+        -DwxUSE_REGEX=builtin \
+        -DwxUSE_ZLIB=sys \
+        -DZLIB_ROOT="${MY_WT_PREFIX}" \
+        -DZLIB_USE_STATIC_LIBS=ON \
+        "${working_directory}/${_src_dir}"
+  cmake --build . --config Release --target install --parallel ${_ncore}
+
+  touch "${working_directory}/wxWidgets.installed"
+fi #if wxWidgets.installed exists / else
+
+cd "${working_directory}"

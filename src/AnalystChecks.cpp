@@ -2146,7 +2146,7 @@ namespace AnalystChecks
       auto bg_setup = make_shared<ExplicitRoiSetup>( *setup );
       bg_setup->data = make_shared<SpecUtils::Measurement>( *setup->data );
 
-      server->ioService().boost::asio::io_service::post( [=](){
+      boost::asio::post( server->ioService(), [=](){
         const shared_ptr<ExplicitRoiFitResult> fit = make_shared<ExplicitRoiFitResult>();
         const shared_ptr<string> bg_error = make_shared<string>();
         try
@@ -2265,7 +2265,7 @@ namespace AnalystChecks
       shared_ptr<string> bg_error = make_shared<string>();
 
       // Stage B (background thread): run the expensive peak search
-      server->ioService().boost::asio::io_service::post( std::bind( [=](){
+      boost::asio::post( server->ioService(), std::bind( [=](){
         try
         {
           double pixelPerKev = -1.0; // Triggers "automed" peak fit
@@ -3206,7 +3206,7 @@ namespace AnalystChecks
       shared_ptr<FitPeaksForNuclides::PeakFitResult> fit_result
         = make_shared<FitPeaksForNuclides::PeakFitResult>();
 
-      server->ioService().boost::asio::io_service::post( std::bind( [=](){
+      boost::asio::post( server->ioService(), std::bind( [=](){
         fit_result->status = RelActCalcAuto::RelActAutoSolution::Status::Success;
         fit_result->error_message.clear();
 

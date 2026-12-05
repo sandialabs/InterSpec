@@ -863,7 +863,7 @@ double fit_sqrt_poly_fwhm_lls( const std::deque< std::shared_ptr<const PeakDef> 
     }
   }//for( int col = 0; col < num_fit_coefficients; ++col )
   
-#if( EIGEN_VERSION_AT_LEAST( 3, 4, 1 ) )
+#if( EIGEN_VERSION_AT_LEAST( 3, 4, 90 ) )
   const Eigen::JacobiSVD<Eigen::MatrixX<double>,Eigen::ComputeThinU | Eigen::ComputeThinV> svd(A);
 #else
   const Eigen::BDCSVD<Eigen::MatrixX<double>> svd(A, Eigen::ComputeThinU | Eigen::ComputeThinV );
@@ -966,7 +966,7 @@ double fit_constant_plus_sqrt_fwhm_lls( const std::deque< std::shared_ptr<const 
     A(row,1) = std::sqrt( x[row] ) / data_y_uncert;
   }//for( int col = 0; col < num_fit_coefficients; ++col )
   
-#if( EIGEN_VERSION_AT_LEAST( 3, 4, 1 ) )
+#if( EIGEN_VERSION_AT_LEAST( 3, 4, 90 ) )
   const Eigen::JacobiSVD<Eigen::MatrixX<double>,Eigen::ComputeThinU | Eigen::ComputeThinV> svd(A);
 #else
   const Eigen::BDCSVD<Eigen::MatrixX<double>> svd(A, Eigen::ComputeThinU | Eigen::ComputeThinV );
@@ -1058,7 +1058,7 @@ double fit_intrinsic_eff_least_linear_squares( const std::vector<EffFitPoint> &d
       A(row,col) = std::pow( logx, double(col) ) / frac_uncert;
   }//for( size_t row = 0; row < nbin; ++row )
   
-#if( EIGEN_VERSION_AT_LEAST( 3, 4, 1 ) )
+#if( EIGEN_VERSION_AT_LEAST( 3, 4, 90 ) )
   const Eigen::JacobiSVD<Eigen::MatrixX<double>,Eigen::ComputeThinU | Eigen::ComputeThinV> svd(A);
 #else
   const Eigen::BDCSVD<Eigen::MatrixX<double>> svd(A, Eigen::ComputeThinU | Eigen::ComputeThinV );

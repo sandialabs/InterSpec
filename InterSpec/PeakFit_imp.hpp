@@ -87,7 +87,7 @@ template<typename ScalarType>
 Eigen::VectorX<ScalarType> lls_solve( const Eigen::MatrixX<ScalarType> &A, const Eigen::VectorX<ScalarType> &y,
                                       const Eigen::Index num_const_cols = 0 )
 {
-#if( EIGEN_VERSION_AT_LEAST( 3, 4, 1 ) )
+#if( EIGEN_VERSION_AT_LEAST( 3, 4, 90 ) )
   using SvdType = Eigen::JacobiSVD<Eigen::MatrixXd,Eigen::ComputeThinU | Eigen::ComputeThinV>;
   const auto factor = []( const Eigen::MatrixXd &m ) -> SvdType { return SvdType( m ); };
 #else
@@ -690,7 +690,7 @@ void fit_continuum( const float * const x,
 
     fill_design_and_rhs( A, ref_energy );
 
-#if( EIGEN_VERSION_AT_LEAST( 3, 4, 1 ) )
+#if( EIGEN_VERSION_AT_LEAST( 3, 4, 90 ) )
     const Eigen::JacobiSVD<Eigen::MatrixX<ScalarType>,Eigen::ComputeThinU | Eigen::ComputeThinV> svd(A);
 #else
     const Eigen::BDCSVD<Eigen::MatrixX<ScalarType>> svd(A, Eigen::ComputeThinU | Eigen::ComputeThinV );
@@ -749,7 +749,7 @@ void fit_continuum( const float * const x,
 
         fill_design_and_rhs( A_d, ref_energy.a );
 
-#if( EIGEN_VERSION_AT_LEAST( 3, 4, 1 ) )
+#if( EIGEN_VERSION_AT_LEAST( 3, 4, 90 ) )
         const Eigen::JacobiSVD<Eigen::MatrixXd,Eigen::ComputeThinU | Eigen::ComputeThinV> svd( A_d );
 #else
         const Eigen::BDCSVD<Eigen::MatrixXd> svd( A_d, Eigen::ComputeThinU | Eigen::ComputeThinV );
