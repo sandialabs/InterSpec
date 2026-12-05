@@ -249,8 +249,8 @@ jobs:
         run: |
           set -euo pipefail
           case "${{ matrix.flavor }}" in
-            modern) KIND="Linux_wx_${{ matrix.arch }}";       EXPECTED=4 ;;
-            el8)    KIND="Linux_wx_EL8-9_${{ matrix.arch }}"; EXPECTED=2 ;;
+            modern) KIND="Linux_webkit2gtk-4.1_${{ matrix.arch }}"; EXPECTED=4 ;;
+            el8)    KIND="Linux_webkit2gtk-4.0_${{ matrix.arch }}"; EXPECTED=2 ;;
           esac
           BUILD_DATE=$(date +%Y-%m-%d)
           REL="${RUNNER_TEMP}/wx_release"
@@ -263,7 +263,7 @@ jobs:
               *.rpm)      ext=rpm ;;
               *) echo "::error::Unexpected file in the package output: ${f}"; exit 1 ;;
             esac
-            dest="${REL}/InterSpec_${KIND}_Dangerously_Experimental_${BUILD_DATE}.${ext}"
+            dest="${REL}/InterSpec_${KIND}_experimental_v1.1.0_preview_${BUILD_DATE}.${ext}"
             [ ! -e "${dest}" ] || { echo "::error::More than one .${ext} package"; exit 1; }
             cp "${f}" "${dest}"
           done
