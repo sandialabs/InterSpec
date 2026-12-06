@@ -152,6 +152,14 @@ add_test( NAME TGpsSpeed
 )
 
 
+add_executable( test_SpecMeasDisplayLabel test_SpecMeasDisplayLabel.cpp )
+target_link_libraries( test_SpecMeasDisplayLabel PRIVATE InterSpecLib )
+add_test( NAME TSpecMeasDisplayLabel
+  COMMAND $<TARGET_FILE:test_SpecMeasDisplayLabel> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
+
+
 add_executable( test_SpectrumChartPeaks test_SpectrumChartPeaks.cpp )
 target_link_libraries( test_SpectrumChartPeaks PRIVATE InterSpecLib )
 add_test( NAME TSpectrumChartPeaks

@@ -49,6 +49,13 @@
   <message id="d3sdd-candidates">Candidatos:</message>
   <message id="d3sdd-use-arrows-to-select">(usar ↑ y ↓ para seleccionar)</message>
   <message id="d3sdd-templateDefaultTitle">Plantilla</message>
+  <message id="d3sdd-legendCounts">({1} cuentas)</message>
+  <message id="d3sdd-legendTipCounts">Cuentas: {1}</message>
+  <message id="d3sdd-neutronsInTime">{1} neutrones en {2} s</message>
+  <message id="d3sdd-legendShowTitles">Mostrar títulos de espectros</message>
+  <message id="d3sdd-legendShowTypes">Mostrar primer plano/fondo</message>
+  <message id="d3sdd-legendCompact">Leyenda compacta</message>
+  <message id="d3sdd-legendExpand">Mostrar detalles de la leyenda</message>
 </messages>
 
 

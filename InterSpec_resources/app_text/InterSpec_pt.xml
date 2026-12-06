@@ -264,6 +264,14 @@
   <message id="app-mi-view-compact-x">Eixo X Compacto</message>
   <message id="app-mi-view-normal-x">Eixo X Normal</message>
   <message id="app-mi-view-show-leg">Mostrar Legenda do Espectro</message>
+  <message id="app-mi-view-leg-titles">Legenda: Mostrar Títulos dos Espectros</message>
+  <message id="app-mi-view-leg-types">Legenda: Mostrar Primeiro Plano/Fundo</message>
+  <message id="app-mi-view-leg-compact">Legenda Compacta</message>
+  <message id="app-mi-view-leg-full">Legenda Detalhada</message>
+  <message id="legend-tt-title">Título: {1}</message>
+  <message id="legend-tt-file">Arquivo: {1}</message>
+  <message id="legend-tt-samples">Amostras: {1}</message>
+  <message id="legend-tt-dets">Detectores: {1}</message>
   <message id="app-mi-view-show-slider">Mostrar Controle de Energia</message>
   <message id="app-mi-view-hide-slider">Ocultar Controle de Energia</message>
   <message id="app-mi-view-show-scaler">Mostrar Escaladores do Eixo Y</message>

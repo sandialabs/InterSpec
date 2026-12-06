@@ -66,6 +66,26 @@
       </li>
 
       <li><b>Show Spectrum Legend</b> This option is only visible if you have closed the legend in the spectrum.
+        While the mouse is over the legend, each spectrum's dead time is shown after its live time, along with its
+        total neutron counts, if it has any.
+      </li>
+      <li><b>Legend: Show Spectrum Titles</b> / <b>Legend: Show Foreground/Background</b>: chooses how the legend labels
+        each spectrum.  By default the legend says <em>Foreground</em>, <em>Background</em>, or <em>Second Foreground</em>;
+        with titles shown, it instead gives the spectrum's title from the file, or, if the file has no useful title, the
+        file name, followed by the displayed sample numbers (e.g., &quot;survey.n42, 1-15&quot;) if the file has more than one sample.
+        Long labels are shortened in the middle (&quot;&hellip;&quot;) so the legend doesn't cover too much of the spectrum.
+        To leave room for the titles, the counts are not shown after them; instead, while the mouse is over the legend,
+        each spectrum's count rate is shown (e.g., &quot;3.2 kcps&quot;), or its counts if it has no live time.
+        Hovering the mouse over a legend entry shows its full title, file name, sample numbers, which detectors are
+        displayed (if not all of them), and its counts and count rate.
+      </li>
+      <li><b>Compact Legend</b> / <b>Detailed Legend</b>: a compact legend shows one line per spectrum (its label and count
+        rate, or counts if it has no live time, and its scale factor, if it is scaled); hover over an entry (or tap it, on
+        touch devices) to see its live time, real time, dead time, and neutron counts.  Hovering over an entry also shows
+        its total counts.
+      </li>
+      <li>Both of the above options can also be toggled using the buttons that appear in the legend's title bar when you
+        hover over the legend (next to its close button).  <b>InterSpec</b> remembers your choices.
       </li>
     </ul>
   </span>

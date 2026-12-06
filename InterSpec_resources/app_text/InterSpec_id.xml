@@ -264,6 +264,14 @@
   <message id="app-mi-view-compact-x">Sumbu-X Kompak</message>
   <message id="app-mi-view-normal-x">Sumbu-X Normal</message>
   <message id="app-mi-view-show-leg">Tampilkan Legenda Spektrum</message>
+  <message id="app-mi-view-leg-titles">Legenda: Tampilkan Judul Spektrum</message>
+  <message id="app-mi-view-leg-types">Legenda: Tampilkan Latar Depan/Belakang</message>
+  <message id="app-mi-view-leg-compact">Legenda Ringkas</message>
+  <message id="app-mi-view-leg-full">Legenda Rinci</message>
+  <message id="legend-tt-title">Judul: {1}</message>
+  <message id="legend-tt-file">File: {1}</message>
+  <message id="legend-tt-samples">Sampel: {1}</message>
+  <message id="legend-tt-dets">Detektor: {1}</message>
   <message id="app-mi-view-show-slider">Tampilkan Penggeser Energi</message>
   <message id="app-mi-view-hide-slider">Sembunyikan Penggeser Energi</message>
   <message id="app-mi-view-show-scaler">Tampilkan Skala Sumbu-Y</message>

@@ -159,6 +159,11 @@ D3SpectrumDisplayDiv::D3SpectrumDisplayDiv()
   m_showXAxisSliderChart( false ),
   m_compactXAxisWithSliderChart( true ),
   m_showYAxisScalers( false ),
+  m_legendShowsTitles( false ),
+  m_compactLegend( false ),
+  m_foregroundLegendInfo{},
+  m_secondaryLegendInfo{},
+  m_backgroundLegendInfo{},
   m_searchEnergies{},
   m_highlights{},
   m_peakLabelsToShow{},
@@ -179,6 +184,8 @@ D3SpectrumDisplayDiv::D3SpectrumDisplayDiv()
   m_yAxisDraggedJS{ nullptr },
   m_legendClosedJS{ nullptr },
   m_sliderDisplayed{ nullptr },
+  m_legendTitleModeChangedJS{ nullptr },
+  m_legendCompactChangedJS{ nullptr },
   m_yAxisTypeChanged{ nullptr },
   m_downloadResource( nullptr ),
   //These next member variables are all the C++ signals for when events happen
@@ -197,6 +204,8 @@ D3SpectrumDisplayDiv::D3SpectrumDisplayDiv()
   m_xAxisSliderShown(),
   m_yAxisLogLinChanged(),
   m_xAxisCompactnessChanged(),
+  m_legendShowsTitlesChanged(),
+  m_compactLegendChanged(),
   // These next member variables roughly track state in the JS
   m_jsgraph( jsRef() + ".chart" ),
   m_num_render_calls( 0 ),
@@ -294,6 +303,8 @@ void D3SpectrumDisplayDiv::defineJavaScript()
   options += ", yscale: " + string(m_yAxisIsLog ? "'log'" : "'lin'");
   options += ", backgroundSubtract: " + jsbool( m_backgroundSubtract );
   options += ", showLegend: " + jsbool(m_legendEnabled);
+  options += ", legendShowsTitles: " + jsbool(m_legendShowsTitles);
+  options += ", compactLegend: " + jsbool(m_compactLegend);
   options += ", gridx: " + jsbool(m_showVerticalLines);
   options += ", gridy: " + jsbool(m_showHorizontalLines);
   options += ", showXAxisSliderChart: " + jsbool(m_showXAxisSliderChart);
@@ -414,6 +425,19 @@ void D3SpectrumDisplayDiv::defineJavaScript()
     m_legendClosedJS->connect( [this](){
       m_legendEnabled = false;
       m_legendDisabledSignal.emit();
+    } );
+
+    // The legend header buttons to switch titles/types, and compact/full legend
+    m_legendTitleModeChangedJS.reset( new JSignal<bool>( this, "legendTitleModeChanged", true ) );
+    m_legendTitleModeChangedJS->connect( [this]( const bool show ){
+      m_legendShowsTitles = show;
+      m_legendShowsTitlesChanged.emit( show );
+    } );
+
+    m_legendCompactChangedJS.reset( new JSignal<bool>( this, "legendCompactChanged", true ) );
+    m_legendCompactChangedJS->connect( [this]( const bool compact ){
+      m_compactLegend = compact;
+      m_compactLegendChanged.emit( compact );
     } );
 
 
@@ -555,6 +579,94 @@ void D3SpectrumDisplayDiv::disableLegend()
 }//void disableLegend()
 
 
+void D3SpectrumDisplayDiv::setLegendShowsTitles( const bool show )
+{
+  if( m_legendShowsTitles == show )
+    return;
+  
+  m_legendShowsTitles = show;
+  if( isRendered() )
+    doJavaScript( m_jsgraph + ".setLegendShowsTitles(" + jsbool(show) + ");" );
+}//void setLegendShowsTitles( const bool show )
+
+
+bool D3SpectrumDisplayDiv::legendShowsTitles() const
+{
+  return m_legendShowsTitles;
+}
+
+
+void D3SpectrumDisplayDiv::setCompactLegend( const bool compact )
+{
+  if( m_compactLegend == compact )
+    return;
+  
+  m_compactLegend = compact;
+  if( isRendered() )
+    doJavaScript( m_jsgraph + ".setCompactLegend(" + jsbool(compact) + ");" );
+}//void setCompactLegend( const bool compact )
+
+
+bool D3SpectrumDisplayDiv::compactLegend() const
+{
+  return m_compactLegend;
+}
+
+
+void D3SpectrumDisplayDiv::setLegendInfo( const SpecUtils::SpectrumType type, const std::string &title,
+                                          const std::vector<std::string> &tooltip_lines )
+{
+  LegendInfo *info = nullptr;
+  D3RenderActions action = UpdateForegroundSpectrum;
+  switch( type )
+  {
+    case SpecUtils::SpectrumType::Foreground:
+      info = &m_foregroundLegendInfo;
+      action = UpdateForegroundSpectrum;
+      break;
+      
+    case SpecUtils::SpectrumType::SecondForeground:
+      info = &m_secondaryLegendInfo;
+      action = UpdateSecondarySpectrum;
+      break;
+      
+    case SpecUtils::SpectrumType::Background:
+      info = &m_backgroundLegendInfo;
+      action = UpdateBackgroundSpectrum;
+      break;
+  }//switch( type )
+  
+  assert( info );
+  if( !info || ((info->title == title) && (info->tooltip_lines == tooltip_lines)) )
+    return;
+  
+  info->title = title;
+  info->tooltip_lines = tooltip_lines;
+  
+  m_renderFlags |= action;
+  scheduleRender();
+}//void setLegendInfo(...)
+
+
+void D3SpectrumDisplayDiv::applyLegendInfo( D3SpectrumExport::D3SpectrumOptions &opts,
+                                            const SpecUtils::SpectrumType type ) const
+{
+  const LegendInfo *info = nullptr;
+  switch( type )
+  {
+    case SpecUtils::SpectrumType::Foreground:       info = &m_foregroundLegendInfo; break;
+    case SpecUtils::SpectrumType::SecondForeground: info = &m_secondaryLegendInfo;  break;
+    case SpecUtils::SpectrumType::Background:       info = &m_backgroundLegendInfo; break;
+  }//switch( type )
+  
+  if( info )
+  {
+    opts.legend_title = info->title;
+    opts.legend_info = info->tooltip_lines;
+  }
+}//void applyLegendInfo(...)
+
+
 void D3SpectrumDisplayDiv::showHistogramIntegralsInLegend( const bool show )
 {
   m_showHistogramIntegralsInLegend = show;
@@ -671,6 +783,18 @@ Wt::Signal<bool> &D3SpectrumDisplayDiv::yAxisLogLinChanged()
 Wt::Signal<bool> &D3SpectrumDisplayDiv::xAxisCompactnessChanged()
 {
   return m_xAxisCompactnessChanged;
+}
+
+
+Wt::Signal<bool> &D3SpectrumDisplayDiv::legendShowsTitlesChanged()
+{
+  return m_legendShowsTitlesChanged;
+}
+
+
+Wt::Signal<bool> &D3SpectrumDisplayDiv::compactLegendChanged()
+{
+  return m_compactLegendChanged;
 }
 
 
@@ -1027,6 +1151,13 @@ std::string D3SpectrumDisplayDiv::localizedStringsJson() const
   "candidates: " + WString::tr("d3sdd-candidates").jsStringLiteral() + ",\n\t"                    // "Candidates:"
   "useArrowsToSelect: " + WString::tr("d3sdd-use-arrows-to-select").jsStringLiteral() + ",\n\t"   // "(use ↑ and ↓ to select)"
   "templateDefaultTitle: " + WString::tr("d3sdd-templateDefaultTitle").jsStringLiteral() + ",\n\t" // "Template"
+  "legendCounts: " + WString::tr("d3sdd-legendCounts").jsStringLiteral() + ",\n\t"              // "({1} counts)"
+  "legendTipCounts: " + WString::tr("d3sdd-legendTipCounts").jsStringLiteral() + ",\n\t"        // "Counts: {1}"
+  "neutronsInTime: " + WString::tr("d3sdd-neutronsInTime").jsStringLiteral() + ",\n\t"          // "{1} neutrons in {2} s"
+  "legendShowTitles: " + WString::tr("d3sdd-legendShowTitles").jsStringLiteral() + ",\n\t"      // "Show spectrum titles"
+  "legendShowTypes: " + WString::tr("d3sdd-legendShowTypes").jsStringLiteral() + ",\n\t"        // "Show foreground/background"
+  "legendCompact: " + WString::tr("d3sdd-legendCompact").jsStringLiteral() + ",\n\t"            // "Compact legend"
+  "legendExpand: " + WString::tr("d3sdd-legendExpand").jsStringLiteral() + ",\n\t"              // "Show legend details"
   "}";
   
   // In JS, probably need to call: `self.handleResize( false );`
@@ -1941,6 +2072,7 @@ void D3SpectrumDisplayDiv::renderForegroundToClient()
     foregroundOptions.peak_color = peak_color.cssText();
     foregroundOptions.spectrum_type = SpecUtils::SpectrumType::Foreground;
     foregroundOptions.display_scale_factor = displayScaleFactor( SpecUtils::SpectrumType::Foreground );  //will always be 1.0f
+    applyLegendInfo( foregroundOptions, SpecUtils::SpectrumType::Foreground );
     // Leave line color blank, as we set a CSS rule for `--d3spec-fore-line-color`
     //foregroundOptions.line_color = m_foregroundLineColor.isDefault() ? string("black") : m_foregroundLineColor.cssText();
     
@@ -2062,6 +2194,7 @@ void D3SpectrumDisplayDiv::renderBackgroundToClient()
     // Set options for the spectrum
     backgroundOptions.spectrum_type = SpecUtils::SpectrumType::Background;
     backgroundOptions.display_scale_factor = displayScaleFactor( SpecUtils::SpectrumType::Background );
+    applyLegendInfo( backgroundOptions, SpecUtils::SpectrumType::Background );
     // Leave line color blank, as we set a CSS rule for `--d3spec-back-line-color`
     //backgroundOptions.line_color = m_backgroundLineColor.isDefault() ? string("green") : m_backgroundLineColor.cssText();
     
@@ -2111,6 +2244,7 @@ void D3SpectrumDisplayDiv::renderSecondDataToClient()
     // Set options for the spectrum
     secondaryOptions.spectrum_type = SpecUtils::SpectrumType::SecondForeground;
     secondaryOptions.display_scale_factor = displayScaleFactor( SpecUtils::SpectrumType::SecondForeground );
+    applyLegendInfo( secondaryOptions, SpecUtils::SpectrumType::SecondForeground );
     // Leave line color blank, as we set a CSS rule for `--d3spec-second-line-color`
     //secondaryOptions.line_color = m_secondaryLineColor.isDefault() ? string("steelblue") : m_secondaryLineColor.cssText();
     
@@ -2187,6 +2321,7 @@ void D3SpectrumDisplayDiv::renderTemplatesToClient()
       opts.peak_color = peak_color.cssText();
       opts.spectrum_type = SpecUtils::SpectrumType::Foreground;
       opts.display_scale_factor = displayScaleFactor( SpecUtils::SpectrumType::Foreground );
+      applyLegendInfo( opts, SpecUtils::SpectrumType::Foreground );
       foreground_pos = measurements.size();
       have_foreground = true;
       measurements.push_back( make_pair( m_foreground.get(), opts ) );
@@ -2197,6 +2332,7 @@ void D3SpectrumDisplayDiv::renderTemplatesToClient()
       D3SpectrumExport::D3SpectrumOptions opts;
       opts.spectrum_type = SpecUtils::SpectrumType::Background;
       opts.display_scale_factor = displayScaleFactor( SpecUtils::SpectrumType::Background );
+      applyLegendInfo( opts, SpecUtils::SpectrumType::Background );
       background_pos = measurements.size();
       have_background = true;
       measurements.push_back( make_pair( m_background.get(), opts ) );
@@ -2207,6 +2343,7 @@ void D3SpectrumDisplayDiv::renderTemplatesToClient()
       D3SpectrumExport::D3SpectrumOptions opts;
       opts.spectrum_type = SpecUtils::SpectrumType::SecondForeground;
       opts.display_scale_factor = displayScaleFactor( SpecUtils::SpectrumType::SecondForeground );
+      applyLegendInfo( opts, SpecUtils::SpectrumType::SecondForeground );
       secondary_pos = measurements.size();
       have_secondary = true;
       measurements.push_back( make_pair( m_secondary.get(), opts ) );

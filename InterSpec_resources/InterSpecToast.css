@@ -37,6 +37,7 @@
 }
 
 .ispec-toast-title {
+  position: relative; /* for the close button */
   display: flex;
   align-items: center;
   padding: 5px 28px 4px 8px; /* right padding for close button */
@@ -52,18 +53,33 @@
   flex-shrink: 0;
 }
 
+/* Spans the title bar's height, with its drawn "x" centered in it (a text glyph's height in its line
+   depends on the font), so the "x" is vertically centered without affecting the title bar's height. */
 .ispec-toast-close {
   position: absolute;
-  top: 3px;
+  top: 0;
   right: 5px;
+  height: 100%; /* buttons don't stretch between top and bottom */
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
   background: none;
   border: none;
-  font-size: 16px;
-  line-height: 1;
   cursor: pointer;
   color: inherit;
   opacity: 0.6;
-  padding: 2px 4px;
+  margin: 0;
+  padding: 1px 4px 0 4px; /* the title's content is 1px below its middle (5px top, 4px bottom padding) */
+}
+
+.ispec-toast-close svg {
+  display: block;
+  width: 9px;
+  height: 9px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.75;
+  stroke-linecap: round;
 }
 
 .ispec-toast-close:hover {

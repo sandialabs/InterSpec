@@ -51,4 +51,11 @@
   <message id="d3sdd-candidates">候補:</message>
   <message id="d3sdd-use-arrows-to-select">(↑と↓を使用して選択)</message>
   <message id="d3sdd-templateDefaultTitle">テンプレート</message>
+  <message id="d3sdd-legendCounts">({1} カウント)</message>
+  <message id="d3sdd-legendTipCounts">カウント: {1}</message>
+  <message id="d3sdd-neutronsInTime">{2} 秒間に中性子 {1} 個</message>
+  <message id="d3sdd-legendShowTitles">スペクトルのタイトルを表示</message>
+  <message id="d3sdd-legendShowTypes">フォアグラウンド/バックグラウンドを表示</message>
+  <message id="d3sdd-legendCompact">コンパクト凡例</message>
+  <message id="d3sdd-legendExpand">凡例の詳細を表示</message>
 </messages>

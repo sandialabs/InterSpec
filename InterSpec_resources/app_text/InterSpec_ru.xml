@@ -264,6 +264,14 @@
   <message id="app-mi-view-compact-x">Компактная ось X</message>
   <message id="app-mi-view-normal-x">Обычная ось X</message>
   <message id="app-mi-view-show-leg">Показать легенду спектра</message>
+  <message id="app-mi-view-leg-titles">Легенда: названия спектров</message>
+  <message id="app-mi-view-leg-types">Легенда: основной/фон</message>
+  <message id="app-mi-view-leg-compact">Компактная легенда</message>
+  <message id="app-mi-view-leg-full">Подробная легенда</message>
+  <message id="legend-tt-title">Название: {1}</message>
+  <message id="legend-tt-file">Файл: {1}</message>
+  <message id="legend-tt-samples">Образцы: {1}</message>
+  <message id="legend-tt-dets">Детекторы: {1}</message>
   <message id="app-mi-view-show-slider">Показать ползунок энергии</message>
   <message id="app-mi-view-hide-slider">Скрыть ползунок энергии</message>
   <message id="app-mi-view-show-scaler">Показать масштабировщики оси Y</message>

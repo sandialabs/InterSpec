@@ -34,6 +34,8 @@
  <pref name="ShowXAxisSlider" type="Boolean">false</pref>
  <pref name="CompactXAxis" type="Boolean">false</pref>
  <pref name="ShowYAxisScalers" type="Boolean">true</pref>
+ <pref name="LegendShowsTitles" type="Boolean">false</pref>
+ <pref name="CompactLegend" type="Boolean">false</pref>
  <pref name="AskPropagatePeaks" type="Boolean">false</pref>
  <pref name="AutoAcceptFitSourcesPeaks" type="Boolean">false</pref>
  <pref name="DisplayBecquerel" type="Boolean">false</pref>

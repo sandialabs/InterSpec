@@ -277,6 +277,14 @@
   <message id="app-mi-view-compact-x">コンパクトX軸</message>
   <message id="app-mi-view-normal-x">通常X軸</message>
   <message id="app-mi-view-show-leg">スペクトル凡例表示</message>
+  <message id="app-mi-view-leg-titles">凡例: スペクトルのタイトルを表示</message>
+  <message id="app-mi-view-leg-types">凡例: フォアグラウンド/バックグラウンドを表示</message>
+  <message id="app-mi-view-leg-compact">コンパクト凡例</message>
+  <message id="app-mi-view-leg-full">詳細凡例</message>
+  <message id="legend-tt-title">タイトル: {1}</message>
+  <message id="legend-tt-file">ファイル: {1}</message>
+  <message id="legend-tt-samples">サンプル: {1}</message>
+  <message id="legend-tt-dets">検出器: {1}</message>
   <message id="app-mi-view-show-slider">エネルギースライダー表示</message>
   <message id="app-mi-view-hide-slider">エネルギースライダー非表示</message>
   <message id="app-mi-view-show-scaler">Y軸スケーラー表示</message>

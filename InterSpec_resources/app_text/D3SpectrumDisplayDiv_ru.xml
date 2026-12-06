@@ -49,4 +49,11 @@
   <message id="d3sdd-candidates">Кандидаты:</message>
   <message id="d3sdd-use-arrows-to-select">(используйте ↑ и ↓ для выбора)</message>
   <message id="d3sdd-templateDefaultTitle">Шаблон</message>
+  <message id="d3sdd-legendCounts">({1} отсчётов)</message>
+  <message id="d3sdd-legendTipCounts">Отсчёты: {1}</message>
+  <message id="d3sdd-neutronsInTime">{1} нейтронов за {2} с</message>
+  <message id="d3sdd-legendShowTitles">Показать названия спектров</message>
+  <message id="d3sdd-legendShowTypes">Показать основной/фон</message>
+  <message id="d3sdd-legendCompact">Компактная легенда</message>
+  <message id="d3sdd-legendExpand">Подробная легенда</message>
 </messages>

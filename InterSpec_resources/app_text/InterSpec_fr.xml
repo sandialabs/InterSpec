@@ -264,6 +264,14 @@
   <message id="app-mi-view-compact-x">Axe X compact</message>
   <message id="app-mi-view-normal-x">Axe X normal</message>
   <message id="app-mi-view-show-leg">Afficher légende spectre</message>
+  <message id="app-mi-view-leg-titles">Légende : afficher les titres des spectres</message>
+  <message id="app-mi-view-leg-types">Légende : afficher premier plan/arrière-plan</message>
+  <message id="app-mi-view-leg-compact">Légende compacte</message>
+  <message id="app-mi-view-leg-full">Légende détaillée</message>
+  <message id="legend-tt-title">Titre : {1}</message>
+  <message id="legend-tt-file">Fichier : {1}</message>
+  <message id="legend-tt-samples">Échantillons : {1}</message>
+  <message id="legend-tt-dets">Détecteurs : {1}</message>
   <message id="app-mi-view-show-slider">Afficher curseur énergie</message>
   <message id="app-mi-view-hide-slider">Masquer curseur énergie</message>
   <message id="app-mi-view-show-scaler">Afficher échelles axe Y</message>
