@@ -642,19 +642,54 @@ namespace
     const int groupCount = db.groupCount;
     scatter.assign( groupCount, 0.0 );
 
+    // Parens defeat MSVC's `isnan` function-like macro from `<math.h>`.
+    if( (std::isnan)( atomicNumber ) || (std::isnan)( arealDensity ) || (std::isnan)( hydrogenADFrac ) )
+      return;
+
     if( atomicNumber < 1e-20 || arealDensity < 1e-20 )
       return;
 
-    if( hydrogenADFrac > 1e-10 )
-    {
-      if( std::abs( hydrogenADFrac - 1.0 ) < 1e-10 )
-        atomicNumber = 1.0;
-      else
-        atomicNumber = ( atomicNumber - hydrogenADFrac ) / ( 1.0 - hydrogenADFrac );
-    }
-
+    // Keep to the table's hydrogen and atomic-number ranges, rather than extrapolate past them
+    //  (get_interpolants does not clamp).
+    //
+    //  - Above the largest hydrogen fraction (0.144, about polyethylene) the extrapolation grows
+    //    without bound: pure hydrogen gave 3E7 scattered photons per uncollided one at 140 keV and
+    //    30 g/cm2.  Instead the shield is evaluated as the table's hydrogen-richest mixture with the
+    //    same total (mass-weighted) atomic number - so a trace of a heavy element is not inflated to
+    //    86% of the mixture - at the areal density that holds the same electrons per cm2, i.e. the
+    //    same Compton mean free paths, which is what scatter per uncollided photon follows, as
+    //    buildup does.  Hydrogen has twice the electrons per gram of other light elements, so pure
+    //    hydrogen is evaluated at 1.74 times its areal density; at its own areal density its
+    //    buildup came out 2-4.6 times too low.
+    //  - Below the lowest atomic number (6, carbon) the log-linear extrapolation also grows without
+    //    bound - at 662 keV and 60 g/cm2 Z=3 gave three times carbon's scatter, though neither
+    //    photoabsorbs there - while the physics hardly changes below carbon.  So a lighter
+    //    (non-hydrogen) part is scattered like carbon, at the same areal density: Li, Be and B
+    //    have 7-14% fewer electrons per gram than carbon, but also less photoabsorption at low
+    //    energies, so this leans slightly high (conservative).  Above the largest (94), like it.
+    const double minAn = db.atomicNumbers[0];
     const double maxAn = db.atomicNumbers[db.atomicNumberCount - 1];
-    atomicNumber = std::max( 1.0, std::min( maxAn, atomicNumber ) );
+    const double minH = db.hydrogenMassFractions[0];
+    const double maxH = db.hydrogenMassFractions[db.hydrogenMassFractionCount - 1];
+    const double maxAd = db.arealDensities[db.arealDensityCount - 1];
+
+    double arealDensityEval = arealDensity;
+    hydrogenADFrac = std::max( minH, std::min( 1.0, hydrogenADFrac ) );
+    if( hydrogenADFrac > maxH )
+    {
+      // Electrons per nucleon: hydrogen's is 1/1.008; the light elements hydrogen-rich materials
+      //  are otherwise made of (C, N, O) have 0.5.
+      const double hydrogen_epn = 1.0 / 1.00794, other_epn = 0.5;
+      arealDensityEval *= ( hydrogenADFrac*hydrogen_epn + (1.0 - hydrogenADFrac)*other_epn )
+                          / ( maxH*hydrogen_epn + (1.0 - maxH)*other_epn );
+      if( arealDensity <= maxAd )
+        arealDensityEval = std::min( arealDensityEval, maxAd );
+      hydrogenADFrac = maxH;
+    }//if( hydrogenADFrac > maxH )
+
+    if( hydrogenADFrac > 1e-10 )
+      atomicNumber = ( atomicNumber - hydrogenADFrac ) / ( 1.0 - hydrogenADFrac );
+    atomicNumber = std::max( minAn, std::min( maxAn, atomicNumber ) );
 
     Interpolants ergInt = get_interpolants( db.energyCount, db.energies, sourceEnergy );
     ergInt.Weight = std::max( 0.0, std::min( 1.0, ergInt.Weight ) );
@@ -703,16 +738,16 @@ namespace
     }
 
     Interpolants adInt;
-    if( arealDensity < db.arealDensities[0] )
+    if( arealDensityEval < db.arealDensities[0] )
     {
       // Special flag: linearly extrapolate to zero scatter at AD=0.
       adInt.Idx1 = -1;
       adInt.Idx2 = 0;
-      adInt.Weight = arealDensity / db.arealDensities[0];
+      adInt.Weight = arealDensityEval / db.arealDensities[0];
     }
     else
     {
-      adInt = get_interpolants( db.arealDensityCount, db.arealDensities, arealDensity );
+      adInt = get_interpolants( db.arealDensityCount, db.arealDensities, arealDensityEval );
     }
 
     const Interpolants hInt = get_interpolants( db.hydrogenMassFractionCount,
@@ -757,9 +792,14 @@ namespace
       if( E > 400.0f )
         AH *= std::exp( -( ( E - 400.0f ) / 1000.0f ) );
 
-      const float ANother = ( AN * AD - AH * AD ) / ( ( 1.0f - AH ) * AD );
-      const float mu = MassAttenuation::massAttenuationCoefficientFracAN( ANother, E );
       const float mu_h = MassAttenuation::massAttenuationCoefficientElement( 1, E );
+
+      // All hydrogen: there is nothing else to attenuate (and ANother would be 0/0).
+      if( AH > 0.9999f )
+        return std::exp( -AH * AD * gcm2 * mu_h );
+
+      const float ANother = std::max( 1.0f, ( AN * AD - AH * AD ) / ( ( 1.0f - AH ) * AD ) );
+      const float mu = MassAttenuation::massAttenuationCoefficientFracAN( ANother, E );
       return std::exp( -( 1.0f - AH ) * AD * gcm2 * mu )
              * std::exp( -AH * AD * gcm2 * mu_h );
     }
@@ -831,6 +871,22 @@ double GadrasShieldScatter::maxAtomicNumber() const
 }
 
 
+double GadrasShieldScatter::minAtomicNumber() const
+{
+  const ShieldScatterDb &db = m_db->db;
+  assert( !db.atomicNumbers.empty() );
+  return db.atomicNumbers.front();
+}
+
+
+double GadrasShieldScatter::maxHydrogenMassFraction() const
+{
+  const ShieldScatterDb &db = m_db->db;
+  assert( !db.hydrogenMassFractions.empty() );
+  return db.hydrogenMassFractions.back();
+}
+
+
 void GadrasShieldScatter::computeShieldScatter( const double sourceEnergy,
                                                 const double atomicNumber,
                                                 const double arealDensity,
@@ -852,6 +908,25 @@ float GadrasShieldScatter::getContinuum( std::vector<float> &answer,
                                          const std::vector<float> &output_binning,
                                          const float shapeFactor ) const
 {
+  const float trans = transmission_with_h( sourceEnergy, atomicNumber,
+                                           arealDensity, fractionAdHydrogen );
+
+  getScatterContinuum( answer, sourceEnergy, sourceIntensity * trans, atomicNumber, arealDensity,
+                       fractionAdHydrogen, output_binning, shapeFactor );
+
+  return trans * sourceIntensity;
+}//GadrasShieldScatter::getContinuum
+
+
+void GadrasShieldScatter::getScatterContinuum( std::vector<float> &answer,
+                                               const float sourceEnergy,
+                                               const float uncollidedIntensity,
+                                               const float atomicNumber,
+                                               const float arealDensity,
+                                               const float fractionAdHydrogen,
+                                               const std::vector<float> &output_binning,
+                                               const float shapeFactor ) const
+{
   answer.assign( output_binning.size(), 0.0f );
 
   vector<double> scatter;
@@ -859,9 +934,7 @@ float GadrasShieldScatter::getContinuum( std::vector<float> &answer,
                    fractionAdHydrogen, shapeFactor, scatter );
 
   const int gc = m_db->db.groupCount;
-  const float trans = transmission_with_h( sourceEnergy, atomicNumber,
-                                           arealDensity, fractionAdHydrogen );
-  const float scale = sourceIntensity * trans;
+  const float scale = uncollidedIntensity;
 
   // Build the source-energy-scaled lower-edge bin axis the database returned
   // scatter on, and rebin onto the caller's binning. Using the same
@@ -896,6 +969,4 @@ float GadrasShieldScatter::getContinuum( std::vector<float> &answer,
         answer[i] = per;
     }
   }
-
-  return trans * sourceIntensity;
-}//GadrasShieldScatter::getContinuum
+}//GadrasShieldScatter::getScatterContinuum

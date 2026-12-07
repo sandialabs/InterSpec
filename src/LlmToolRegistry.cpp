@@ -7336,9 +7336,12 @@ nlohmann::json ToolRegistry::executeCalculateDose(const nlohmann::json& params, 
     intensities.push_back( i.numPerSecond );
   }
 
-  // 8. Parse shielding (if provided)
+  // 8. Parse shielding (if provided).  A material is passed on whole, so its attenuation is computed
+  //    from its elements; {atomicNumber, arealDensity} is a generic shield.
   float areal_density = 0.0f;
   float atomic_number = 26.0f; // iron (doesn't matter when AD=0)
+  DoseCalc::ShieldMaterial shield = DoseCalc::ShieldMaterial::generic( atomic_number );
+  string shield_material_name;
 
   // Check if material-based shielding is provided
   const string material_key = find_case_insensitive_key( "material", params );
@@ -7358,7 +7361,9 @@ nlohmann::json ToolRegistry::executeCalculateDose(const nlohmann::json& params, 
     if( !mat )
       throw runtime_error( "Unknown material: " + material_name );
 
-    atomic_number = static_cast<float>( mat->massWeightedAtomicNumber() );
+    shield = DoseCalc::ShieldMaterial::from_material( *mat );
+    shield_material_name = mat->name;
+    atomic_number = shield.effective_atomic_number();
 
     // Check if arealDensity is specified (alternative to thickness)
     if( params.contains( areal_density_key ) && !params[areal_density_key].is_null() )
@@ -7385,6 +7390,7 @@ nlohmann::json ToolRegistry::executeCalculateDose(const nlohmann::json& params, 
     areal_density = static_cast<float>( get_number( params, areal_density_key ) );
     areal_density *= static_cast<float>( gram / cm2 );
     atomic_number = static_cast<float>( get_number( params, atomic_number_key ) );
+    shield = DoseCalc::ShieldMaterial::generic( atomic_number );
   }
 
   // 9. Get scatter table (using helper function)
@@ -7394,7 +7400,7 @@ nlohmann::json ToolRegistry::executeCalculateDose(const nlohmann::json& params, 
 
   // 10. Calculate dose
   const double dose = DoseCalc::gamma_dose_with_shielding(
-    energies, intensities, areal_density, atomic_number, static_cast<float>(distance), *scatter );
+    energies, intensities, shield, areal_density, static_cast<float>(distance), *scatter );
 
   // 11. Format results
   const string sv_hr = printToBestEquivalentDoseRateUnits( dose, 5, true );
@@ -7418,6 +7424,8 @@ nlohmann::json ToolRegistry::executeCalculateDose(const nlohmann::json& params, 
     result["shielding"] = json::object();
     result["shielding"]["arealDensity_g_cm2"] = ad_g_cm2;
     result["shielding"]["atomicNumber"] = atomic_number;
+    if( !shield_material_name.empty() )
+      result["shielding"]["material"] = shield_material_name;
   }
 
   return result;

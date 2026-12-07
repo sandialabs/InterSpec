@@ -86,6 +86,7 @@
 #include "InterSpec/ReferenceLineInfo.h"
 #include "InterSpec/NativeFloatSpinBox.h"
 #include "InterSpec/RowStretchTreeView.h"
+#include "InterSpec/DoseCalc.h"
 #include "InterSpec/DecayDataBaseServer.h"
 #include "InterSpec/FeatureMarkerWidget.h"
 #include "InterSpec/MassAttenuationTool.h"
@@ -2691,9 +2692,9 @@ RefLineInput ReferencePhotopeakDisplay::userInput() const
         input.m_summing_shield_an = material->massWeightedAtomicNumber();
         input.m_summing_shield_ad = static_cast<float>( ad * PhysicalUnits::cm2 / PhysicalUnits::g );
 
-        const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
-        const SandiaDecay::Element * const H = db ? db->element( 1 ) : nullptr;
-        input.m_summing_shield_fracH = H ? static_cast<float>( material->massFractionOfElementInMaterial( H ) ) : 0.0f;
+        // Ordinary hydrogen only: deuterium and tritium have fewer electrons per nucleon than the
+        //  scatter table's hydrogen axis models (same rule as the Dose Calc).
+        input.m_summing_shield_fracH = DoseCalc::ShieldMaterial::from_material( *material ).hydrogen_mass_fraction();
       }//if( material && (thick > 0.0) )
     }//if( isGenericMaterial ) / else
   }catch( std::exception &e )
