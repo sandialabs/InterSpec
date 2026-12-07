@@ -3553,6 +3553,34 @@ BOOST_AUTO_TEST_CASE( test_executeCalculateDose_ErrorCases )
 }
 
 
+// The "void" material has no elements (atomic number zero) and no density, so any thickness of it
+//  is zero areal density - no shield.  It used to make calculate_dose throw.
+BOOST_AUTO_TEST_CASE( test_executeCalculateDose_VoidMaterial )
+{
+  InterSpecTestFixture fixture;
+
+  const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+
+  json params;
+  params["nuclide"] = "Cs137";
+  params["activity"] = "100 uCi";
+  params["distance"] = "1 m";
+  params["age"] = "1 y";
+
+  json unshielded;
+  BOOST_REQUIRE_NO_THROW( unshielded = registry.executeTool("calculate_dose", params, fixture.m_interspec) );
+
+  params["material"] = "void";
+  params["thickness"] = "1 cm";
+  json result;
+  BOOST_REQUIRE_NO_THROW( result = registry.executeTool("calculate_dose", params, fixture.m_interspec) );
+
+  BOOST_REQUIRE( result.contains("dose_rate_REM_per_hr") && unshielded.contains("dose_rate_REM_per_hr") );
+  BOOST_CHECK_CLOSE( result["dose_rate_REM_per_hr"].get<double>(),
+                     unshielded["dose_rate_REM_per_hr"].get<double>(), 1.0E-6 );
+}
+
+
 BOOST_AUTO_TEST_CASE( test_executeCalculateDose_WithMaterialAndArealDensity )
 {
   InterSpecTestFixture fixture;

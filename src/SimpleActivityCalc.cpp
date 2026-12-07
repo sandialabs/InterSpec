@@ -2464,7 +2464,8 @@ SimpleActivityCalcResult SimpleActivityCalc::performCalculation( const SimpleAct
     {
       try
       {
-        float shielding_an = 14.0f, shielding_ad = 0.0f;
+        DoseCalc::ShieldMaterial dose_shield = DoseCalc::ShieldMaterial::generic( 14.0f );
+        float shielding_ad = 0.0f;
         
         assert( (input.shielding.size() == 0) || (input.shielding.size() == 1) );
         if( input.shielding.size() )
@@ -2472,11 +2473,12 @@ SimpleActivityCalcResult SimpleActivityCalc::performCalculation( const SimpleAct
           const ShieldingSourceFitCalc::ShieldingInfo &shield = input.shielding.front();
           if( shield.m_isGenericMaterial )
           {
-            shielding_an = static_cast<float>( shield.m_dimensions[0] );
+            dose_shield = DoseCalc::ShieldMaterial::generic( static_cast<float>( shield.m_dimensions[0] ) );
             shielding_ad = static_cast<float>( shield.m_dimensions[1] );
           }else if( shield.m_material )
           {
-            shielding_an = shield.m_material->massWeightedAtomicNumber();
+            // The material itself, so its attenuation is computed from its elements
+            dose_shield = DoseCalc::ShieldMaterial::from_material( *shield.m_material );
             shielding_ad = static_cast<float>( shield.m_material->density * shield.m_dimensions[0] );
             //air_radius = std::max( 0.0f, static_cast<float>(input.distance - shield.m_dimensions[0]) );
           }
@@ -2494,7 +2496,7 @@ SimpleActivityCalcResult SimpleActivityCalc::performCalculation( const SimpleAct
           intensity.push_back( energy_rate.numPerSecond );
         }
         
-        result.source_dose = DoseCalc::gamma_dose_with_shielding( energies, intensity, shielding_ad, shielding_an,
+        result.source_dose = DoseCalc::gamma_dose_with_shielding( energies, intensity, dose_shield, shielding_ad,
                                                                       distance, *scatter );
       }catch( std::exception &e )
       {

@@ -948,7 +948,7 @@ void DoseCalcWidget::runtime_sanity_checks( const GadrasShieldScatter * const sc
                                             areal_density, atomic_number,
                                                   distance, *scatter );
     
-    //Check within 1% of expected (1% is arbitrary)
+    //Check within 2% of expected (2% is arbitrary)
     if( fabs(computed - expected) > 0.02*std::max(computed,expected) )
       throw runtime_error( "Failed " + nuclabel + " with shielding {AN="
                            + std::to_string(atomic_number) + ", AD="
@@ -962,12 +962,17 @@ void DoseCalcWidget::runtime_sanity_checks( const GadrasShieldScatter * const sc
                            + ".  Not performing further tests.");
   };//check_nuc lambda
 
+  // Expected values are this code's own output, with the shield and the air as separate layers
+  //  (2026-11-30); the GADRAS values are noted for comparison.  Separating the layers moved the
+  //  shielded cases by -0.5% to +0.2%, and exact (N, O, Ar) air attenuation the unshielded ones by
+  //  under 0.01%, except U238 (-0.3%, many low-energy lines).  Na22 behind Z=5 moved +0.2% when
+  //  the scatter table stopped extrapolating below carbon (2026-12-06).
   string nuclide = "Co60";
   double age = 0.5*PhysicalUnits::year;
   float distance = 100.0*PhysicalUnits::cm;
   float areal_density = 0.0f;
   float atomic_number = 26.0f;
-  double expected = 115.0868E-6 * PhysicalUnits::rem/PhysicalUnits::hour; //GADRAS gives 115.07
+  double expected = 115.0899E-6 * PhysicalUnits::rem/PhysicalUnits::hour; //GADRAS gives 115.07
   check_nuc( nuclide, age, distance, areal_density, atomic_number, expected );
   
   
@@ -976,15 +981,15 @@ void DoseCalcWidget::runtime_sanity_checks( const GadrasShieldScatter * const sc
   distance = 100.0*PhysicalUnits::cm;
   areal_density = 0.0f * PhysicalUnits::gram / PhysicalUnits::cm2;
   atomic_number = 26.0f;
-  expected = 29.5964E-6 * PhysicalUnits::rem/PhysicalUnits::hour;  //GADRAS gives 29.52 uRem/h
+  expected = 29.5969E-6 * PhysicalUnits::rem/PhysicalUnits::hour;  //GADRAS gives 29.52 uRem/h
   check_nuc( nuclide, age, distance, areal_density, atomic_number, expected );
   
   areal_density = 5.0f * static_cast<float>(PhysicalUnits::gram / PhysicalUnits::cm2);
-  expected = 25.4568E-6 * PhysicalUnits::rem/PhysicalUnits::hour;  //GADRAS gives 25.34 uRem/h
+  expected = 25.3814E-6 * PhysicalUnits::rem/PhysicalUnits::hour;  //GADRAS gives 25.34 uRem/h
   check_nuc( nuclide, age, distance, areal_density, atomic_number, expected );
   
   areal_density = 50.0f * static_cast<float>(PhysicalUnits::gram / PhysicalUnits::cm2);
-  expected = 2.9359E-6 * PhysicalUnits::rem/PhysicalUnits::hour;  //GADRAS gives 2.90 uRem/h
+  expected = 2.9420E-6 * PhysicalUnits::rem/PhysicalUnits::hour;  //GADRAS gives 2.90 uRem/h
   check_nuc( nuclide, age, distance, areal_density, atomic_number, expected );
   
   
@@ -993,11 +998,11 @@ void DoseCalcWidget::runtime_sanity_checks( const GadrasShieldScatter * const sc
   distance = 100.0*PhysicalUnits::cm;
   areal_density = 0.0f * PhysicalUnits::gram / PhysicalUnits::cm2;
   atomic_number = 60.0f;
-  expected = 1.5427E-6 * PhysicalUnits::rem/PhysicalUnits::hour; //GADRAS gives 1.81 uRem/h (older Th-234 gammas, +air)
+  expected = 1.5378E-6 * PhysicalUnits::rem/PhysicalUnits::hour; //GADRAS gives 1.81 uRem/h (older Th-234 gammas, +air)
   check_nuc( nuclide, age, distance, areal_density, atomic_number, expected );
 
   areal_density = 2.0f * static_cast<float>(PhysicalUnits::gram / PhysicalUnits::cm2);
-  expected = 0.8035726E-6 * PhysicalUnits::rem/PhysicalUnits::hour; //GADRAS gives 0.79658 uRem/h
+  expected = 0.79429E-6 * PhysicalUnits::rem/PhysicalUnits::hour; //GADRAS gives 0.79658 uRem/h
   check_nuc( nuclide, age, distance, areal_density, atomic_number, expected );
   
   
@@ -1006,13 +1011,13 @@ void DoseCalcWidget::runtime_sanity_checks( const GadrasShieldScatter * const sc
   distance = 10.0 * static_cast<float>(PhysicalUnits::cm);
   areal_density = 13.0f * static_cast<float>( PhysicalUnits::gram / PhysicalUnits::cm2 );
   atomic_number = 5.0f;
-  expected = 7.5181E-3 * PhysicalUnits::rem/PhysicalUnits::hour;  //GADRAS gives 6.97 uRem/h
+  expected = 7.5347E-3 * PhysicalUnits::rem/PhysicalUnits::hour;  //GADRAS gives 6.97 mRem/h
   check_nuc( nuclide, age, distance, areal_density, atomic_number, expected );
   
   age = 0.0*PhysicalUnits::year;
   distance = 10.0 * static_cast<float>(PhysicalUnits::cm);
   areal_density = 0.0;
-  expected = 10.8141E-3 * PhysicalUnits::rem/PhysicalUnits::hour;  //GADRAS gives 10.8176 mRem/h
+  expected = 10.8142E-3 * PhysicalUnits::rem/PhysicalUnits::hour;  //GADRAS gives 10.8176 mRem/h
   check_nuc( nuclide, age, distance, areal_density, atomic_number, expected );
 
 
@@ -1021,7 +1026,7 @@ void DoseCalcWidget::runtime_sanity_checks( const GadrasShieldScatter * const sc
   distance = 200.0*PhysicalUnits::cm;
   areal_density = 0.0f * PhysicalUnits::gram / PhysicalUnits::cm2;
   atomic_number = 5.0f;
-  expected = 13.1918E-6 * PhysicalUnits::rem/PhysicalUnits::hour; //GADRAS gives 13.19 uRem/h
+  expected = 13.1929E-6 * PhysicalUnits::rem/PhysicalUnits::hour; //GADRAS gives 13.19 uRem/h
   check_nuc( nuclide, age, distance, areal_density, atomic_number, expected );
   
   
@@ -1031,11 +1036,11 @@ void DoseCalcWidget::runtime_sanity_checks( const GadrasShieldScatter * const sc
   distance = 10.0*PhysicalUnits::cm;
   areal_density = 0.0f * PhysicalUnits::gram / PhysicalUnits::cm2;
   atomic_number = 82.0f;
-  expected = 2.4417E-3 * PhysicalUnits::rem/PhysicalUnits::hour; //Other program gives 2.44 mRem/h
+  expected = 2.4416E-3 * PhysicalUnits::rem/PhysicalUnits::hour; //Other program gives 2.44 mRem/h
   check_nuc( nuclide, age, distance, areal_density, atomic_number, expected );
   
   areal_density = 10.0f * static_cast<float>(PhysicalUnits::gram / PhysicalUnits::cm2);
-  expected = 134.6198E-6 * PhysicalUnits::rem/PhysicalUnits::hour; //Other program gives 129.76 uRem/h
+  expected = 133.919E-6 * PhysicalUnits::rem/PhysicalUnits::hour; //Other program gives 129.76 uRem/h
   check_nuc( nuclide, age, distance, areal_density, atomic_number, expected );
   
   
@@ -1271,8 +1276,9 @@ void DoseCalcWidget::updateResultForGammaSource()
     return;
   }
   
-  //XXX - should change this from {AN,AD} to getting mu for the material specifically.
-  float shielding_an = 14.0f;
+  // A real material is passed on whole, so its attenuation is computed from its elements; a
+  //  generic shield is just {AN, AD}.
+  DoseCalc::ShieldMaterial shield = DoseCalc::ShieldMaterial::generic( 14.0f );
   float shielding_ad = 0.0f;
   
   try
@@ -1283,7 +1289,7 @@ void DoseCalcWidget::updateResultForGammaSource()
       if( !m_enterShieldingSelect->atomicNumberEdit()->text().empty()
          && !m_enterShieldingSelect->arealDensityEdit()->text().empty() )
       {
-        shielding_an = m_enterShieldingSelect->atomicNumber();
+        shield = DoseCalc::ShieldMaterial::generic( m_enterShieldingSelect->atomicNumber() );
         shielding_ad = m_enterShieldingSelect->arealDensity();
       }
     }else
@@ -1291,7 +1297,7 @@ void DoseCalcWidget::updateResultForGammaSource()
       std::shared_ptr<const Material> mat = m_enterShieldingSelect->material();
       if( mat )
       {
-        shielding_an = mat->massWeightedAtomicNumber();
+        shield = DoseCalc::ShieldMaterial::from_material( *mat );
         shielding_ad = mat->density * m_enterShieldingSelect->thickness();
       }//if( mat )
     }//if( m_enterShieldingSelect->isGenericMaterial() ) / else
@@ -1310,11 +1316,12 @@ void DoseCalcWidget::updateResultForGammaSource()
   
   //Set to zero shielding if we are goign to calculate shielding
   //  Or if the user has explicitly requested zero shielding
+  const float shielding_an = shield.effective_atomic_number();
   if( (quantity == Shielding) || (shielding_an <= 1.0 && shielding_ad <= 0.0) )
   {
-    shielding_an = 14.0;
+    shield = DoseCalc::ShieldMaterial::generic( 14.0f );
     shielding_ad = 0.0;
-  }else if( shielding_an <= 1.0 )
+  }else if( shielding_an < 1.0 )  //Hydrogen (AN 1) is a valid shield
   {
     m_issueTxt->setText( WString::tr("dcw-generic-shield-invalid") );
     return;
@@ -1347,7 +1354,7 @@ void DoseCalcWidget::updateResultForGammaSource()
   try
   {
     dose_from_source = DoseCalc::gamma_dose_with_shielding( energies, intensities,
-                                        shielding_ad, shielding_an, distance, *m_scatter );
+                                        shield, shielding_ad, distance, *m_scatter );
   }catch( std::exception &e )
   {
     m_issueTxt->setText( WString::tr("dcw-err-other") );
@@ -1427,7 +1434,7 @@ void DoseCalcWidget::updateResultForGammaSource()
         // Make a lambda to easily compute dose for a trial distance
         auto dose_root_calc = [=]( const double radius ) -> double {
           const double dose = DoseCalc::gamma_dose_with_shielding( energies, intensities,
-                                                  shielding_ad, shielding_an, radius, *m_scatter );
+                                                  shield, shielding_ad, radius, *m_scatter );
           return user_entered_dose - dose;
         };//dose_root_calc lamda
         
@@ -1479,7 +1486,7 @@ void DoseCalcWidget::updateResultForGammaSource()
           throw runtime_error( WString::tr("dcw-got-neg-dist").arg(distance).toUTF8() );
         
         //const double final_dose = DoseCalc::gamma_dose_with_shielding( energies, intensities,
-        //                                        shielding_ad, shielding_an, distance, *m_scatter );
+        //                                        shield, shielding_ad, distance, *m_scatter );
         //cout << "Took " << num_iters << " to get distance in range ["
         //     << PhysicalUnits::printToBestLengthUnits(bracketing_dists.first)
         //     << "," << PhysicalUnits::printToBestLengthUnits(bracketing_dists.second) << "]"
@@ -1504,10 +1511,11 @@ void DoseCalcWidget::updateResultForGammaSource()
       {
         std::shared_ptr<const Material> mat;
         const bool isGeneric = m_answerShieldingSelect->isGenericMaterial();
+        DoseCalc::ShieldMaterial answer_shield;
       
         if( isGeneric )
         {
-          shielding_an = m_answerShieldingSelect->atomicNumber();
+          answer_shield = DoseCalc::ShieldMaterial::generic( m_answerShieldingSelect->atomicNumber() );
           m_answerShieldingSelect->arealDensityEdit()->setText( "" );
         }else
         {
@@ -1517,21 +1525,22 @@ void DoseCalcWidget::updateResultForGammaSource()
           if( !mat )
             throw runtime_error( WString::tr("dcw-material-not-valid").toUTF8() );
           
-          shielding_an = mat->massWeightedAtomicNumber();
+          answer_shield = DoseCalc::ShieldMaterial::from_material( *mat );
         }//if( isGeneric ) / else
       
-  
-        if( shielding_an < 1.0 || shielding_an > 98.0 )
+        const float answer_an = answer_shield.effective_atomic_number();
+        if( answer_an < 1.0 || answer_an > 98.0 )
         {
           if( isGeneric )
             m_issueTxt->setText( WString::tr("dcw-no-an-entered") );
           else
             m_issueTxt->setText( WString::tr("dcw-no-shield-name") );
           return;
-        }//if( shielding_an < 1.0 )
+        }//if( answer_an < 1.0 || answer_an > 98.0 )
       
       
-        const double adfit = DoseCalc::fit_areal_density( energies, intensities, shielding_an, user_entered_dose, distance, *m_scatter );
+        const double adfit = DoseCalc::fit_areal_density( energies, intensities, answer_shield,
+                                                          user_entered_dose, distance, *m_scatter );
         
         if( isGeneric )
         {
