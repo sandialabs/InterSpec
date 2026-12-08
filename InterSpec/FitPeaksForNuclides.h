@@ -300,6 +300,119 @@ namespace detail
     double *clean_win_hi,
     const GlobalContinuumEstimate *global_continuum = nullptr );
 
+  /* The per-ROI decisions of the source-fit ROI planner (plan_rois_impl).  They are shared with every
+   other peak fit in the app (see PeakRoiPolicy), so a ROI gets the same extent and continuum
+   wherever it is made.  All read their thresholds, the skew type and the optional SNIP continuum
+   (`global_continuum`) from `settings`; line energies are ascending, amplitudes are expected counts.
+   */
+
+  /** Extra low-side ROI room, in FWHM, for peaks fit with `skew_type` (0 for NoSkew): a skewed peak
+   puts appreciable area below its Gaussian core. */
+  double skew_low_side_extra_fwhm( const PeakDef::SkewType skew_type );
+
+  /** One side of a share-or-separate decision: the lines that will become (part of) one ROI. */
+  struct RoiShareSide
+  {
+    std::vector<double> energies, amplitudes;  // every line of the side, signal model included
+    double vis_lo = 0.0, vis_hi = 0.0;          // lowest / highest line one could see
+    double near_fwhm = 0.0;                     // FWHM of the line group facing the other side
+    double near_dominant_energy = 0.0;          // that group's dominant line
+    double near_continuum_counts = 0.0;         // continuum counts within +-1 FWHM of that group's lines
+    double far_fwhm = 0.0;                      // FWHM of the group farthest from the other side
+    double lower_boundary = 0.0;                // lower side only: its split energy against the ROI below (0 = none)
+  };//struct RoiShareSide
+
+  struct RoiShareDecision
+  {
+    bool share = false;
+    double boundary = 0.0;    // when separate: the leak cut, else the clean window's centre (0 = none found)
+    bool leak_split = false;  // separated by the leak rule, so `boundary` is the valley of the modelled signal
+    std::string reason;
+  };//struct RoiShareDecision
+
+  /** Whether two adjacent runs of lines share one ROI (and continuum) or get one each.  Scintillators
+   (share_max_leak_fraction > 0) separate when each side leaks only a small fraction of the other's
+   counts across the valley of their combined predicted signal, the data come back to the continuum
+   there, and both keep room for a continuum.  HPGe shares closer than share_always_fwhm, separates
+   farther than separate_always_fwhm or across an obstacle, and in between separates only at a clean
+   continuum window (find_clean_gap_between).
+   */
+  RoiShareDecision decide_share_or_separate(
+    const RoiShareSide &lower_side,
+    const RoiShareSide &upper_side,
+    const std::vector<std::shared_ptr<const PeakDef>> &obstacles,
+    const std::shared_ptr<const SpecUtils::Measurement> &foreground,
+    const std::function<double(double)> &fwhm_at,
+    const double lowest_energy,
+    const GammaClusteringSettings &settings );
+
+  /** Pulls a ROI's edges in from obstacles (found peaks the ROI's lines do not explain), leaving each
+   at least obstacle_min_side_fwhm of sideband: to obstacle_exclusion_fwhm from the obstacle, or the
+   data valley between it and the lines when that is too tight.  An obstacle on one of the ROI's own
+   lines of note is ignored.  `lines_lo`/`lines_hi` span the lines the ROI is built around; appends
+   what it did to `decisions`, if given.
+   */
+  void clip_roi_at_obstacles(
+    double &roi_lower,
+    double &roi_upper,
+    const double lines_lo,
+    const double lines_hi,
+    const std::vector<double> &energies,
+    const std::vector<double> &amplitudes,
+    const double dominant_counts,
+    const double fwhm,
+    const std::function<double(double)> &fwhm_at,
+    const std::vector<std::shared_ptr<const PeakDef>> &obstacles,
+    const std::shared_ptr<const SpecUtils::Measurement> &foreground,
+    const GammaClusteringSettings &settings,
+    std::string *decisions );
+
+  struct StepContinuumDecision
+  {
+    bool is_step = false;
+    double dominant_z = 0.0;   // the dominant line's significance: larger of predicted and observed
+    double asym_z = 0.0;       // sideband asymmetry z of the step estimate (0 when it is not valid)
+    // The step estimate's raw and line-netted sideband counts, and sideband widths (0 when not valid).
+    double raw_lo_counts = 0.0, raw_hi_counts = 0.0, raw_lo_width = 0.0, raw_hi_width = 0.0;
+    double net_lo_counts = 0.0, net_hi_counts = 0.0;
+    std::string reason;        // "step: ..." or "linear; no step (...)"
+  };//struct StepContinuumDecision
+
+  /** Whether a ROI's continuum steps down under its lines: the dominant line must clear
+   step_cont_min_peak_significance and the sidebands flanking the lines must differ by step_min_asym_z
+   and step_min_fraction.  Decided before the ROI is aligned to channels, so a step ROI can take extra
+   low-side room (step_low_side_extra_fwhm).
+   */
+  StepContinuumDecision decide_step_continuum(
+    const std::shared_ptr<const SpecUtils::Measurement> &foreground,
+    const double roi_lower,
+    const double roi_upper,
+    const std::vector<double> &energies,
+    const std::vector<double> &amplitudes,
+    const double dominant_energy,
+    const double dominant_counts,
+    const double fwhm,
+    const std::function<double(double)> &fwhm_at,
+    const std::vector<std::shared_ptr<const PeakDef>> &obstacles,
+    const GammaClusteringSettings &settings );
+
+  /** The continuum type of a ROI with final bounds: FlatStepCDF for a step (BiLinearStepCDF when the
+   ROI is also wide, populated and sits on a curved SNIP continuum); Constant when the sidebands
+   cannot measure a slope; Quadratic for a wide, populated ROI whose whole-ROI fit (AICc) or SNIP
+   curvature asks for it; else Linear.  Appends the reasoning to `reason`.
+   */
+  PeakContinuum::OffsetType choose_continuum_type(
+    const std::shared_ptr<const SpecUtils::Measurement> &foreground,
+    const double roi_lower,
+    const double roi_upper,
+    const std::vector<double> &energies,
+    const std::vector<double> &amplitudes,
+    const double fwhm,
+    const std::function<double(double)> &fwhm_at,
+    const StepContinuumDecision &step,
+    const GammaClusteringSettings &settings,
+    std::string &reason );
+
   /** Choose Linear vs Quadratic continuum for a ROI by AICc over the ROI's continuum sidebands
    (the channels between the ROI bounds and the peak core [core_lo, core_hi], which are excluded).
    Fits both polynomial orders to the sideband channels by Poisson-weighted least squares and picks
@@ -733,6 +846,17 @@ namespace detail
   /** Generic resolution curve (FWHM in keV) of a detector class, used as the shape prior of
    fit_fwhm_function_robust: NaI for Low/LowOrMedRes/Unknown, LaBr3 for LaBr/MedRes, CZT, HPGe. */
   double class_shape_fwhm( const PeakFitUtils::CoarseResolutionType det_type, const double energy );
+
+  /** The scales of class_shape_fwhm at `energy` a detector of the class can have: the
+   expected_peak_width_limits rails there, narrowed for NaI/CsI to the 0.8-1.7 of the class curve
+   fit_fwhm_function_robust keeps its own scale within (a larger one comes from unresolved
+   multiplets).  For a FWHM estimated without a resolution model, e.g., from one peak candidate.
+   */
+  void class_fwhm_scale_range( const PeakFitUtils::CoarseResolutionType det_type,
+                               const std::shared_ptr<const SpecUtils::Measurement> &foreground,
+                               const double energy,
+                               double &lower_scale,
+                               double &upper_scale );
 
   /** Fits the resolution function `form` to the automated-search peaks, anchored to a shape prior
    so the result is a physically shaped curve over the whole analysis range even from two or three
@@ -1348,6 +1472,9 @@ struct PeakFitResult
 struct PeakFitForNuclideConfig
 {
   /** Returns the default `PeakFitForNuclideConfig` for the detector type.
+
+   Its auto-stage ROI values (`get_auto_clustering_settings()`, `observable_max_side_fwhm`) also set the
+   ROI extent, joining and continuum type of every other peak fit in the app, through `PeakRoiPolicy`.
    */
   static const PeakFitForNuclideConfig &default_config( const PeakFitUtils::CoarseResolutionType det_type );
 

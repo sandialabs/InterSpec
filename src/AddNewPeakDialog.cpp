@@ -23,6 +23,7 @@
 
 #include "InterSpec_config.h"
 
+#include <deque>
 #include <string>
 #include <limits>
 
@@ -49,8 +50,10 @@
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/HelpSystem.h"
 #include "InterSpec/PeakFitUtils.h"
+#include "InterSpec/PeakRoiPolicy.h"
 #include "InterSpec/ReactionGamma.h"
 #include "InterSpec/WarningWidget.h"
+#include "InterSpec/PeakFitDetPrefs.h"
 #include "InterSpec/UndoRedoManager.h"
 #include "InterSpec/AddNewPeakDialog.h"
 #include "InterSpec/ReferenceLineInfo.h"
@@ -129,14 +132,60 @@ m_chart( nullptr )
   m_candidatePeak = make_shared<PeakDef>(initialEnergy,initialFWHM/2.35482,initialArea);
   
   const bool isHPGe = PeakFitUtils::is_likely_high_res( m_viewer );
-  
+
   size_t roi_lower_channel, roi_upper_channel;
   estimatePeakFitRange( *m_candidatePeak, m_meas, isHPGe, roi_lower_channel, roi_upper_channel );
   //I think we are garunteed the bins to be in range, but we'll enforce this JIC
   roi_upper_channel = std::min( roi_upper_channel, m_meas->num_gamma_channels()-1 );
-  
-  const double initialRoiLower = m_meas->gamma_channel_lower( roi_lower_channel );
-  const double initialRoiUpper = m_meas->gamma_channel_upper( roi_upper_channel );
+
+  double initialRoiLower = m_meas->gamma_channel_lower( roi_lower_channel );
+  double initialRoiUpper = m_meas->gamma_channel_upper( roi_upper_channel );
+  PeakContinuum::OffsetType initialContinuum = PeakContinuum::OffsetType::Linear;
+
+  // Unless the spectrum uses the legacy rules, the default ROI and continuum come from the same policy
+  //  as every other peak fit; the peak gets a ROI of its own, so existing ROIs bound it.
+  const shared_ptr<const SpecMeas> foreground = m_viewer->measurment( SpecUtils::SpectrumType::Foreground );
+  shared_ptr<const PeakFitDetPrefs> fitPrefs = foreground ? foreground->peakFitDetPrefs() : nullptr;
+  if( !fitPrefs && foreground && foreground->detector() )
+    fitPrefs = foreground->detector()->peakFitDetPrefs();
+
+  if( !PeakFitDetPrefs::legacy_roi_rules( fitPrefs ) )
+  {
+    const shared_ptr<const DetectorPeakResponse> drf = foreground ? foreground->detector() : nullptr;
+    PeakRoiPolicy policy( m_meas, fitPrefs, drf, initialEnergy, initialFWHM );
+
+    vector<shared_ptr<const PeakDef>> existing;
+    double lower_limit = -std::numeric_limits<double>::infinity();
+    double upper_limit = std::numeric_limits<double>::infinity();
+    const shared_ptr<const deque<PeakModel::PeakShrdPtr>> peaks = m_peakModel->peaks();
+    if( peaks )
+    {
+      for( const PeakModel::PeakShrdPtr &p : *peaks )
+      {
+        if( !p )
+          continue;
+        existing.push_back( p );
+
+        // A ROI the peak lands inside does not bound it - it will overlap that ROI, as it always has.
+        const double lx = p->lowerX(), ux = p->upperX();
+        if( (ux <= initialEnergy) && (ux > lower_limit) )
+          lower_limit = ux;
+        if( (lx >= initialEnergy) && (lx < upper_limit) )
+          upper_limit = lx;
+      }//for( loop over existing peaks )
+    }//if( peaks )
+
+    policy.set_obstacles( existing );
+    const PeakRoiPolicy::RoiChoice choice
+                = policy.choose_new_roi( {policy.line_at(initialEnergy)}, lower_limit, upper_limit );
+    if( choice.valid )
+    {
+      initialRoiLower = choice.lower;
+      initialRoiUpper = choice.upper;
+      initialContinuum = choice.continuum;
+    }
+  }//if( !legacy rules )
+
   m_candidatePeak->continuum()->setRange( initialRoiLower, initialRoiUpper );
   
   const float minEnergy = m_meas->gamma_channel_lower(0);
@@ -208,8 +257,21 @@ m_chart( nullptr )
   m_continuumType->addItem( WString::tr("pct-flat-step") );
   m_continuumType->addItem( WString::tr("pct-linear-step") );
   m_continuumType->addItem( WString::tr("pct-bilinear-step") );
+  m_continuumType->addItem( WString::tr("pct-flat-step-cdf") );
+  m_continuumType->addItem( WString::tr("pct-linear-step-cdf") );
+  m_continuumType->addItem( WString::tr("pct-bilinear-step-cdf") );
   m_continuumType->addItem( WString::tr("pct-global") );
   m_continuumType->setCurrentIndex( 2 );
+
+  // Select the item for the default continuum; its key is the one `roiTypeChanged()` maps back.
+  {
+    const std::string initial_key = PeakContinuum::offset_type_label_tr( initialContinuum );
+    for( int i = 0; i < m_continuumType->count(); ++i )
+    {
+      if( m_continuumType->itemText(i).key() == initial_key )
+        m_continuumType->setCurrentIndex( i );
+    }
+  }
   
   WTableCell *fitCell = table->elementAt(6,0);
   fitCell->setColumnSpan( 2 );
@@ -472,6 +534,12 @@ void AddNewPeakDialog::roiTypeChanged()
     offset = PeakContinuum::OffsetType::LinearStep;
   else if( txt.key() == "pct-bilinear-step" )
     offset = PeakContinuum::OffsetType::BiLinearStep;
+  else if( txt.key() == "pct-flat-step-cdf" )
+    offset = PeakContinuum::OffsetType::FlatStepCDF;
+  else if( txt.key() == "pct-linear-step-cdf" )
+    offset = PeakContinuum::OffsetType::LinearStepCDF;
+  else if( txt.key() == "pct-bilinear-step-cdf" )
+    offset = PeakContinuum::OffsetType::BiLinearStepCDF;
   else if( txt.key() == "pct-global" )
     offset = PeakContinuum::OffsetType::External;
   else

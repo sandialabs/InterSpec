@@ -433,6 +433,30 @@ static const string LlmAssistantTabTitleKey(   "app-tab-llm-assistant" );
   }//default_peak_fit_prefs(...)
 
 
+#if( ALLOW_USE_LEGACY_ROI_CONTINUUM_RULES )
+  /** `prefs`, with `m_legacy_roi_rules` set to the user preference (which follows the Peak Manager's
+   checkbox) - for prefs from a DRF or the defaults, not ones the spectrum already has. */
+  shared_ptr<const PeakFitDetPrefs> with_legacy_roi_pref( const shared_ptr<const PeakFitDetPrefs> &prefs,
+                                                          InterSpec *viewer )
+  {
+    bool use_legacy = false;
+    try
+    {
+      use_legacy = viewer && UserPreferences::preferenceValue<bool>( "LegacyRoiRules", viewer );
+    }catch( std::exception & )
+    {
+    }
+    
+    if( !prefs || (prefs->m_legacy_roi_rules == use_legacy) )
+      return prefs;
+    
+    const shared_ptr<PeakFitDetPrefs> updated = make_shared<PeakFitDetPrefs>( *prefs );
+    updated->m_legacy_roi_rules = use_legacy;
+    return updated;
+  }//with_legacy_roi_pref(...)
+#endif
+
+
   /** Updates the spectrum's peak-fit prefs for a change of its DRF (unless the user set them in the
    GUI): the DRF's prefs are used, or if the DRF has none, prefs that came from the previous DRF are
    replaced by the defaults - so, e.g., a GADRAS detector's peak shape doesnt stay with the spectrum.
@@ -489,6 +513,10 @@ static const string LlmAssistantTabTitleKey(   "app-tab-llm-assistant" );
         prefs = classified;
       }
     }//if( new prefs leave the detector type Unknown )
+
+#if( ALLOW_USE_LEGACY_ROI_CONTINUUM_RULES )
+    prefs = with_legacy_roi_pref( prefs, InterSpec::instance() );
+#endif
 
     if( !prefs || (meas_prefs && (*meas_prefs == *prefs)) )
       return false;
@@ -13440,7 +13468,11 @@ void InterSpec::determinePeakFitDetPrefs( shared_ptr<SpecMeas> meas,
   {
     auto prefs = make_shared<PeakFitDetPrefs>( *meas->detector()->peakFitDetPrefs() );
     prefs->m_source = PeakFitDetPrefs::LoadingSource::FromDetectorPeakResponse;
+#if( ALLOW_USE_LEGACY_ROI_CONTINUUM_RULES )
+    meas->setPeakFitDetPrefs( with_legacy_roi_pref( prefs, this ) );
+#else
     meas->setPeakFitDetPrefs( prefs );
+#endif
     return;
   }
 
@@ -13462,7 +13494,11 @@ void InterSpec::determinePeakFitDetPrefs( shared_ptr<SpecMeas> meas,
   // }
 
   // 4. and 6.
+#if( ALLOW_USE_LEGACY_ROI_CONTINUUM_RULES )
+  meas->setPeakFitDetPrefs( with_legacy_roi_pref( default_peak_fit_prefs( *meas ), this ) );
+#else
   meas->setPeakFitDetPrefs( default_peak_fit_prefs( *meas ) );
+#endif
 }//void determinePeakFitDetPrefs(...)
 
 

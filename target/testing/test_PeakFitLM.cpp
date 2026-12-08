@@ -1451,7 +1451,8 @@ BOOST_AUTO_TEST_CASE( test_new_peak_fits_skew )
     vector<shared_ptr<const PeakDef>> fit;
     PeakFitLM::fit_peak_for_user_click_LM( fit, data, {}, means[0] + 0.1*sigma, 1.05*sigma, 4.0E4,
                                            static_cast<float>( means[0] - 15.0*sigma ),
-                                           static_cast<float>( means[0] + 15.0*sigma ), prefs, nullptr );
+                                           static_cast<float>( means[0] + 15.0*sigma ),
+                                           PeakContinuum::Linear, prefs, nullptr );
     BOOST_REQUIRE_EQUAL( fit.size(), 1 );
     BOOST_CHECK( fit[0]->skewType() == PeakDef::SkewType::Bortel );
     BOOST_CHECK_CLOSE( fit[0]->coefficient( PeakDef::SkewPar0 ), true_tau, 2.0 );

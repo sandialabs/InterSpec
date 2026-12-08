@@ -10818,6 +10818,501 @@ struct SourceLineLookup
   }
 };
 
+namespace detail
+{
+double skew_low_side_extra_fwhm( const PeakDef::SkewType skew_type )
+{
+  return (skew_type == PeakDef::SkewType::NoSkew) ? 0.0 : sm_skew_low_side_extra_fwhm;
+}
+
+
+RoiShareDecision decide_share_or_separate( const RoiShareSide &prev,
+                                           const RoiShareSide &g,
+                                           const std::vector<std::shared_ptr<const PeakDef>> &obstacles,
+                                           const std::shared_ptr<const SpecUtils::Measurement> &foreground,
+                                           const std::function<double(double)> &fwhm_at,
+                                           const double lowest_energy,
+                                           const GammaClusteringSettings &settings )
+{
+  const GlobalContinuumEstimate * const global = settings.global_continuum;
+  const bool global_ok = global && global->valid();
+  const auto fwhm_or_zero = [&fwhm_at]( const double e ) -> double {
+    const double f = fwhm_at( e );
+    return (std::isfinite(f) && (f > 0.0)) ? f : 0.0;
+  };
+
+  const double fwhm_mid = 0.5*(prev.near_fwhm + g.near_fwhm);
+  // Distance between the peaks one can see, not between invisible outer lines.
+  const double d = (fwhm_mid > 0.0) ? ((g.vis_lo - prev.vis_hi) / fwhm_mid) : 1.0e9;
+
+  bool obstacle_between = false;
+  for( const std::shared_ptr<const PeakDef> &o : obstacles )
+  {
+    if( (o->mean() > prev.vis_hi) && (o->mean() < g.vis_lo) )
+      obstacle_between = true;
+  }
+
+  bool share = false;
+  double clean_lo = 0.0, clean_hi = 0.0;
+  double leak_boundary = 0.0;
+  std::string why;
+  const std::vector<double> &le = prev.energies, &la = prev.amplitudes;
+  const std::vector<double> &re = g.energies, &ra = g.amplitudes;
+  if( settings.share_max_leak_fraction > 0.0 )
+  {
+    // Weigh how much the two sides' peaks actually overlap: cut at the valley of their combined
+    // predicted signal and separate when each side leaks across the cut only a small fraction of
+    // the other side's predicted counts.  That is where a hand fit butts two ROIs - two lines
+    // 2 FWHM apart leak ~1 % and are split, lines 1.5 FWHM apart leak a few percent and stay
+    // together, and a weak line sitting between two strong ones cannot be cut away from its
+    // neighbour.  A fixed distance cannot say this: share_always_fwhm = 3 (right for HPGe) glued
+    // together 63 of the 97 ROIs of the R500 hand fits.
+    const auto sigma_at = [&]( const double e ) -> double {
+      return fwhm_or_zero( e ) / PhysicalUnits::fwhm_nsigma;
+    };
+    const auto density = [&]( const double x ) -> double {
+      double sum = 0.0;
+      for( const std::vector<double> *es : { &le, &re } )
+      {
+        const std::vector<double> &amps = (es == &le) ? la : ra;
+        for( size_t i = 0; i < es->size(); ++i )
+        {
+          const double sig = sigma_at( (*es)[i] );
+          if( sig > 0.0 )
+            sum += amps[i] * std::exp( -0.5*std::pow( (x - (*es)[i])/sig, 2.0 ) ) / sig;
+        }
+      }
+      return sum;
+    };
+    if( !(g.vis_lo > prev.vis_hi) )
+    {
+      share = true;
+      why = "visible lines overlap";
+    }else
+    {
+      double cut = 0.5*(prev.vis_hi + g.vis_lo), min_density = std::numeric_limits<double>::max();
+      const int nstep = 60;
+      for( int i = 1; i < nstep; ++i )
+      {
+        const double x = prev.vis_hi + (g.vis_lo - prev.vis_hi) * i / nstep;
+        const double dens = density( x );
+        if( dens < min_density )
+        {
+          min_density = dens;
+          cut = x;
+        }
+      }
+      double leak_prev = 0.0, area_prev = 0.0, leak_next = 0.0, area_next = 0.0;
+      for( size_t i = 0; i < le.size(); ++i )
+      {
+        const double sig = sigma_at( le[i] );
+        area_prev += la[i];
+        if( sig > 0.0 )
+          leak_prev += la[i] * 0.5 * std::erfc( (cut - le[i]) / (sig * std::sqrt(2.0)) );
+      }
+      for( size_t i = 0; i < re.size(); ++i )
+      {
+        const double sig = sigma_at( re[i] );
+        area_next += ra[i];
+        if( sig > 0.0 )
+          leak_next += ra[i] * 0.5 * std::erfc( (re[i] - cut) / (sig * std::sqrt(2.0)) );
+      }
+      const double frac_into_next = (area_next > 0.0) ? (leak_prev / area_next) : 1.0;
+      const double frac_into_prev = (area_prev > 0.0) ? (leak_next / area_prev) : 1.0;
+      // Spill into a neighbour matters only against what could be measured there: below the
+      // statistical noise of the neighbour's own continuum it biases nothing.  Without this a weak
+      // neighbour - whose tiny predicted area makes any spill a large FRACTION - always joined its
+      // strong neighbour, and a chain of them carried U233's 727 keV ROI out to 1471 keV across
+      // empty spectrum.
+      const double noise_next = std::sqrt( std::max( 1.0, g.near_continuum_counts ) );
+      const double noise_prev = std::sqrt( std::max( 1.0, prev.near_continuum_counts ) );
+      bool separate = ((frac_into_next <= settings.share_max_leak_fraction) || (leak_prev <= noise_next))
+                      && ((frac_into_prev <= settings.share_max_leak_fraction) || (leak_next <= noise_prev));
+      // ... and only where the data come back down to the continuum (see
+      // share_valley_max_excess_fraction): the predictions can put the valley where the data has none.
+      std::string valley;
+      if( separate && global_ok && (settings.share_valley_max_excess_fraction > 0.0) )
+      {
+        const double hw = 0.25 * fwhm_or_zero( cut );
+        const double gross = foreground->gamma_integral( static_cast<float>(cut - hw), static_cast<float>(cut + hw) );
+        const double cont = global->integral( cut - hw, cut + hw );
+        const double excess = gross - cont;
+        const double allowed = std::max( settings.share_valley_max_excess_fraction * cont,
+                                         2.0 * std::sqrt( std::max( gross, 1.0 ) ) );
+        char vbuf[128];
+        if( (hw > 0.0) && (excess > allowed) )
+        {
+          separate = false;
+          snprintf( vbuf, sizeof(vbuf), ", but the data at the cut are %.0f%% above the continuum (allowed %.0f%%)",
+                    100.0*excess/std::max( cont, 1.0 ), 100.0*allowed/std::max( cont, 1.0 ) );
+        }else
+        {
+          snprintf( vbuf, sizeof(vbuf), ", data at the cut %.0f%% above the continuum (allowed %.0f%%)",
+                    100.0*excess/std::max( cont, 1.0 ), 100.0*allowed/std::max( cont, 1.0 ) );
+        }
+        valley = vbuf;
+      }//if( require a valley in the data )
+      // Depth of the predicted valley: the combined signal at the cut against the smaller of the two
+      // dominant peaks' heights (see share_max_valley_depth).
+      const double smaller_height = std::min( density( prev.near_dominant_energy ),
+                                              density( g.near_dominant_energy ) );
+      const double valley_depth = (smaller_height > 0.0) ? (min_density / smaller_height) : 1.0;
+      if( separate && (settings.share_max_valley_depth > 0.0) && (valley_depth > settings.share_max_valley_depth) )
+        separate = false;
+      // ... and only where both keep room for a continuum (see share_min_side_channels).
+      std::string room;
+      if( separate && ((settings.share_min_side_channels > 0.0) || (settings.share_min_roi_channels > 0.0)) )
+      {
+        const double channel_width = foreground->gamma_channel_width( foreground->find_gamma_channel( static_cast<float>(cut) ) );
+        const double prev_lower = (prev.lower_boundary > 0.0) ? prev.lower_boundary
+            : std::max( lowest_energy, prev.vis_lo - settings.roi_core_num_fwhm*prev.far_fwhm );
+        const double side_lo = (cut - prev.vis_hi) / channel_width, side_hi = (g.vis_lo - cut) / channel_width;
+        const double prev_span = (cut - prev_lower) / channel_width;
+        // A component bounded below only by the analysis floor is not squeezed between neighbours,
+        // and a strong peak there fits in fewer channels: joining Pd103's floor-bound 20 keV Rh
+        // x-rays to its 39.8 keV line, 3.8 FWHM away, cost the 39.8 keV peak.
+        const double min_span = (prev.lower_boundary > 0.0) ? settings.share_min_roi_channels
+                                : std::min( settings.share_min_roi_channels, sm_share_floor_min_roi_channels );
+        if( (side_lo < settings.share_min_side_channels) || (side_hi < settings.share_min_side_channels)
+            || (prev_span < min_span) )
+        {
+          separate = false;
+          char rbuf[160];
+          snprintf( rbuf, sizeof(rbuf), ", but the cut leaves %.1f / %.1f channels to the lines and a %.1f-channel ROI below",
+                    side_lo, side_hi, prev_span );
+          room = rbuf;
+        }
+      }
+      share = !separate;
+      if( separate )
+        leak_boundary = cut;
+      char lbuf[360];
+      snprintf( lbuf, sizeof(lbuf), "sep %.2f FWHM, cut %.1f keV leaks %.1f%% (%.0f vs noise %.0f) / %.1f%% (%.0f vs %.0f), valley %.2f%s%s -> %s",
+                d, cut, 100.0*frac_into_next, leak_prev, noise_next, 100.0*frac_into_prev, leak_next, noise_prev,
+                valley_depth, valley.c_str(), room.c_str(), separate ? "separate" : "share" );
+      why = lbuf;
+    }
+  }else if( d < settings.share_always_fwhm )
+  {
+    share = true;
+    why = "sep " + std::to_string(d).substr(0,4) + " FWHM < share_always";
+  }else if( d > settings.separate_always_fwhm )
+  {
+    why = "sep " + std::to_string(d).substr(0,4) + " FWHM > separate_always";
+  }else if( obstacle_between )
+  {
+    why = "sep " + std::to_string(d).substr(0,4) + " FWHM, obstacle between";
+  }else
+  {
+    const bool clean = detail::find_clean_gap_between( le, la, re, ra, prev.vis_hi, g.vis_lo, foreground, fwhm_at,
+        settings.merge_tail_z, settings.merge_clean_gap_fwhm, &clean_lo, &clean_hi, global );
+    share = !clean;
+    why = "sep " + std::to_string(d).substr(0,4) + " FWHM, " + (clean ? "clean gap -> separate" : "no clean gap -> share");
+  }
+
+  RoiShareDecision result;
+  result.share = share;
+  result.reason = why;
+  if( !share )
+  {
+    result.boundary = (leak_boundary > 0.0) ? leak_boundary
+                      : ((clean_hi > clean_lo) ? 0.5*(clean_lo + clean_hi) : 0.0);
+    result.leak_split = (leak_boundary > 0.0);
+  }
+  return result;
+}//decide_share_or_separate(...)
+
+
+void clip_roi_at_obstacles( double &roi_lower,
+                            double &roi_upper,
+                            const double lines_lo,
+                            const double lines_hi,
+                            const std::vector<double> &energies,
+                            const std::vector<double> &amplitudes,
+                            const double dominant_counts,
+                            const double fwhm,
+                            const std::function<double(double)> &fwhm_at,
+                            const std::vector<std::shared_ptr<const PeakDef>> &obstacles,
+                            const std::shared_ptr<const SpecUtils::Measurement> &foreground,
+                            const GammaClusteringSettings &settings,
+                            std::string *decisions )
+{
+  assert( energies.size() == amplitudes.size() );
+  if( !(settings.obstacle_exclusion_fwhm > 0.0) || !(fwhm > 0.0) )
+    return;
+
+  const double skew_extra = (settings.skew_type == PeakDef::SkewType::NoSkew) ? 0.0 : sm_skew_low_side_extra_fwhm;
+  const auto fwhm_or_zero = [&fwhm_at]( const double e ) -> double {
+    const double f = fwhm_at( e );
+    return (std::isfinite(f) && (f > 0.0)) ? f : 0.0;
+  };
+
+  char buffer[128];
+  for( const std::shared_ptr<const PeakDef> &o : obstacles )
+  {
+    const double o_fwhm = std::max( o->fwhm(), fwhm_or_zero( o->mean() ) );
+    if( !(o_fwhm > 0.0) )
+      continue;
+    const double excl = settings.obstacle_exclusion_fwhm * o_fwhm;
+    // See GammaClusteringSettings::obstacle_own_line_fwhm - one of the ROI's own lines of note (a tenth of
+    // its dominant line's counts): R500 Ac225_Sh's 218 keV group of 33 lines had an obstacle at its low
+    // edge exempted by a trace line, the ROI took in the scatter hump, and the first solve zeroed Ac225.
+    bool on_own_line = false;
+    for( size_t li = 0; (settings.obstacle_own_line_fwhm > 0.0) && (li < energies.size()) && !on_own_line; ++li )
+      on_own_line = (amplitudes[li] >= 0.1*dominant_counts)
+                    && (std::fabs( o->mean() - energies[li] ) < settings.obstacle_own_line_fwhm * fwhm);
+    if( on_own_line )
+      continue;
+    if( o->mean() > lines_hi )
+    {
+      if( (o->mean() - excl) >= roi_upper )
+        continue;
+      const double min_edge = lines_hi + settings.obstacle_min_side_fwhm * fwhm;
+      double boundary = o->mean() - excl;
+      if( boundary < min_edge )
+      {
+        const double valley_hi = o->mean() - 0.5*o_fwhm;
+        boundary = (min_edge < valley_hi)
+                   ? find_spectrum_valley( foreground, lines_hi, o->mean(), fwhm, min_edge, valley_hi )
+                   : 0.5*(lines_hi + o->mean());
+      }
+      if( boundary < roi_upper )
+      {
+        roi_upper = boundary;
+        snprintf( buffer, sizeof(buffer), " | upper clipped to %.2f keV below the %.1f keV obstacle", boundary, o->mean() );
+        if( decisions )
+          *decisions += buffer;
+      }
+    }else if( o->mean() < lines_lo )
+    {
+      if( (o->mean() + excl) <= roi_lower )
+        continue;
+      const double max_edge = lines_lo - (settings.obstacle_min_side_fwhm + skew_extra) * fwhm;
+      double boundary = o->mean() + excl;
+      if( boundary > max_edge )
+      {
+        const double valley_lo = o->mean() + 0.5*o_fwhm;
+        boundary = (valley_lo < max_edge)
+                   ? find_spectrum_valley( foreground, o->mean(), lines_lo, fwhm, valley_lo, max_edge )
+                   : 0.5*(o->mean() + lines_lo);
+      }
+      if( boundary > roi_lower )
+      {
+        roi_lower = boundary;
+        snprintf( buffer, sizeof(buffer), " | lower clipped to %.2f keV above the %.1f keV obstacle", boundary, o->mean() );
+        if( decisions )
+          *decisions += buffer;
+      }
+    }
+  }//for( obstacles )
+}//clip_roi_at_obstacles(...)
+
+
+StepContinuumDecision decide_step_continuum( const std::shared_ptr<const SpecUtils::Measurement> &foreground,
+                                             const double roi_lower,
+                                             const double roi_upper,
+                                             const std::vector<double> &energies,
+                                             const std::vector<double> &amplitudes,
+                                             const double dominant_energy,
+                                             const double dominant_counts,
+                                             const double fwhm,
+                                             const std::function<double(double)> &fwhm_at,
+                                             const std::vector<std::shared_ptr<const PeakDef>> &obstacles,
+                                             const GammaClusteringSettings &settings )
+{
+  assert( !energies.empty() && (energies.size() == amplitudes.size()) );
+
+  const GlobalContinuumEstimate * const global = settings.global_continuum;
+  // See GammaClusteringSettings::global_continuum_gates_admission.
+  const bool gate_global = global && global->valid() && settings.global_continuum_gates_admission;
+
+  StepContinuumDecision result;
+  result.reason = "linear";
+  if( energies.empty() )
+    return result;
+
+  const auto own_signal = [&]( const double x0, const double x1 ) -> double {
+    return predicted_gaussian_counts( energies, amplitudes, fwhm_at, x0, x1 );
+  };
+  // Sample the flanks of the PEAK, not of the ROI (see sm_step_core_num_fwhm); clamp the core
+  // so both flanks stay inside the ROI.
+  const double step_core_lo = std::max( roi_lower + sm_step_sideband_num_fwhm*fwhm,
+                                        energies.front() - sm_step_core_num_fwhm*fwhm );
+  const double step_core_hi = std::min( roi_upper - sm_step_sideband_num_fwhm*fwhm,
+                                        energies.back() + sm_step_core_num_fwhm*fwhm );
+  const bool step_core_ok = (step_core_hi > step_core_lo);
+  const LocalContinuumEstimate step_cont = step_core_ok
+      ? estimate_local_continuum( foreground, step_core_lo, step_core_hi, fwhm,
+                                  sm_step_sideband_num_fwhm, own_signal, obstacles )
+      : estimate_local_continuum( foreground, roi_lower, roi_upper, fwhm, 0.5,
+                                  own_signal, obstacles );
+  const double win_lo = dominant_energy - fwhm, win_hi = dominant_energy + fwhm;
+  const double s_dom = gaussian_fraction_within_num_fwhm( 1.0 ) * dominant_counts;
+  const double gross = foreground->gamma_integral( static_cast<float>(win_lo), static_cast<float>(win_hi) );
+  // This window is the dominant line +/- one FWHM, so it is narrow by construction and the
+  // SNIP estimate has room to have found the continuum (see snip_gate_max_window_fwhm).
+  const double b_dom = gate_global ? global->integral( win_lo, win_hi )
+                     : (step_cont.valid ? step_cont.integral( win_lo, win_hi ) : std::max( 0.0, gross - s_dom ));
+  double dom_z = s_dom / std::sqrt( std::max( 1.0, s_dom + b_dom ) );
+  // The prediction swings between passes (an activity the first solve mis-set turned a
+  // z=86 Ba133 x-ray peak into z=8 and flipped its continuum type), so the peak's size for the
+  // step decision is the larger of the predicted and the observed net.
+  const double data_z = std::max( 0.0, gross - b_dom ) / std::sqrt( std::max( 1.0, gross ) );
+  dom_z = std::max( dom_z, data_z );
+  result.dominant_z = dom_z;
+  const double asym_z = step_cont.valid ? step_cont.sideband_asymmetry_z() : 0.0;
+  result.asym_z = asym_z;
+  if( step_cont.valid )
+  {
+    result.raw_lo_counts = step_cont.lower_sideband_raw_counts;
+    result.raw_hi_counts = step_cont.upper_sideband_raw_counts;
+    result.net_lo_counts = step_cont.lower_sideband_counts;
+    result.net_hi_counts = step_cont.upper_sideband_counts;
+    result.raw_lo_width = step_cont.lower_sideband_hi - step_cont.lower_sideband_lo;
+    result.raw_hi_width = step_cont.upper_sideband_hi - step_cont.upper_sideband_lo;
+  }
+  const double step_frac = step_cont.valid ? step_cont.sideband_step_fraction() : 0.0;
+  char side_note[192] = { '\0' };
+  if( step_cont.valid )
+    snprintf( side_note, sizeof(side_note), ", sidebands [%.1f-%.1f]=%.0f and [%.1f-%.1f]=%.0f counts",
+              step_cont.lower_sideband_lo, step_cont.lower_sideband_hi, step_cont.lower_sideband_counts,
+              step_cont.upper_sideband_lo, step_cont.upper_sideband_hi, step_cont.upper_sideband_counts );
+  if( (dom_z >= settings.step_cont_min_peak_significance) && (asym_z >= settings.step_min_asym_z)
+     && (step_frac >= settings.step_min_fraction) )
+  {
+    result.is_step = true;
+    result.reason = "step: dominant z " + std::to_string(dom_z).substr(0,6) + ", asym z " + std::to_string(asym_z).substr(0,5)
+                    + ", frac " + std::to_string(step_frac).substr(0,5) + side_note;
+  }else
+  {
+    result.reason += "; no step (dominant z " + std::to_string(dom_z).substr(0,6) + ", asym z " + std::to_string(asym_z).substr(0,5)
+                     + ", frac " + std::to_string(step_frac).substr(0,5) + side_note + ")";
+  }
+
+  return result;
+}//decide_step_continuum(...)
+
+
+PeakContinuum::OffsetType choose_continuum_type( const std::shared_ptr<const SpecUtils::Measurement> &foreground,
+                                                 const double roi_lower,
+                                                 const double roi_upper,
+                                                 const std::vector<double> &energies,
+                                                 const std::vector<double> &amplitudes,
+                                                 const double fwhm,
+                                                 const std::function<double(double)> &fwhm_at,
+                                                 const StepContinuumDecision &step,
+                                                 const GammaClusteringSettings &settings,
+                                                 std::string &reason )
+{
+  const GlobalContinuumEstimate * const global = settings.global_continuum;
+  const bool global_ok = global && global->valid();
+  const bool is_step = step.is_step;
+
+  // continuum order (polynomial base), then the step form on top of it
+  const double width_fwhm = (fwhm > 0.0) ? ((roi_upper - roi_lower) / fwhm) : 0.0;
+  // The continuum counts the ROI actually holds (gross minus the lines' own predicted content).
+  const double roi_gross = foreground->gamma_integral( static_cast<float>(roi_lower), static_cast<float>(roi_upper) );
+  const double roi_own = predicted_gaussian_counts( energies, amplitudes, fwhm_at, roi_lower, roi_upper );
+  const double roi_continuum_counts = std::max( 0.0, roi_gross - roi_own );
+  double constant_asym_z = step.asym_z;
+  // See GammaClusteringSettings::cont_constant_from_raw_sidebands: sidebands a prediction that
+  // over-states the lines netted to nothing say nothing about the continuum's slope.  Only that slope
+  // test reads the raw ones, and only there: raw sidebands keep the line's own tails, which tilted
+  // sparse LaBr3 ROIs linear (Cu64 1346 keV, whose continuum then dived under the peak); and feeding
+  // them to the quadratic gate turned R500 Pu239_Sh's 67-243 keV hump quadratic (its z=19 206 keV
+  // line lost).
+  if( settings.cont_constant_from_raw_sidebands && (step.raw_lo_width > 0.0) && (step.raw_hi_width > 0.0)
+      && (!(step.net_lo_counts > 0.0) || !(step.net_hi_counts > 0.0)) )
+  {
+    const double lo_density = step.raw_lo_counts / step.raw_lo_width, hi_density = step.raw_hi_counts / step.raw_hi_width;
+    const double variance = step.raw_lo_counts/(step.raw_lo_width*step.raw_lo_width)
+                            + step.raw_hi_counts/(step.raw_hi_width*step.raw_hi_width);
+    if( variance > 0.0 )
+      constant_asym_z = (lo_density - hi_density) / std::sqrt( variance );
+  }
+  const bool slope_measurable = (settings.cont_constant_max_asym_z <= 0.0)
+                                || (settings.cont_constant_max_counts <= 0.0)
+                                || (std::fabs( constant_asym_z ) >= settings.cont_constant_max_asym_z)
+                                || (roi_continuum_counts >= settings.cont_constant_max_counts);
+
+  // One evidence-based choice among the forms the gates allow, fit over the whole ROI.  The
+  // gates say what is PHYSICALLY admissible (a step riser comes from the dominant peak's own
+  // scattered photons, so it needs a dominant peak and a downward step; curvature needs a ROI
+  // wide enough to show it); the fit says which admissible form the data actually support.
+  // The step decision is the gates'; only the polynomial ORDER of a NON-step ROI is decided by
+  // evidence, and only for ROIs wide enough and well-populated enough to show curvature (see
+  // quad_min_width_fwhm / quad_min_continuum_counts).  Offering the whole-ROI comparison to every
+  // ROI, or letting it choose the step form as well, was tried and rejected: it picks curvature
+  // where the reference does not, at every AICc penalty from 2 to 25.  Many of the reference's
+  // quadratic/cubic ROIs are crowded low-energy x-ray regions this planner covers with a step
+  // instead - a different description of the same shape, and the fitted continuum tracks the
+  // data there (see the review plots for Np237 90-120 keV).
+  // Curvature of the peak-free (SNIP) continuum across the ROI: the sagitta of three windows,
+  // middle minus the mean of the two edges, against their Poisson noise.  This is the "is the ROI
+  // sitting on the crest of the hump" test, and it does not care how the peaks are modelled.
+  // Thirds of the ROI, so every continuum count is used: for a straight continuum the middle
+  // third holds exactly the mean of the outer two, whatever the slope, so the difference is
+  // curvature and nothing else.  The noise is Poisson on the CONTINUUM counts (the data counts
+  // would be dominated by the peaks the SNIP has already removed).
+  double curvature_z = 0.0;
+  if( global_ok && (settings.quad_min_curvature_z > 0.0) )
+  {
+    const double third = (roi_upper - roi_lower) / 3.0;
+    const double lo_i = global->integral( roi_lower, roi_lower + third );
+    const double mid_i = global->integral( roi_lower + third, roi_upper - third );
+    const double hi_i = global->integral( roi_upper - third, roi_upper );
+    const double var = mid_i + 0.25*(lo_i + hi_i);
+    if( (third > 0.0) && (var > 0.0) )
+      curvature_z = (mid_i - 0.5*(lo_i + hi_i)) / std::sqrt( std::max( 1.0, var ) );
+  }
+  const bool wide_and_populated = (settings.quad_min_width_fwhm > 0.0)
+     && (width_fwhm >= settings.quad_min_width_fwhm)
+     && (settings.quad_min_continuum_counts > 0.0)
+     && (roi_continuum_counts >= settings.quad_min_continuum_counts);
+  const bool curved = (settings.quad_min_curvature_z > 0.0)
+                      && (std::fabs( curvature_z ) >= settings.quad_min_curvature_z);
+
+  if( wide_and_populated )
+  {
+    char curve_dbg[80];
+    snprintf( curve_dbg, sizeof(curve_dbg), "; SNIP curvature z %.1f", curvature_z );
+    reason += curve_dbg;
+  }
+  PeakContinuum::OffsetType type = is_step ? PeakContinuum::OffsetType::FlatStepCDF : PeakContinuum::OffsetType::Linear;
+  if( is_step && wide_and_populated && curved )
+  {
+    // A flat-sided step cannot follow the broad convex shoulder a scintillator spectrum carries
+    // below a few hundred keV: given only a step, the fit hangs a comb of Gaussians on the hump
+    // instead (an Ac225 20-280 keV ROI was modelled by eleven of them, with the continuum running
+    // straight underneath).  A step with an independent slope each side can rise into the step
+    // and fall after it, which is the shape the data actually has.
+    type = PeakContinuum::OffsetType::BiLinearStepCDF;
+    reason += " -> sloped step";
+  }
+  if( !is_step && !slope_measurable )
+  {
+    type = PeakContinuum::OffsetType::Constant;
+    reason += "; sidebands agree (asym z " + std::to_string(constant_asym_z).substr(0,5) + ") on "
+              + std::to_string(static_cast<long long>(roi_continuum_counts)) + " continuum counts -> constant";
+  }
+  if( !is_step && slope_measurable && wide_and_populated )
+  {
+    std::string order_note;
+    const PeakContinuum::OffsetType by_fit = select_polynomial_order_by_roi_fit( foreground,
+        roi_lower, roi_upper, energies, amplitudes, fwhm_at, settings.cont_order_aicc_penalty, &order_note );
+    type = ((by_fit == PeakContinuum::OffsetType::Quadratic) || curved)
+           ? PeakContinuum::OffsetType::Quadratic : PeakContinuum::OffsetType::Linear;
+    char order_extra[96];
+    snprintf( order_extra, sizeof(order_extra), ", %lld continuum counts, SNIP curvature z %.1f",
+              static_cast<long long>(roi_continuum_counts), curvature_z );
+    reason += "; order test (" + order_note + order_extra + ") -> " + PeakContinuum::offset_type_str( type );
+  }
+
+  return type;
+}//choose_continuum_type(...)
+}//namespace detail
+
+
 /** Single-pass ROI planner: the one place that decides line grouping, admission, ROI sharing,
  extent, and continuum type for a set of predicted lines.  Every decision is a named quantity of
  GammaClusteringSettings and is written to the ROI-plan trace (PeakFitResult::roi_plan_trace).
@@ -11626,198 +12121,37 @@ std::vector<std::pair<RelActCalcAuto::RoiRange, ClusteredGammaInfo>> plan_rois_i
 
     Component &prev = comps.back();
     const LineGroup &pg = groups[prev.groups.back()];
-    const double fwhm_mid = 0.5*(pg.fwhm + g.fwhm);
-    // Distance between the peaks one can see, not between invisible outer lines.
-    const double d = (fwhm_mid > 0.0) ? ((g.vis_lo - prev.vis_hi) / fwhm_mid) : 1.0e9;
-
-    bool obstacle_between = false;
-    for( const std::shared_ptr<const PeakDef> &o : obstacles )
+    detail::RoiShareSide lower_side, upper_side;
+    for( const size_t k : prev.groups )
+      for( const PredictedGamma &line : groups[k].lines )
+      {
+        lower_side.energies.push_back( line.energy );
+        lower_side.amplitudes.push_back( line.expected_counts );
+      }
+    lower_side.vis_lo = prev.vis_lo;
+    lower_side.vis_hi = prev.vis_hi;
+    lower_side.near_fwhm = pg.fwhm;
+    lower_side.near_dominant_energy = pg.dominant_energy;
+    lower_side.near_continuum_counts = pg.b;
+    lower_side.far_fwhm = groups[prev.groups.front()].fwhm;
+    lower_side.lower_boundary = prev.boundary_with_previous;
+    for( const PredictedGamma &line : g.lines )
     {
-      if( (o->mean() > prev.vis_hi) && (o->mean() < g.vis_lo) )
-        obstacle_between = true;
+      upper_side.energies.push_back( line.energy );
+      upper_side.amplitudes.push_back( line.expected_counts );
     }
+    upper_side.vis_lo = g.vis_lo;
+    upper_side.vis_hi = g.vis_hi;
+    upper_side.near_fwhm = g.fwhm;
+    upper_side.near_dominant_energy = g.dominant_energy;
+    upper_side.near_continuum_counts = g.b;
+    upper_side.far_fwhm = g.fwhm;
 
-    bool share = false;
-    double clean_lo = 0.0, clean_hi = 0.0;
-    double leak_boundary = 0.0;
-    std::string why;
-    if( settings.share_max_leak_fraction > 0.0 )
-    {
-      // Weigh how much the two sides' peaks actually overlap: cut at the valley of their combined
-      // predicted signal and separate when each side leaks across the cut only a small fraction of
-      // the other side's predicted counts.  That is where a hand fit butts two ROIs - two lines
-      // 2 FWHM apart leak ~1 % and are split, lines 1.5 FWHM apart leak a few percent and stay
-      // together, and a weak line sitting between two strong ones cannot be cut away from its
-      // neighbour.  A fixed distance cannot say this: share_always_fwhm = 3 (right for HPGe) glued
-      // together 63 of the 97 ROIs of the R500 hand fits.
-      std::vector<double> le, la, re, ra;
-      for( const size_t k : prev.groups )
-        for( const PredictedGamma &line : groups[k].lines )
-        {
-          le.push_back( line.energy );
-          la.push_back( line.expected_counts );
-        }
-      for( const PredictedGamma &line : g.lines )
-      {
-        re.push_back( line.energy );
-        ra.push_back( line.expected_counts );
-      }
-      const auto sigma_at = [&]( const double e ) -> double {
-        return fwhm_or_zero( e ) / PhysicalUnits::fwhm_nsigma;
-      };
-      const auto density = [&]( const double x ) -> double {
-        double sum = 0.0;
-        for( const std::vector<double> *es : { &le, &re } )
-        {
-          const std::vector<double> &amps = (es == &le) ? la : ra;
-          for( size_t i = 0; i < es->size(); ++i )
-          {
-            const double sig = sigma_at( (*es)[i] );
-            if( sig > 0.0 )
-              sum += amps[i] * std::exp( -0.5*std::pow( (x - (*es)[i])/sig, 2.0 ) ) / sig;
-          }
-        }
-        return sum;
-      };
-      if( !(g.vis_lo > prev.vis_hi) )
-      {
-        share = true;
-        why = "visible lines overlap";
-      }else
-      {
-        double cut = 0.5*(prev.vis_hi + g.vis_lo), min_density = std::numeric_limits<double>::max();
-        const int nstep = 60;
-        for( int i = 1; i < nstep; ++i )
-        {
-          const double x = prev.vis_hi + (g.vis_lo - prev.vis_hi) * i / nstep;
-          const double dens = density( x );
-          if( dens < min_density )
-          {
-            min_density = dens;
-            cut = x;
-          }
-        }
-        double leak_prev = 0.0, area_prev = 0.0, leak_next = 0.0, area_next = 0.0;
-        for( size_t i = 0; i < le.size(); ++i )
-        {
-          const double sig = sigma_at( le[i] );
-          area_prev += la[i];
-          if( sig > 0.0 )
-            leak_prev += la[i] * 0.5 * std::erfc( (cut - le[i]) / (sig * std::sqrt(2.0)) );
-        }
-        for( size_t i = 0; i < re.size(); ++i )
-        {
-          const double sig = sigma_at( re[i] );
-          area_next += ra[i];
-          if( sig > 0.0 )
-            leak_next += ra[i] * 0.5 * std::erfc( (re[i] - cut) / (sig * std::sqrt(2.0)) );
-        }
-        const double frac_into_next = (area_next > 0.0) ? (leak_prev / area_next) : 1.0;
-        const double frac_into_prev = (area_prev > 0.0) ? (leak_next / area_prev) : 1.0;
-        // Spill into a neighbour matters only against what could be measured there: below the
-        // statistical noise of the neighbour's own continuum it biases nothing.  Without this a weak
-        // neighbour - whose tiny predicted area makes any spill a large FRACTION - always joined its
-        // strong neighbour, and a chain of them carried U233's 727 keV ROI out to 1471 keV across
-        // empty spectrum.
-        const double noise_next = std::sqrt( std::max( 1.0, g.b ) );
-        const double noise_prev = std::sqrt( std::max( 1.0, groups[prev.groups.back()].b ) );
-        bool separate = ((frac_into_next <= settings.share_max_leak_fraction) || (leak_prev <= noise_next))
-                        && ((frac_into_prev <= settings.share_max_leak_fraction) || (leak_next <= noise_prev));
-        // ... and only where the data come back down to the continuum (see
-        // share_valley_max_excess_fraction): the predictions can put the valley where the data has none.
-        std::string valley;
-        if( separate && global_ok && (settings.share_valley_max_excess_fraction > 0.0) )
-        {
-          const double hw = 0.25 * fwhm_or_zero( cut );
-          const double gross = foreground->gamma_integral( static_cast<float>(cut - hw), static_cast<float>(cut + hw) );
-          const double cont = global->integral( cut - hw, cut + hw );
-          const double excess = gross - cont;
-          const double allowed = std::max( settings.share_valley_max_excess_fraction * cont,
-                                           2.0 * std::sqrt( std::max( gross, 1.0 ) ) );
-          char vbuf[128];
-          if( (hw > 0.0) && (excess > allowed) )
-          {
-            separate = false;
-            snprintf( vbuf, sizeof(vbuf), ", but the data at the cut are %.0f%% above the continuum (allowed %.0f%%)",
-                      100.0*excess/std::max( cont, 1.0 ), 100.0*allowed/std::max( cont, 1.0 ) );
-          }else
-          {
-            snprintf( vbuf, sizeof(vbuf), ", data at the cut %.0f%% above the continuum (allowed %.0f%%)",
-                      100.0*excess/std::max( cont, 1.0 ), 100.0*allowed/std::max( cont, 1.0 ) );
-          }
-          valley = vbuf;
-        }//if( require a valley in the data )
-        // Depth of the predicted valley: the combined signal at the cut against the smaller of the two
-        // dominant peaks' heights (see share_max_valley_depth).
-        const double smaller_height = std::min( density( groups[prev.groups.back()].dominant_energy ),
-                                                density( g.dominant_energy ) );
-        const double valley_depth = (smaller_height > 0.0) ? (min_density / smaller_height) : 1.0;
-        if( separate && (settings.share_max_valley_depth > 0.0) && (valley_depth > settings.share_max_valley_depth) )
-          separate = false;
-        // ... and only where both keep room for a continuum (see share_min_side_channels).
-        std::string room;
-        if( separate && ((settings.share_min_side_channels > 0.0) || (settings.share_min_roi_channels > 0.0)) )
-        {
-          const double channel_width = foreground->gamma_channel_width( foreground->find_gamma_channel( static_cast<float>(cut) ) );
-          const double prev_lower = (prev.boundary_with_previous > 0.0) ? prev.boundary_with_previous
-              : std::max( lowest_energy, prev.vis_lo - settings.roi_core_num_fwhm*groups[prev.groups.front()].fwhm );
-          const double side_lo = (cut - prev.vis_hi) / channel_width, side_hi = (g.vis_lo - cut) / channel_width;
-          const double prev_span = (cut - prev_lower) / channel_width;
-          // A component bounded below only by the analysis floor is not squeezed between neighbours,
-          // and a strong peak there fits in fewer channels: joining Pd103's floor-bound 20 keV Rh
-          // x-rays to its 39.8 keV line, 3.8 FWHM away, cost the 39.8 keV peak.
-          const double min_span = (prev.boundary_with_previous > 0.0) ? settings.share_min_roi_channels
-                                  : std::min( settings.share_min_roi_channels, sm_share_floor_min_roi_channels );
-          if( (side_lo < settings.share_min_side_channels) || (side_hi < settings.share_min_side_channels)
-              || (prev_span < min_span) )
-          {
-            separate = false;
-            char rbuf[160];
-            snprintf( rbuf, sizeof(rbuf), ", but the cut leaves %.1f / %.1f channels to the lines and a %.1f-channel ROI below",
-                      side_lo, side_hi, prev_span );
-            room = rbuf;
-          }
-        }
-        share = !separate;
-        if( separate )
-          leak_boundary = cut;
-        char lbuf[360];
-        snprintf( lbuf, sizeof(lbuf), "sep %.2f FWHM, cut %.1f keV leaks %.1f%% (%.0f vs noise %.0f) / %.1f%% (%.0f vs %.0f), valley %.2f%s%s -> %s",
-                  d, cut, 100.0*frac_into_next, leak_prev, noise_next, 100.0*frac_into_prev, leak_next, noise_prev,
-                  valley_depth, valley.c_str(), room.c_str(), separate ? "separate" : "share" );
-        why = lbuf;
-      }
-    }else if( d < settings.share_always_fwhm )
-    {
-      share = true;
-      why = "sep " + std::to_string(d).substr(0,4) + " FWHM < share_always";
-    }else if( d > settings.separate_always_fwhm )
-    {
-      why = "sep " + std::to_string(d).substr(0,4) + " FWHM > separate_always";
-    }else if( obstacle_between )
-    {
-      why = "sep " + std::to_string(d).substr(0,4) + " FWHM, obstacle between";
-    }else
-    {
-      std::vector<double> le, la, re, ra;
-      for( const size_t k : prev.groups )
-        for( const PredictedGamma &line : groups[k].lines )
-        {
-          le.push_back( line.energy );
-          la.push_back( line.expected_counts );
-        }
-      for( const PredictedGamma &line : g.lines )
-      {
-        re.push_back( line.energy );
-        ra.push_back( line.expected_counts );
-      }
-      const bool clean = detail::find_clean_gap_between( le, la, re, ra, prev.vis_hi, g.vis_lo, foreground, fwhm_at,
-          settings.merge_tail_z, settings.merge_clean_gap_fwhm, &clean_lo, &clean_hi, global );
-      share = !clean;
-      why = "sep " + std::to_string(d).substr(0,4) + " FWHM, " + (clean ? "clean gap -> separate" : "no clean gap -> share");
-    }
+    const detail::RoiShareDecision share_decision = detail::decide_share_or_separate( lower_side, upper_side,
+                                                obstacles, foreground, fwhm_at, lowest_energy, settings );
+    const std::string &why = share_decision.reason;
 
-    if( share )
+    if( share_decision.share )
     {
       prev.groups.push_back( gi );
       prev.e_hi = g.e_hi;
@@ -11831,9 +12165,8 @@ std::vector<std::pair<RelActCalcAuto::RoiRange, ClusteredGammaInfo>> plan_rois_i
       comp.e_hi = g.e_hi;
       comp.vis_lo = g.vis_lo;
       comp.vis_hi = g.vis_hi;
-      comp.boundary_with_previous = (leak_boundary > 0.0) ? leak_boundary
-                                    : ((clean_hi > clean_lo) ? 0.5*(clean_lo + clean_hi) : 0.0);
-      comp.leak_split = (leak_boundary > 0.0);
+      comp.boundary_with_previous = share_decision.boundary;
+      comp.leak_split = share_decision.leak_split;
       comp.decisions = "separate from previous: " + why;
       comps.push_back( comp );
     }
@@ -12086,67 +12419,13 @@ std::vector<std::pair<RelActCalcAuto::RoiRange, ClusteredGammaInfo>> plan_rois_i
 
   // Obstacles (found peaks no source line explains) must stay out of a ROI; see
   // GammaClusteringSettings::obstacle_exclusion_fwhm.
-  for( size_t ci = 0; (settings.obstacle_exclusion_fwhm > 0.0) && (ci < comps.size()); ++ci )
+  for( size_t ci = 0; ci < comps.size(); ++ci )
   {
     Component &comp = comps[ci];
     const CompLines &cl = comp_lines[ci];
-    if( !(cl.fwhm > 0.0) )
-      continue;
-    for( const std::shared_ptr<const PeakDef> &o : obstacles )
-    {
-      const double o_fwhm = std::max( o->fwhm(), fwhm_or_zero( o->mean() ) );
-      if( !(o_fwhm > 0.0) )
-        continue;
-      const double excl = settings.obstacle_exclusion_fwhm * o_fwhm;
-      // See GammaClusteringSettings::obstacle_own_line_fwhm - one of the ROI's own lines of note (a tenth of
-      // its dominant line's counts): R500 Ac225_Sh's 218 keV group of 33 lines had an obstacle at its low
-      // edge exempted by a trace line, the ROI took in the scatter hump, and the first solve zeroed Ac225.
-      bool on_own_line = false;
-      for( size_t li = 0; (settings.obstacle_own_line_fwhm > 0.0) && (li < cl.energies.size()) && !on_own_line; ++li )
-        on_own_line = (cl.amps[li] >= 0.1*cl.dominant_counts)
-                      && (std::fabs( o->mean() - cl.energies[li] ) < settings.obstacle_own_line_fwhm * cl.fwhm);
-      if( on_own_line )
-        continue;
-      if( o->mean() > comp.e_hi )
-      {
-        if( (o->mean() - excl) >= comp.upper )
-          continue;
-        const double min_edge = comp.e_hi + settings.obstacle_min_side_fwhm * cl.fwhm;
-        double boundary = o->mean() - excl;
-        if( boundary < min_edge )
-        {
-          const double valley_hi = o->mean() - 0.5*o_fwhm;
-          boundary = (min_edge < valley_hi)
-                     ? find_spectrum_valley( foreground, comp.e_hi, o->mean(), cl.fwhm, min_edge, valley_hi )
-                     : 0.5*(comp.e_hi + o->mean());
-        }
-        if( boundary < comp.upper )
-        {
-          comp.upper = boundary;
-          snprintf( buffer, sizeof(buffer), " | upper clipped to %.2f keV below the %.1f keV obstacle", boundary, o->mean() );
-          comp.decisions += buffer;
-        }
-      }else if( o->mean() < comp.e_lo )
-      {
-        if( (o->mean() + excl) <= comp.lower )
-          continue;
-        const double max_edge = comp.e_lo - (settings.obstacle_min_side_fwhm + skew_extra) * cl.fwhm;
-        double boundary = o->mean() + excl;
-        if( boundary > max_edge )
-        {
-          const double valley_lo = o->mean() + 0.5*o_fwhm;
-          boundary = (valley_lo < max_edge)
-                     ? find_spectrum_valley( foreground, o->mean(), comp.e_lo, cl.fwhm, valley_lo, max_edge )
-                     : 0.5*(o->mean() + comp.e_lo);
-        }
-        if( boundary > comp.lower )
-        {
-          comp.lower = boundary;
-          snprintf( buffer, sizeof(buffer), " | lower clipped to %.2f keV above the %.1f keV obstacle", boundary, o->mean() );
-          comp.decisions += buffer;
-        }
-      }
-    }//for( obstacles )
+    detail::clip_roi_at_obstacles( comp.lower, comp.upper, comp.e_lo, comp.e_hi, cl.energies, cl.amps,
+                                   cl.dominant_counts, cl.fwhm, fwhm_at, obstacles, foreground, settings,
+                                   &comp.decisions );
   }//for( comps ) - obstacle clipping
 
   for( size_t ci = 1; ci < comps.size(); ++ci )
@@ -12234,71 +12513,11 @@ std::vector<std::pair<RelActCalcAuto::RoiRange, ClusteredGammaInfo>> plan_rois_i
     }
 
     // step continuum (decided before alignment so a step ROI can take extra low-side room)
-    comp.type = PeakContinuum::OffsetType::Linear;
-    double dom_z = 0.0, step_asym_z = 0.0;
-    // The step estimate's RAW and netted sideband counts, and widths (see cont_constant_from_raw_sidebands).
-    double raw_lo_counts = 0.0, raw_hi_counts = 0.0, raw_lo_width = 0.0, raw_hi_width = 0.0;
-    double net_lo_counts = 0.0, net_hi_counts = 0.0;
-    bool is_step = false;
-    std::string cont_why = "linear";
-    {
-      const auto own_signal = [&]( const double x0, const double x1 ) -> double {
-        return predicted_gaussian_counts( cl.energies, cl.amps, fwhm_at, x0, x1 );
-      };
-      // Sample the flanks of the PEAK, not of the ROI (see sm_step_core_num_fwhm); clamp the core
-      // so both flanks stay inside the ROI.
-      const double step_core_lo = std::max( comp.lower + sm_step_sideband_num_fwhm*fwhm,
-                                            cl.energies.front() - sm_step_core_num_fwhm*fwhm );
-      const double step_core_hi = std::min( comp.upper - sm_step_sideband_num_fwhm*fwhm,
-                                            cl.energies.back() + sm_step_core_num_fwhm*fwhm );
-      const bool step_core_ok = (step_core_hi > step_core_lo);
-      const detail::LocalContinuumEstimate step_cont = step_core_ok
-          ? detail::estimate_local_continuum( foreground, step_core_lo, step_core_hi, fwhm,
-                                              sm_step_sideband_num_fwhm, own_signal, obstacles )
-          : detail::estimate_local_continuum( foreground, comp.lower, comp.upper, fwhm, 0.5,
-                                              own_signal, obstacles );
-      const double win_lo = cl.dominant - fwhm, win_hi = cl.dominant + fwhm;
-      const double s_dom = gaussian_fraction_within_num_fwhm( 1.0 ) * cl.dominant_counts;
-      const double gross = foreground->gamma_integral( static_cast<float>(win_lo), static_cast<float>(win_hi) );
-      // This window is the dominant line +/- one FWHM, so it is narrow by construction and the
-      // SNIP estimate has room to have found the continuum (see snip_gate_max_window_fwhm).
-      const double b_dom = gate_global ? global->integral( win_lo, win_hi )
-                         : (step_cont.valid ? step_cont.integral( win_lo, win_hi ) : std::max( 0.0, gross - s_dom ));
-      dom_z = s_dom / std::sqrt( std::max( 1.0, s_dom + b_dom ) );
-      // The prediction swings between passes (an activity the first solve mis-set turned a
-      // z=86 Ba133 x-ray peak into z=8 and flipped its continuum type), so the peak's size for the
-      // step decision is the larger of the predicted and the observed net.
-      const double data_z = std::max( 0.0, gross - b_dom ) / std::sqrt( std::max( 1.0, gross ) );
-      dom_z = std::max( dom_z, data_z );
-      const double asym_z = step_cont.valid ? step_cont.sideband_asymmetry_z() : 0.0;
-      step_asym_z = asym_z;
-      if( step_cont.valid )
-      {
-        raw_lo_counts = step_cont.lower_sideband_raw_counts;
-        raw_hi_counts = step_cont.upper_sideband_raw_counts;
-        net_lo_counts = step_cont.lower_sideband_counts;
-        net_hi_counts = step_cont.upper_sideband_counts;
-        raw_lo_width = step_cont.lower_sideband_hi - step_cont.lower_sideband_lo;
-        raw_hi_width = step_cont.upper_sideband_hi - step_cont.upper_sideband_lo;
-      }
-      const double step_frac = step_cont.valid ? step_cont.sideband_step_fraction() : 0.0;
-      char side_note[192] = { '\0' };
-      if( step_cont.valid )
-        snprintf( side_note, sizeof(side_note), ", sidebands [%.1f-%.1f]=%.0f and [%.1f-%.1f]=%.0f counts",
-                  step_cont.lower_sideband_lo, step_cont.lower_sideband_hi, step_cont.lower_sideband_counts,
-                  step_cont.upper_sideband_lo, step_cont.upper_sideband_hi, step_cont.upper_sideband_counts );
-      if( (dom_z >= settings.step_cont_min_peak_significance) && (asym_z >= settings.step_min_asym_z)
-         && (step_frac >= settings.step_min_fraction) )
-      {
-        is_step = true;
-        cont_why = "step: dominant z " + std::to_string(dom_z).substr(0,6) + ", asym z " + std::to_string(asym_z).substr(0,5)
-                   + ", frac " + std::to_string(step_frac).substr(0,5) + side_note;
-      }else
-      {
-        cont_why += "; no step (dominant z " + std::to_string(dom_z).substr(0,6) + ", asym z " + std::to_string(asym_z).substr(0,5)
-                    + ", frac " + std::to_string(step_frac).substr(0,5) + side_note + ")";
-      }
-    }
+    const detail::StepContinuumDecision step = detail::decide_step_continuum( foreground, comp.lower, comp.upper,
+        cl.energies, cl.amps, cl.dominant, cl.dominant_counts, fwhm, fwhm_at, obstacles, settings );
+    const bool is_step = step.is_step;
+    const double dom_z = step.dominant_z;
+    std::string cont_why = step.reason;
 
     if( is_step && (settings.step_low_side_extra_fwhm > 0.0) )
     {
@@ -12308,7 +12527,6 @@ std::vector<std::pair<RelActCalcAuto::RoiRange, ClusteredGammaInfo>> plan_rois_i
         comp.lower = std::max( floor_energy, wanted );
     }
 
-    // channel alignment with a one-channel gap to the previous ROI
     // channel alignment with a one-channel gap to the previous ROI
     size_t first_channel = foreground->find_gamma_channel( static_cast<float>(comp.lower) );
     if( have_previous )
@@ -12350,102 +12568,8 @@ std::vector<std::pair<RelActCalcAuto::RoiRange, ClusteredGammaInfo>> plan_rois_i
 
     // continuum order (polynomial base), then the step form on top of it
     const double width_fwhm = (fwhm > 0.0) ? ((comp.upper - comp.lower) / fwhm) : 0.0;
-    // The continuum counts the ROI actually holds (gross minus the lines' own predicted content).
-    const double roi_gross = foreground->gamma_integral( static_cast<float>(comp.lower), static_cast<float>(comp.upper) );
-    const double roi_own = predicted_gaussian_counts( cl.energies, cl.amps, fwhm_at, comp.lower, comp.upper );
-    const double roi_continuum_counts = std::max( 0.0, roi_gross - roi_own );
-    double constant_asym_z = step_asym_z;
-    // See GammaClusteringSettings::cont_constant_from_raw_sidebands: sidebands a prediction that
-    // over-states the lines netted to nothing say nothing about the continuum's slope.  Only that slope
-    // test reads the raw ones, and only there: raw sidebands keep the line's own tails, which tilted
-    // sparse LaBr3 ROIs linear (Cu64 1346 keV, whose continuum then dived under the peak); and feeding
-    // them to the quadratic gate turned R500 Pu239_Sh's 67-243 keV hump quadratic (its z=19 206 keV
-    // line lost).
-    if( settings.cont_constant_from_raw_sidebands && (raw_lo_width > 0.0) && (raw_hi_width > 0.0)
-        && (!(net_lo_counts > 0.0) || !(net_hi_counts > 0.0)) )
-    {
-      const double lo_density = raw_lo_counts / raw_lo_width, hi_density = raw_hi_counts / raw_hi_width;
-      const double variance = raw_lo_counts/(raw_lo_width*raw_lo_width) + raw_hi_counts/(raw_hi_width*raw_hi_width);
-      if( variance > 0.0 )
-        constant_asym_z = (lo_density - hi_density) / std::sqrt( variance );
-    }
-    const bool slope_measurable = (settings.cont_constant_max_asym_z <= 0.0)
-                                  || (settings.cont_constant_max_counts <= 0.0)
-                                  || (std::fabs( constant_asym_z ) >= settings.cont_constant_max_asym_z)
-                                  || (roi_continuum_counts >= settings.cont_constant_max_counts);
-
-    // One evidence-based choice among the forms the gates allow, fit over the whole ROI.  The
-    // gates say what is PHYSICALLY admissible (a step riser comes from the dominant peak's own
-    // scattered photons, so it needs a dominant peak and a downward step; curvature needs a ROI
-    // wide enough to show it); the fit says which admissible form the data actually support.
-    // The step decision is the gates'; only the polynomial ORDER of a NON-step ROI is decided by
-    // evidence, and only for ROIs wide enough and well-populated enough to show curvature (see
-    // quad_min_width_fwhm / quad_min_continuum_counts).  Offering the whole-ROI comparison to every
-    // ROI, or letting it choose the step form as well, was tried and rejected: it picks curvature
-    // where the reference does not, at every AICc penalty from 2 to 25.  Many of the reference's
-    // quadratic/cubic ROIs are crowded low-energy x-ray regions this planner covers with a step
-    // instead - a different description of the same shape, and the fitted continuum tracks the
-    // data there (see the review plots for Np237 90-120 keV).
-    // Curvature of the peak-free (SNIP) continuum across the ROI: the sagitta of three windows,
-    // middle minus the mean of the two edges, against their Poisson noise.  This is the "is the ROI
-    // sitting on the crest of the hump" test, and it does not care how the peaks are modelled.
-    // Thirds of the ROI, so every continuum count is used: for a straight continuum the middle
-    // third holds exactly the mean of the outer two, whatever the slope, so the difference is
-    // curvature and nothing else.  The noise is Poisson on the CONTINUUM counts (the data counts
-    // would be dominated by the peaks the SNIP has already removed).
-    double curvature_z = 0.0;
-    if( global_ok && (settings.quad_min_curvature_z > 0.0) )
-    {
-      const double third = (comp.upper - comp.lower) / 3.0;
-      const double lo_i = global->integral( comp.lower, comp.lower + third );
-      const double mid_i = global->integral( comp.lower + third, comp.upper - third );
-      const double hi_i = global->integral( comp.upper - third, comp.upper );
-      const double var = mid_i + 0.25*(lo_i + hi_i);
-      if( (third > 0.0) && (var > 0.0) )
-        curvature_z = (mid_i - 0.5*(lo_i + hi_i)) / std::sqrt( std::max( 1.0, var ) );
-    }
-    const bool wide_and_populated = (settings.quad_min_width_fwhm > 0.0)
-       && (width_fwhm >= settings.quad_min_width_fwhm)
-       && (settings.quad_min_continuum_counts > 0.0)
-       && (roi_continuum_counts >= settings.quad_min_continuum_counts);
-    const bool curved = (settings.quad_min_curvature_z > 0.0)
-                        && (std::fabs( curvature_z ) >= settings.quad_min_curvature_z);
-
-    if( wide_and_populated )
-    {
-      char curve_dbg[80];
-      snprintf( curve_dbg, sizeof(curve_dbg), "; SNIP curvature z %.1f", curvature_z );
-      cont_why += curve_dbg;
-    }
-    comp.type = is_step ? PeakContinuum::OffsetType::FlatStepCDF : PeakContinuum::OffsetType::Linear;
-    if( is_step && wide_and_populated && curved )
-    {
-      // A flat-sided step cannot follow the broad convex shoulder a scintillator spectrum carries
-      // below a few hundred keV: given only a step, the fit hangs a comb of Gaussians on the hump
-      // instead (an Ac225 20-280 keV ROI was modelled by eleven of them, with the continuum running
-      // straight underneath).  A step with an independent slope each side can rise into the step
-      // and fall after it, which is the shape the data actually has.
-      comp.type = PeakContinuum::OffsetType::BiLinearStepCDF;
-      cont_why += " -> sloped step";
-    }
-    if( !is_step && !slope_measurable )
-    {
-      comp.type = PeakContinuum::OffsetType::Constant;
-      cont_why += "; sidebands agree (asym z " + std::to_string(constant_asym_z).substr(0,5) + ") on "
-                  + std::to_string(static_cast<long long>(roi_continuum_counts)) + " continuum counts -> constant";
-    }
-    if( !is_step && slope_measurable && wide_and_populated )
-    {
-      std::string order_note;
-      const PeakContinuum::OffsetType by_fit = select_polynomial_order_by_roi_fit( foreground,
-          comp.lower, comp.upper, cl.energies, cl.amps, fwhm_at, settings.cont_order_aicc_penalty, &order_note );
-      comp.type = ((by_fit == PeakContinuum::OffsetType::Quadratic) || curved)
-                  ? PeakContinuum::OffsetType::Quadratic : PeakContinuum::OffsetType::Linear;
-      char order_extra[96];
-      snprintf( order_extra, sizeof(order_extra), ", %lld continuum counts, SNIP curvature z %.1f",
-                static_cast<long long>(roi_continuum_counts), curvature_z );
-      cont_why += "; order test (" + order_note + order_extra + ") -> " + PeakContinuum::offset_type_str( comp.type );
-    }
+    comp.type = detail::choose_continuum_type( foreground, comp.lower, comp.upper, cl.energies, cl.amps, fwhm,
+                                               fwhm_at, step, settings, cont_why );
 
     RelActCalcAuto::RoiRange roi;
     roi.lower_energy = comp.lower;
@@ -22672,6 +22796,35 @@ double class_shape_fwhm( const PeakFitUtils::CoarseResolutionType det_type, cons
   }//switch( det_type )
   return PeakFitUtils::nai_fwhm_fcn( e );
 }//class_shape_fwhm
+
+
+void class_fwhm_scale_range( const PeakFitUtils::CoarseResolutionType det_type,
+                             const std::shared_ptr<const SpecUtils::Measurement> &foreground,
+                             const double energy,
+                             double &lower_scale,
+                             double &upper_scale )
+{
+  lower_scale = 0.0;
+  upper_scale = std::numeric_limits<double>::infinity();
+
+  const double g = class_shape_fwhm( det_type, energy );
+  if( !std::isfinite( g ) || !(g > 0.0) )
+    return;
+
+  float min_sigma = 0.0f, max_sigma = 0.0f;
+  expected_peak_width_limits( static_cast<float>(energy), det_type, foreground, min_sigma, max_sigma );
+  if( (min_sigma > 0.0f) && (max_sigma >= min_sigma) )
+  {
+    lower_scale = PhysicalUnits::fwhm_nsigma * min_sigma / g;
+    upper_scale = PhysicalUnits::fwhm_nsigma * max_sigma / g;
+  }
+
+  if( det_type == PeakFitUtils::CoarseResolutionType::Low )
+  {
+    lower_scale = std::max( lower_scale, sm_nai_class_scale_min );
+    upper_scale = std::max( lower_scale, std::min( upper_scale, sm_nai_class_scale_max ) );
+  }
+}//class_fwhm_scale_range(...)
 
 
 namespace

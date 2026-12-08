@@ -52,6 +52,14 @@ namespace SpecUtils
 class DetectorPeakResponse;
 
 
+/** Temporary escape hatch: when 1, `PeakFitDetPrefs::m_legacy_roi_rules` lets a user keep the ROI extent,
+ join, and continuum rules peaks were fit with before they were unified with fit-peaks-for-sources (see
+ `PeakRoiPolicy`).  Expected to be set to 0 before the unified rules are released, and then removed along
+ with the legacy code paths; with it 0 the setting is still read from files (and ignored).
+ */
+#define ALLOW_USE_LEGACY_ROI_CONTINUUM_RULES 1
+
+
 /** Holds coarse detector resolution type, default peak skew type, and optional
  fixed skew parameters for peak fitting.
 
@@ -130,6 +138,19 @@ struct PeakFitDetPrefs
 
   LoadingSource m_source;
 
+#if( ALLOW_USE_LEGACY_ROI_CONTINUUM_RULES )
+  /** Fit new ROIs with the rules used before `PeakRoiPolicy` (a double-click's ROI from the 2nd
+   derivative / channel walk, joined by overlap, Linear or Quadratic continuum by peak count) instead of
+   the policy shared with fit-peaks-for-sources.  Default false.  Use `legacy_roi_rules(...)` to test it.
+   */
+  bool m_legacy_roi_rules;
+#endif
+
+  /** Whether `prefs` asks for the pre-`PeakRoiPolicy` ROI rules (see `m_legacy_roi_rules`); always false
+   when ALLOW_USE_LEGACY_ROI_CONTINUUM_RULES is 0, or `prefs` is null. */
+  static bool legacy_roi_rules( const PeakFitDetPrefs *prefs );
+  static bool legacy_roi_rules( const std::shared_ptr<const PeakFitDetPrefs> &prefs );
+
 
   PeakFitDetPrefs();
 
@@ -168,7 +189,7 @@ struct PeakFitDetPrefs
   // -- XML serialization --
 
   static const int sm_xmlSerializationMajorVersion; // = 0
-  static const int sm_xmlSerializationMinorVersion; // = 0
+  static const int sm_xmlSerializationMinorVersion; // = 1 (1 added the optional LegacyRoiRules)
 
   /** Appends a `<PeakFitDetPrefs>` child node to `parent_node`. */
   void toXml( ::rapidxml::xml_node<char> *parent_node,
@@ -182,7 +203,8 @@ struct PeakFitDetPrefs
 
   /** Returns "&"-separated key=value pairs for embedding in a URL query string.
    Returns empty string if all defaults.
-   Keys: DT (det type), SK (skew type), LS0..LS5 / US0..US5 (skew params).
+   Keys: DT (det type), SK (skew type), LS0..LS5 / US0..US5 (skew params), FM (FWHM method, if not
+   Normal), LR (legacy ROI rules, if set).
    */
   std::string toUrlQueryParts() const;
 

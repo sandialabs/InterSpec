@@ -13,6 +13,8 @@
   <message id="pfdpg-skew-type-label">歪みタイプ</message>
   <message id="pfdpg-skew-params-label">歪みパラメータ</message>
   <message id="pfdpg-roi-indep-skew">ROI独立歪み</message>
+  <message id="pfdpg-legacy-roi-rules">従来のROI規則</message>
+  <message id="pfdpg-tt-legacy-roi-rules">「核種のピークをフィット」と共通化される前の、ROI範囲・ROI結合・連続成分の規則を、クリック・検索・追加したピークに使用します。</message>
   <message id="pfdpg-source-label">取得元: </message>
 
   <!-- Detector type combo box items -->

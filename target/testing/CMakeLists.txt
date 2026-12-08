@@ -346,6 +346,13 @@ add_test( NAME TPeakDists
   WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
 )
 
+add_executable( test_PeakRoiPolicy test_PeakRoiPolicy.cpp )
+target_link_libraries( test_PeakRoiPolicy PRIVATE InterSpecLib )
+add_test( NAME TPeakRoiPolicy
+  COMMAND $<TARGET_FILE:test_PeakRoiPolicy> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
+
 add_executable( test_CrystalBall_CZT_fit test_CrystalBall_CZT_fit.cpp )
 target_link_libraries( test_CrystalBall_CZT_fit PRIVATE InterSpecLib )
 add_test( NAME TCrystalBall_CZT_fit

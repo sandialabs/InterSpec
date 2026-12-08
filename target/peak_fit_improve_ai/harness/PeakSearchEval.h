@@ -51,6 +51,8 @@ struct SearchEvalSettings
   PeakFitUtils::CoarseResolutionType det_type;
   /** Also search each problem's background spectrum and run background-peak recovery. */
   bool recovery = true;
+  /** Set `PeakFitDetPrefs::m_legacy_roi_rules` (the pre-PeakRoiPolicy ROI rules). */
+  bool legacy_roi_rules = false;
   bool plot_data = true;
   /** Score the search's own (chi2) decision fits, not its peaks as reported (sparse ROIs refit by
    `ExperimentalAutomatedPeakSearch::refit_sparse_rois`). */

@@ -3755,6 +3755,7 @@ void fit_peak_for_user_click_LM( PeakShrdVec &results,
                              const double area0,
                              const float roiLowerEnergy,
                              const float roiUpperEnergy,
+                             const PeakContinuum::OffsetType offset_type,
                              const std::shared_ptr<const PeakFitDetPrefs> &fitPrefs,
                              const std::shared_ptr<const DetectorPeakResponse> &drf,
                              std::shared_ptr<const std::atomic<bool>> cancel_flag )
@@ -3810,18 +3811,6 @@ void fit_peak_for_user_click_LM( PeakShrdVec &results,
       break;
     }
   }//if( fitPrefs )
-
-  const bool isHPGe = (det_type == PeakFitUtils::CoarseResolutionType::High);
-
-  //The below should probably go off the number of bins in the ROI
-  const size_t num_fit_peaks = coFitPeaksInput.size() + 1;
-  PeakContinuum::OffsetType offset_type = (num_fit_peaks < (isHPGe ? 3 : 2)) ? PeakContinuum::Linear : PeakContinuum::Quadratic;
-
-  // TODO: remove isHPGe usage above and use det_type directly
-
-  if( coFitPeaks.size() )
-    offset_type = std::max( offset_type, coFitPeaks[0]->continuum()->type() );
-
 
   // Make sure all initial peaks share a continuum
   if( coFitPeaks.size() )

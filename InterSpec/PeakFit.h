@@ -31,6 +31,7 @@
 #include <atomic>
 #include <memory>
 #include <vector>
+#include <optional>
 #include <functional>
 
 #include "InterSpec/PeakDef.h"
@@ -246,6 +247,20 @@ void secondDerivativePeakCanidates( const std::shared_ptr<const SpecUtils::Measu
                                     size_t end_channel,
                                     std::vector< std::tuple<float,float,float> > &results );
 
+/** The sigma (keV) of the peak behind a #secondDerivativePeakCanidates candidate, with the smoothing taken
+ out: a candidate's sigma is half the distance between the zero crossings of the smoothed second
+ derivative, which for a peak narrow compared to the smoothing window sit near the window's own (about
+ 0.6 window half-widths) whatever the peak's width.  Inverts the filter's response to a noise-free
+ Gaussian.  Returns 0 when the candidate is no wider than a narrow peak would look (its width cannot be
+ recovered).  `start_channel` is the one the candidates were found from (it decides the smoothing window
+ at low energies).
+ */
+double secondDerivativeCandidateSigma( const std::shared_ptr<const SpecUtils::Measurement> &data,
+                                       const std::shared_ptr<const PeakFitDetPrefs> &fitPrefs,
+                                       const size_t start_channel,
+                                       const double mean,
+                                       const double candidate_sigma );
+
 
 //combine_peaks_to_roi: throws exception on error
 void combine_peaks_to_roi( PeakShrdVec &coFitPeaks,
@@ -266,13 +281,18 @@ bool check_lowres_single_peak_fit( const std::shared_ptr<const PeakDef> peak,
                                   const bool automated,
                                   std::string *reject_reason = nullptr );
 
+/** Starting estimates for a peak the user clicked at `x`: from the second-derivative candidate near the
+ click, if there is one (`found_candidate`, if given, says so), else placeholders (`mean0` = `x`, `area0`
+ = 100).
+ */
 void get_candidate_peak_estimates_for_user_click(
                                                  double &sigma0, double &mean0, double &area0,
                                                  const double x,
                                                  const double pixelPerKev,
                                                  const std::shared_ptr<const SpecUtils::Measurement> &dataH,
                                                  std::shared_ptr<const PeakFitDetPrefs> fitPrefs,
-                                                 const PeakShrdVec &inpeaks );
+                                                 const PeakShrdVec &inpeaks,
+                                                 bool *found_candidate = nullptr );
 
 //searchForPeakFromUser: looks for a peak near x.  The returned pair contains
 //  peaks that should be added (in .first) and peaks that should be removed
@@ -362,6 +382,11 @@ enum MultiPeakInitialGuessMethod
 /** Method to simultaneously fit for 'nPeaks' in the  the range x0 to x1.
  Used when you right-click on a ROI and ask to add a peak, as well as when the user is dragging a ROI-edge on the spectrum.
  
+ The continuum is `continuum_type` if given; otherwise the ROI policy's for the range and the initial
+ peaks (see `PeakRoiPolicy::choose_continuum`), or, with the legacy ROI rules (see
+ `PeakFitDetPrefs::m_legacy_roi_rules`), the input peaks' type, or Linear (Quadratic for more than three
+ peaks over more than 20 channels).
+ 
  Answer will be empty if failed to fit.
  */
 void findPeaksInUserRange( double x0, double x1, int nPeaks,
@@ -370,7 +395,8 @@ void findPeaksInUserRange( double x0, double x1, int nPeaks,
                           std::shared_ptr<const DetectorPeakResponse> detector,
                           std::shared_ptr<const PeakFitDetPrefs> fitPrefs,
                           std::vector<std::shared_ptr<PeakDef> > &answer,
-                          double &chi2 );
+                          double &chi2,
+                          const std::optional<PeakContinuum::OffsetType> continuum_type = std::nullopt );
 
 
 //nsigma is number of sigma away from mean of gaussian being tested to

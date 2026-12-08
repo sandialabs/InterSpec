@@ -46,7 +46,7 @@
 using namespace std;
 
 const int PeakFitDetPrefs::sm_xmlSerializationMajorVersion = 0;
-const int PeakFitDetPrefs::sm_xmlSerializationMinorVersion = 0;
+const int PeakFitDetPrefs::sm_xmlSerializationMinorVersion = 1;
 
 
 PeakFitDetPrefs::PeakFitDetPrefs()
@@ -57,7 +57,27 @@ PeakFitDetPrefs::PeakFitDetPrefs()
   , m_roi_independent_skew( false )
   , m_fwhm_method( FwhmMethod::Normal )
   , m_source( LoadingSource::Default )
+#if( ALLOW_USE_LEGACY_ROI_CONTINUUM_RULES )
+  , m_legacy_roi_rules( false )
+#endif
 {
+}
+
+
+bool PeakFitDetPrefs::legacy_roi_rules( const PeakFitDetPrefs *prefs )
+{
+#if( ALLOW_USE_LEGACY_ROI_CONTINUUM_RULES )
+  return prefs && prefs->m_legacy_roi_rules;
+#else
+  (void)prefs;
+  return false;
+#endif
+}
+
+
+bool PeakFitDetPrefs::legacy_roi_rules( const std::shared_ptr<const PeakFitDetPrefs> &prefs )
+{
+  return legacy_roi_rules( prefs.get() );
 }
 
 
@@ -73,6 +93,10 @@ bool PeakFitDetPrefs::operator==( const PeakFitDetPrefs &rhs ) const
     return false;
   if( m_fwhm_method != rhs.m_fwhm_method )
     return false;
+#if( ALLOW_USE_LEGACY_ROI_CONTINUUM_RULES )
+  if( m_legacy_roi_rules != rhs.m_legacy_roi_rules )
+    return false;
+#endif
 
   for( int i = 0; i < 6; ++i )
   {
@@ -242,6 +266,10 @@ void PeakFitDetPrefs::toXml( ::rapidxml::xml_node<char> *parent_node,
   XmlUtils::append_bool_node( base_node, "RoiIndepSkew", m_roi_independent_skew );
   XmlUtils::append_string_node( base_node, "FwhmMethod", to_str( m_fwhm_method ) );
   XmlUtils::append_string_node( base_node, "Source", to_str( m_source ) );
+#if( ALLOW_USE_LEGACY_ROI_CONTINUUM_RULES )
+  if( m_legacy_roi_rules )
+    XmlUtils::append_bool_node( base_node, "LegacyRoiRules", m_legacy_roi_rules );
+#endif
 }//toXml
 
 
@@ -309,8 +337,10 @@ void PeakFitDetPrefs::fromXml( const ::rapidxml::xml_node<char> *node )
   // ROI-independent skew (default true for backward compatibility)
   const rapidxml::xml_node<char> *roi_indep_node = node->first_node( "RoiIndepSkew" );
   if( roi_indep_node && roi_indep_node->value_size() )
-    m_roi_independent_skew = (string( roi_indep_node->value(), roi_indep_node->value_size() ) == "1");
-  else
+  {
+    const string roi_indep_str( roi_indep_node->value(), roi_indep_node->value_size() );
+    m_roi_independent_skew = ((roi_indep_str == "1") || SpecUtils::iequals_ascii( roi_indep_str, "true" ));
+  }else
     m_roi_independent_skew = true;
 
   // When ROI-independent, fixed skew values don't apply — clear them
@@ -333,6 +363,17 @@ void PeakFitDetPrefs::fromXml( const ::rapidxml::xml_node<char> *node )
 
   const string source_str = XmlUtils::get_string_node_value( node, "Source" );
   m_source = loading_source_from_str( source_str );
+
+  // Optional (added in version 0.1); read even when it is not compiled in, so files still load.
+  const rapidxml::xml_node<char> *legacy_node = node->first_node( "LegacyRoiRules" );
+  const string legacy_str = (legacy_node && legacy_node->value_size())
+                            ? string( legacy_node->value(), legacy_node->value_size() ) : string();
+  const bool legacy_roi_rules = ((legacy_str == "1") || SpecUtils::iequals_ascii( legacy_str, "true" ));
+#if( ALLOW_USE_LEGACY_ROI_CONTINUUM_RULES )
+  m_legacy_roi_rules = legacy_roi_rules;
+#else
+  (void)legacy_roi_rules;
+#endif
 }//fromXml
 
 
@@ -353,6 +394,11 @@ string PeakFitDetPrefs::toUrlQueryParts() const
     result += "&FM=";
     result += to_str( m_fwhm_method );
   }
+
+#if( ALLOW_USE_LEGACY_ROI_CONTINUUM_RULES )
+  if( m_legacy_roi_rules )
+    result += "&LR=1";
+#endif
 
   // Skew parameters - only include if set
   static const char * const lower_keys[] = { "LS0", "LS1", "LS2", "LS3", "LS4", "LS5" };
@@ -440,6 +486,14 @@ void PeakFitDetPrefs::fromUrlQueryParts( const map<string,string> &parts )
     else
       m_fwhm_method = FwhmMethod::Normal;
   }
+
+  // Legacy ROI rules (optional, defaults to false; accepted, and ignored, when not compiled in)
+#if( ALLOW_USE_LEGACY_ROI_CONTINUUM_RULES )
+  {
+    const auto it = parts.find( "LR" );
+    m_legacy_roi_rules = ((it != parts.end()) && ((it->second == "1") || SpecUtils::iequals_ascii( it->second, "true" )));
+  }
+#endif
 
   // Source defaults to Default for URL-loaded prefs
   m_source = LoadingSource::Default;
