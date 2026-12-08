@@ -14184,9 +14184,9 @@ std::vector<RelActCalcAuto::RoiRange> merge_rois(
 {
   // The width cap, core half-width and line-matching tolerance of the stage being merged (the
   // manual rel-eff stage used to be merged with the auto-stage values regardless).
-  const double max_fwhm_width = manual_stage ? config.manual_rel_eff_sol_max_fwhm : max_fwhm_width;
-  const double core_num_fwhm = manual_stage ? config.manual_roi_core_num_fwhm : core_num_fwhm;
-  const double cluster_num_sigma = manual_stage ? config.manual_eff_cluster_num_sigma : cluster_num_sigma;
+  const double max_fwhm_width = manual_stage ? config.manual_rel_eff_sol_max_fwhm : config.auto_rel_eff_sol_max_fwhm;
+  const double core_num_fwhm = manual_stage ? config.manual_roi_core_num_fwhm : config.auto_roi_core_num_fwhm;
+  const double cluster_num_sigma = manual_stage ? config.manual_eff_cluster_num_sigma : config.auto_rel_eff_cluster_num_sigma;
 
   // Sort by lower_energy for merging
   std::sort( initial_rois.begin(), initial_rois.end(), [](const InitialRoi &a, const InitialRoi &b){
@@ -14383,8 +14383,11 @@ std::vector<RelActCalcAuto::RoiRange> merge_rois(
     const double last_mid = 0.5 * (last.lower_energy + last.upper_energy);
     const double current_mid = 0.5 * (current.roi.lower_energy + current.roi.upper_energy);
     const double mid_dist = (fabs(current_mid - last_mid) < 0.1) ? 0.5 : ((mid_energy - last_mid) / (current_mid - last_mid));
-    const double mid_fwhm = last_fwhm + mid_dist*(current.fwhm - last_fwhm);
-    assert( ((mid_fwhm >= current.fwhm) && (mid_fwhm <= last_fwhm)) || ((mid_fwhm <= current.fwhm) && (mid_fwhm >= last_fwhm)) );
+    // Interpolate, never extrapolate: after a split, `last` can start above `current` (whose lower edge
+    //  is below the split point), putting `mid_dist` outside [0,1].
+    const double mid_fwhm = std::clamp( last_fwhm + mid_dist*(current.fwhm - last_fwhm),
+                                        std::min( last_fwhm, current.fwhm ),
+                                        std::max( last_fwhm, current.fwhm ) );
     //const double mid_fwhm = DetectorPeakResponse::peakResolutionFWHM(
     //  static_cast<float>(mid_energy), fwhmFnctnlForm, fwhm_coefficients );
 

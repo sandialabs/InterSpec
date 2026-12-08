@@ -3264,7 +3264,7 @@ struct PeakFitDiffCostFunction
 
       assert( pars[fit_sigma_idx] >= *lower_bounds[fit_sigma_idx] );
       assert( pars[fit_sigma_idx] <= *upper_bounds[fit_sigma_idx] );
-      assert( all_widths_fixed || (lower_bounds[fit_sigma_idx].has_value()
+      assert( all_widths_fixed || any_peak_fixed_narrow || (lower_bounds[fit_sigma_idx].has_value()
               && (lower_bounds[fit_sigma_idx].value() >= 0.525*(avrg_bin_width/roi.max_initial_sigma))) );
 
       if( num_sigmas_fit > 1 )
