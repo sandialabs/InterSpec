@@ -260,6 +260,14 @@
   <message id="app-mi-view-compact-x">কমপ্যাক্ট X-অক্ষ</message>
   <message id="app-mi-view-normal-x">স্বাভাবিক X-অক্ষ</message>
   <message id="app-mi-view-show-leg">স্পেকট্রাম লেজেন্ড দেখান</message>
+  <message id="app-mi-view-leg-titles">লেজেন্ড: স্পেকট্রাম শিরোনাম দেখান</message>
+  <message id="app-mi-view-leg-types">লেজেন্ড: ফোরগ্রাউন্ড/ব্যাকগ্রাউন্ড দেখান</message>
+  <message id="app-mi-view-leg-compact">কমপ্যাক্ট লেজেন্ড</message>
+  <message id="app-mi-view-leg-full">বিস্তারিত লেজেন্ড</message>
+  <message id="legend-tt-title">শিরোনাম: {1}</message>
+  <message id="legend-tt-file">ফাইল: {1}</message>
+  <message id="legend-tt-samples">নমুনা: {1}</message>
+  <message id="legend-tt-dets">ডিটেক্টর: {1}</message>
   <message id="app-mi-view-show-slider">শক্তি স্লাইডার দেখান</message>
   <message id="app-mi-view-hide-slider">শক্তি স্লাইডার লুকান</message>
   <message id="app-mi-view-show-scaler">Y-অক্ষ স্কেলার দেখান</message>

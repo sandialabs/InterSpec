@@ -98,6 +98,12 @@ protected:
    */
   void userChangedValue();
 
+#if( ALLOW_USE_LEGACY_ROI_CONTINUUM_RULES )
+  /** The legacy-ROI-rules box changed: sets that flag on the foreground's prefs, keeping the rest
+   (their source included), and the user preference newly loaded spectra follow. */
+  void userChangedLegacyRoiRules();
+#endif
+
   /** Updates all controls from the current foreground SpecMeas prefs.
    Sets m_programmaticUpdate to suppress undo/redo registration.
    */
@@ -133,6 +139,11 @@ protected:
 
   /** Checkbox for ROI-independent skew. */
   Wt::WCheckBox *m_roiIndepCb;
+
+#if( ALLOW_USE_LEGACY_ROI_CONTINUUM_RULES )
+  /** Checkbox for `PeakFitDetPrefs::m_legacy_roi_rules` (temporary; see that member). */
+  Wt::WCheckBox *m_legacyRoiCb;
+#endif
 
   /** Link to open the fit skew parameters dialog. */
   Wt::WText *m_fitSkewLink;

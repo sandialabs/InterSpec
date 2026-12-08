@@ -3,6 +3,8 @@
   <!-- ss- is short for ShieldingSelect
   -->
   <message id="ss-tt-shield-type-toggle">材料と汎用遮蔽の切り替え</message>
+  <message id="ss-tt-shield-type-material">材料遮蔽（材料データベースから選択）- クリックすると特定の材料を使用します。</message>
+  <message id="ss-tt-shield-type-generic">汎用遮蔽（実効原子番号 + 面密度）- クリックすると汎用的に指定します。</message>
   <message id="ss-tt-material-name">
     ここには事前定義された材料または元素の名前を入力できます
     （フォームテキストをクリアし、フォーム右の矢印をクリックして
@@ -47,6 +49,7 @@
   <message id="ss-consists-of-mass-frac">構成（質量分率、元素）</message>
   <message id="ss-err-invalid-material">{1}は無効な材料です</message>
   <message id="ss-invalid-mat">無効材料</message>
+  <message id="ss-tt-density">クリックすると材料の密度（g/cm<sup>3</sup>）を編集できます。計算に使用される値がデフォルトの {1} g/cm<sup>3</sup> と異なる場合は斜体で表示されます。空欄にするとデフォルトに戻ります。</message>
   <message id="ss-src-mass-frac-label">{1}の質量分率:</message>
   <message id="ss-non-src-frac">非線源分率</message>
   <message id="ss-add-shield-before">前に遮蔽追加</message>

@@ -51,6 +51,8 @@
 #include "InterSpec/PeakDists.h"
 #include "InterSpec/PeakFitLM.h"
 #include "InterSpec/PeakFitUtils.h"
+#include "InterSpec/PeakRoiPolicy.h"
+#include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/PeakFitDetPrefs.h"
 #include "InterSpec/DetectionLimitCalc.h"
 #include "SpecUtils/EnergyCalibration.h"
@@ -1342,13 +1344,30 @@ std::vector< std::vector<PeakDef> > causilyDisconnectedPeaks( const double x0,
 
 
 
+/** Whether the user fixed a ROI's continuum: External, or a parameter that is not fit for. */
+static bool continuum_is_fixed( const PeakContinuum &continuum )
+{
+  if( continuum.type() == PeakContinuum::External )
+    return true;
+
+  for( const bool fit_for : continuum.fitForParameter() )
+  {
+    if( !fit_for )
+      return true;
+  }
+
+  return false;
+}//continuum_is_fixed(...)
+
+
 void findPeaksInUserRange( double x0, double x1, int nPeaks,
                           MultiPeakInitialGuessMethod method,
                           std::shared_ptr<const Measurement> dataH,
                           std::shared_ptr<const DetectorPeakResponse> detector,
                           std::shared_ptr<const PeakFitDetPrefs> fitPrefs,
                           vector<std::shared_ptr<PeakDef> > &answer,
-                          double &chi2 )
+                          double &chi2,
+                          const std::optional<PeakContinuum::OffsetType> continuum_type )
 {
   assert( fitPrefs );
   const PeakFitUtils::CoarseResolutionType det_type
@@ -1378,11 +1397,17 @@ void findPeaksInUserRange( double x0, double x1, int nPeaks,
     intputSharesContinuum &= (answer[i]->continuum()==answer[0]->continuum());
   
   
+  // Without `continuum_type`, the continuum type is the ROI policy's, chosen below from the initial
+  //  peaks (the starting continuum area is a straight line's either way); or, with the legacy ROI rules
+  //  (see PeakFitDetPrefs::m_legacy_roi_rules), the input peaks' or, by the number of peaks, Linear or
+  //  Quadratic.
+  const bool legacy_rules = !continuum_type.has_value() && PeakFitDetPrefs::legacy_roi_rules( fitPrefs );
+
   const size_t nSideBinsToAverage = 3;
   PeakContinuum::OffsetType offsetType = PeakContinuum::Linear;
-  if( intputSharesContinuum && !answer.empty() )
+  if( legacy_rules && intputSharesContinuum && !answer.empty() )
     offsetType = answer[0]->continuum()->type();
-  else if( nPeaks > 3 && (end_channel - start_channel) > 20 )  //20 is a WAG
+  else if( legacy_rules && nPeaks > 3 && (end_channel - start_channel) > 20 )  //20 is a WAG
     offsetType = PeakContinuum::Quadratic;
   
   double p0, p1;
@@ -1512,6 +1537,19 @@ void findPeaksInUserRange( double x0, double x1, int nPeaks,
   }//switch( method )
   
   assert( shared_continuum );
+  
+  if( continuum_type.has_value() )
+  {
+    offsetType = *continuum_type;
+  }else if( !legacy_rules && (method == FromInputPeaks) && continuum_is_fixed( *shared_continuum ) )
+  {
+    offsetType = shared_continuum->type();  // a continuum the user fixed keeps its type
+  }else if( !legacy_rules && !inpeaks.empty() )
+  {
+    const shared_ptr<const PeakDef> &ref_peak = inpeaks[inpeaks.size() / 2];
+    const PeakRoiPolicy policy( dataH, fitPrefs, detector, ref_peak->mean(), ref_peak->fwhm() );
+    offsetType = policy.choose_continuum( x0, x1, PeakRoiPolicy::lines_for( inpeaks ) );
+  }
   
   shared_continuum->setRange( x0, x1 );
   shared_continuum->setType( offsetType );
@@ -2829,6 +2867,23 @@ void expected_peak_width_limits( const float energy,
 
 
 
+/** Whether the data within +-1 sigma of `mean0` average so few counts per channel that the low-resolution
+ acceptance checks should treat the peak as in a low-statistics region. */
+static bool is_low_stat_region( const std::shared_ptr<const Measurement> &dataH,
+                                const double mean0, const double sigma0 )
+{
+  const double low_res_avrg_min_uncert_lowstat = 0.15;
+
+  const size_t lchannel = dataH->find_gamma_channel( mean0-sigma0 );
+  const size_t rchannel = dataH->find_gamma_channel( mean0+sigma0 );
+  const double ndata = dataH->gamma_channels_sum( lchannel, rchannel );
+  const double ndata_per_channel = ndata / (rchannel - lchannel + 1);
+  const double avrg_uncert = 1.0 / sqrt(ndata_per_channel);
+
+  return (avrg_uncert >= low_res_avrg_min_uncert_lowstat);
+}//is_low_stat_region(...)
+
+
 //combine_peaks_to_roi: throws exception on error
 void combine_peaks_to_roi( PeakShrdVec &coFitPeaks,
                           double &roiLower,
@@ -2844,7 +2899,6 @@ void combine_peaks_to_roi( PeakShrdVec &coFitPeaks,
 {
   typedef std::shared_ptr<const PeakDef> PeakDefShrdPtr;
   
-  const double low_res_avrg_min_uncert_lowstat = 0.15;
   const double lowres_overlap_min_frac_to_combine = 0.2;
   const double lowres_nsigma_apart_to_combine = 5.0;
   const double lowres_max_nsigma_apart_to_combine = 10.0;
@@ -2870,17 +2924,10 @@ void combine_peaks_to_roi( PeakShrdVec &coFitPeaks,
     roiLower = roiLowerFeature;
     roiUpper = roiUpperFeature;
 
-    
-    const size_t lchannel = dataH->find_gamma_channel( mean0-sigma0 );
-    const size_t rchannel = dataH->find_gamma_channel( mean0+sigma0 );
-    const double ndata = dataH->gamma_channels_sum( lchannel, rchannel );
-    const double ndata_per_channel = ndata / (rchannel - lchannel + 1);
-    const double avrg_uncert = 1.0 / sqrt(ndata_per_channel);
-    
-    lowstatregion = (avrg_uncert >= low_res_avrg_min_uncert_lowstat);
+    lowstatregion = is_low_stat_region( dataH, mean0, sigma0 );
     
 #if( PRINT_DEBUG_INFO_FOR_PEAK_SEARCH_FIT_LEVEL > 0 )
-    DebugLog(cout) << "avrg_uncert=" << avrg_uncert << "\n"
+    DebugLog(cout) << "lowstatregion=" << lowstatregion << "\n"
                    << "Goes to roiLower=" << roiLower << ", roiUpper=" << roiUpper << "\n";
 #endif
 
@@ -3091,9 +3138,13 @@ void get_candidate_peak_estimates_for_user_click(
                                  const double pixelPerKev,
                                  const std::shared_ptr<const Measurement> &dataH,
                                  std::shared_ptr<const PeakFitDetPrefs> fitPrefs,
-                                 const PeakShrdVec &inpeaks )
+                                 const PeakShrdVec &inpeaks,
+                                 bool *found_candidate )
 {
   assert( fitPrefs );
+  if( found_candidate )
+    *found_candidate = false;
+  
   const PeakFitUtils::CoarseResolutionType det_type
     = PeakFitUtils::effective_det_type( fitPrefs, dataH, nullptr );
   const bool isHPGe = (det_type == PeakFitUtils::CoarseResolutionType::High);
@@ -3248,6 +3299,8 @@ void get_candidate_peak_estimates_for_user_click(
         sigma0 = peak.sigma();
         mean0 = peak.mean();
         area0 = peak.amplitude();
+        if( found_candidate )
+          *found_candidate = true;
       }//if( pixelDelta < pixelUncert )
 #if( PRINT_DEBUG_INFO_FOR_PEAK_SEARCH_FIT_LEVEL > 0 )
       else
@@ -4549,6 +4602,295 @@ bool check_highres_single_peak_fit( const std::shared_ptr<const PeakDef> peak,
 
 
 
+/** The continuum type the pre-`PeakRoiPolicy` rules fit a clicked peak with: Linear for one peak (two on
+ HPGe), else Quadratic, and never below the order of the ROI it joins (see
+ `PeakFitDetPrefs::m_legacy_roi_rules`). */
+static PeakContinuum::OffsetType legacy_user_click_continuum_type( const PeakShrdVec &coFitPeaks, const bool isHPGe )
+{
+  const size_t num_fit_peaks = coFitPeaks.size() + 1;
+  PeakContinuum::OffsetType offset_type = (num_fit_peaks < (isHPGe ? 3 : 2)) ? PeakContinuum::Linear
+                                                                             : PeakContinuum::Quadratic;
+  if( coFitPeaks.size() )
+    offset_type = std::max( offset_type, coFitPeaks[0]->continuum()->type() );
+  return offset_type;
+}//legacy_user_click_continuum_type(...)
+
+
+/** The ROI for a peak the user clicked at `x` (estimated at `mean0` with `area0` counts), by the ROI
+ policy shared with fit-peaks-for-sources.  A click inside an existing ROI's range, or near enough to an
+ existing ROI to share its continuum (`PeakRoiPolicy::should_join`), fits the peak together with that ROI's
+ peaks (`coFitPeaks`) over at least the ROI's range; a peak joins two ROIs (merging them) only if neither
+ has a continuum the user fixed and all would share one continuum, else it joins the nearer.  Otherwise
+ the peak gets a ROI of its own, clear of the neighbouring ROIs - or joins the nearest one, if they leave
+ it no room (`forced_join`, if given, says so).  With `allow_join` false - the retry after the joint fit
+ failed - the peak only ever gets a ROI of its own, which may then overlap a neighbouring ROI that leaves
+ it no room (it stays clear of that ROI's peaks).  The continuum type is the policy's, except a joined
+ ROI whose continuum the user fixed keeps it.
+
+ Returns false when no ROI could be formed.
+ */
+static bool choose_user_click_roi( PeakRoiPolicy &policy,
+                                   const double x,
+                                   const double mean0,
+                                   const double area0,
+                                   const PeakShrdVec &inpeaks,
+                                   const std::shared_ptr<const std::deque<shared_ptr<const PeakDef>>> &auto_search_peaks,
+                                   const bool allow_join,
+                                   const double cover_lower,
+                                   const double cover_upper,
+                                   PeakShrdVec &coFitPeaks,
+                                   double &roiLower,
+                                   double &roiUpper,
+                                   PeakContinuum::OffsetType &continuum_type,
+                                   bool *forced_join = nullptr )
+{
+  typedef std::shared_ptr<const PeakContinuum> ContShrdPtr;
+
+  coFitPeaks.clear();
+  if( forced_join )
+    *forced_join = false;
+
+  // The existing ROIs of Gaussian peaks, keyed by their continuum, with their energy ranges (from the
+  //  peaks, as a continuum may not have a range of its own).
+  struct ClickRoi
+  {
+    PeakShrdVec peaks;
+    double lower = std::numeric_limits<double>::infinity();
+    double upper = -std::numeric_limits<double>::infinity();
+  };
+  typedef map<ContShrdPtr,ClickRoi> RoiMap;
+
+  RoiMap rois;
+  for( const std::shared_ptr<const PeakDef> &p : inpeaks )
+  {
+    if( !p || !p->gausPeak() || !p->continuum() )
+      continue;
+
+    ClickRoi &roi = rois[p->continuum()];
+    roi.peaks.push_back( p );
+    roi.lower = std::min( roi.lower, p->lowerX() );
+    roi.upper = std::max( roi.upper, p->upperX() );
+  }//for( const std::shared_ptr<const PeakDef> &p : inpeaks )
+
+  // How far the new peak is from a ROI (zero inside it).
+  const auto distance_to = [&rois, mean0]( const ContShrdPtr &cont ) -> double {
+    const ClickRoi &roi = rois.at( cont );
+    return std::max( 0.0, std::max( roi.lower - mean0, mean0 - roi.upper ) );
+  };
+
+  // Peaks the ROI must stay clear of (those of a joined ROI are its lines, so the policy skips them).  An
+  //  automated-search peak of the clicked feature is not one: on a scintillator the click's estimate can be
+  //  most of a FWHM off it, so one within 1.5 FWHM is taken to be the same peak.
+  PeakShrdVec obstacles( begin(inpeaks), end(inpeaks) );
+  if( auto_search_peaks )
+  {
+    const bool lowres = (policy.det_type() != PeakFitUtils::CoarseResolutionType::High);
+    const double same_peak_dist = 1.5 * policy.fwhm( mean0 );
+    for( const std::shared_ptr<const PeakDef> &p : *auto_search_peaks )
+    {
+      if( p && !(lowres && (std::fabs( p->mean() - mean0 ) <= same_peak_dist)) )
+        obstacles.push_back( p );
+    }
+  }//if( auto_search_peaks )
+  policy.set_obstacles( obstacles );
+
+  PeakRoiPolicy::Line new_line;
+  new_line.energy = mean0;
+  new_line.amplitude = std::max( 0.0, area0 );
+
+  vector<ContShrdPtr> joined;
+  if( allow_join )
+  {
+    // A click inside a ROI always joins it.
+    for( const RoiMap::value_type &roi : rois )
+    {
+      if( ((x >= roi.second.lower) && (x <= roi.second.upper))
+         || ((mean0 >= roi.second.lower) && (mean0 <= roi.second.upper)) )
+      {
+        joined.push_back( roi.first );
+      }
+    }//for( const RoiMap::value_type &roi : rois )
+
+    // Otherwise the nearest ROI on either side joins if it would share a continuum with the peak.
+    if( joined.empty() )
+    {
+      ContShrdPtr below, above;
+      for( const RoiMap::value_type &roi : rois )
+      {
+        if( (roi.second.upper < mean0) && (!below || (roi.second.upper > rois.at(below).upper)) )
+          below = roi.first;
+        if( (roi.second.lower > mean0) && (!above || (roi.second.lower < rois.at(above).lower)) )
+          above = roi.first;
+      }
+
+      for( const ContShrdPtr &cont : { below, above } )
+      {
+        if( cont && policy.should_join( { new_line }, rois.at(cont).peaks ) )
+          joined.push_back( cont );
+      }
+    }//if( joined.empty() )
+
+    // Joining more than one ROI merges them under one continuum: only if none has a continuum the user
+    //  fixed, and each would share a continuum with the ones below it and the peak - else the peak joins
+    //  the nearest.
+    if( joined.size() > 1 )
+    {
+      std::sort( begin(joined), end(joined), [&rois]( const ContShrdPtr &a, const ContShrdPtr &b ){
+        return rois.at(a).lower < rois.at(b).lower;
+      } );
+
+      bool merge = true;
+      vector<PeakRoiPolicy::Line> merged_lines( 1, new_line );
+      for( size_t i = 0; merge && (i < joined.size()); ++i )
+      {
+        const ClickRoi &roi = rois.at( joined[i] );
+        merge = !continuum_is_fixed( *joined[i] ) && ((i == 0) || policy.should_join( merged_lines, roi.peaks ));
+        const vector<PeakRoiPolicy::Line> roi_lines = PeakRoiPolicy::lines_for( roi.peaks );
+        merged_lines.insert( end(merged_lines), begin(roi_lines), end(roi_lines) );
+      }
+
+      if( !merge )
+      {
+        const ContShrdPtr nearest = *std::min_element( begin(joined), end(joined),
+                                       [&distance_to]( const ContShrdPtr &a, const ContShrdPtr &b ){
+          return distance_to( a ) < distance_to( b );
+        } );
+        joined.assign( 1, nearest );
+      }//if( !merge )
+    }//if( joined.size() > 1 )
+  }//if( allow_join )
+
+  // The edges of the ROIs that are not joined, nearest the lines on either side.
+  const auto neighbour_limits = [&rois, &joined]( const double lines_lo, const double lines_hi,
+                                                  double &lower_limit, double &upper_limit ){
+    lower_limit = -std::numeric_limits<double>::infinity();
+    upper_limit = std::numeric_limits<double>::infinity();
+    for( const RoiMap::value_type &roi : rois )
+    {
+      if( std::find( begin(joined), end(joined), roi.first ) != end(joined) )
+        continue;
+      if( roi.second.upper <= lines_lo )
+        lower_limit = std::max( lower_limit, roi.second.upper );
+      else if( roi.second.lower >= lines_hi )
+        upper_limit = std::min( upper_limit, roi.second.lower );
+    }
+  };//neighbour_limits
+
+  if( joined.empty() )
+  {
+    double lower_limit, upper_limit;
+    neighbour_limits( mean0, mean0, lower_limit, upper_limit );
+    PeakRoiPolicy::RoiChoice choice = policy.choose_new_roi( { new_line }, lower_limit, upper_limit,
+                                                             cover_lower, cover_upper );
+
+    // The standalone try after a failed join may overlap the neighbouring ROI that left the peak no room,
+    //  as the rules before the shared policy allowed; it still keeps clear of that ROI's peaks (they are
+    //  obstacles).  Without this, a peak beside an existing ROI that does not fit well with it is lost.
+    if( !choice.valid && choice.no_room && !allow_join )
+      choice = policy.choose_new_roi( { new_line }, -std::numeric_limits<double>::infinity(),
+                                      std::numeric_limits<double>::infinity(), cover_lower, cover_upper );
+    if( choice.valid )
+    {
+      roiLower = choice.lower;
+      roiUpper = choice.upper;
+      continuum_type = choice.continuum;
+      return true;
+    }
+
+    if( !allow_join || rois.empty() || !choice.no_room )
+      return false;
+
+    // A neighbouring ROI leaves the peak no room of its own: it joins the nearest one.
+    ContShrdPtr nearest;
+    for( const RoiMap::value_type &roi : rois )
+    {
+      if( !nearest || (distance_to( roi.first ) < distance_to( nearest )) )
+        nearest = roi.first;
+    }
+    assert( nearest );
+    joined.push_back( nearest );
+    if( forced_join )
+      *forced_join = true;
+  }//if( joined.empty() )
+
+  // Fit the peak together with the joined ROIs' peaks, over at least their range.
+  bool continuum_fixed = false;
+  roiLower = std::numeric_limits<double>::infinity();
+  roiUpper = -std::numeric_limits<double>::infinity();
+  for( const ContShrdPtr &cont : joined )
+  {
+    const ClickRoi &roi = rois.at( cont );
+    coFitPeaks.insert( end(coFitPeaks), begin(roi.peaks), end(roi.peaks) );
+    roiLower = std::min( roiLower, roi.lower );
+    roiUpper = std::max( roiUpper, roi.upper );
+    continuum_fixed |= continuum_is_fixed( *cont );
+  }//for( const ContShrdPtr &cont : joined )
+  std::sort( begin(coFitPeaks), end(coFitPeaks), &PeakDef::lessThanByMeanShrdPtr );
+
+  // (a fixed continuum is only ever joined alone - see above)
+  assert( !continuum_fixed || (joined.size() == 1) );
+
+  vector<PeakRoiPolicy::Line> lines = PeakRoiPolicy::lines_for( coFitPeaks );
+  lines.push_back( new_line );
+  const double lines_lo = std::min( mean0, coFitPeaks.front()->mean() );
+  const double lines_hi = std::max( mean0, coFitPeaks.back()->mean() );
+  double lower_limit, upper_limit;
+  neighbour_limits( lines_lo, lines_hi, lower_limit, upper_limit );
+
+  // A user's ROI is never shrunk; it grows to what the policy would give all its lines.
+  const PeakRoiPolicy::RoiChoice choice = policy.choose_new_roi( lines, lower_limit, upper_limit,
+                                                                 cover_lower, cover_upper );
+  if( choice.valid )
+  {
+    roiLower = std::min( roiLower, choice.lower );
+    roiUpper = std::max( roiUpper, choice.upper );
+  }else if( (mean0 <= roiLower) || (mean0 >= roiUpper) )
+  {
+    // The new peak is outside the joined ROIs, with no room for the policy's extent: reach a minimum
+    //  sideband past it.
+    const double reach = 1.5 * policy.fwhm( mean0 );
+    if( mean0 <= roiLower )
+      roiLower = std::max( mean0 - reach, std::isfinite(lower_limit) ? lower_limit : (mean0 - reach) );
+    if( mean0 >= roiUpper )
+      roiUpper = std::min( mean0 + reach, std::isfinite(upper_limit) ? upper_limit : (mean0 + reach) );
+  }
+
+  if( continuum_fixed )
+    continuum_type = coFitPeaks.front()->continuum()->type();
+  else
+    continuum_type = policy.choose_continuum( roiLower, roiUpper, lines );
+
+  // The joined ROI holds the new peak, and grows no further into the ROIs it did not join than they
+  //  already overlapped it.
+  assert( (mean0 >= roiLower) && (mean0 <= roiUpper) );
+#if( PERFORM_DEVELOPER_CHECKS )
+  for( const RoiMap::value_type &roi : rois )
+  {
+    if( std::find( begin(joined), end(joined), roi.first ) != end(joined) )
+      continue;
+
+    double joined_lo = std::numeric_limits<double>::infinity(), joined_hi = -joined_lo;
+    for( const ContShrdPtr &j : joined )
+    {
+      joined_lo = std::min( joined_lo, rois.at(j).lower );
+      joined_hi = std::max( joined_hi, rois.at(j).upper );
+    }
+
+    const double other_lo = roi.second.lower, other_hi = roi.second.upper;
+    const bool overlaps_now = (roiLower < other_hi) && (roiUpper > other_lo);
+    const bool overlapped_before = (joined_lo < other_hi) && (joined_hi > other_lo);
+    if( overlaps_now && !overlapped_before )
+      log_developer_error( __func__, ("Joined click ROI [" + std::to_string(roiLower) + ", "
+                                      + std::to_string(roiUpper) + "] overlaps the ROI ["
+                                      + std::to_string(other_lo) + ", "
+                                      + std::to_string(other_hi) + "] it did not join").c_str() );
+  }//for( const RoiMap::value_type &roi : rois )
+#endif
+
+  return true;
+}//choose_user_click_roi(...)
+
+
 /** `searchForPeakFromUser(...)` without the final refit of its result. */
 static pair< PeakShrdVec, PeakShrdVec > search_for_peak_from_user_imp( const double x,
                                                         double pixelPerKev,
@@ -4621,33 +4963,86 @@ static pair< PeakShrdVec, PeakShrdVec > search_for_peak_from_user_imp( const dou
   const size_t nchannels = dataH->num_gamma_channels();
   
   double sigma0, mean0, area0;
+  bool found_candidate = false;
   get_candidate_peak_estimates_for_user_click( sigma0, mean0, area0, x,
-                                              pixelPerKev, dataH, fitPrefs, inpeaks );
+                                              pixelPerKev, dataH, fitPrefs, inpeaks, &found_candidate );
   
   if( drf && drf->isValid() && drf->hasResolutionInfo() )
     sigma0 = drf->peakResolutionSigma( mean0 );
   
   PeakShrdVec coFitPeaks;
   double roiLower, roiUpper;
-  
-  try
+  PeakContinuum::OffsetType continuum_type = PeakContinuum::Linear;
+
+  // The ROI comes from the policy shared with fit-peaks-for-sources, unless these preferences ask for the
+  //  rules used before it (see PeakFitDetPrefs::m_legacy_roi_rules).
+  const bool legacy_rules = PeakFitDetPrefs::legacy_roi_rules( fitPrefs );
+  std::unique_ptr<PeakRoiPolicy> policy;
+  bool forced_join = false;  // the peak joined the nearest ROI only for lack of room (see choose_user_click_roi)
+  double line_area = area0;  // the new peak's counts the ROI policy is given
+  double cover_lower = std::numeric_limits<double>::quiet_NaN(), cover_upper = cover_lower;
+
+  if( legacy_rules )
   {
-    combine_peaks_to_roi( coFitPeaks, roiLower, roiUpper, lowstatregion,
-                          dataH, inpeaks, mean0, sigma0, area0, pixelPerKev, isHPGe );
-  }catch( std::exception &e )
+    try
+    {
+      combine_peaks_to_roi( coFitPeaks, roiLower, roiUpper, lowstatregion,
+                            dataH, inpeaks, mean0, sigma0, area0, pixelPerKev, isHPGe );
+    }catch( std::exception &e )
+    {
+      if( !inpeaks.empty() )
+      {
+        return rejected( "could not form a ROI that includes the nearby existing peaks" );
+      }else
+      {
+        const double rough_fwhm = isHPGe ? PeakFitUtils::hpge_fwhm_fcn( static_cast<float>(mean0) )
+                                          : PeakFitUtils::nai_fwhm_fcn( static_cast<float>(mean0) );
+        cerr << "Failed to calc ROI range, will WAG" << endl;
+        roiLower = mean0 - std::max( 2*std::max(rough_fwhm,sigma0), 3.0 );
+        roiUpper = mean0 + std::max( 2*std::max(rough_fwhm,sigma0), 3.0 );
+      }
+    }// try / catch
+
+    continuum_type = legacy_user_click_continuum_type( coFitPeaks, isHPGe );
+  }else
   {
-    if( !inpeaks.empty() )
+    lowstatregion = is_low_stat_region( dataH, mean0, sigma0 );
+
+    // On a scintillator the ROI also takes in the structure the candidate shows in the data's second
+    //  derivative: its energy can be a FWHM off the peak.  And a peak must show there; with existing peaks
+    //  around, a click where it does not is rejected (as the rules before the shared policy did).
+    if( !isHPGe )
     {
-      return rejected( "could not form a ROI that includes the nearby existing peaks" );
-    }else
+      try
+      {
+        find_roi_for_2nd_deriv_candidate( cover_lower, cover_upper, mean0, dataH, isHPGe );
+      }catch( std::exception & )
+      {
+        if( !inpeaks.empty() )
+          return rejected( "could not form a ROI that includes the nearby existing peaks" );
+        cover_lower = cover_upper = std::numeric_limits<double>::quiet_NaN();
+      }
+    }//if( !isHPGe )
+
+    // The policy's widths follow the fitted peaks, when there are some, rather than this candidate's
+    //  estimate (see PeakRoiPolicy::fwhm_from_peaks).  Without them, a scintillator gets its detector
+    //  class' curve, as the source-fit planner's width model does when no peak measures the resolution:
+    //  a candidate's width there is mostly the second derivative's smoothing (2-3 times the peak's).
+    const double peaks_fwhm = PeakRoiPolicy::fwhm_from_peaks( dataH, PeakFitUtils::effective_det_type( fitPrefs, dataH, nullptr ),
+                                                              inpeaks, mean0 );
+    const double ref_fwhm = (peaks_fwhm > 0.0) ? peaks_fwhm : (isHPGe ? (sigma0 * PhysicalUnits::fwhm_nsigma) : 0.0);
+    policy = std::make_unique<PeakRoiPolicy>( dataH, fitPrefs, drf, mean0, ref_fwhm );
+
+    // Without a candidate at the click, `area0` is only a placeholder: the ROI decisions take the
+    //  counts the data show there.
+    line_area = found_candidate ? area0 : policy->line_at( mean0 ).amplitude;
+    if( !choose_user_click_roi( *policy, x, mean0, line_area, inpeaks, auto_search_peaks, true,
+                                cover_lower, cover_upper, coFitPeaks, roiLower, roiUpper, continuum_type,
+                                &forced_join ) )
     {
-      const double rough_fwhm = isHPGe ? PeakFitUtils::hpge_fwhm_fcn( static_cast<float>(mean0) )
-                                        : PeakFitUtils::nai_fwhm_fcn( static_cast<float>(mean0) );
-      cerr << "Failed to calc ROI range, will WAG" << endl;
-      roiLower = mean0 - std::max( 2*std::max(rough_fwhm,sigma0), 3.0 );
-      roiUpper = mean0 + std::max( 2*std::max(rough_fwhm,sigma0), 3.0 );
+      return rejected( "could not form a ROI for the peak between the neighbouring ROIs" );
     }
-  }// try / catch
+  }//if( legacy_rules ) / else
 
   // Protect against a degenerate ROI from the heuristics above (e.g., a candidate near the
   //  spectrum edge, of a low-statistics spectrum, can yield inverted limits, or limits that dont
@@ -4689,7 +5084,7 @@ static pair< PeakShrdVec, PeakShrdVec > search_for_peak_from_user_imp( const dou
   PeakShrdVec initialfitpeaks;
   PeakFitLM::fit_peak_for_user_click_LM( initialfitpeaks, dataH, coFitPeaks,
                              mean0, sigma0, area0, lowerEnergies[0], upperEnergies[0],
-                             fitPrefs, drf, cancel_flag );
+                             continuum_type, fitPrefs, drf, cancel_flag );
   
   if( initialfitpeaks.empty() )
     return rejected( "the peak fit failed" );
@@ -4714,6 +5109,10 @@ static pair< PeakShrdVec, PeakShrdVec > search_for_peak_from_user_imp( const dou
         break;
         
       case RejectedDontTryAgain:
+        // A peak that joined the nearest ROI only because it had no room of its own still gets the
+        //  standalone try below.
+        if( forced_join )
+          break;
         return rejected( "the peak, fit together with the nearby existing peaks, did not pass the quality checks" );
     }//switch( status )
       
@@ -4731,24 +5130,35 @@ static pair< PeakShrdVec, PeakShrdVec > search_for_peak_from_user_imp( const dou
            << (mean0-rpeak.mean())/rpeak.sigma() << "\n";
 #endif
       
-      try
+      if( legacy_rules )
       {
-        combine_peaks_to_roi( coFitPeaks, roiLower, roiUpper, lowstatregion,
-                    dataH, PeakShrdVec(), mean0, sigma0, area0, pixelPerKev, isHPGe );
-      }catch( std::exception & )
+        try
+        {
+          combine_peaks_to_roi( coFitPeaks, roiLower, roiUpper, lowstatregion,
+                      dataH, PeakShrdVec(), mean0, sigma0, area0, pixelPerKev, isHPGe );
+        }catch( std::exception & )
+        {
+          return rejected( "could not form a ROI for the peak, apart from the nearby existing peaks" );
+        }
+        continuum_type = legacy_user_click_continuum_type( coFitPeaks, isHPGe );
+      }else
       {
-        return rejected( "could not form a ROI for the peak, apart from the nearby existing peaks" );
-      }
+        assert( policy );
+        lowstatregion = is_low_stat_region( dataH, mean0, sigma0 );  // mean0 and sigma0 were updated
+        if( !choose_user_click_roi( *policy, x, mean0, line_area, inpeaks, auto_search_peaks, false,
+                                    cover_lower, cover_upper, coFitPeaks, roiLower, roiUpper, continuum_type ) )
+        {
+          return rejected( "could not form a ROI for the peak, apart from the nearby existing peaks" );
+        }
+      }//if( legacy_rules ) / else
       
       lowerEnergies = vector<double>( 1, roiLower );
       upperEnergies = vector<double>( 1, roiUpper );
       
-
-      
       initialfitpeaks.clear();
       PeakFitLM::fit_peak_for_user_click_LM( initialfitpeaks, dataH, coFitPeaks,
                                  mean0, sigma0, area0, lowerEnergies[0], upperEnergies[0],
-                                 fitPrefs, drf, cancel_flag );
+                                 continuum_type, fitPrefs, drf, cancel_flag );
     }else
     {
       return rejected( "the peak, fit together with the nearby existing peaks, did not pass the quality checks" );
@@ -4837,6 +5247,7 @@ void secondDerivativePeakCanidates( const std::shared_ptr<const Measurement> dat
   const float midenergy = data->gamma_channel_center( midbin );
   const float midbinwidth = data->gamma_channel_width( midbin );
   
+  // (secondDerivativeCandidateSigma(...) reproduces this window choice - keep it in sync.)
   const int order = isHPGe ? 3 : 2;
   const size_t side_bins = isHPGe ? 4 : std::max( size_t(5), static_cast<size_t>( 0.022f*midenergy/midbinwidth + 0.5f ) );
   
@@ -5123,6 +5534,103 @@ void secondDerivativePeakCanidates( const std::shared_ptr<const Measurement> dat
     }//if( we are out of region of interest) / else( in region of )
   }//for( loop over bins )
 }//secondDerivativePeakCanidates(...)
+
+
+namespace
+{
+  /** {true sigma, candidate sigma} pairs, in channels, for noise-free Gaussians of sigma 0.4 to 120
+   channels: the sigma #secondDerivativePeakCanidates reports with a `side_bins` window - half the distance
+   between the channels just outside the second derivative's negative core - averaged over four sub-channel
+   centroids.  Increasing in the true sigma; cached per window. */
+  const std::vector<std::pair<double,double>> &second_deriv_sigma_response( const int side_bins, const int order )
+  {
+    static std::mutex s_mutex;
+    static std::map<std::pair<int,int>, std::vector<std::pair<double,double>>> s_cache;
+
+    std::lock_guard<std::mutex> lock( s_mutex );
+    std::vector<std::pair<double,double>> &answer = s_cache[{side_bins, order}];
+    if( !answer.empty() )
+      return answer;
+
+    const SavitzyGolayCoeffs sg( side_bins, side_bins, order, 2 );
+    for( double sigma = 0.4; sigma < 120.0; sigma *= 1.03 )
+    {
+      const int half = side_bins + static_cast<int>( std::ceil( 6.0*sigma ) ) + 8;
+      const size_t nchan = static_cast<size_t>( 2*half + 1 );
+      double sum = 0.0;
+      for( const double frac : { 0.0, 0.25, 0.5, 0.75 } )
+      {
+        const double mean = half + frac;
+        std::vector<float> counts( nchan ), deriv;
+        for( size_t i = 0; i < nchan; ++i )
+          counts[i] = static_cast<float>( 100.0 + 1.0E5 * PeakDists::gaussian_integral( mean, sigma, i - 0.5, i + 0.5 ) );
+        sg.smooth( counts, deriv );
+        size_t first = static_cast<size_t>( half ), last = static_cast<size_t>( half );
+        while( (first > 1) && (deriv[first-1] < 0.0f) )
+          --first;
+        while( ((last + 2) < nchan) && (deriv[last+1] < 0.0f) )
+          ++last;
+        sum += 0.5*( (last - first) + 2.0 );
+      }
+      answer.emplace_back( sigma, 0.25*sum );
+    }
+    return answer;
+  }//second_deriv_sigma_response(...)
+}//namespace
+
+
+double secondDerivativeCandidateSigma( const std::shared_ptr<const SpecUtils::Measurement> &data,
+                                       const std::shared_ptr<const PeakFitDetPrefs> &fitPrefs,
+                                       const size_t start_channel,
+                                       const double mean,
+                                       const double candidate_sigma )
+{
+  if( !data || !fitPrefs || (data->num_gamma_channels() < 16) || !(candidate_sigma > 0.0) )
+    return 0.0;
+
+  // The window secondDerivativePeakCanidates(...) used at `mean` - keep in sync with it.
+  const bool isHPGe = (PeakFitUtils::effective_det_type( fitPrefs, data, nullptr )
+                       == PeakFitUtils::CoarseResolutionType::High);
+  const size_t nchannel = data->num_gamma_channels();
+  const size_t midbin = nchannel / 2;
+  const float midenergy = data->gamma_channel_center( midbin );
+  const float midbinwidth = data->gamma_channel_width( midbin );
+  const int order = isHPGe ? 3 : 2;
+  const size_t side_bins = isHPGe ? 4 : std::max( size_t(5), static_cast<size_t>( 0.022f*midenergy/midbinwidth + 0.5f ) );
+  const size_t channel = data->find_gamma_channel( static_cast<float>(mean) );
+
+  size_t window = side_bins;
+  if( !isHPGe && (side_bins > 5) && (nchannel >= 512) && (start_channel < (nchannel/15)) )
+  {
+    const size_t index = std::max( (nchannel/15), side_bins );
+    if( (channel + side_bins) < (index + (side_bins+1)/2) )  //below the middle of the transition
+      window = 4;
+  }
+
+  const double channel_width = data->gamma_channel_width( channel );
+  if( !(channel_width > 0.0) )
+    return 0.0;
+
+  // A peak much narrower than the window shows the window's own zero crossings, so a candidate within
+  //  half a channel of that floor says only that the peak is narrow.
+  const std::vector<std::pair<double,double>> &response = second_deriv_sigma_response( static_cast<int>(window), order );
+  const double measured = candidate_sigma / channel_width;
+  if( response.empty() || (measured <= (response.front().second + 0.5)) )
+    return 0.0;
+
+  for( size_t i = 1; i < response.size(); ++i )
+  {
+    if( response[i].second >= measured )
+    {
+      const double s0 = response[i-1].first, s1 = response[i].first;
+      const double r0 = response[i-1].second, r1 = response[i].second;
+      const double frac = (r1 > r0) ? std::max( 0.0, (measured - r0) / (r1 - r0) ) : 1.0;
+      return channel_width * (s0 + frac*(s1 - s0));
+    }
+  }
+
+  return channel_width * response.back().first * measured / response.back().second;
+}//secondDerivativeCandidateSigma(...)
 
 
 std::vector<std::shared_ptr<PeakDef> > secondDerivativePeakCanidatesWithROI( std::shared_ptr<const Measurement> dataH,

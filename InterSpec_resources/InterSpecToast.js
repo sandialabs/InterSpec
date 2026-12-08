@@ -69,11 +69,12 @@ window.InterSpecToast = (function() {
     // Close button
     var closeBtn = document.createElement('button');
     closeBtn.className = 'ispec-toast-close';
-    closeBtn.innerHTML = '&times;';
+    closeBtn.setAttribute( 'aria-label', 'Close' );
+    closeBtn.innerHTML = '<svg viewBox="0 0 10 10" aria-hidden="true"><path d="M1.5,1.5 L8.5,8.5 M8.5,1.5 L1.5,8.5"/></svg>';
     closeBtn.onclick = function() { dismiss(toast); };
 
+    titleBar.appendChild(closeBtn);
     toast.appendChild(titleBar);
-    toast.appendChild(closeBtn);
 
     // Body
     var body = document.createElement('div');

@@ -31,6 +31,7 @@
 #include <limits>
 #include <string>
 #include <cstring>
+#include <cwctype>
 #include <optional>
 #include <algorithm>
 #include <functional>
@@ -132,6 +133,94 @@ std::string js_to_precision( const double v, const int precision )
 }//std::string js_to_precision( const double v, const int precision )
 
 
+/** A formatted number without trailing zeros after its decimal point (before any exponent), as
+ SpectrumChartD3.js's `trimZeros`; e.g., "0.8000" gives "0.8", "300.0" gives "300", and "1.20e+4" gives "1.2e+4".
+ */
+std::string trim_zeros( const std::string &t )
+{
+  if( t.find( '.' ) == string::npos )
+    return t;
+
+  const size_t epos = t.find_first_of( "eE" );
+  string mantissa = t.substr( 0, epos );
+  mantissa.erase( mantissa.find_last_not_of( '0' ) + 1 );  // stops at the '.', at the latest
+  if( mantissa.back() == '.' )
+    mantissa.pop_back();
+  return mantissa + ((epos == string::npos) ? string() : t.substr( epos ));
+}//std::string trim_zeros( const std::string &t )
+
+
+/** `js_to_precision(...)` without trailing zeros after the decimal point, as SpectrumChartD3.js's
+ `toTrimmedPrecision`; e.g., (0.8,4) gives "0.8" (not "0.8000"), (300,4) gives "300", and (12000,3) gives "1.2e+4".
+ */
+std::string trimmed_precision( const double v, const int precision )
+{
+  return trim_zeros( js_to_precision( v, precision ) );
+}//std::string trimmed_precision( const double v, const int precision )
+
+
+/** `val` with `ndig` decimals in exponential notation, without trailing zeros, and with an exponent like "E6" or
+ "E-3" (not "e+06" or "e-03"); e.g., (2621142,3) gives "2.621E6", and (0.0052,1) gives "5.2E-3".
+ */
+std::string trimmed_exponential( const double val, const int ndig )
+{
+  char buffer[64] = { '\0' };
+  snprintf( buffer, sizeof(buffer), "%.*e", ndig, val );
+  const string t = buffer;
+  const size_t epos = t.find( 'e' );
+  if( epos == string::npos )  // "inf" or "nan"
+    return t;
+  return trim_zeros( t.substr( 0, epos ) ) + "E" + std::to_string( std::atoi( t.c_str() + epos + 1 ) );
+}//std::string trimmed_exponential( const double val, const int ndig )
+
+
+/** A number of counts, as SpectrumChartD3.js's `compactCounts(...)` formats it: to 4 significant figures without
+ trailing zeros or digit grouping, using an exponent at 10000 or more; e.g., "523", "52.35", "2.621E6".
+ */
+std::string compact_counts( const double val )
+{
+  const double a = std::fabs( val );
+  if( (a > 0.0) && !IsInf(a) && ((a >= 9999.5) || (a < 0.001)) )
+    return trimmed_exponential( val, 3 );
+  return trimmed_precision( val, 4 );
+}//std::string compact_counts( const double val )
+
+
+/** A count rate, as SpectrumChartD3.js's `compactRate(...)` formats it: to at most two or three significant
+ figures, followed by `unit`; e.g., "5.2E-3 cps", "0.52 cps", "45 cps", "456 cps", "3.2 kcps", "14.1E6 cps".
+ */
+std::string compact_rate( const double val, const std::string &unit )
+{
+  const auto fmt = []( const double v ) -> string {
+    char buffer[64] = { '\0' };
+    snprintf( buffer, sizeof(buffer), "%.*f", ((std::fabs( v ) < 99.95) ? 1 : 0), v );
+    return trim_zeros( buffer );
+  };
+
+  const double a = std::fabs( val );
+  string num;
+  if( !(a > 0.0) || IsInf(a) )
+    num = trimmed_precision( val, 2 );
+  else if( a < 0.00995 )
+    num = trimmed_exponential( val, 1 );
+  else if( a < 0.995 )
+    num = trimmed_precision( val, 2 );
+  else if( a < 999.5 )
+    num = fmt( val );
+  else if( a < 999.5E3 )
+    return fmt( val / 1000.0 ) + " k" + unit;
+  else
+  {
+    int exponent = 3 * static_cast<int>( std::floor( std::log10( a ) / 3.0 ) );
+    if( (a / std::pow( 10.0, exponent )) >= 999.5 )
+      exponent += 3;
+    num = fmt( val / std::pow( 10.0, exponent ) ) + "E" + std::to_string( exponent );
+  }
+
+  return num + " " + unit;
+}//std::string compact_rate( const double val, const std::string &unit )
+
+
 /** Formats a y-axis number as SpectrumChartD3.js's `formatYNumber` does; e.g., 1000 gives "1e+3",
  1500 gives "1.5e+3", 0.5 gives "0.5", and 500 gives "500".
  */
@@ -186,6 +275,114 @@ std::string legend_rate_str( const double val, const int ndig )
 
   return buffer;
 }//std::string legend_rate_str( const double val, const int ndig )
+
+
+/** `text` (e.g., a title from a spectrum file) with invalid UTF-8 and control characters replaced or removed
+ (tabs and line breaks become spaces), so it can't make an SVG invalid.
+ */
+std::string printable_text( const std::string &text )
+{
+  const std::u32string chars = WString::fromUTF8( text, true ).toUTF32();
+  std::u32string answer;
+  answer.reserve( chars.size() );
+  for( const char32_t c : chars )
+  {
+    if( (c == U'\t') || (c == U'\n') || (c == U'\r') )
+      answer += U' ';
+    else if( (c >= 0x20) && !((c >= 0x7F) && (c <= 0x9F)) && !((c >= 0xD800) && (c <= 0xDFFF))
+             && (c != 0xFFFE) && (c != 0xFFFF) )
+      answer += c;
+  }
+  return WString( answer ).toUTF8();
+}//std::string printable_text( const std::string &text )
+
+
+/** If `c` is white space, as JavaScript's `trim()` sees it (`std::iswspace` varies by platform, and on Windows
+ `wint_t` is only 16 bits).
+ */
+bool is_space( const char32_t c )
+{
+  return ((c >= 0x09) && (c <= 0x0D)) || (c == 0x20) || (c == 0xA0) || (c == 0x1680)
+         || ((c >= 0x2000) && (c <= 0x200A)) || (c == 0x2028) || (c == 0x2029) || (c == 0x202F)
+         || (c == 0x205F) || (c == 0x3000) || (c == 0xFEFF);
+}//bool is_space( const char32_t c )
+
+
+/** If `c` attaches to the character before it - a combining mark, variation selector, or zero-width joiner -
+ so text shouldn't be cut just before it.  Covers the general combining-mark blocks, and the signs and vowel
+ signs of the Indic scripts (Devanagari to Malayalam, e.g. Hindi and Bengali); not a full Unicode table.
+ */
+bool is_extending( const char32_t c )
+{
+  if( ((c >= 0x0300) && (c <= 0x036F)) || ((c >= 0x1AB0) && (c <= 0x1AFF)) || ((c >= 0x1DC0) && (c <= 0x1DFF))
+      || ((c >= 0x20D0) && (c <= 0x20FF)) || ((c >= 0xFE00) && (c <= 0xFE0F)) || ((c >= 0xFE20) && (c <= 0xFE2F))
+      || (c == 0x200C) || (c == 0x200D) || ((c >= 0x1F3FB) && (c <= 0x1F3FF)) || ((c >= 0xE0100) && (c <= 0xE01EF)) )
+    return true;
+
+  // The Indic blocks share a layout: signs at the start, then (after the letters) vowel signs and virama
+  if( (c >= 0x0900) && (c <= 0x0D7F) )
+  {
+    const char32_t off = (c - 0x0900) % 0x80;
+    return (off <= 0x03) || ((off >= 0x3A) && (off <= 0x3C)) || ((off >= 0x3E) && (off <= 0x4F))
+           || ((off >= 0x51) && (off <= 0x57)) || (off == 0x62) || (off == 0x63);
+  }
+
+  return false;
+}//bool is_extending( const char32_t c )
+
+
+/** `text`, with characters removed from its middle (replaced by "…") as needed so it is at most `max_width` px
+ wide, as SpectrumChartD3.js's `_fitTextMiddle(...)` does: about a third of the kept characters are from the end
+ of the text, so a file extension or sample numbers survive.  Cuts are not made inside a character's combining
+ marks or a zero-width-joined sequence.
+ */
+std::string fit_text_middle( WPainter &painter, const std::string &text, const double max_width )
+{
+  if( SpectrumChartImage::textWidth( painter, WString::fromUTF8( text ) ) <= max_width )
+    return text;
+
+  const std::u32string chars = WString::fromUTF8( text ).toUTF32();
+
+  // If text can be cut just before `chars[i]`
+  const auto can_cut_at = [&chars]( const size_t i ) -> bool {
+    return (i == 0) || (i >= chars.size()) || (!is_extending( chars[i] ) && (chars[i - 1] != 0x200D));
+  };
+
+  const auto trial = [&chars,&can_cut_at]( const size_t nkeep ) -> std::u32string {
+    const size_t ntail = nkeep / 3;
+    size_t head_end = nkeep - ntail, tail_start = chars.size() - ntail;
+    while( !can_cut_at( head_end ) )
+      --head_end;
+    while( !can_cut_at( tail_start ) )
+      ++tail_start;
+
+    std::u32string head = chars.substr( 0, head_end ), tail = chars.substr( tail_start );
+    while( !head.empty() && is_space( head.back() ) )
+      head.pop_back();
+    while( !tail.empty() && is_space( tail.front() ) )
+      tail.erase( 0, 1 );
+    return head + U"…" + tail;
+  };
+
+  // Binary search for the most characters we can keep
+  std::u32string best = U"…";
+  size_t lo = 1, hi = (chars.size() > 1) ? (chars.size() - 1) : 0;
+  while( lo <= hi )
+  {
+    const size_t mid = (lo + hi) / 2;
+    const std::u32string str = trial( mid );
+    if( SpectrumChartImage::textWidth( painter, WString( str ) ) <= max_width )
+    {
+      best = str;
+      lo = mid + 1;
+    }else
+    {
+      hi = mid - 1;
+    }
+  }//while( binary search )
+
+  return WString( best ).toUTF8();
+}//std::string fit_text_middle(...)
 
 
 /** The number of decimals d3's `scale.tickFormat(20, "f")` uses for an axis spanning `span`, which is
@@ -1719,6 +1916,9 @@ SpectrumChart::SpectrumChart()
   m_occupiedMarkerColor( ns_default_occupiedTimeColor ),
   m_timeHighlightColors{ ns_defaultTimeHighlightColors[0], ns_defaultTimeHighlightColors[1], ns_defaultTimeHighlightColors[2] },
   m_legendType( SpectrumChart::NoLegend ),
+  m_legendShowsTitles( false ),
+  m_legendTitles{},
+  m_compactLegend( false ),
   m_xAxisUnits( SpectrumChart::kUndefinedUnits ),
   m_compactAxis( false ),
   m_xAxisMinLabelSpacing( 50.0 ),
@@ -2915,8 +3115,20 @@ void SpectrumChart::paintOnChartLegend( Wt::WPainter &painter ) const
 
   vector<Entry> entries;
 
+  painter.save();
+
+  const WFont font = axis( Chart::Axis::Y1 ).labelFont();
+  painter.setFont( font );
+
+  // As the D3 chart: spectra are labeled by their legend titles (without their counts, which the D3 chart
+  //  shows on hover), if any spectrum has one; and the first line of an entry is at most about 30% of the chart.
+  const bool title_mode = m_legendShowsTitles
+                          && std::any_of( std::begin(m_legendTitles), std::end(m_legendTitles),
+                                          []( const string &t ){ return !t.empty(); } );
+  const double max_line_width = std::max( 100.0, std::min( 0.3*chartArea().width(), 320.0 ) );
+
   const auto add_entry = [&]( const shared_ptr<const Measurement> &hist, const int column,
-                              const double sf, const char *default_title ){
+                              const double sf, const string &legend_title, const char *default_title ){
     if( !hist )
       return;
 
@@ -2928,19 +3140,38 @@ void SpectrumChart::paintOnChartLegend( Wt::WPainter &painter ) const
     {
     }
 
+    // The first row: the label, then (unless showing titles) the counts, or the count rate for a compact
+    //  legend; a compact legend also gives the scale factor, as it has no other rows.
     const double nsum = sf * hist->gamma_count_sum();
-    string title = hist->title().empty() ? string( default_title ) : hist->title();
-    char buffer[64] = { '\0' };
-    snprintf( buffer, sizeof(buffer), (nsum > 1000.0) ? " (%.0f counts)" : " (%.1f counts)", nsum );
-    entry.rows.push_back( WString::fromUTF8( title + buffer ) );
+    const double live_time = hist->live_time();
+    string suffix;
+    if( !title_mode && m_compactLegend && (live_time > 0.0) )
+      suffix = " (" + compact_rate( hist->gamma_count_sum() / live_time, "cps" ) + ")";
+    else if( !title_mode )
+      suffix = " (" + compact_counts( nsum ) + " counts)";
+    if( m_compactLegend && (std::fabs( sf - 1.0 ) > 1.0E-6) )
+      suffix += " \xC3\x97" + trimmed_precision( sf, 3 );  // "×"
+
+    const string label = printable_text( (title_mode && !legend_title.empty())
+                                         ? legend_title
+                                         : (hist->title().empty() ? string( default_title ) : hist->title()) );
+    const double suffix_width = SpectrumChartImage::textWidth( painter, WString::fromUTF8( suffix ) );
+    const double label_max_width = std::max( 60.0, max_line_width - 15.0 - suffix_width );
+    entry.rows.push_back( WString::fromUTF8( fit_text_middle( painter, label, label_max_width ) + suffix ) );
+
+    if( m_compactLegend )
+    {
+      entries.push_back( entry );
+      return;
+    }
 
     const double lt = hist->live_time(), rt = hist->real_time();
     if( lt > 0.0 )
-      entry.rows.push_back( WString::fromUTF8( "Live Time: " + js_to_precision( sf*lt, 4 ) + " s" ) );
+      entry.rows.push_back( WString::fromUTF8( "Live Time: " + trimmed_precision( sf*lt, 4 ) + " s" ) );
     if( rt > 0.0 )
-      entry.rows.push_back( WString::fromUTF8( "Real Time: " + js_to_precision( sf*rt, 4 ) + " s" ) );
+      entry.rows.push_back( WString::fromUTF8( "Real Time: " + trimmed_precision( sf*rt, 4 ) + " s" ) );
     if( std::fabs( sf - 1.0 ) > 1.0E-6 )
-      entry.rows.push_back( WString::fromUTF8( "Scaled by " + js_to_precision( sf, 4 ) ) );
+      entry.rows.push_back( WString::fromUTF8( "Scaled by " + trimmed_precision( sf, 4 ) ) );
 
     if( hist->contained_neutron() )
     {
@@ -2957,17 +3188,15 @@ void SpectrumChart::paintOnChartLegend( Wt::WPainter &painter ) const
   };//add_entry
 
   // In the same order as SpectrumChartD3.js
-  add_entry( mdl->getData(), mdl->dataColumn(), 1.0, "Foreground" );
-  add_entry( mdl->getSecondData(), mdl->secondDataColumn(), mdl->secondDataScaledBy(), "Secondary" );
-  add_entry( mdl->getBackground(), mdl->backgroundColumn(), mdl->backgroundScaledBy(), "Background" );
+  add_entry( mdl->getData(), mdl->dataColumn(), 1.0, m_legendTitles[0], "Foreground" );
+  add_entry( mdl->getSecondData(), mdl->secondDataColumn(), mdl->secondDataScaledBy(), m_legendTitles[1], "Secondary" );
+  add_entry( mdl->getBackground(), mdl->backgroundColumn(), mdl->backgroundScaledBy(), m_legendTitles[2], "Background" );
 
   if( entries.empty() )
+  {
+    painter.restore();
     return;
-
-  painter.save();
-
-  const WFont font = axis( Chart::Axis::Y1 ).labelFont();
-  painter.setFont( font );
+  }
 
   const double fontheight = font.sizeLength( 12 ).toPixels();
   const double rowheight = 1.2*fontheight;
@@ -3105,6 +3334,24 @@ void SpectrumChart::enableLegend()
   m_legendType = OnChartLegend;
   update();
 }//void enableLegend()
+
+
+void SpectrumChart::setLegendTitles( const bool show, const std::string &foreground,
+                                     const std::string &secondary, const std::string &background )
+{
+  m_legendShowsTitles = show;
+  m_legendTitles[0] = foreground;
+  m_legendTitles[1] = secondary;
+  m_legendTitles[2] = background;
+  update();
+}//void setLegendTitles(...)
+
+
+void SpectrumChart::setCompactLegend( const bool compact )
+{
+  m_compactLegend = compact;
+  update();
+}//void setCompactLegend( const bool compact )
 
 
 #if(DYNAMICALLY_ADJUST_LEFT_CHART_PADDING)

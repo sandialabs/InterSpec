@@ -433,6 +433,30 @@ static const string LlmAssistantTabTitleKey(   "app-tab-llm-assistant" );
   }//default_peak_fit_prefs(...)
 
 
+#if( ALLOW_USE_LEGACY_ROI_CONTINUUM_RULES )
+  /** `prefs`, with `m_legacy_roi_rules` set to the user preference (which follows the Peak Manager's
+   checkbox) - for prefs from a DRF or the defaults, not ones the spectrum already has. */
+  shared_ptr<const PeakFitDetPrefs> with_legacy_roi_pref( const shared_ptr<const PeakFitDetPrefs> &prefs,
+                                                          InterSpec *viewer )
+  {
+    bool use_legacy = false;
+    try
+    {
+      use_legacy = viewer && UserPreferences::preferenceValue<bool>( "LegacyRoiRules", viewer );
+    }catch( std::exception & )
+    {
+    }
+    
+    if( !prefs || (prefs->m_legacy_roi_rules == use_legacy) )
+      return prefs;
+    
+    const shared_ptr<PeakFitDetPrefs> updated = make_shared<PeakFitDetPrefs>( *prefs );
+    updated->m_legacy_roi_rules = use_legacy;
+    return updated;
+  }//with_legacy_roi_pref(...)
+#endif
+
+
   /** Updates the spectrum's peak-fit prefs for a change of its DRF (unless the user set them in the
    GUI): the DRF's prefs are used, or if the DRF has none, prefs that came from the previous DRF are
    replaced by the defaults - so, e.g., a GADRAS detector's peak shape doesnt stay with the spectrum.
@@ -489,6 +513,10 @@ static const string LlmAssistantTabTitleKey(   "app-tab-llm-assistant" );
         prefs = classified;
       }
     }//if( new prefs leave the detector type Unknown )
+
+#if( ALLOW_USE_LEGACY_ROI_CONTINUUM_RULES )
+    prefs = with_legacy_roi_pref( prefs, InterSpec::instance() );
+#endif
 
     if( !prefs || (meas_prefs && (*meas_prefs == *prefs)) )
       return false;
@@ -578,6 +606,8 @@ InterSpec::InterSpec()
   m_showXAxisSliderItems{ nullptr },
   m_showYAxisScalerItems{ nullptr },
   m_compactXAxisItems{ nullptr },
+  m_legendTitlesItems{ nullptr },
+  m_compactLegendItems{ nullptr },
   m_tabToolsMenuItems{0},
   m_featureMarkersShown{false},
   m_featureMarkersWindow( nullptr ),
@@ -1780,6 +1810,8 @@ D3SpectrumExport::D3SpectrumChartOptions InterSpec::getD3SpectrumOptions() const
       backgroundSubtract, xMin, xMax,
       referc_line_json
   );
+  options.m_legendShowsTitles = m_spectrum->legendShowsTitles();
+  options.m_compactLegend = m_spectrum->compactLegend();
   
 
   return options;
@@ -2090,6 +2122,11 @@ void InterSpec::changeLocale( std::string languageCode )
     //  like `WString("{1}: ").arg(WString::tr("some-localized-str"))` that wont update.
     passMessage( WString::tr("warn-language-restart"), WarningWidget::WarningMsgHigh );
   }
+  
+  // The legend tooltips are made here, in the session's language
+  updateLegendInfo( SpecUtils::SpectrumType::Foreground );
+  updateLegendInfo( SpecUtils::SpectrumType::SecondForeground );
+  updateLegendInfo( SpecUtils::SpectrumType::Background );
 }//void changeLocale( std::string locale );
 
 
@@ -5121,7 +5158,7 @@ void InterSpec::loadStateFromDb( Wt::Dbo::ptr<UserState> entry )
           static const std::string prefs_to_load[] = {
             "LogY", "ShowVerticalGridlines", "ShowHorizontalGridlines",
             "ColorThemeIndex", "ColorThemeFile", "ShowXAxisSlider", "CompactXAxis",
-            "ShowYAxisScalers", "DisplayBecquerel"
+            "ShowYAxisScalers", "DisplayBecquerel", "LegendShowsTitles", "CompactLegend"
           };
           
           if( std::find(begin(prefs_to_load), end(prefs_to_load), name) == end(prefs_to_load) )
@@ -8414,6 +8451,32 @@ void InterSpec::addViewMenu( WWidget *parent )
   
   item->hide(); //we are already showing the legend
   
+  // If the legend labels spectra by their titles (or file names and sample numbers), or as "Foreground", etc
+  const bool legendTitles = UserPreferences::preferenceValue<bool>( "LegendShowsTitles", this );
+  m_legendTitlesItems[0] = chartmenu->addMenuItem( WString::tr("app-mi-view-leg-titles"), "" );
+  m_legendTitlesItems[1] = chartmenu->addMenuItem( WString::tr("app-mi-view-leg-types"), "" );
+  m_legendTitlesItems[0]->triggered().connect( this, [this](){ setLegendShowsTitles( true, true ); } );
+  m_legendTitlesItems[1]->triggered().connect( this, [this](){ setLegendShowsTitles( false, true ); } );
+  m_legendTitlesItems[0]->setHidden( legendTitles );
+  m_legendTitlesItems[1]->setHidden( !legendTitles );
+  m_spectrum->setLegendShowsTitles( legendTitles );
+  m_spectrum->legendShowsTitlesChanged().connect( this, [this]( const bool v ){ setLegendShowsTitles( v, true ); } );
+  m_preferences->addCallbackWhenChanged( "LegendShowsTitles", this,
+                                         [this]( const bool v ){ setLegendShowsTitles( v, false ); } );
+  
+  // A compact legend has one line per spectrum, with the details shown on hover
+  const bool compactLegend = UserPreferences::preferenceValue<bool>( "CompactLegend", this );
+  m_compactLegendItems[0] = chartmenu->addMenuItem( WString::tr("app-mi-view-leg-compact"), "" );
+  m_compactLegendItems[1] = chartmenu->addMenuItem( WString::tr("app-mi-view-leg-full"), "" );
+  m_compactLegendItems[0]->triggered().connect( this, [this](){ setCompactLegend( true, true ); } );
+  m_compactLegendItems[1]->triggered().connect( this, [this](){ setCompactLegend( false, true ); } );
+  m_compactLegendItems[0]->setHidden( compactLegend );
+  m_compactLegendItems[1]->setHidden( !compactLegend );
+  m_spectrum->setCompactLegend( compactLegend );
+  m_spectrum->compactLegendChanged().connect( this, [this]( const bool v ){ setCompactLegend( v, true ); } );
+  m_preferences->addCallbackWhenChanged( "CompactLegend", this,
+                                         [this]( const bool v ){ setCompactLegend( v, false ); } );
+  
   addPeakLabelSubMenu( m_displayOptionsPopupDiv.get() ); //add Peak menu
   
   const bool showSlider = UserPreferences::preferenceValue<bool>( "ShowXAxisSlider", this );
@@ -9002,6 +9065,17 @@ void InterSpec::finishHardBackgroundSub( std::shared_ptr<bool> truncate_neg, std
     newspec->set_remarks( remarks );
     newspec->set_sample_number( 1 );
     
+    // The displayed foreground is titled "Foreground"; give the result the file's title, if it has one
+    string title;
+    try
+    {
+      title = m_dataMeasurement->meaningfulTitle( displayedSamples( SpecUtils::SpectrumType::Foreground ),
+                                                  detectorsToDisplay( SpecUtils::SpectrumType::Foreground ) );
+    }catch( std::exception & )
+    {
+    }
+    newspec->set_title( title );
+    
     // Create a new spectrum file object, and set new background subtracted Measurement as its only
     //  record
     auto newmeas = make_shared<SpecMeas>();
@@ -9134,6 +9208,45 @@ void InterSpec::setXAxisSlider( const bool show, const bool addUndoRedo )
                             "Show x-axis slider" );
   }//if( m_undo && (wasLogY != logy) )
 }//void setXAxisSlider( bool show )
+
+
+void InterSpec::setLegendShowsTitles( const bool show, const bool addUndoRedo )
+{
+  // The preference, not the chart, since the chart's header button changes the chart before calling this
+  const bool wasShown = UserPreferences::preferenceValue<bool>( "LegendShowsTitles", this );
+  UserPreferences::setPreferenceValue( "LegendShowsTitles", show, this );
+  if( m_legendTitlesItems[0] )
+    m_legendTitlesItems[0]->setHidden( show );
+  if( m_legendTitlesItems[1] )
+    m_legendTitlesItems[1]->setHidden( !show );
+  m_spectrum->setLegendShowsTitles( show );
+  
+  if( addUndoRedo && m_undo && (wasShown != show) )
+  {
+    m_undo->addUndoRedoStep( [this,show](){ setLegendShowsTitles( !show, false ); },
+                             [this,show](){ setLegendShowsTitles( show, false ); },
+                             "Legend shows titles" );
+  }//if( addUndoRedo && m_undo )
+}//void setLegendShowsTitles( const bool show, const bool addUndoRedo )
+
+
+void InterSpec::setCompactLegend( const bool compact, const bool addUndoRedo )
+{
+  const bool wasCompact = UserPreferences::preferenceValue<bool>( "CompactLegend", this );
+  UserPreferences::setPreferenceValue( "CompactLegend", compact, this );
+  if( m_compactLegendItems[0] )
+    m_compactLegendItems[0]->setHidden( compact );
+  if( m_compactLegendItems[1] )
+    m_compactLegendItems[1]->setHidden( !compact );
+  m_spectrum->setCompactLegend( compact );
+  
+  if( addUndoRedo && m_undo && (wasCompact != compact) )
+  {
+    m_undo->addUndoRedoStep( [this,compact](){ setCompactLegend( !compact, false ); },
+                             [this,compact](){ setCompactLegend( compact, false ); },
+                             "Compact legend" );
+  }//if( addUndoRedo && m_undo )
+}//void setCompactLegend( const bool compact, const bool addUndoRedo )
 
 
 void InterSpec::setXAxisCompact( bool compact )
@@ -9900,6 +10013,15 @@ void InterSpec::captureSpectrumImage( const std::string &format, int maxLongestS
   options.log_y = yAxisLog.value_or( m_spectrum->yAxisIsLog() );
   options.background_subtract = backgroundSubtract.value_or( m_spectrum->backgroundSubtract() );
   options.theme = getColorTheme();
+
+  options.legend_shows_titles = m_spectrum->legendShowsTitles();
+  options.compact_legend = m_spectrum->compactLegend();
+  if( options.legend_shows_titles )
+  {
+    options.foreground_legend_title = spectrumLegendInfo( SpecUtils::SpectrumType::Foreground ).first;
+    options.background_legend_title = spectrumLegendInfo( SpecUtils::SpectrumType::Background ).first;
+    options.secondary_legend_title = spectrumLegendInfo( SpecUtils::SpectrumType::SecondForeground ).first;
+  }//if( options.legend_shows_titles )
 
   const std::pair<int,int> size = painted_chart_size( maxLongestSide );
   renderPaintedImage( size.first, size.second, format, chart_image_background( options.theme.get() ),
@@ -13346,7 +13468,11 @@ void InterSpec::determinePeakFitDetPrefs( shared_ptr<SpecMeas> meas,
   {
     auto prefs = make_shared<PeakFitDetPrefs>( *meas->detector()->peakFitDetPrefs() );
     prefs->m_source = PeakFitDetPrefs::LoadingSource::FromDetectorPeakResponse;
+#if( ALLOW_USE_LEGACY_ROI_CONTINUUM_RULES )
+    meas->setPeakFitDetPrefs( with_legacy_roi_pref( prefs, this ) );
+#else
     meas->setPeakFitDetPrefs( prefs );
+#endif
     return;
   }
 
@@ -13368,7 +13494,11 @@ void InterSpec::determinePeakFitDetPrefs( shared_ptr<SpecMeas> meas,
   // }
 
   // 4. and 6.
+#if( ALLOW_USE_LEGACY_ROI_CONTINUUM_RULES )
+  meas->setPeakFitDetPrefs( with_legacy_roi_pref( default_peak_fit_prefs( *meas ), this ) );
+#else
   meas->setPeakFitDetPrefs( default_peak_fit_prefs( *meas ) );
+#endif
 }//void determinePeakFitDetPrefs(...)
 
 
@@ -15815,6 +15945,75 @@ vector<string> InterSpec::detectorsToDisplay( const SpecUtils::SpectrumType type
 }//std::vector<string> detectorsToDisplay() const
 
 
+pair<string,vector<string>> InterSpec::spectrumLegendInfo( const SpecUtils::SpectrumType type ) const
+{
+  pair<string,vector<string>> answer;
+  
+  const shared_ptr<const SpecMeas> meas = measurment( type );
+  const set<int> &samples = displayedSamples( type );
+  if( !meas || samples.empty() )
+    return answer;
+  
+  vector<string> dets;
+  try
+  {
+    dets = detectorsToDisplay( type );
+  }catch( std::exception &e )
+  {
+    // Only on an internal inconsistency; a missing label isn't worth failing over
+    Wt::log("error") << "InterSpec::spectrumLegendInfo: " << e.what();
+    return answer;
+  }
+  
+  answer.first = meas->displayLabel( samples, dets );
+  
+  // The tooltip: title, file name, sample numbers, and detectors, if they say anything
+  vector<string> &lines = answer.second;
+  const auto addLine = [&lines]( const char *key, const string &value ){
+    lines.push_back( WString::tr( key ).arg( WString::fromUTF8( value ) ).toUTF8() );
+  };
+  
+  const string title = meas->meaningfulTitle( samples, dets );
+  if( !title.empty() )
+    addLine( "legend-tt-title", title );
+  
+  const string fname = SpecUtils::filename( meas->filename() );
+  if( !fname.empty() )
+    addLine( "legend-tt-file", fname );
+  
+  if( meas->sample_numbers().size() > 1 )
+  {
+    addLine( "legend-tt-samples", SpecMeas::briefSampleNumbers( samples, 200 ) );
+  }//if( more than one sample in the file )
+  
+  // List the gamma detectors, if only some of them are displayed
+  const vector<string> &gamma_dets = meas->gamma_detector_names();
+  vector<string> shown_gamma_dets;
+  for( const string &name : gamma_dets )
+  {
+    if( std::find( begin(dets), end(dets), name ) != end(dets) )
+      shown_gamma_dets.push_back( name );
+  }
+  
+  if( !shown_gamma_dets.empty() && (shown_gamma_dets.size() < gamma_dets.size()) )
+  {
+    string detsStr;
+    for( const string &name : shown_gamma_dets )
+      detsStr += (detsStr.empty() ? "" : ", ") + name;
+    addLine( "legend-tt-dets", detsStr );
+  }//if( only some gamma detectors are displayed )
+  
+  return answer;
+}//pair<string,vector<string>> spectrumLegendInfo( const SpecUtils::SpectrumType type ) const
+
+
+void InterSpec::updateLegendInfo( const SpecUtils::SpectrumType type )
+{
+  const pair<string,vector<string>> info = spectrumLegendInfo( type );
+  m_spectrum->setLegendInfo( type, info.first, info.second );
+}//void updateLegendInfo( const SpecUtils::SpectrumType type )
+
+
 void InterSpec::setDetectorsToDisplay( const std::vector<std::string> &detectors )
 {
   if( !m_dataMeasurement )
@@ -15989,6 +16188,14 @@ void InterSpec::handleSpecMeasMetaInfoEdited( const std::shared_ptr<SpecMeas> &m
       m_timeSeries->scheduleRenderAll();
   }//if( need to re-sum displayed spectra )
 
+  // A title or file name edit changes the legend label (a no-op if nothing changed)
+  if( isFore )
+    updateLegendInfo( SpecUtils::SpectrumType::Foreground );
+  if( isSecond )
+    updateLegendInfo( SpecUtils::SpectrumType::SecondForeground );
+  if( isBack )
+    updateLegendInfo( SpecUtils::SpectrumType::Background );
+  
   // Updates the cached file name, times, etc used by the Spectrum Manager and Spectrum Files tab.
   if( m_fileManager && m_fileManager->model() )
     m_fileManager->model()->refreshFileHeader( meas );
@@ -16226,6 +16433,7 @@ void InterSpec::displayForegroundData( const bool current_energy_range )
   if( dataH )
     dataH->set_title( WString::tr("Foreground").toUTF8() );
 
+  updateLegendInfo( SpecUtils::SpectrumType::Foreground );
   m_spectrum->setData( dataH, current_energy_range );
   
   if( !m_timeSeries->isHidden() )
@@ -16264,7 +16472,8 @@ void InterSpec::displaySecondForegroundData()
   auto histH = meas->sum_measurements( sample_nums, disp_dets, energy_cal );
   if( histH )
     histH->set_title( WString::tr("second-foreground").toUTF8() );
-    
+  
+  updateLegendInfo( SpecUtils::SpectrumType::SecondForeground );
   m_spectrum->setSecondData( histH );
   
   if( !m_timeSeries->isHidden() )
@@ -16305,7 +16514,8 @@ void InterSpec::displayBackgroundData()
   auto backgroundH = meas->sum_measurements( disp_samples, disp_dets, energy_cal );
   if( backgroundH )
     backgroundH->set_title( WString::tr("Background").toUTF8() );
-    
+  
+  updateLegendInfo( SpecUtils::SpectrumType::Background );
   m_spectrum->setBackground( backgroundH );
   
   if( !m_timeSeries->isHidden() )

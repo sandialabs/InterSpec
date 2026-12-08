@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<messages>
+  <!-- ecgg- is short for EnergyCalGainGuess -->
+  <message id="ecgg-searching">妥当なエネルギー校正を探索中&#8230;</message>
+  <message id="ecgg-no-results">妥当な校正が見つかりませんでした - 存在が疑われる候補核種を追加してみてください。</message>
+  <message id="ecgg-low-confidence">どの候補もスペクトルを確実には説明できません - 大まかな出発点として扱ってください。</message>
+  <message id="ecgg-num-results">候補の校正を選択するとプレビューされます。「使用」でスペクトルに適用します。</message>
+  <message id="ecgg-nuclide-hint-label">候補核種:</message>
+  <message id="ecgg-add">追加</message>
+  <message id="ecgg-unknown-nuclide">「{1}」を核種として解釈できませんでした。</message>
+  <message id="ecgg-col-rank">#</message>
+  <message id="ecgg-col-gain">ゲイン (keV/chnl)</message>
+  <message id="ecgg-col-offset">オフセット (keV)</message>
+  <message id="ecgg-col-explained">ピーク説明率</message>
+  <message id="ecgg-col-nuclides">示唆核種</message>
+  <message id="ecgg-col-strategy">手法</message>
+  <message id="ecgg-strategy-pair">ピーク対 {1}/{2} keV</message>
+  <message id="ecgg-strategy-anchor">{1} keVのピーク</message>
+  <message id="ecgg-strategy-wide511">幅広ピークを511 keVと仮定</message>
+  <message id="ecgg-strategy-endpoint">スペクトル終端 {1} keV</message>
+  <message id="ecgg-strategy-common-gain">一般的なゲイン</message>
+  <message id="ecgg-strategy-scan">ゲインスキャン</message>
+  <message id="ecgg-apply-fail">校正を適用できませんでした: {1}</message>
+  <message id="ecgg-applied-toast">推定したエネルギー校正を適用しました。{1}の参照線を表示しています - ピークの位置が合っているか確認してください。</message>
+</messages>

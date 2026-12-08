@@ -16,11 +16,11 @@
   <message id="sfs-uuid-label">UUID:</message>
   <message id="sfs-remarks-label">備考:</message>
   <message id="sfs-measurement-info-label">測定情報</message>
-  <message id="sfs-date-time-label">日時:</message>
+  <message id="sfs-date-time-label">開始時刻:</message>
   <message id="sfs-live-time-label">実測時間:</message>
   <message id="sfs-real-time-label">計時時間:</message>
-  <message id="sfs-detector-name-label">検出器名:</message>
-  <message id="sfs-sample-number-label">サンプル番号:</message>
+  <message id="sfs-detector-name-label">検出器:</message>
+  <message id="sfs-sample-number-label">サンプル:</message>
   <message id="sfs-energy-range-label">エネルギー:</message>
   <message id="sfs-number-channels-label">チャンネル数:</message>
   <message id="sfs-sum-gammas-label">ガンマ合計:</message>
@@ -36,7 +36,7 @@
   <message id="sfs-description-label">説明:</message>
   <message id="sfs-source-type-label">線源タイプ:</message>
   <message id="sfs-err-time-format">'{1}'を日時文字列に変換するエラー</message>
-  <message id="sfs-err-lat-lon">経度/緯度を有効なfloatに変換するエラー</message>
+  <message id="sfs-err-lat-lon">緯度または経度が無効です</message>
   <message id="sfs-err-pos-time-no-gps">位置時刻は緯度と経度がある測定にのみ設定できます。</message>
   <message id="sfs-edit">編集</message>
   <message id="sfs-tt-edit">メタ情報の編集を許可します。変更はフィールドを離れたとき（またはEnterキーを押したとき）にファイルへ適用され、元に戻すことができます。</message>

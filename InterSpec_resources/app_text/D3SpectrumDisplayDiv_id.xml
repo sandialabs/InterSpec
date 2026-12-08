@@ -49,5 +49,12 @@
   <message id="d3sdd-candidates">Kandidat:</message>
   <message id="d3sdd-use-arrows-to-select">(gunakan ↑ dan ↓ untuk memilih)</message>
   <message id="d3sdd-templateDefaultTitle">Templat</message>
+  <message id="d3sdd-legendCounts">({1} cacahan)</message>
+  <message id="d3sdd-legendTipCounts">Cacahan: {1}</message>
+  <message id="d3sdd-neutronsInTime">{1} neutron dalam {2} s</message>
+  <message id="d3sdd-legendShowTitles">Tampilkan judul spektrum</message>
+  <message id="d3sdd-legendShowTypes">Tampilkan latar depan/belakang</message>
+  <message id="d3sdd-legendCompact">Legenda ringkas</message>
+  <message id="d3sdd-legendExpand">Tampilkan detail legenda</message>
 </messages>
 

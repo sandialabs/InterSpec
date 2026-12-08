@@ -278,6 +278,14 @@
   <message id="app-mi-view-compact-x">Compact X-Axis</message>
   <message id="app-mi-view-normal-x">Normal X-Axis</message>
   <message id="app-mi-view-show-leg">Show Spectrum Legend</message>
+  <message id="app-mi-view-leg-titles">Legend: Show Spectrum Titles</message>
+  <message id="app-mi-view-leg-types">Legend: Show Foreground/Background</message>
+  <message id="app-mi-view-leg-compact">Compact Legend</message>
+  <message id="app-mi-view-leg-full">Detailed Legend</message>
+  <message id="legend-tt-title">Title: {1}</message>
+  <message id="legend-tt-file">File: {1}</message>
+  <message id="legend-tt-samples">Samples: {1}</message>
+  <message id="legend-tt-dets">Detectors: {1}</message>
   <message id="app-mi-view-show-slider">Show Energy Slider</message>
   <message id="app-mi-view-hide-slider">Hide Energy Slider</message>
   <message id="app-mi-view-show-scaler">Show Y-Axis Scalers</message>

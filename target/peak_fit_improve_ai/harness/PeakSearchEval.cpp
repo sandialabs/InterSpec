@@ -428,6 +428,9 @@ ProblemOutcome run_problem( const CorpusProblem &problem, const SearchEvalSettin
 
   auto prefs = make_shared<PeakFitDetPrefs>();
   prefs->m_det_type = settings.det_type;
+#if( ALLOW_USE_LEGACY_ROI_CONTINUUM_RULES )
+  prefs->m_legacy_roi_rules = settings.legacy_roi_rules;
+#endif
 
   try
   {

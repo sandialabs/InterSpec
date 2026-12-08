@@ -49,4 +49,11 @@
   <message id="d3sdd-candidates">Candidats :</message>
   <message id="d3sdd-use-arrows-to-select">(utiliser ↑ et ↓ pour sélectionner)</message>
   <message id="d3sdd-templateDefaultTitle">Modèle</message>
+  <message id="d3sdd-legendCounts">({1} coups)</message>
+  <message id="d3sdd-legendTipCounts">Coups : {1}</message>
+  <message id="d3sdd-neutronsInTime">{1} neutrons en {2} s</message>
+  <message id="d3sdd-legendShowTitles">Afficher les titres des spectres</message>
+  <message id="d3sdd-legendShowTypes">Afficher premier plan/arrière-plan</message>
+  <message id="d3sdd-legendCompact">Légende compacte</message>
+  <message id="d3sdd-legendExpand">Afficher les détails de la légende</message>
 </messages>

@@ -294,10 +294,16 @@ namespace
     // --- Direction 1: recovery re-finds a real background peak the base search "missed" ---
     // Pick the strongest background peak that also has a matching foreground peak (a shared line,
     // e.g. NORM), then remove it from the background set to simulate a low-stats auto-search miss.
+    //  A "peak" over twice the detector class' nominal width is not a line (e.g., a NaI's low-energy
+    //  scatter hump, whose ~0.75 FWHM tolerance also matches unrelated foreground peaks), so is skipped.
     shared_ptr<const PeakDef> shared_line;
     for( const shared_ptr<const PeakDef> &bgp : bg_peaks )
     {
       if( !bgp || !bgp->gausPeak() )
+        continue;
+      const float energy = static_cast<float>( bgp->mean() );
+      const double nominal_fwhm = isHPGe ? PeakFitUtils::hpge_fwhm_fcn( energy ) : PeakFitUtils::nai_fwhm_fcn( energy );
+      if( bgp->fwhm() > 2.0*nominal_fwhm )
         continue;
       const double tol = 0.75 * bgp->fwhm();
       if( !has_peak_near( fg_peaks, bgp->mean(), tol ) )

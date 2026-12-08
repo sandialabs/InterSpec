@@ -130,6 +130,91 @@ BOOST_AUTO_TEST_CASE( SvgOutput )
 }//BOOST_AUTO_TEST_CASE( SvgOutput )
 
 
+BOOST_AUTO_TEST_CASE( LegendTitles )
+{
+  // The legend labels spectra as the D3 chart does: see SpectrumChart::setLegendTitles(...)
+  const auto render = []( const SpectrumChartImage::SpectrumOptions &options ) -> string {
+    // (the legend is only drawn on large images)
+    return SpectrumChartImage::renderImage( 1200, 600, "svg", [&options]( Wt::WPaintDevice &device ){
+      BOOST_REQUIRE( SpectrumChartImage::paintSpectrum( device, options ) );
+    } );
+  };
+
+  // A non-ASCII character, written as UTF-8 or as a character reference
+  const auto has_char = []( const string &svg, const string &utf8, const string &codepoint ) -> bool {
+    return (svg.find( utf8 ) != string::npos) || (svg.find( "&#" + codepoint + ";" ) != string::npos);
+  };
+
+  SpectrumChartImage::SpectrumOptions options;
+  options.foreground = make_spectrum();
+
+  // By default: the spectrum's title and counts, then its live time, etc.
+  string svg = render( options );
+  BOOST_CHECK( svg.find( "Test spectrum (2.248E5 counts)" ) != string::npos );  // compact, with no digit grouping
+  BOOST_CHECK( svg.find( "Live Time" ) != string::npos );
+  BOOST_CHECK( !has_char( svg, "\xE2\x80\xA6", "8230" ) );
+
+  // Times have no trailing zeros (e.g., "300 s", not "300.0 s")
+  BOOST_CHECK( svg.find( "Live Time: 300 s" ) != string::npos );
+  BOOST_CHECK( svg.find( "Real Time: 310 s" ) != string::npos );
+
+  // A long legend title is shortened in the middle, and there are no counts
+  const string long_title = "Cs137 point source at 100 cm behind 5 mm of steel, east loading dock, run 7";
+  options.legend_shows_titles = true;
+  options.foreground_legend_title = long_title;
+  svg = render( options );
+  BOOST_CHECK( svg.find( "counts)" ) == string::npos );
+  BOOST_CHECK( svg.find( long_title ) == string::npos );
+  BOOST_CHECK( svg.find( "Cs137 point" ) != string::npos );
+  BOOST_CHECK( svg.find( "run 7" ) != string::npos );
+  BOOST_CHECK( has_char( svg, "\xE2\x80\xA6", "8230" ) );
+  BOOST_CHECK( svg.find( "Live Time" ) != string::npos );
+
+  // A short one is shown whole
+  options.foreground_legend_title = "cs137.n42";
+  svg = render( options );
+  BOOST_CHECK( svg.find( "cs137.n42" ) != string::npos );
+  BOOST_CHECK( !has_char( svg, "\xE2\x80\xA6", "8230" ) );
+
+  // Control characters and invalid UTF-8 from a file's title don't reach the SVG
+  options.foreground_legend_title = "Bad\x01" "title\tA\xE9" "B";
+  svg = render( options );
+  BOOST_CHECK( svg.find( "Bad" ) != string::npos );
+  BOOST_CHECK( svg.find( '\x01' ) == string::npos );
+  BOOST_CHECK( svg.find( "\xE9" "B" ) == string::npos );
+  BOOST_CHECK( svg.find( "title A?" ) != string::npos );  // the tab is a space, and invalid bytes are "?"
+
+  // A cut isn't made between a character and its combining mark ("e" + U+0301), however much is kept
+  options.foreground_legend_title = "";
+  for( int i = 0; i < 40; ++i )
+    options.foreground_legend_title += "e\xCC\x81";
+  svg = render( options );
+  BOOST_CHECK( has_char( svg, "\xE2\x80\xA6", "8230" ) );
+  BOOST_CHECK( (svg.find( "\xE2\x80\xA6\xCC\x81" ) == string::npos) && (svg.find( "&#8230;&#769;" ) == string::npos) );
+  BOOST_CHECK( (svg.find( "e\xE2\x80\xA6" ) == string::npos) && (svg.find( "e&#8230;" ) == string::npos) );
+
+  // Without the option, legend titles are not used
+  options.foreground_legend_title = "cs137.n42";
+  options.legend_shows_titles = false;
+  svg = render( options );
+  BOOST_CHECK( svg.find( "cs137.n42" ) == string::npos );
+  BOOST_CHECK( svg.find( "Test spectrum (" ) != string::npos );
+
+  // A compact legend: one line per spectrum, with a non-unity scale factor
+  options.compact_legend = true;
+  options.background = make_spectrum();
+  options.background_scale = 0.5;
+  svg = render( options );
+  BOOST_CHECK( svg.find( "Live Time" ) == string::npos );
+  BOOST_CHECK( svg.find( "Scaled by" ) == string::npos );
+  BOOST_CHECK( svg.find( "Test spectrum (749 cps)" ) != string::npos );  // the count rate, not the counts
+  BOOST_CHECK( svg.find( "counts)" ) == string::npos );
+  // "×0.5", with no trailing zeros
+  BOOST_CHECK( has_char( svg, "\xC3\x97" "0.5", "215;0.5" ) || has_char( svg, "\xC3\x97" "0.5", "xd7;0.5" ) );
+  BOOST_CHECK( !has_char( svg, "\xC3\x97" "0.50", "215;0.50" ) && !has_char( svg, "\xC3\x97" "0.50", "xd7;0.50" ) );
+}//BOOST_AUTO_TEST_CASE( LegendTitles )
+
+
 BOOST_AUTO_TEST_CASE( RasterOutput )
 {
   SpectrumChartImage::setDefaultRasterRenderer();

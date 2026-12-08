@@ -11,7 +11,7 @@
   <message id="dcw-intro-calc-desc">線量値はANSI/ANS-6.1.1-1991の最も
     保守的なケースを使用して計算されます：前後方向。
     線量計算は良くても大まかな指針であり、
-    多くの不確実性やエラーの対象となります。
+    多くの不確かさや誤差を伴います。
   </message>
   <message id="dcw-source-label">線源:</message>
   <message id="dcw-neutron">中性子</message>

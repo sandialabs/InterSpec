@@ -196,8 +196,14 @@ namespace BatchInfoLog
    */
   std::string removeExtension( std::vector<const nlohmann::json *> &args );
 
+  /** Callback from inja templating to escape text for HTML: `&`, `<`, `>`, `"` and `'` become
+   entities.  For text from the input files or the user (file names, spectrum titles, ...), so it
+   cannot be taken as markup.
+   */
+  std::string htmlEscape( std::vector<const nlohmann::json *> &args );
+
   /** Registers the callbacks above (printFixed, printCompact, printExp, nuclideUpper,
-   removeExtension) to `env`.
+   removeExtension, htmlEscape) to `env`.
    */
   void add_inja_callbacks( inja::Environment &env );
 

@@ -322,6 +322,19 @@ public:
 
   bool legendIsEnabled() const;
 
+  /** Has the legend label the foreground, secondary, and background by the given legend titles (e.g., the
+   file's title, or file name and sample numbers; see `InterSpec::spectrumLegendInfo(...)`), without their
+   counts, as SpectrumChartD3.js's `legendShowsTitles` option does.  An empty title means the spectrum's own
+   title is used.  Has no effect if `show` is false, or all the titles are empty.
+   */
+  void setLegendTitles( const bool show, const std::string &foreground, const std::string &secondary,
+                        const std::string &background );
+
+  /** Shows one line per spectrum in the legend (its label, counts, and scale factor), as
+   SpectrumChartD3.js's `compactLegend` option does.
+   */
+  void setCompactLegend( const bool compact );
+
   void setDefaultPeakColor( const Wt::WColor &color );
   
   /** Set the color of the vertical lines (and text) that mark the beggining and
@@ -472,6 +485,13 @@ protected:
 
   //m_legendType: indicates whether the legend should be painted on the chart.
   LegendType m_legendType;
+
+  /** See `setLegendTitles(...)`; the titles are of the foreground, secondary, and background. */
+  bool m_legendShowsTitles;
+  std::string m_legendTitles[3];
+
+  /** See `setCompactLegend(...)`. */
+  bool m_compactLegend;
 
   /** Indexed by `PeakLabelType`. */
   bool m_peakLabelsToShow[static_cast<int>(PeakLabelType::NumPeakLabels)];

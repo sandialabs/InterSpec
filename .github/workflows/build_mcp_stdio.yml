@@ -184,7 +184,7 @@ jobs:
             echo "with an LLM coding or productivity tool."
           } > "${STAGE_DIR}/InterSpec-mcp-stdio/build_info.txt"
           mkdir -p "${OUT_DIR}"
-          ZIP="${OUT_DIR}/MCP_stdio_macOS_arm64_Dangerously_Experimental_$(date +%Y-%m-%d).zip"
+          ZIP="${OUT_DIR}/MCP_stdio_macOS_arm64_experimental_v1.1.0_preview_$(date +%Y-%m-%d).zip"
           # ditto, not zip: it keeps the signature's extended attributes and the executable bit.
           ditto -c -k --keepParent "${STAGE_DIR}/InterSpec-mcp-stdio" "${ZIP}"
           ls -lh "${OUT_DIR}"
@@ -314,7 +314,7 @@ jobs:
           echo "share/interspec/README.md to set it up with an LLM coding or productivity tool." >> $notes
           $out = "$env:RUNNER_TEMP/mcp_stdio_out"
           New-Item -ItemType Directory -Force -Path $out | Out-Null
-          $zip = "$out/MCP_stdio_Win64_Dangerously_Experimental_$(Get-Date -f yyyy-MM-dd).zip"
+          $zip = "$out/MCP_stdio_Win64_experimental_v1.1.0_preview_$(Get-Date -f yyyy-MM-dd).zip"
           Compress-Archive -CompressionLevel Optimal -Path "$stage/InterSpec-mcp-stdio" -DestinationPath $zip
           Get-ChildItem $out
 
@@ -428,7 +428,7 @@ jobs:
           mkdir -p "${OUT_DIR}"
           # tar, not zip, to keep the executable bit.
           tar -C "${INSTALL_DIR}" -czf \
-            "${OUT_DIR}/MCP_stdio_Linux_x64_Dangerously_Experimental_$(date +%Y-%m-%d).tar.gz" \
+            "${OUT_DIR}/MCP_stdio_Linux_x64_experimental_v1.1.0_preview_$(date +%Y-%m-%d).tar.gz" \
             InterSpec-mcp-stdio
           ls -lh "${OUT_DIR}"
 

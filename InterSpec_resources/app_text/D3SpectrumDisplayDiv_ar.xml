@@ -42,4 +42,11 @@
   <message id="d3sdd-candidates">المرشحون:</message>
   <message id="d3sdd-use-arrows-to-select">(استخدم ↑ و ↓ للاختيار)</message>
   <message id="d3sdd-templateDefaultTitle">قالب</message>
+  <message id="d3sdd-legendCounts">({1} عدّة)</message>
+  <message id="d3sdd-legendTipCounts">العدّات: {1}</message>
+  <message id="d3sdd-neutronsInTime">{1} نيوترونات في {2} ث</message>
+  <message id="d3sdd-legendShowTitles">إظهار عناوين الأطياف</message>
+  <message id="d3sdd-legendShowTypes">إظهار المقدمة/الخلفية</message>
+  <message id="d3sdd-legendCompact">مفتاح مضغوط</message>
+  <message id="d3sdd-legendExpand">إظهار تفاصيل المفتاح</message>
 </messages>

@@ -4292,11 +4292,12 @@ D3TimeChart.prototype.getStaticSvg = function() {
     var tickLines = this.svg.selectAll( ".xaxis > .tick > line, .yaxis > .tick > line" );
     tickLines.style( "stroke-width", "1px" );
 
+    // innerHTML serializes U+00A0 as `&nbsp;`, which standalone SVG (XML) doesn't define
     const svgMarkup = '<svg xmlns="http://www.w3.org/2000/svg"'
                     + ' width="' + w + '"'
                     + ' height="' + h + '"'
                     + '>'
-                    + svgDefs + this.svg.node().innerHTML.toString()
+                    + svgDefs + this.svg.node().innerHTML.toString().replace( /&nbsp;/g, '&#160;' )
                     + '</svg>';
 
     // Restore the interaction_area group and remove inline axis styles

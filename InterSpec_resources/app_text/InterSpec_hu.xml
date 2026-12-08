@@ -264,6 +264,14 @@
   <message id="app-mi-view-compact-x">Kompakt X tengely</message>
   <message id="app-mi-view-normal-x">Normál X tengely</message>
   <message id="app-mi-view-show-leg">Spektrum jelmagyarázat</message>
+  <message id="app-mi-view-leg-titles">Jelmagyarázat: spektrumcímek</message>
+  <message id="app-mi-view-leg-types">Jelmagyarázat: előtér/háttér</message>
+  <message id="app-mi-view-leg-compact">Kompakt jelmagyarázat</message>
+  <message id="app-mi-view-leg-full">Részletes jelmagyarázat</message>
+  <message id="legend-tt-title">Cím: {1}</message>
+  <message id="legend-tt-file">Fájl: {1}</message>
+  <message id="legend-tt-samples">Minták: {1}</message>
+  <message id="legend-tt-dets">Detektorok: {1}</message>
   <message id="app-mi-view-show-slider">Energiacsúszka mutatása</message>
   <message id="app-mi-view-hide-slider">Energiacsúszka elrejtése</message>
   <message id="app-mi-view-show-scaler">Y tengely skálázók</message>

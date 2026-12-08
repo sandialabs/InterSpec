@@ -1435,6 +1435,17 @@ shared_ptr<const PeakFitDetPrefs> DetectorPeakResponse::peakFitDetPrefs() const
 
 void DetectorPeakResponse::setPeakFitDetPrefs( shared_ptr<const PeakFitDetPrefs> prefs )
 {
+#if( ALLOW_USE_LEGACY_ROI_CONTINUUM_RULES )
+  // The legacy ROI rules are the user's choice, not a property of the detector, so a DRF never
+  //  carries them (a spectrum takes them from the user preference when it takes the DRF's prefs).
+  if( prefs && prefs->m_legacy_roi_rules )
+  {
+    const shared_ptr<PeakFitDetPrefs> without_legacy = make_shared<PeakFitDetPrefs>( *prefs );
+    without_legacy->m_legacy_roi_rules = false;
+    prefs = without_legacy;
+  }
+#endif
+
   m_peakFitDetPrefs = prefs;
 }//setPeakFitDetPrefs(...)
 

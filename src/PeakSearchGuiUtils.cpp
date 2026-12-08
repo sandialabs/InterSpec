@@ -66,6 +66,7 @@
 #include "InterSpec/PeakFitLM.h"
 #include "InterSpec/ColorTheme.h"
 #include "InterSpec/PeakFitUtils.h"
+#include "InterSpec/PeakRoiPolicy.h"
 #include "InterSpec/PeakFitDetPrefs.h"
 #include "InterSpec/SimpleDialog.h"
 #include "InterSpec/InterSpecApp.h"
@@ -5619,46 +5620,106 @@ void add_peak_from_right_click( InterSpec * const interspec,
   shared_ptr<SpecMeas> meas_for_prefs = interspec->measurment( SpecUtils::SpectrumType::Foreground );
   shared_ptr<const PeakFitDetPrefs> fitPrefsForAdd = meas_for_prefs ? meas_for_prefs->peakFitDetPrefs() : nullptr;
 
-  const MultiPeakInitialGuessMethod methods[] = { FromInputPeaks, UniformInitialGuess, FromDataInitialGuess };
+  vector<MultiPeakInitialGuessMethod> methods{ FromInputPeaks, UniformInitialGuess, FromDataInitialGuess };
+  const shared_ptr<const DetectorPeakResponse> drfForAdd = meas_for_prefs ? meas_for_prefs->detector() : nullptr;
+
+  // The ROI is fit with its own continuum type and, unless the user fixed the continuum (External, or a
+  //  fixed parameter), with the type the shared ROI policy picks for it with the new peak (see
+  //  PeakRoiPolicy); of the fits that improve on the ROI without the new peak, the best chi2/dof is kept.
+  //  A fixed continuum is only fit from the input peaks, as only they carry it.  With the legacy ROI rules
+  //  (see PeakFitDetPrefs::m_legacy_roi_rules) only the ROI's own type is fit, and the lowest chi2 kept.
+  const bool legacy_rules = PeakFitDetPrefs::legacy_roi_rules( fitPrefsForAdd );
+  vector<std::optional<PeakContinuum::OffsetType>> continuum_types{ std::nullopt };
+  if( !legacy_rules )
+  {
+    const PeakContinuum::OffsetType current_type = origContinumm->type();
+    continuum_types = { current_type };
+
+    bool continuum_fixed = (current_type == PeakContinuum::OffsetType::External);
+    for( const bool fit_for : origContinumm->fitForParameter() )
+      continuum_fixed |= !fit_for;
+
+    if( continuum_fixed )
+    {
+      methods = { FromInputPeaks };
+    }else
+    {
+      PeakRoiPolicy policy( dataH, fitPrefsForAdd, drfForAdd, peak->mean(), peak->fwhm() );
+      vector<shared_ptr<const PeakDef>> obstacles;
+      for( const PeakModel::PeakShrdPtr &p : allOrigPeaks )
+      {
+        if( p && (p->continuum() != origContinumm) )
+          obstacles.push_back( p );
+      }
+      policy.set_obstacles( obstacles );
+
+      const vector<shared_ptr<const PeakDef>> trial_peaks( begin(answer), end(answer) );
+      const PeakContinuum::OffsetType policy_type = policy.choose_continuum( x0, x1, PeakRoiPolicy::lines_for( trial_peaks ) );
+      if( policy_type != current_type )
+        continuum_types.push_back( policy_type );
+    }//if( !continuum_fixed )
+  }//if( !legacy_rules )
 
   bool found_better_fit = false;
   double fitChi2 = startingChi2;
+  double best_chi2_dof = std::numeric_limits<double>::infinity();
   const vector<shared_ptr<PeakDef>> orig_answer = answer;
-  for( const MultiPeakInitialGuessMethod method : methods )
+  for( const std::optional<PeakContinuum::OffsetType> &continuum_type : continuum_types )
   {
-    try
+    for( const MultiPeakInitialGuessMethod method : methods )
     {
-      vector<shared_ptr<PeakDef>> this_answer = orig_answer;
-
-      double this_fitChi2;
-      findPeaksInUserRange( x0, x1, int(answer.size()), method, dataH,
-                           interspec->measurment(SpecUtils::SpectrumType::Foreground)->detector(), fitPrefsForAdd, this_answer, this_fitChi2 );
-      
-      if( this_answer.empty() )
+      try
       {
-        cerr << "Failed to fit " << answer.size() << " peaks in range [" << x0 << ", " << x1 << "] for method "
-        << static_cast<int>(method) << " -- will skip." << endl;
-        continue; //We failed to fit the peaks
-      }
-      
-      vector<std::shared_ptr<const PeakDef> > this_answer_const;
-      for( const std::shared_ptr<PeakDef> &p : this_answer )
-        this_answer_const.push_back( p );
+        vector<shared_ptr<PeakDef>> this_answer = orig_answer;
 
-      this_fitChi2 = chi2_for_region( this_answer_const, dataH,
-                                          static_cast<int>(lower_channel), static_cast<int>(upper_channel) );
+        double this_fitChi2;
+        findPeaksInUserRange( x0, x1, int(answer.size()), method, dataH,
+                             drfForAdd, fitPrefsForAdd, this_answer, this_fitChi2, continuum_type );
+        
+        if( this_answer.empty() )
+        {
+          cerr << "Failed to fit " << answer.size() << " peaks in range [" << x0 << ", " << x1 << "] for method "
+          << static_cast<int>(method) << " -- will skip." << endl;
+          continue; //We failed to fit the peaks
+        }
+        
+        vector<std::shared_ptr<const PeakDef> > this_answer_const;
+        for( const std::shared_ptr<PeakDef> &p : this_answer )
+          this_answer_const.push_back( p );
 
-      if( !IsNan(this_fitChi2) && !IsInf(this_fitChi2) && (this_fitChi2 <= fitChi2) )
+        this_fitChi2 = chi2_for_region( this_answer_const, dataH,
+                                            static_cast<int>(lower_channel), static_cast<int>(upper_channel) );
+
+        if( IsNan(this_fitChi2) || IsInf(this_fitChi2) )
+          continue;
+
+        if( legacy_rules )
+        {
+          if( this_fitChi2 <= fitChi2 )
+          {
+            fitChi2 = this_fitChi2;
+            answer = this_answer;
+            found_better_fit = true;
+          }
+        }else if( this_fitChi2 <= startingChi2 )
+        {
+          const PeakContinuum::OffsetType fit_type = this_answer.front()->continuum()->type();
+          const double num_pars = PeakContinuum::num_parameters( fit_type ) + 3.0*this_answer.size();
+          const double this_chi2_dof = this_fitChi2 / std::max( 1.0, static_cast<double>(nbin) - num_pars );
+          if( this_chi2_dof < best_chi2_dof )
+          {
+            best_chi2_dof = this_chi2_dof;
+            fitChi2 = this_fitChi2;
+            answer = this_answer;
+            found_better_fit = true;
+          }
+        }//if( legacy_rules ) / else
+      }catch( std::exception & )
       {
-        fitChi2 = this_fitChi2;
-        answer = this_answer;
-        found_better_fit = true;
+        //Do nothing
       }
-    }catch( std::exception & )
-    {
-      //Do nothing
-    }
-  }//for( const MultiPeakInitialGuessMethod method : methods )
+    }//for( const MultiPeakInitialGuessMethod method : methods )
+  }//for( const std::optional<PeakContinuum::OffsetType> &continuum_type : continuum_types )
 
   const double dof = (nbin + 3*origRoiPeaks.size() + peak->continuum()->type());
   const double chi2Dof = fitChi2 / dof;

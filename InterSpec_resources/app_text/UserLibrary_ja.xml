@@ -1,0 +1,213 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<messages>
+  <!-- ul- is short for UserLibrary, the code name of the "Packages" window (UserLibraryWindow) and its install dialog (UserLibraryImportDialog) -->
+
+  <!-- Window -->
+  <message id="ul-window-title">パッケージ</message>
+  <message id="ul-tab-packages">インストール済み</message>
+  <message id="ul-tab-items">種類別</message>
+  <message id="ul-tab-create">パッケージ作成</message>
+  <message id="ul-unavailable">このInterSpecにはユーザーデータフォルダがないため、パッケージをインストールできません。</message>
+  <message id="ul-loading">確認中…</message>
+
+  <!-- Item types -->
+  <message id="ul-type-drf">検出器効率関数</message>
+  <message id="ul-type-rel-act-preset">核種別同位体比プリセット</message>
+  <message id="ul-type-act-shield-setup">放射能/遮蔽フィット設定</message>
+  <message id="ul-type-act-shield-template">放射能/遮蔽レポートテンプレート</message>
+  <message id="ul-type-isotopics-template">核種別同位体比レポートテンプレート</message>
+  <message id="ul-type-isotopics-summary-template">核種別同位体比バッチサマリーテンプレート</message>
+  <message id="ul-type-peak-fit-template">ピークフィットバッチレポートテンプレート（ファイル毎）</message>
+  <message id="ul-type-peak-fit-summary-template">ピークフィットバッチサマリーテンプレート</message>
+  <message id="ul-type-act-shield-summary-template">放射能/遮蔽バッチサマリーテンプレート</message>
+  <message id="ul-type-color-theme">カラーテーマ</message>
+  <message id="ul-type-ref-lines">参照線の線源</message>
+  <message id="ul-type-materials">遮蔽材料</message>
+  <message id="ul-type-source-lib">チェック線源ライブラリ</message>
+  <message id="ul-type-nuc-search-category">核種検索カテゴリ</message>
+  <message id="ul-type-ref-spectra">参照スペクトル</message>
+  <message id="ul-type-app-state">保存されたアプリ状態</message>
+  <message id="ul-type-app-spectrum">開かれたが明示的に保存されていないスペクトル</message>
+  <message id="ul-type-llm-skill">LLMアシスタントの知識</message>
+  <message id="ul-type-llm-agent">LLMアシスタントのエージェント</message>
+
+  <!-- Where items come from -->
+  <message id="ul-source-builtin">InterSpec</message>
+  <message id="ul-source-user">自分のファイル</message>
+  <message id="ul-source-package">パッケージ: {1}</message>
+  <message id="ul-source-database">InterSpecに保存（ここで作成またはカスタマイズ）</message>
+  <message id="ul-source-location">フォルダ: {1}</message>
+
+  <!-- Packages page -->
+  <message id="ul-packages-intro">パッケージは、検出器効率、プリセット、レポートテンプレートなどのデータをまとめて同僚と共有するためのものです。パッケージのファイルをInterSpecにドロップしてインストールするか、または:</message>
+  <message id="ul-install-btn">パッケージをインストール…</message>
+  <message id="ul-no-packages">インストールされているパッケージはありません。</message>
+  <message id="ul-pkg-version">バージョン {1}</message>
+  <message id="ul-pkg-by">作成者: {1}</message>
+  <message id="ul-pkg-created">作成日 {1}</message>
+  <message id="ul-pkg-installed">インストール日 {1}</message>
+  <message id="ul-pkg-contact">連絡先: {1}</message>
+  <message id="ul-pkg-handling">取扱い: {1}</message>
+  <message id="ul-pkg-review-by">見直し期限 {1}</message>
+  <message id="ul-pkg-review-passed">作成者は、このパッケージを{1}までに見直すよう求めています。新しいバージョンがないか作成者に確認してください。</message>
+  <message id="ul-pkg-not-recorded">パッケージフォルダに手動で追加されました（InterSpec経由でインストールされていません）。</message>
+  <message id="ul-pkg-modified">インストール後に{1}個のファイルが変更されました。</message>
+  <message id="ul-pkg-needs-newer">{1}個の項目はより新しいInterSpecが必要なため、アップグレードするまで使用されません。</message>
+  <message id="ul-pkg-unreadable">{1}個の項目を読み込めませんでした。</message>
+  <message id="ul-pkg-counts">内容: {1}</message>
+  <message id="ul-pkg-count-type">{2} {1}件</message>
+  <message id="ul-pkg-history">変更履歴</message>
+  <message id="ul-pkg-history-entry">バージョン {1}{2}</message>
+  <message id="ul-pkg-notes">メモ</message>
+  <message id="ul-uninstall">アンインストール…</message>
+  <message id="ul-uninstall-confirm">アンインストール</message>
+  <message id="ul-recheck">再確認</message>
+  <message id="ul-uninstall-title">パッケージのアンインストール</message>
+  <message id="ul-uninstall-msg">「{1}」をアンインストールしますか？  そのファイルはすぐに削除され、パッケージが提供していたものはすべて使用できなくなります。</message>
+  <message id="ul-uninstalled">「{1}」をアンインストールしました。</message>
+  <message id="ul-uninstall-error">パッケージをアンインストールできませんでした: {1}</message>
+
+  <!-- By type page -->
+  <message id="ul-items-type">種類</message>
+  <message id="ul-items-search">検索</message>
+  <message id="ul-items-none">なし。</message>
+  <message id="ul-items-restart">InterSpecはこれらを起動時に読み込みます。ここでの変更はInterSpecの再起動後に有効になります。</message>
+  <message id="ul-items-show-me">使用箇所を開く</message>
+  <message id="ul-item-in-use">使用中</message>
+  <message id="ul-item-not-used">未使用: 同じ名前の別の項目が使用されています</message>
+  <message id="ul-item-disabled">無効</message>
+  <message id="ul-item-needs-newer">新しいInterSpecが必要</message>
+  <message id="ul-item-unreadable">読み込み不可</message>
+  <message id="ul-item-your-choice">ユーザー指定</message>
+  <message id="ul-item-use-this">これを使用</message>
+  <message id="ul-item-reset-choice">選択をリセット</message>
+  <message id="ul-item-enabled">有効</message>
+  <message id="ul-item-delete">削除…</message>
+  <message id="ul-item-delete-confirm">削除</message>
+  <message id="ul-item-more-names">他{1}件</message>
+  <message id="ul-delete-title">ファイル削除</message>
+  <message id="ul-delete-msg">「{1}」を自分のファイルから削除しますか？  この操作は元に戻せません。</message>
+  <message id="ul-delete-error">削除できませんでした: {1}</message>
+
+  <!-- Create page -->
+  <message id="ul-create-intro">自分のファイル（およびインストールしたパッケージの項目）を、他の人がインストールできるパッケージにまとめます。自分のファイルは元の場所に残ります。</message>
+  <message id="ul-create-start">作成元</message>
+  <message id="ul-create-new">新しいパッケージ</message>
+  <message id="ul-create-new-version">「{1}」の新しいバージョン（前回作成: バージョン {2}）</message>
+  <message id="ul-create-details">パッケージの詳細</message>
+  <message id="ul-field-name">名前</message>
+  <message id="ul-field-version">バージョン</message>
+  <message id="ul-field-author">作成者</message>
+  <message id="ul-field-organization">組織</message>
+  <message id="ul-field-contact">連絡先</message>
+  <message id="ul-field-description">説明（1行）</message>
+  <message id="ul-field-notes">メモ（目的、対象の検出器や設定、使い方）</message>
+  <message id="ul-field-changes">このバージョンでの変更点</message>
+  <message id="ul-field-handling">取扱い表示（任意）</message>
+  <message id="ul-field-review-by">見直し期限（任意の日付）</message>
+  <message id="ul-field-min-version">必要なInterSpecバージョン</message>
+  <message id="ul-create-items">項目</message>
+  <message id="ul-create-no-items">共有できる項目はまだありません。保存している検出器効率や、ユーザーデータフォルダに置いたプリセットやテンプレートがここに表示されます。</message>
+  <message id="ul-create-item-notes">この項目のメモ</message>
+  <message id="ul-create-item-override">インストールする人がすでに同じ名前の項目を持っている場合、代わりにこちらを使うよう提案する</message>
+  <message id="ul-create-includes">含まれるもの: {1}</message>
+  <message id="ul-create-from-package">パッケージ「{1}」から - 入手元が表示されます</message>
+  <message id="ul-create-moved">「{1}」は前のバージョンにありましたが、見つからなくなりました。</message>
+  <message id="ul-create-changed">前のバージョンから変更あり</message>
+  <message id="ul-create-num-selected">{1}個の項目を選択</message>
+  <message id="ul-create-group-count">{1} ({2})</message>
+  <message id="ul-create-group-collapsed">見出しをクリックするとすべて表示されます。選択されたものと検索に一致するものは常に表示されます。</message>
+  <message id="ul-create-state-size">スペクトル: {1}</message>
+  <message id="ul-create-btn">確認して作成</message>
+  <message id="ul-create-checking">項目を確認中…</message>
+  <message id="ul-create-issues">パッケージを作成する前に以下を修正してください:</message>
+  <message id="ul-create-warnings">注意:</message>
+  <message id="ul-create-done">「{1}」バージョン {2}を作成しました。</message>
+  <message id="ul-create-download">パッケージファイルをダウンロード</message>
+  <message id="ul-create-error">パッケージを作成できませんでした: {1}</message>
+
+  <!-- Import dialog -->
+  <message id="ul-import-title">パッケージのインストール</message>
+  <message id="ul-import-title-states">保存状態のインポート</message>
+  <message id="ul-import-title-spectra">スペクトルのインポート</message>
+  <message id="ul-import-title-db">保存状態とスペクトルのインポート</message>
+  <message id="ul-import-checking">「{1}」を確認中…</message>
+  <message id="ul-import-error">「{1}」をインストールできません: {2}</message>
+  <message id="ul-import-unknown-error">読み込めませんでした。</message>
+  <message id="ul-upload-too-large">ファイルがアップロード可能なサイズを超えています。</message>
+  <message id="ul-import-sha">送信者と照合するためのパッケージのフィンガープリント（SHA-256）:</message>
+  <message id="ul-import-no-manifest">このファイルにはパッケージ記述がありません。ファイル名を名前とする新しいパッケージとしてインストールされ、後で更新することはできません。</message>
+  <message id="ul-import-update">インストール済みのバージョン {1}をバージョン {2}に更新します。</message>
+  <message id="ul-import-update-summary">追加 {1} · 変更 {2} · 削除 {3}</message>
+  <message id="ul-import-reinstall">バージョン {1}は同じ内容ですでにインストールされています。再度インストールしても何も変わりません。</message>
+  <message id="ul-import-same-version">バージョン {1}はすでにインストールされていますが、内容が異なります。インストールすると置き換えられます。</message>
+  <message id="ul-import-downgrade">これはバージョン {1}で、インストール済みのバージョン {2}より古いものです。インストールすると新しいバージョンが置き換えられます。</message>
+  <message id="ul-import-modified">インストール済みバージョンの{1}個のファイルがインストール後に変更されています。インストールするとそれらは置き換えられます。</message>
+  <message id="ul-import-author-changed">作成者または組織がインストール済みバージョンと異なります（以前は「{1}」、現在は「{2}」）。想定した相手からのものであることを確認してください。</message>
+  <message id="ul-import-changes-since">お使いのバージョンからの変更点</message>
+  <message id="ul-import-summary">新規 {1} · インストール済み {2} · 要選択 {3}</message>
+  <message id="ul-import-db-summary">新規 {1} · 既存 {2}</message>
+  <message id="ul-import-keep-all">すべて既存を維持</message>
+  <message id="ul-import-use-all">すべてインポート側を使用</message>
+  <message id="ul-import-state-new">新規</message>
+  <message id="ul-import-state-have">インストール済み</message>
+  <message id="ul-import-state-unchanged">変更なし</message>
+  <message id="ul-import-state-update">更新</message>
+  <message id="ul-import-state-conflict">名前重複</message>
+  <message id="ul-import-state-newer">新しいInterSpecが必要</message>
+  <message id="ul-import-state-unreadable">読み込み不可</message>
+  <message id="ul-import-hash-mismatch">内容がパッケージ記述と一致しません。</message>
+  <message id="ul-import-conflict-with">「{1}」はすでに{2}から提供されています。InterSpecはどちらを使用しますか？</message>
+  <message id="ul-import-conflict-builtin">「{1}」はInterSpec付属のものを置き換えます。InterSpecはどちらを使用しますか？</message>
+  <message id="ul-import-keep-existing">既存のものを維持</message>
+  <message id="ul-import-use-incoming">このパッケージのものを使用</message>
+  <message id="ul-import-both-listed">両方ともリストに残ります。これは名前で参照されたときにどちらを使用するかを決めるものです。</message>
+  <message id="ul-import-sensitive">この項目はInterSpecのAIアシスタントに動作を指示するものです。インストールする前に内容を読んでください。</message>
+  <message id="ul-import-sensitive-show">テキストを表示</message>
+  <message id="ul-import-sensitive-confirm">内容を読んだうえでインストールします</message>
+  <message id="ul-import-not-installed">インストールされないもの（{1}）:</message>
+  <message id="ul-import-refused">パッケージからは受け付けません</message>
+  <message id="ul-import-ignored">InterSpecが使用する種類のファイルではありません</message>
+  <message id="ul-install">インストール</message>
+  <message id="ul-import-btn">インポート</message>
+  <message id="ul-import-db-items">チェックした状態は、タグとともに保存状態（ファイル &gt; 前の状態...）に追加されます。</message>
+  <message id="ul-import-state-have-db">保存状態にすでにあり</message>
+  <message id="ul-import-db-spectra">チェックしたスペクトルは、ピークやその他の作業内容とともに、InterSpecが保持するスペクトル（ファイル &gt; 前の状態...の"開かれたが明示的に保存されていないスペクトル"）に追加されます。</message>
+  <message id="ul-import-spectrum-have-db">スペクトルにすでにあり</message>
+  <message id="ul-import-copy-local">既存 - 手元のものがその後変更されています</message>
+  <message id="ul-import-copy-incoming">既存 - このコピーがその後変更されています</message>
+  <message id="ul-import-copy-both">既存 - 両方のコピーが変更されています</message>
+  <message id="ul-import-copy-yours-later">既存 - 手元のものの方が後に保存</message>
+  <message id="ul-import-copy-this-later">既存 - このコピーの方が後に保存</message>
+  <message id="ul-import-copy-yours">手元のコピーの保存日時: {1}。</message>
+  <message id="ul-import-copy-yours-named">手元のコピー（名前 "{1}"）の保存日時: {2}。</message>
+  <message id="ul-import-copy-tags-incoming">このコピーには、手元のものにないタグが{1}個あります。</message>
+  <message id="ul-import-copy-tags-local">手元のものには、このコピーにないタグが{1}個あります。</message>
+  <message id="ul-import-skip-copies">既存の状態をスキップ（{1}）</message>
+  <message id="ul-import-copy-note">既にある状態をインポートすると、別の保存状態として追加されます。手元のコピーは変更されません。</message>
+  <message id="ul-import-skip-spectra-copies">既存のスペクトルをスキップ（{1}）</message>
+  <message id="ul-import-spectrum-copy-note">既にあるスペクトルをインポートすると、別のエントリとして追加されます。手元のコピーは変更されません。</message>
+  <message id="ul-import-db-meta">保存 {1} · タグ{2}個 · {3}</message>
+  <message id="ul-import-spectrum-meta">保存 {1} · {2}</message>
+  <message id="ul-import-db-added">{1}個の保存状態を追加しました。</message>
+  <message id="ul-import-spectra-added">{1}個のスペクトルファイルを追加しました。</message>
+  <message id="ul-import-installed">「{1}」をインストールしました。</message>
+  <message id="ul-import-install-error">パッケージをインストールできませんでした: {1}</message>
+  <message id="ul-import-where">追加されたものの場所:</message>
+  <message id="ul-import-restart">追加されたものの一部（参照線、遮蔽材料、AIアシスタントのエージェント）はInterSpecの起動時に読み込まれます。使用するにはInterSpecを再起動してください。</message>
+  <message id="ul-open-library">パッケージ管理</message>
+  <message id="ul-show-drf">検出器効率</message>
+  <message id="ul-show-rel-act">核種別同位体比</message>
+  <message id="ul-show-act-shield">放射能/遮蔽フィット（計算ログ）</message>
+  <message id="ul-show-act-shield-setup">放射能/遮蔽フィット（プリセットメニュー）</message>
+  <message id="ul-show-ref-spectra">参照スペクトル</message>
+  <message id="ul-show-color-theme">カラーテーマ</message>
+  <message id="ul-show-make-drf">検出器応答作成（チェック線源）</message>
+  <message id="ul-show-nuc-search">核種検索（カテゴリメニュー）</message>
+  <message id="ul-show-app-state">以前に保存した状態（ファイル &gt; 前の状態...）</message>
+  <message id="ul-show-llm">AIアシスタント</message>
+  <message id="ul-show-isotopics-template">バッチ同位体比レポートで使用（ファイル名で指定）</message>
+
+  <!-- About dialog link -->
+  <message id="ul-about-link">共有された検出器効率、プリセット、テンプレートのパッケージを管理します。</message>
+</messages>

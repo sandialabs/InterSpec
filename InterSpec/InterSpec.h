@@ -450,6 +450,12 @@ public:
    also update the LLM assistant/MCP code that relies on the current rule (grep for the tag).
    */
   std::vector<std::string> detectorsToDisplay( const SpecUtils::SpectrumType type ) const;
+  
+  /** The spectrum-legend label of the displayed spectrum of `type` (see SpecMeas::displayLabel), and the
+   lines of its legend-entry hover tooltip (title, file name, sample numbers, and detectors, as relevant).
+   Both are empty if no spectrum of that type is displayed.  Does not throw.
+   */
+  std::pair<std::string,std::vector<std::string>> spectrumLegendInfo( const SpecUtils::SpectrumType type ) const;
 
   /** Sets which of the foreground's detectors are summed for display, as checking boxes in the
    "Detectors" menu does (no undo step is added); empty means all.  The background and secondary
@@ -1437,6 +1443,9 @@ protected:
   void displayForegroundData( const bool keep_current_energy_range );
   void displaySecondForegroundData();
   void displayBackgroundData();
+  
+  /** Sets the spectrum chart's legend label and tooltip for `type`; see #spectrumLegendInfo. */
+  void updateLegendInfo( const SpecUtils::SpectrumType type );
   void displayTimeSeriesData();
 
   
@@ -1691,6 +1700,16 @@ public:
   void setXAxisSlider( const bool show, const bool addUndoRedo );
   void setXAxisCompact( bool compact );
   void setShowYAxisScalers( bool show );
+  
+  /** Sets if the spectrum legend shows spectrum titles (or file names and sample numbers), instead of
+   "Foreground", "Background", etc; this is the "LegendShowsTitles" preference.
+   */
+  void setLegendShowsTitles( const bool show, const bool addUndoRedo );
+  
+  /** Sets if the spectrum legend is compact (one line per spectrum, details on hover); this is the
+   "CompactLegend" preference.
+   */
+  void setCompactLegend( const bool compact, const bool addUndoRedo );
   
   ReferencePhotopeakDisplay *referenceLinesWidget();
   
@@ -2027,6 +2046,8 @@ protected:
   PopupDivMenuItem *m_showXAxisSliderItems[2];
   PopupDivMenuItem *m_showYAxisScalerItems[2];
   PopupDivMenuItem *m_compactXAxisItems[2];
+  PopupDivMenuItem *m_legendTitlesItems[2];
+  PopupDivMenuItem *m_compactLegendItems[2];
   
   enum class ToolTabMenuItems
   {

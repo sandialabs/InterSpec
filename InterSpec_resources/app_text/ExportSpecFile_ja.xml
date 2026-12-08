@@ -41,6 +41,7 @@
   <message id="esf-sum-back-to-single-record-tt">表示されたバックグラウンドを構成する複数のサンプル番号または複数の検出器があります；このオプションをチェックすると、これらすべてを出力ファイルの単一スペクトルに合計します。</message>
   
   <message id="esf-sum-sec-to-single-record">セカンを単一レコードに合計</message>
+  <message id="esf-sum-sec-to-single-record-tt">表示されたセカンダリスペクトルを構成する複数のサンプル番号または複数の検出器があります；このオプションをチェックすると、これらすべてを出力ファイルの単一スペクトルに合計します。</message>
   
   <message id="esf-background-subtract">バックグラウンド減算</message>
   <message id="esf-background-subtract-tt">出力スペクトルはフォアグラウンドからバックグラウンドを引いたものになります。</message>
@@ -55,9 +56,16 @@
   <message id="esf-remove-interspec-info-tt">InterSpecで追加した可能性のある検出器応答、ピーク、その他の分析結果を削除します。</message>
   
   <message id="esf-remove-gps">GPS削除</message>
+  <message id="esf-remove-gps-tt">出力ファイルからGPS座標を削除します。</message>
   
   <!-- Status text -->
   <message id="esf-not-applicable">適用不可</message>
+  <message id="esf-msg-dets-summed">検出器が合計されます。</message>
+  <message id="esf-msg-records-summed">レコードが合計されます。</message>
+  <message id="esf-msg-single-spec">単一のスペクトルが生成されます。</message>
+  <message id="esf-msg-sum-to-single">単一スペクトルに合計されます。</message>
+  <message id="esf-msg-qr-two-spectra">QRには2つのスペクトルが含まれます。</message>
+  <message id="esf-msg-html-as-displayed">現在表示中のスペクトルが、表示どおりにエクスポートされます。</message>
   <message id="esf-none-available">利用不可</message>
   
   <!-- Buttons -->
@@ -110,4 +118,73 @@
   <message id="esf-manufacturer">製造業者</message>
   <message id="esf-model">モデル</message>
   <message id="esf-serial">シリアル</message>
+
+  <!-- esfcam- is short for ExportSpecFileCAM: the CNF-only GENIE options panel -->
+  <message id="esfcam-title">GENIEオプション</message>
+
+  <!-- What to write -->
+  <message id="esfcam-write-spectrum">スペクトルを書き出し</message>
+  <message id="esfcam-write-spectrum-tt">チャンネルカウントをファイルに書き出します。チェックを外すと、GENIEのLibrary Editorが作成するものと同じ種類の、核種ライブラリ／校正のみのCAMファイルを作成します。エネルギー校正はスペクトルと一緒に常に書き出されるため、このチェックを外したときにのみ個別のオプションになります。</message>
+
+  <message id="esfcam-write-peaks">ピークを書き出し</message>
+  <message id="esfcam-write-peaks-tt">フィットしたピーク（エネルギー、中心値、FWHM、面積、連続体）をファイルのピークブロックに書き出し、InterSpecでフィットしたものと同じピークをGENIEが参照できるようにします。ガウシアンピークのみが書き出されます。</message>
+
+  <!-- Nuclide library -->
+  <message id="esfcam-write-library">核種ライブラリを書き出し</message>
+  <message id="esfcam-write-library-tt">選択したサンプル内の同定済みピークから作成したGENIE核種ライブラリを書き出し、GENIEが同じ核種を探索できるようにします。</message>
+  <message id="esfcam-lines-from-peaks">同定ピークのライン</message>
+  <message id="esfcam-lines-above-thresh">収率閾値以上の全ライン</message>
+  <message id="esfcam-interference-lines">干渉ライン</message>
+  <message id="esfcam-interference-lines-tt">このライブラリ内の他の核種がピークのラインから1.5 FWHM以内に放出するラインも書き出します。これにより、ライブラリに記載された1つの核種にピーク全体を割り当てるのではなく、GENIEがそのピークを核種間で分配できるようになります。すでに自身のピークを持つ核種のみが使用され、収率閾値以上のラインのみが追加されます。</message>
+  <message id="esfcam-threshold-label">閾値 %:</message>
+  <message id="esfcam-threshold-tt">ラインを書き出すために必要な最小収率で、<b>同じ</b>核種の最強ラインに対するパーセントで指定します。たとえば1%では、その核種自身の最強ラインの1/100以上の強度を持つ、その核種のすべてのラインが残ります。他の核種に対するパーセントでも、干渉ラインが重なるピークに対するパーセントでもありません。</message>
+  <message id="esfcam-combine-lines">分離不能ラインを統合</message>
+  <message id="esfcam-combine-lines-tt">検出器で区別できないほど近接したガンマ線を、収率で重み付けした1本のラインに統合し、GENIEが実際に分離できるラインのみをライブラリで区別するようにします。</message>
+
+  <!-- Nuclide library table -->
+  <message id="esfcam-col-source-energy">核種 / ライン</message>
+  <message id="esfcam-col-halflife">T&#189; / 収率</message>
+  <message id="esfcam-col-age">年齢</message>
+  <message id="esfcam-col-key">キー</message>
+  <message id="esfcam-col-key-tt">核種のキーライン - GENIEが核種の同定と定量に使用する1本のラインです。キーラインは各核種にちょうど1本で、別のラインをチェックするとキーラインがそのラインに移ります。</message>
+  <message id="esfcam-col-write">出力</message>
+  <message id="esfcam-line-yield-value">{1}%</message>
+  <message id="esfcam-line-is-xray"> (X線)</message>
+  <message id="esfcam-line-is-interference"> (干渉)</message>
+
+  <!-- FWHM (shape calibration) -->
+  <message id="esfcam-write-fwhm">FWHMを書き出し</message>
+  <message id="esfcam-fwhm-default-hpge">HPGeデフォルト</message>
+  <message id="esfcam-fwhm-default-nai">NaIデフォルト</message>
+  <message id="esfcam-fwhm-from-drf">検出器応答関数から</message>
+  <message id="esfcam-fwhm-from-peaks">ピークから...</message>
+  <message id="esfcam-fit-from-peaks-btn">ピークからフィット...</message>
+  <message id="esfcam-fwhm-equation">書き出す式: FWHM = {1} keV</message>
+  <message id="esfcam-fwhm-not-fit-yet">まだフィットされていません - 「ピークからフィット...」をクリックしてFWHM式を求めてください。</message>
+
+  <!-- Efficiency and energy calibration -->
+  <message id="esfcam-write-eff">効率を書き出し</message>
+  <message id="esfcam-write-eff-tt">検出器応答関数の全エネルギーピーク効率曲線を、GENIEが想定する絶対効率（線源で放出されたガンマ線あたり）に変換して書き出します。</message>
+  <message id="esfcam-eff-distance-label">距離:</message>
+  <message id="esfcam-eff-distance-tt">GENIEの効率曲線は絶対効率（線源から放出されたガンマ線あたりのカウント）であるため、エクスポートする曲線が表す線源から検出器面までの距離が必要です。固定ジオメトリの検出器応答関数はすでに絶対効率であるため、使用されません。</message>
+  <message id="esfcam-write-energy-cal">エネルギー校正を書き出し</message>
+  <message id="esfcam-write-energy-cal-tt">エネルギー校正をファイルに書き出します。スペクトルを書き出さない場合にのみ表示されます - チャンネルカウントは校正なしでは意味を持たないため、スペクトルには常に校正が含まれます。</message>
+
+  <!-- Reasons the current options cannot be exported -->
+  <message id="esfcam-err-nothing-to-write">書き出す項目が選択されていません - スペクトル、核種ライブラリ、FWHM、効率のうち少なくとも1つを選択してください。</message>
+  <message id="esfcam-err-bad-distance">効率曲線用に、有効な線源から検出器までの距離を入力してください（例: &quot;1 m&quot; や &quot;50 cm&quot;）。</message>
+  <message id="esfcam-err-fwhm-not-fit">FWHMがまだピークからフィットされていません - 「ピークからフィット...」をクリックするか、別のFWHMソースを選択してください。</message>
+  <message id="esfcam-err-no-library-lines">書き出す核種ライブラリのラインがありません - 選択したサンプルに、核種に同定されたピークがありません。</message>
+
+  <!-- Warnings -->
+  <message id="esfcam-warn-no-peaks">選択したサンプルに核種に同定されたピークがないため、核種ライブラリを作成できません。</message>
+  <message id="esfcam-warn-reaction-peak">{1} keVのピークは反応「{2}」に割り当てられていますが、GENIE核種ライブラリでは反応を表現できないため、含まれません。</message>
+  <message id="esfcam-warn-fluorescence-xray-peak">{1} keVのピークは{2}の蛍光X線に割り当てられていますが、親核種がなく報告する半減期がないため、GENIEライブラリには含まれません。（親核種を持つ崩壊X線は含まれます。）</message>
+  <message id="esfcam-warn-escape-peak">{1} keVのピークはエスケープピークであり、線源が実際に放出するエネルギーではないため、GENIEライブラリには含まれません。</message>
+  <message id="esfcam-warn-decayed-away">使用した年齢では{1}は完全に崩壊しているため、ラインの収率を計算できませんでした。</message>
+  <message id="esfcam-warn-eff-points-dropped">指定した距離では絶対効率が無視できるほど小さいため、{1}個の効率点を除外しました。</message>
+  <message id="esfcam-warn-no-eff-written">この検出器応答と距離では効率曲線を書き出せませんでした: {1}</message>
+  <message id="esfcam-warn-peaks-outside-eff">{1}個のピークが効率曲線のエネルギー範囲外にあります。それらの効率はゼロとして書き出され、GENIEはそれらの放射能を報告できません。</message>
+  <message id="esfcam-warn-no-yield">{2} keVの{1}ラインの収率を決定できなかったため、含まれません。</message>
+  <message id="esfcam-warn-eff-not-fit">検出器応答関数の効率をGENIEのフィット曲線形式で十分に表現できなかったため、代わりにGENIEが補間する効率点を書き出します。</message>
 </messages>

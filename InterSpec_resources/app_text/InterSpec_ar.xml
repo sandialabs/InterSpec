@@ -255,6 +255,14 @@
   <message id="app-mi-view-compact-x">محور X مضغوط</message>
   <message id="app-mi-view-normal-x">محور X عادي</message>
   <message id="app-mi-view-show-leg">إظهار مفتاح الطيف</message>
+  <message id="app-mi-view-leg-titles">مفتاح الطيف: إظهار العناوين</message>
+  <message id="app-mi-view-leg-types">مفتاح الطيف: إظهار المقدمة/الخلفية</message>
+  <message id="app-mi-view-leg-compact">مفتاح طيف مضغوط</message>
+  <message id="app-mi-view-leg-full">مفتاح طيف مفصل</message>
+  <message id="legend-tt-title">العنوان: {1}</message>
+  <message id="legend-tt-file">الملف: {1}</message>
+  <message id="legend-tt-samples">العينات: {1}</message>
+  <message id="legend-tt-dets">الكواشف: {1}</message>
   <message id="app-mi-view-show-slider">إظهار شريط تمرير الطاقة</message>
   <message id="app-mi-view-hide-slider">إخفاء شريط تمرير الطاقة</message>
   <message id="app-mi-view-show-scaler">إظهار مقاييس محور Y</message>

@@ -698,6 +698,30 @@ namespace BatchInfoLog
   }//removeExtension(...)
 
 
+  std::string htmlEscape( std::vector<const nlohmann::json *> &args )
+  {
+    if( args.empty() || args[0]->is_null() )
+      return "";
+    const string txt = args[0]->is_string() ? args[0]->get<string>() : args[0]->dump();
+
+    string answer;
+    answer.reserve( txt.size() );
+    for( const char c : txt )
+    {
+      switch( c )
+      {
+        case '&':  answer += "&amp;";  break;
+        case '<':  answer += "&lt;";   break;
+        case '>':  answer += "&gt;";   break;
+        case '"':  answer += "&quot;"; break;
+        case '\'': answer += "&#39;";  break;
+        default:   answer += c;        break;
+      }
+    }
+    return answer;
+  }//htmlEscape(...)
+
+
   void add_inja_callbacks( inja::Environment &env )
   {
     env.add_callback( "printFixed", 2, &BatchInfoLog::printFixed );
@@ -705,6 +729,7 @@ namespace BatchInfoLog
     env.add_callback( "printExp", 2, &BatchInfoLog::printExp );
     env.add_callback( "nuclideUpper", 1, &BatchInfoLog::nuclideUpper );
     env.add_callback( "removeExtension", 1, &BatchInfoLog::removeExtension );
+    env.add_callback( "htmlEscape", 1, &BatchInfoLog::htmlEscape );
   }//add_inja_callbacks(...)
 
 

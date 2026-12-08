@@ -4,15 +4,65 @@
   -->
   <message id="ftw-qr-tool-state-title">フラックスツール状態</message>
   <message id="ftw-qr-tool-state-text">フラックスツールの現在の状態。</message>
-  <message id="ftw-hdr-intrinsic-eff">内在効率</message>
+  <message id="ftw-hdr-intrinsic-eff">固有効率</message>
   <message id="ftw-hdr-geom-eff">幾何効率</message>
+  <message id="ftw-tt-hdr-intrinsic-eff">この距離での検出器の固有効率です。検出器面に当たったガンマ線が
+    全エネルギーピークに記録される確率で、使用される効率を幾何効率で割ったものなので、
+    2つの列の積が使用される効率になります。特性評価された応答を持つ検出器では、
+    ガンマ線が結晶内のある程度奥で相互作用するため、検出器の近くでは遠距離での曲線と
+    異なる値になります。表示される不確かさは、検出器応答自体に記載された
+    効率の不確かさです。</message>
+  <message id="ftw-tt-hdr-geom-eff">指定された距離で検出器面が占める、平面円板としての
+    公称の立体角比です。</message>
   <message id="ftw-hdr-flux-on-det">検出器上フラックス (ɣ/s)</message>
   <message id="ftw-hdr-flux-cm">フラックス (ɣ/cm²/s)</message>
   <message id="ftw-hdr-flux-4pi">ɣ/4π/s</message>
   <message id="ftw-hdr-use">使用</message>
+  <message id="ftw-hdr-net-cps">正味ピークCPS</message>
+  <message id="ftw-hdr-bkg-cps">BG CPS</message>
+  <message id="ftw-hdr-fixed-geom-rate">ɣ/s{1}</message>
+  <message id="ftw-tt-hdr-bkg-cps">このピークから差し引かれたバックグラウンドピークのCPSで、フォアグラウンドに合わせて
+    スケーリングされています（バックグラウンドの表示スケール係数、それがなければライブタイムの比による）。</message>
+  <message id="ftw-tt-hdr-flux-on-det">検出器結晶の面を通過する毎秒のガンマ線数です。結晶面は、距離に検出器のセットバックを
+    加えた位置にある、検出器直径の円盤です（ジオメトリをモデル化した応答を持つ検出器では、
+    モデル化された結晶）。</message>
+  <message id="ftw-tt-hdr-flux-cm">検出器面、すなわち入力した距離における1 cm²・1秒あたりのガンマ線数です。
+    検出器に到達する量なので、空気による補正は行われません。</message>
+  <message id="ftw-tt-hdr-flux-4pi">遮蔽を通過した後に線源から全方向へ放出される毎秒のガンマ線数です。
+    「空気減衰を補正」がチェックされている場合は、検出器へ向かう途中で空気に吸収・散乱された
+    ガンマ線も含むため、フラックス (ɣ/cm²/s) × 4πd² より大きくなります。</message>
+  <message id="ftw-tt-hdr-fixed-geom-rate">固定ジオメトリ効率から求めた線源のガンマ線放出率です（該当する種類の
+    検出器応答では単位面積あたり、または単位質量あたり）。この効率は通常、モデル化されたジオメトリ内の
+    減衰をすでに考慮しているため、これは遮蔽から出てくる量ではなく、線源自体が
+    放出する率です。</message>
+  <message id="ftw-cb-air">空気減衰を補正</message>
+  <message id="ftw-cb-air-narrow">空気減衰</message>
+  <message id="ftw-tt-air">
+    チェックすると、ɣ/4π/s 列は線源と検出器面の間の空気で吸収・散乱されたガンマ線について
+    補正され、線源が放出する量になります。フラックス列は検出器に到達する量なので
+    変更されません。つまり、チェック時は ɣ/4π/s がフラックス (ɣ/cm²/s) × 4πd² より大きくなります。
+    固定ジオメトリの検出器応答では使用されません。
+  </message>
+  <message id="ftw-cb-bkg-sub">バックグラウンドピーク減算</message>
+  <message id="ftw-cb-bkg-sub-narrow">BG減算</message>
+  <message id="ftw-tt-bkg-sub">
+    チェックすると、フォアグラウンドピークから1σ以内にあるバックグラウンドスペクトルのピークの面積を、
+    バックグラウンドをフォアグラウンドに合わせてスケーリングした後（バックグラウンドの表示
+    スケール係数、それがなければライブタイムの比による）、そのピークから差し引きます。
+  </message>
+  <message id="ftw-note-fixed-geom">固定ジオメトリの検出器応答: 距離は使用されず、ɣ/s{1} は線源の放出率です。</message>
+  <message id="ftw-note-bkg-scale">バックグラウンドピークは、ライブタイム正規化（{2}）ではなく {1} でスケーリングされています。</message>
+  <message id="ftw-note-bkg-scale-no-lt">バックグラウンドピークは {1} でスケーリングされています。バックグラウンドにライブタイムがありません。</message>
+  <message id="ftw-note-bkg-none">フォアグラウンドピークから1σ以内にバックグラウンドピークがないため、何も差し引かれませんでした。</message>
+  <message id="ftw-note-bkg-non-gaus">非ガウス形のバックグラウンドピーク {1} 個は使用できませんでした。</message>
+  <message id="ftw-warn-outside-range">{1} keV のピークは検出器応答のエネルギー範囲（{2} keV）外にあるため、効率は外挿されています。</message>
+  <message id="ftw-tt-outside-range">検出器応答のエネルギー範囲（{1} keV）外のため、効率は外挿されています。</message>
   <message id="ftw-tt-distance">
-    線源の中心から検出器面までの距離。数値の後に単位が必要です。
-    有効な単位は: meters, m, cm, mm, km, feet,
+    線源の中心から検出器面までの距離。検出器結晶は面より少し奥にあり（検出器応答の
+    セットバック、またはジオメトリをモデル化した応答を持つ検出器ではモデル化されたエンドキャップ）、
+    効率の計算時にはそれがこの距離に加算されますが、フラックス (ɣ/cm²/s) 列はこの距離での値です。
+    固定ジオメトリの検出器応答では使用されません。
+    数値の後に単位が必要です。有効な単位は: meters, m, cm, mm, km, feet,
     ft, ', in, inches, または "。複数の距離を追加することもできます。
     例: '3ft 4in'、または'3.6E-2 m 12 cm'はそれぞれ
     40インチと15.6cmに相当します。
@@ -22,6 +72,7 @@
   <message id="ftw-more">詳細</message>
   <message id="ftw-copy-btn">クリップボードにコピー</message>
   <message id="ftw-copy-btn-narrow">コピー</message>
+  <message id="ftw-tt-copy-btn">現在表示されている表をクリップボードにコピーし、スプレッドシートや文書に貼り付けられるようにします。</message>
   <message id="ftw-select-rows">行を選択</message>
   <message id="ftw-select-rows-narrow">選択</message>
   <message id="ftw-tt-select-rows">
@@ -34,8 +85,12 @@
   <message id="ftw-no-drf">検出器応答関数が選択されていません</message>
   <message id="ftw-no-foreground">フォアグラウンドスペクトルが読み込まれていません</message>
   <message id="ftw-invalid-livetime">無効なフォアグラウンドライブタイム</message>
+  <message id="ftw-err-calc">フラックスの計算中にエラーが発生しました - 報告してください。</message>
   <message id="ftw-err-copy-clipboard">クリップボードへのコピーに失敗しました - 権限の問題かもしれません - 申し訳ありません。</message>
   <message id="ftw-copied-to-clipboard">テーブルをクリップボードにコピーしました。</message>
   <message id="ftw-copied-as-html">テーブルをHTMLテキストとしてクリップボードにコピーしました。</message>
   <message id="ftw-copy-unknown-status">コピーコマンドの結果が不明です - 申し訳ありません。</message>
+  <message id="ftw-drf-uncert-none">不確かさは統計的なもののみです。検出器効率には不確かさがありません。</message>
+  <message id="ftw-drf-uncert-stated">不確かさには、検出器応答に記載された効率の不確かさ（{1}%）が含まれます。</message>
+  <message id="ftw-drf-uncert-model-only">不確かさには、検出器の幾何モデルのみによる {1}% の効率の不確かさが含まれます。検出器応答自体には記載がありません。</message>
 </messages>

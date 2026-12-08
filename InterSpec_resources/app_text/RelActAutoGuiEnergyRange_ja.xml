@@ -7,10 +7,33 @@
   <message id="raager-upper-energy">上限</message>
   <message id="raager-continuum-type">連続成分:</message>
   
+  <!-- Phone uses an empty continuum-type label since space is tight. -->
+  <message id="raager-continuum-type-short"></message>
+  
+  <message id="raager-lower-line">下限ライン</message>
+  <message id="raager-upper-line">上限ライン</message>
+  <message id="raager-continuum-auto">自動</message>
+  <message id="raager-range-type">範囲:</message>
+  <message id="raager-range-fixed">固定範囲</message>
+  <message id="raager-range-line-anchored">ライン+ピーク幅</message>
+  <message id="raager-range-broken-up">ラインで分割</message>
+  <message id="raager-edge-below">下側:</message>
+  <message id="raager-edge-above">上側:</message>
+  <message id="raager-edge-coverage-units">% ピーク +</message>
+  <message id="raager-edge-sideband-units">FWHM</message>
+  <message id="raager-fit-range">フィット: {1}〜{2} keV</message>
+  
   <!-- Checkboxes -->
   <message id="raager-force-full-range">全範囲強制</message>
   
   <!-- Tooltips -->
+
+  <message id="raager-continuum-type-tt">このROIのピークが乗る連続成分。「自動」は、初期フィットの後、各候補がデータをどれだけよく記述するかに基づいて選択します。</message>
+  <message id="raager-range-type-tt"><![CDATA[下限・上限エネルギーの使い方:<br/>
+<b>固定範囲</b>: これらがROIの範囲になります。<br/>
+<b>ライン+ピーク幅</b>: これらは含める最も低いガンマ線と最も高いガンマ線のエネルギーです（単一のラインの場合は同じ値でもかまいません）。ROIは検出器のピーク幅と形状に基づいて各ラインの外側まで広がるため、検出器の分解能に適応します。<br/>
+<b>ラインで分割</b>: 範囲内の有意なガンマ線ごとにROIが作られ、重なり合うものは統合されます。]]></message>
+  <message id="raager-edges-tt"><![CDATA[ROIが最も低いラインの下側、最も高いラインの上側にどこまで広がるか（<em>ラインで分割</em>の場合は、分割の基準となる各ラインの下側と上側）: そのラインのピークが指定した割合（50より大きく100未満）まで含まれる位置に、指定したFWHM数の連続成分を加えた位置まで広がります。フィールドを空にすると、検出器タイプのデフォルト値（灰色で表示）が使用されます。]]></message>
   <message id="raager-split-to-individual-rois-tt">どのガンマを一緒にグループ化するか、別々にするかに基づいて、このエネルギー範囲を個別のROIに変換します（例：重複するピークを持つガンマは単一のROIに残し、2つのガンマが離れている場合は別々のROIに分割します）。</message>
   
 </messages>
