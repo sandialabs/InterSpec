@@ -2770,7 +2770,10 @@ ModelFitProgress::ModelFitProgress()
   chi2( std::numeric_limits<double>::max() ),
   elapsedTime( 0.0 ),
   numFcnCalls( 0 ),
-  parameters{}
+  parameters{},
+  update_period_ms( sm_model_update_frequency_ms ),
+  want_provisional( false ),
+  provisional{}
 {    
 }
 
@@ -3246,20 +3249,19 @@ static void check_for_fit_warnings( ShieldingSourceFitCalc::ModelFitResults &res
 }//void check_for_fit_warnings( ModelFitResults & )
 
 
-/** Fills the source/shielding interpretation of the fit results (fit_src_info,
- final_shieldings, and the calculation-detail logs) from the final parameter
- values and their uncertainties.
+/** Fills `results->fit_src_info` and `results->final_shieldings` from the parameter values and their
+ uncertainties (`errors` may be all zeros, for no uncertainties).  Cheap - it does not evaluate the
+ model - so also used for the best solution so far, while a fit is running.
 
- The caller must hold results->m_mutex.
+ `results->initial_shieldings` must already be set.  The caller must hold results->m_mutex, if
+ others can see `results`.
  */
-static void fill_fit_results( std::shared_ptr<GammaInteractionCalc::ShieldingSourceChi2Fcn> chi2Fcn,
-                              const std::vector<double> &params,
-                              const std::vector<double> &errors,
-                              std::shared_ptr<ShieldingSourceFitCalc::ModelFitResults> results )
+static void fill_fit_values( const std::shared_ptr<GammaInteractionCalc::ShieldingSourceChi2Fcn> &chi2Fcn,
+                             const std::vector<double> &params,
+                             const std::vector<double> &errors,
+                             ShieldingSourceFitCalc::ModelFitResults * const results )
 {
-  // Complaints from the supplemental-peak-info pass; merged into `results->warnings` at the end
-  //  of this function, after the curated fit warnings.  See the note at that call.
-  vector<string> supplemental_warnings;
+  assert( results );
 
   {// Begin set fit source info
     results->fit_src_info.clear();
@@ -3544,9 +3546,26 @@ static void fill_fit_results( std::shared_ptr<GammaInteractionCalc::ShieldingSou
       
     results->final_shieldings.push_back( shield );
   }//for( int i = 0; i < nshieldings; ++i )
-    
-    
-    
+}//void fill_fit_values(...)
+
+
+/** Fills the source/shielding interpretation of the fit results (fit_src_info,
+ final_shieldings, and the calculation-detail logs) from the final parameter
+ values and their uncertainties.
+
+ The caller must hold results->m_mutex.
+ */
+static void fill_fit_results( std::shared_ptr<GammaInteractionCalc::ShieldingSourceChi2Fcn> chi2Fcn,
+                              const std::vector<double> &params,
+                              const std::vector<double> &errors,
+                              std::shared_ptr<ShieldingSourceFitCalc::ModelFitResults> results )
+{
+  // Complaints from the supplemental-peak-info pass; merged into `results->warnings` at the end
+  //  of this function, after the curated fit warnings.  See the note at that call.
+  vector<string> supplemental_warnings;
+
+  fill_fit_values( chi2Fcn, params, errors, results.get() );
+
   {// Begin logging detailed info, we'll later use to template reports
     GammaInteractionCalc::ShieldingSourceChi2Fcn::NucMixtureCache mixcache;
 
@@ -5427,6 +5446,48 @@ size_t FitParameters::numVariable() const
 }//size_t FitParameters::numVariable() const
 
 
+/** The sources, shieldings, and chart data at `params`, without uncertainties - the best solution so
+ far, for showing while a fit is running.  Returns null on failure.
+
+ Called on a fit thread, between evaluations; only uses `const` functions of `chi2Fcn` (with its own
+ mixture cache), as the concurrent atomic-number scan solves do.
+ */
+static std::shared_ptr<const ShieldingSourceFitCalc::ModelFitResults> make_provisional_results(
+                                  const std::shared_ptr<GammaInteractionCalc::ShieldingSourceChi2Fcn> &chi2Fcn,
+                                  const std::vector<double> &params,
+                                  const double chi2 )
+{
+  try
+  {
+    auto answer = make_shared<ShieldingSourceFitCalc::ModelFitResults>();
+    answer->successful = ShieldingSourceFitCalc::ModelFitResults::FitStatus::InterMediate;
+    answer->chi2 = chi2;
+    answer->paramValues = params;
+    answer->distance = chi2Fcn->distance();
+    answer->geometry = chi2Fcn->geometry();
+    answer->options = chi2Fcn->options();
+    answer->initial_shieldings = chi2Fcn->initialShieldings();
+
+    const vector<double> no_errors( params.size(), 0.0 );
+    fill_fit_values( chi2Fcn, params, no_errors, answer.get() );
+
+    GammaInteractionCalc::ShieldingSourceChi2Fcn::NucMixtureCache mixcache;
+    auto peak_calc_details = make_unique<vector<GammaInteractionCalc::PeakDetail>>();
+    const vector<GammaInteractionCalc::PeakResultPlotInfo> peak_comparisons
+                  = chi2Fcn->energy_chi_contributions( params, {}, mixcache, peak_calc_details.get() );
+    answer->peak_calc_details = std::move( peak_calc_details );
+    answer->peak_comparisons = make_unique<vector<GammaInteractionCalc::PeakResultPlotInfo>>( peak_comparisons );
+
+    return answer;
+  }catch( std::exception &e )
+  {
+    cerr << "make_provisional_results: " << e.what() << endl;
+  }
+
+  return nullptr;
+}//make_provisional_results(...)
+
+
 void fit_model( const std::string wtsession,
                       std::shared_ptr<GammaInteractionCalc::ShieldingSourceChi2Fcn> chi2Fcn,
                       std::shared_ptr<ShieldingSourceFitCalc::FitParameters> inputPrams,
@@ -5459,15 +5520,51 @@ void fit_model( const std::string wtsession,
 
   if( progress_fcn ) //if we are wanted to post updates to the GUI periodically.
   {
-    auto updatefcn = [progress_fcn,wtsession,progress]( size_t ncalls, double elapsed_time,
-                                                       double chi2, std::vector<double> pars){
+    // For the best-so-far results (see `ModelFitProgress::provisional`); the chi2 function is held
+    //  weakly, as it holds `gui_progress_info`, which holds this lambda.
+    const std::weak_ptr<ShieldingSourceChi2Fcn> weak_chi2_fcn = chi2Fcn;
+    struct ProvisionalState
+    {
+      std::mutex m_mutex;
+      double m_chi2 = std::numeric_limits<double>::quiet_NaN();
+      double m_next_build_time = 0.0;
+    };
+    const shared_ptr<ProvisionalState> prov_state = make_shared<ProvisionalState>();
+    const size_t update_period_ms = progress ? progress->update_period_ms : sm_model_update_frequency_ms;
+
+    auto updatefcn = [progress_fcn,wtsession,progress,weak_chi2_fcn,prov_state,update_period_ms]( size_t ncalls,
+                                                double elapsed_time, double chi2, std::vector<double> pars){
+      shared_ptr<const ShieldingSourceFitCalc::ModelFitResults> provisional;
+      const shared_ptr<ShieldingSourceChi2Fcn> fcn = weak_chi2_fcn.lock();
+      if( progress && progress->want_provisional && fcn && !pars.empty()
+         && (fcn->currentCancelStatus() == ShieldingSourceChi2Fcn::CalcStatus::NotCanceled) )
+      {
+        std::unique_lock<std::mutex> state_lock( prov_state->m_mutex, std::try_to_lock );
+        const double now = SpecUtils::get_wall_time();
+        if( state_lock.owns_lock() && (chi2 != prov_state->m_chi2) && (now >= prov_state->m_next_build_time) )
+        {
+          provisional = make_provisional_results( fcn, pars, chi2 );
+
+          // Building costs about one model evaluation, so keep it to <~10% of the fit time.
+          const double build_time = SpecUtils::get_wall_time() - now;
+          prov_state->m_chi2 = chi2;
+          prov_state->m_next_build_time = now + std::max( 0.001*update_period_ms, 10.0*build_time );
+        }
+      }//if( want provisional results )
+
       if( progress )
       {
         std::lock_guard<std::mutex> scoped_lock( progress->m_mutex );
+        // Updates are made without a lock, so a slow one (building `provisional`) can finish after a
+        //  newer one; it is then stale.
+        if( ncalls < progress->numFcnCalls )
+          return;
         progress->chi2 = chi2;
         progress->elapsedTime = elapsed_time;
         progress->parameters = pars;
         progress->numFcnCalls = ncalls;
+        if( provisional )
+          progress->provisional = provisional;
       }
 
       Wt::WApplication *app = Wt::WApplication::instance();
@@ -5478,7 +5575,7 @@ void fit_model( const std::string wtsession,
     };//updatefcn
 
     gui_progress_info = std::make_shared<ShieldingSourceChi2Fcn::GuiProgressUpdateInfo>(
-                                                    sm_model_update_frequency_ms, updatefcn );
+                                                    update_period_ms, updatefcn );
     chi2Fcn->setGuiProgressUpdater( gui_progress_info );
   }//if( progress_fcn )
 
@@ -5803,6 +5900,11 @@ void fit_model( const std::string wtsession,
         results->chi2 = chi2;
       }
     }//if( fit_generic_an_indices.empty() ) / else
+
+    // The parameter search is done; the evaluations below are for the uncertainties (some with
+    //  perturbed observed counts), so must not become the best-so-far answer.
+    if( gui_progress_info )
+      gui_progress_info->freeze_best();
 
     // If the fit was cancelled or timed out, the solves returned early - reuse the
     //  CancelException handling for reporting.

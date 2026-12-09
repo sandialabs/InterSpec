@@ -25,9 +25,12 @@
 #include <map>
 #include <cmath>
 #include <ctime>
+#include <mutex>
+#include <atomic>
 #include <chrono>
 #include <random>
 #include <string>
+#include <thread>
 #include <iostream>
 
 #include <Wt/Utils.h>
@@ -1222,6 +1225,172 @@ BOOST_AUTO_TEST_CASE( FitGenericShieldingANBaseline )
                && (results->fit_src_info[0].activityUncertainty.value() > 0.0) );
   BOOST_CHECK( results->final_shieldings[0].m_dimensionUncerts[1] > 0.0 );
 }//BOOST_AUTO_TEST_CASE( FitGenericShieldingANBaseline )
+
+
+/** `GuiProgressUpdateInfo` calls its updater at most once per period (not after every evaluation, as it
+ once did after the first period), and `freeze_best()` stops evaluations becoming the best.
+ */
+BOOST_AUTO_TEST_CASE( FitProgressThrottleAndFreeze )
+{
+  std::atomic<size_t> num_updates( 0 );
+  auto updater = [&num_updates]( size_t, double, double, std::vector<double> ){ num_updates += 1; };
+  GammaInteractionCalc::ShieldingSourceChi2Fcn::GuiProgressUpdateInfo info( 100, updater );
+  info.fitting_starting();
+
+  size_t num_evals = 0;
+  const auto start = std::chrono::steady_clock::now();
+  while( (std::chrono::steady_clock::now() - start) < std::chrono::milliseconds(550) )
+  {
+    info.completed_eval( 1000.0 - num_evals, { static_cast<double>(num_evals) } );
+    num_evals += 1;
+    std::this_thread::sleep_for( std::chrono::milliseconds(1) );
+  }
+
+  BOOST_CHECK_EQUAL( info.numFunctionCallsSoFar(), num_evals );
+  BOOST_CHECK_MESSAGE( (num_updates >= 1) && (num_updates <= 6),
+                       "Expected about 5 updates in 550 ms at a 100 ms period, got " << num_updates
+                       << " (for " << num_evals << " evaluations)" );
+
+  info.freeze_best();
+  const double frozen_chi2 = info.bestChi2SoFar();
+  info.completed_eval( -1.0, { -1.0 } );
+  BOOST_CHECK_EQUAL( info.bestChi2SoFar(), frozen_chi2 );
+  BOOST_CHECK( info.bestParametersSoFar() != std::vector<double>{ -1.0 } );
+}//BOOST_AUTO_TEST_CASE( FitProgressThrottleAndFreeze )
+
+
+/** The best-so-far results `fit_model` makes while fitting (`ModelFitProgress::provisional`) describe
+ the model, and making them does not change the fit's answer.  Uses the generic-material atomic
+ number scan, whose solves run concurrently on a thread pool.
+ */
+BOOST_AUTO_TEST_CASE( FitProvisionalResults )
+{
+  set_data_dir();
+
+  const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
+  BOOST_REQUIRE_MESSAGE( db, "Error initing SandiaDecayDataBase" );
+  const SandiaDecay::Nuclide * const ba133 = db->nuclide( "Ba133" );
+  BOOST_REQUIRE( ba133 );
+
+  const double distance = 100*PhysicalUnits::cm;
+  const float live_time = 600*PhysicalUnits::second;
+
+  auto detector = make_shared<DetectorPeakResponse>();
+  detector->fromExpOfLogPowerSeries( {0.0f, 0.0f}, {}, distance,
+                                    5*PhysicalUnits::cm, PhysicalUnits::keV,
+                                    0, 3000*PhysicalUnits::keV,
+                                    DetectorPeakResponse::EffGeometryType::FarFieldAbsolute );
+
+  auto foreground = make_shared<SpecUtils::Measurement>();
+  foreground->set_gamma_counts( make_shared<vector<float>>( 16, 1.0f ), live_time, live_time );
+
+  deque<shared_ptr<const PeakDef>> truth_peaks;
+  for( const double energy : { 80.9979, 276.3989, 302.8508, 356.0129, 383.8485 } )
+    truth_peaks.push_back( make_test_peak( ba133, energy, 1.0, 1.0E4 ) );
+
+  ShieldingSourceFitCalc::ShieldingInfo shield;
+  shield.m_geometry = GammaInteractionCalc::GeometryType::NumGeometryType;
+  shield.m_isGenericMaterial = true;
+  shield.m_forFitting = true;
+  shield.m_material = nullptr;
+  shield.m_dimensions[0] = 26.0;
+  shield.m_dimensions[1] = 10.0*PhysicalUnits::g/PhysicalUnits::cm2;
+  shield.m_dimensions[2] = 0.0;
+  for( size_t i = 0; i < 3; ++i )
+    shield.m_fitDimensions[i] = false;
+
+  ShieldingSourceFitCalc::SourceFitDef src;
+  src.nuclide = ba133;
+  src.activity = 10.0*PhysicalUnits::microCi;
+  src.fitActivity = false;
+  src.age = 5.0*PhysicalUnits::year;
+  src.fitAge = false;
+  src.ageDefiningNuc = nullptr;
+  src.sourceType = ShieldingSourceFitCalc::ModelSourceType::Point;
+
+  GammaInteractionCalc::ShieldingSourceChi2Fcn::ShieldSourceInput chi_input;
+  chi_input.config.distance = distance;
+  chi_input.config.geometry = GammaInteractionCalc::GeometryType::Spherical;
+  chi_input.config.shieldings = { shield };
+  chi_input.config.sources = { src };
+  chi_input.config.options.attenuate_for_air = false;
+  chi_input.detector = detector;
+  chi_input.foreground = foreground;
+  chi_input.background = nullptr;
+  chi_input.foreground_peaks = truth_peaks;
+  chi_input.background_peaks = nullptr;
+  chi_input.foreground_peaks = peaks_with_model_expected_areas( chi_input );
+
+  // Start away from the truth, fitting the atomic number, areal density, and activity.
+  shield.m_dimensions[0] = 40.0;
+  shield.m_dimensions[1] = 2.0*PhysicalUnits::g/PhysicalUnits::cm2;
+  shield.m_fitDimensions[0] = shield.m_fitDimensions[1] = true;
+  src.activity = 1.0*PhysicalUnits::microCi;
+  src.fitActivity = true;
+  chi_input.config.shieldings = { shield };
+  chi_input.config.sources = { src };
+
+  const auto do_fit = [&chi_input]( const bool want_provisional,
+                                    vector<shared_ptr<const ShieldingSourceFitCalc::ModelFitResults>> &provisionals )
+                                                  -> shared_ptr<ShieldingSourceFitCalc::ModelFitResults> {
+    const auto fcn_pars = GammaInteractionCalc::ShieldingSourceChi2Fcn::create( chi_input );
+    const auto inputPrams = make_shared<ShieldingSourceFitCalc::FitParameters>( fcn_pars.second );
+    auto progress = make_shared<ShieldingSourceFitCalc::ModelFitProgress>();
+    progress->want_provisional = want_provisional;
+    progress->update_period_ms = 0;  //every evaluation, so the no-provisional run would see one
+
+    // Read and recorded under one lock, so `provisionals` is in publication order.
+    std::mutex provisionals_mutex;
+    auto progress_fcn = [progress, &provisionals, &provisionals_mutex](){
+      std::lock_guard<std::mutex> lock( provisionals_mutex );
+      shared_ptr<const ShieldingSourceFitCalc::ModelFitResults> prov;
+      {
+        std::lock_guard<std::mutex> progress_lock( progress->m_mutex );
+        prov = progress->provisional;
+      }
+      if( prov && (provisionals.empty() || (provisionals.back() != prov)) )
+        provisionals.push_back( prov );
+    };
+
+    auto results = make_shared<ShieldingSourceFitCalc::ModelFitResults>();
+    ShieldingSourceFitCalc::fit_model( "", fcn_pars.first, inputPrams, progress, progress_fcn,
+                                       results, [](){} );
+    return results;
+  };//do_fit lambda
+
+  vector<shared_ptr<const ShieldingSourceFitCalc::ModelFitResults>> provisionals, no_provisionals;
+  const shared_ptr<ShieldingSourceFitCalc::ModelFitResults> with_prov = do_fit( true, provisionals );
+  const shared_ptr<ShieldingSourceFitCalc::ModelFitResults> without_prov = do_fit( false, no_provisionals );
+
+  typedef ShieldingSourceFitCalc::ModelFitResults::FitStatus FitStatus;
+  BOOST_REQUIRE( with_prov->successful == FitStatus::Final );
+  BOOST_REQUIRE( without_prov->successful == FitStatus::Final );
+  BOOST_CHECK( no_provisionals.empty() );
+  BOOST_CHECK( !provisionals.empty() );
+
+  for( const shared_ptr<const ShieldingSourceFitCalc::ModelFitResults> &prov : provisionals )
+  {
+    BOOST_CHECK( prov->successful == FitStatus::InterMediate );
+    BOOST_REQUIRE_EQUAL( prov->fit_src_info.size(), size_t(1) );
+    BOOST_REQUIRE_EQUAL( prov->final_shieldings.size(), size_t(1) );
+    BOOST_CHECK( prov->fit_src_info[0].nuclide == ba133 );
+    BOOST_CHECK( std::isfinite(prov->fit_src_info[0].activity) && (prov->fit_src_info[0].activity > 0.0) );
+    BOOST_CHECK( !prov->fit_src_info[0].activityUncertainty.has_value() );
+    BOOST_CHECK( prov->final_shieldings[0].m_isGenericMaterial );
+    BOOST_REQUIRE( prov->peak_comparisons && prov->peak_calc_details );
+    BOOST_CHECK_EQUAL( prov->peak_comparisons->size(), truth_peaks.size() );
+  }//for( loop over provisional results )
+
+  // Each is the best so far, and a stale one never replaces a newer one.
+  for( size_t i = 1; i < provisionals.size(); ++i )
+    BOOST_CHECK_LE( provisionals[i]->chi2, provisionals[i-1]->chi2 );
+
+  // Making the provisional results must not change the answer.
+  BOOST_CHECK_EQUAL( with_prov->chi2, without_prov->chi2 );
+  BOOST_REQUIRE_EQUAL( with_prov->paramValues.size(), without_prov->paramValues.size() );
+  for( size_t i = 0; i < with_prov->paramValues.size(); ++i )
+    BOOST_CHECK_EQUAL( with_prov->paramValues[i], without_prov->paramValues[i] );
+}//BOOST_AUTO_TEST_CASE( FitProvisionalResults )
 
 
 /** A non-source shielding whose thickness STARTS at exactly 0, fit to data that requires a real

@@ -365,6 +365,7 @@
   <message id="ssd-must-enter-name">You must enter a name</message>
   <message id="ssd-err-saving-to-db">Error saving to the database</message>
   <message id="ssd-Best">Best</message>
+  <message id="ssd-fit-in-progress">Fit in progress - best so far</message>
   <message id="ssd-fit-failed">Fit to model failed</message>
   <message id="ssd-using-fit-anyway">Using fit solution anyway.</message>
   <message id="ssd-err-fit-not-performed">

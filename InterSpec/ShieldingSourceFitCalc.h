@@ -846,6 +846,9 @@ private:
   };//struct ShieldingSourceFitOptions
   
   
+  struct ModelFitResults;
+
+
   /** A struct to share progress of fitting a model; gives current best chi2 (and parameters giving that),
    as well as  elapsed time, and number of function calls.
    
@@ -861,7 +864,23 @@ private:
     double elapsedTime;
     size_t numFcnCalls;
     std::vector<double> parameters;
-    
+
+    /** The most often `fit_model(...)` calls its `progress_fcn`; set before calling it.  Defaults to
+     `sm_model_update_frequency_ms`.
+     */
+    size_t update_period_ms;
+
+    /** Set before calling `fit_model(...)` to have `provisional` filled in; costs about one model
+     evaluation each time it is (adaptively throttled to at most ~10% of the fit time).
+     */
+    bool want_provisional;
+
+    /** If `want_provisional`, the sources, shieldings, and chart data (without uncertainties) of the
+     best parameters so far, with status `ModelFitResults::FitStatus::InterMediate`; null until the
+     first is made.  Only the parameter search contributes - not the uncertainty calculations.
+     */
+    std::shared_ptr<const ModelFitResults> provisional;
+
     ModelFitProgress();
   };//struct ModelFitProgress
   
@@ -1112,8 +1131,9 @@ private:
       \param inputPrams The fit input parameters as filled out by #shieldingFitnessFcn
       \param progress Pointer to location to put the intermediate status of the
              fit (if desired)
-      \param progress_fcn The function that will get called roughly every `sm_model_update_frequency_ms`
-             milliseconds.  The `progress` object will be updated, then this function will be called, according to
+      \param progress_fcn The function that will get called at most every `ModelFitProgress::update_period_ms`
+             milliseconds (or after each evaluation, if they take longer than that).  The `progress` object
+             will be updated, then this function will be called, according to
              `wtsession`.  If using with the Wt GUI, you should wrap this function by WApplication::bind() in case this
              widget gets deleted (and hence why the pointer to ModelFitProgress
              must be passed separately, so you can have that in the WApplication

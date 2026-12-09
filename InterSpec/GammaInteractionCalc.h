@@ -1143,16 +1143,25 @@ public:
                           std::function<void(size_t ncalls, double elapsed_time, double chi2, std::vector<double> pars)> updater );
     
     void fitting_starting();
+
+    /** Records an evaluation, and calls the updater if at least `updateFreqMs` has passed since it was
+     last called (so after every evaluation, if evaluations take longer than that).  The updater is
+     called without the lock held, from whichever thread made the evaluation.
+     */
     void completed_eval( const double chi2, const std::vector<double> &pars );
-    
+
+    /** Stops the best chi2 and parameters from changing; called once the parameter search is done, so
+     the evaluations made for uncertainties (e.g., with perturbed observed counts) are never taken as
+     the best.
+     */
+    void freeze_best();
+
     size_t numFunctionCallsSoFar();
     double bestChi2SoFar();
     std::vector<double> bestParametersSoFar();
     
   private:
-    /** A mutex that protects all member variables.
-     Lock is taken in #fitting_starting and #completed_eval functions, and while m_gui_updater is being called.
-     */
+    /** A mutex that protects all member variables. */
     std::mutex m_mutex;
     
     /** The function called periodically to update the best chi2 found. */
@@ -1168,6 +1177,7 @@ public:
     
     double m_bestChi2;
     std::vector<double> m_bestParameters;
+    bool m_bestFrozen;
   };//struct GuiProgressUpdateInfo
   
   /** Call this function to have the Chi2 call the specified callback with the

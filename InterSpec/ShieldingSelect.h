@@ -452,7 +452,12 @@ public:
                                    const double activity,
                                    const double uncertainty,
                                    const bool emit_change );
-  
+
+  /** The activity edit of the trace source for `nuc`, or nullptr if not a trace source; for styling, e.g.,
+   marking an in-progress fit value.  Set the activity with #setTraceSourceTotalActivity, not the edit.
+   */
+  Wt::WLineEdit *traceSourceActivityEdit( const SandiaDecay::Nuclide *nuc );
+
   
   /** Returns the current display activity for the specified trace source nuclide; e.g., might be total activity, or activity per cm^3, or
    per gram.

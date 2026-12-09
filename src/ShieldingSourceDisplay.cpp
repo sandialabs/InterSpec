@@ -3057,6 +3057,76 @@ pair<ShieldingSourceDisplay *,AuxWindow *> ShieldingSourceDisplay::createWindow(
 
 
 
+/** The in-progress values `showProvisionalFitValues(...)` wrote into the GUI, and the values they
+ replaced.  Widgets are observed, as the user may delete a shielding while a live fit runs.
+ */
+struct ShieldingSourceDisplay::ProvisionalFitDisplay
+{
+  /** The provisional results last shown. */
+  std::shared_ptr<const ShieldingSourceFitCalc::ModelFitResults> m_shown;
+
+  /** The source rows before the first write, and as last written. */
+  std::vector<ShieldingSourceFitCalc::SourceFitDef> m_orig_sources, m_written_sources;
+
+  struct LengthValue
+  {
+    Wt::Core::observing_ptr<Wt::WLineEdit> edit;
+    Wt::WString orig, written;
+  };
+  std::vector<LengthValue> m_lengths;
+
+  struct FloatValue
+  {
+    Wt::Core::observing_ptr<NativeFloatSpinBox> edit;
+    float orig = 0.0f, written = 0.0f;
+  };
+  std::vector<FloatValue> m_floats;
+
+  struct TraceValue
+  {
+    Wt::Core::observing_ptr<ShieldingSelect> select;
+    Wt::Core::observing_ptr<Wt::WLineEdit> edit;   //the activity edit; only styled
+    const SandiaDecay::Nuclide *nuc = nullptr;
+    double orig = 0.0, orig_uncert = -1.0, written = 0.0;
+  };
+  std::vector<TraceValue> m_traces;
+
+  /** If the user changed a value we wrote, it is no longer ours to put back. */
+  static bool same_value( const double a, const double b )
+  {
+    return (a == b) || (fabs(a - b) <= 1.0E-6*std::max( fabs(a), fabs(b) ));
+  }
+
+  void set_length( Wt::WLineEdit *edit, const Wt::WString &txt )
+  {
+    auto pos = std::find_if( begin(m_lengths), end(m_lengths),
+                             [edit]( const LengthValue &v ){ return v.edit.get() == edit; } );
+    if( pos == end(m_lengths) )
+    {
+      m_lengths.push_back( LengthValue{ edit, edit->text(), txt } );
+      pos = end(m_lengths) - 1;
+      edit->addStyleClass( "SsdProvisionalVal" );
+    }
+    edit->setText( txt );
+    pos->written = edit->text();
+  }//set_length(...)
+
+  void set_float( NativeFloatSpinBox *edit, const float value )
+  {
+    auto pos = std::find_if( begin(m_floats), end(m_floats),
+                             [edit]( const FloatValue &v ){ return v.edit.get() == edit; } );
+    if( pos == end(m_floats) )
+    {
+      m_floats.push_back( FloatValue{ edit, edit->value(), value } );
+      pos = end(m_floats) - 1;
+      edit->addStyleClass( "SsdProvisionalVal" );
+    }
+    edit->setValue( value );
+    pos->written = edit->value();
+  }//set_float(...)
+};//struct ShieldingSourceDisplay::ProvisionalFitDisplay
+
+
 ShieldingSourceDisplay::ShieldingSourceDisplay( std::shared_ptr<PeakModel> peakModel,
                                                 InterSpec *specViewer )
   : WContainerWidget(),
@@ -3142,7 +3212,11 @@ ShieldingSourceDisplay::ShieldingSourceDisplay( std::shared_ptr<PeakModel> peakM
     m_modelNeedsFit( false ),
     m_applyingFitResults( false ),
     m_autoFitArmed( false ),
-    m_lastFitWasAuto( false )
+    m_lastFitWasAuto( false ),
+    m_provisional{},
+    m_modelChangedDuringFit( false ),
+    m_provisionalStopped( false ),
+    m_provisionalInteractionJS{}
 {
   wApp->useStyleSheet( "InterSpec_resources/ShieldingSourceDisplay.css" );
   
@@ -3365,7 +3439,11 @@ ShieldingSourceDisplay::ShieldingSourceDisplay( std::shared_ptr<PeakModel> peakM
   m_autoFitTimer->setInterval( std::chrono::milliseconds(400) );
   m_autoFitTimer->timeout().connect( this, &ShieldingSourceDisplay::startAutoFit );
 
+  m_provisionalInteractionJS = std::make_unique<JSignal<>>( this, "provInteract", false );
+  m_provisionalInteractionJS->connect( this, &ShieldingSourceDisplay::stopProvisionalDisplay );
+
   m_fitProgressTxt = new WText();
+  m_fitProgressTxt->addStyleClass( "SsdFitProgress" );
   m_fitProgressTxt->hide();
 
   m_cancelfitModelButton = new WPushButton( WString::tr("ssd-cancel-fit") );
@@ -9641,7 +9719,10 @@ void ShieldingSourceDisplay::deSerialize( const ShieldingSourceDisplayState &sta
   
   if( !state.config )
     throw runtime_error( "ShieldingSourceDisplay::deSerialize: somehow ShieldingSourceDisplayState::config is invalid");
-  
+
+  // Drop any in-progress values first, so they cant be "restored" over the loaded model later.
+  restorePreFitValues();
+
   ShieldingSourceFitCalc::ShieldingSourceFitOptions options = state.config->options;
   
   options.background_peak_subtract = (options.background_peak_subtract
@@ -9741,6 +9822,10 @@ void ShieldingSourceDisplay::deSerialize( const ShieldingSourceDisplayState &sta
 
 ShieldingSourceDisplay::ShieldingSourceDisplayState ShieldingSourceDisplay::serialize()
 {
+  // In-progress fit values must never be saved, or recorded as an undo state; a running fit shows
+  //  them again at its next update.
+  restorePreFitValues();
+
   ShieldingSourceDisplayState state;
   state.versionMajor = ShieldingSourceDisplay::sm_xmlSerializationMajorVersion;
   state.versionMinor = ShieldingSourceDisplay::sm_xmlSerializationMinorVersion;
@@ -10576,6 +10661,9 @@ void ShieldingSourceDisplay::markModelChanged()
   if( !m_autoFitArmed || m_applyingFitResults )
     return;
 
+  if( m_fitInProgress )
+    m_modelChangedDuringFit = true;
+
   // The user changed a fit input, so the model should be saved for the displayed samples.  (Peaks
   //  changing because other samples are displayed also land here, but InterSpec calls
   //  markStateSaved() right after the swap; see InterSpec::reloadToolStatesForDisplayedForeground().)
@@ -10608,10 +10696,12 @@ void ShieldingSourceDisplay::startAutoFit()
   const std::shared_ptr<ShieldingSourceFitCalc::ModelFitResults> res
         = doModelFit( true /*fitInBackground*/, false /*checkForMissingBackPeaks*/, true /*autoTriggered*/ );
 
-  // If the relaunch couldn't start (e.g., the edit left the model invalid) while a prior fit's
-  //  "Updating…" pill was showing, restore the idle button so it isn't stuck on "Updating…".
+  // If the relaunch couldn't start (e.g., the edit left the model invalid), restore the idle button
+  //  so it isn't stuck on "Updating…".
   if( !res && m_fitInProgress )
     setWidgetStateForFitBeingDone();
+  else if( !res )
+    updateFitButtonState();
 }//void startAutoFit()
 
 
@@ -10622,6 +10712,9 @@ void ShieldingSourceDisplay::updateFitButtonState()
 
   const bool autoMode = autoFitEnabled();
   const bool phone = (m_specViewer && m_specViewer->isPhone());
+  // A pending live relaunch (debounce timer running, e.g., after a stale fit was discarded) is not
+  //  "Up to date".
+  const bool working = m_fitInProgress || (autoMode && m_autoFitTimer && m_autoFitTimer->isActive());
 
   // Keep the dropdown menu's check marks in sync with the current mode (the preference is the
   //  authoritative source - this corrects the WMenuItem's own click-toggle behavior too).
@@ -10638,7 +10731,7 @@ void ShieldingSourceDisplay::updateFitButtonState()
   m_fitModelButton->removeStyleClass( "FitUpdating" );
   m_fitModelButton->removeStyleClass( "FitNeeded" );
 
-  if( m_fitInProgress )
+  if( working )
   {
     // Working: a pulsing "Updating…" pill (desktop/auto) or just a spinner glyph (phone).
     m_fitModelButton->addStyleClass( "FitLive" );
@@ -10665,9 +10758,9 @@ void ShieldingSourceDisplay::updateFitButtonState()
   //  and desktop (desktop previously had a disjoint grey caret in the live states).
   if( m_fitSplitButton )
   {
-    m_fitSplitButton->toggleStyleClass( "SsdFitWorking", m_fitInProgress );
-    m_fitSplitButton->toggleStyleClass( "SsdFitLiveOk", !m_fitInProgress && autoMode );
-    m_fitSplitButton->toggleStyleClass( "SsdFitManual", !m_fitInProgress && !autoMode );
+    m_fitSplitButton->toggleStyleClass( "SsdFitWorking", working );
+    m_fitSplitButton->toggleStyleClass( "SsdFitLiveOk", !working && autoMode );
+    m_fitSplitButton->toggleStyleClass( "SsdFitManual", !working && !autoMode );
     // Manual + stale: accent the WHOLE split button (action half + dropdown caret) via one ring on
     //  the container, instead of just the action half (which read as discontinuous from the caret).
     m_fitSplitButton->toggleStyleClass( "SsdFitNeeded", m_modelNeedsFit && !m_fitInProgress && !autoMode );
@@ -10998,18 +11091,22 @@ void ShieldingSourceDisplay::cancelModelFit()
 
 void ShieldingSourceDisplay::cancelModelFitWithNoUpdate()
 {
-  std::lock_guard<std::mutex> lock( m_currentFitFcnMutex );
-  if( m_currentFitFcn )
-  {
-    m_currentFitFcn->cancelFit();
-    m_currentFitFcn = nullptr;
+  {// begin lock on m_currentFitFcnMutex
+    std::lock_guard<std::mutex> lock( m_currentFitFcnMutex );
+    if( m_currentFitFcn )
+    {
+      m_currentFitFcn->cancelFit();
+      m_currentFitFcn = nullptr;
 
-    // Bump the epoch so the cancelled fit's queued gui_updater is dropped silently by its guard,
-    //  rather than reaching updateGuiWithModelFitResults() (which would warn about a null fcn).
-    ++m_autoFitEpoch;
+      // Bump the epoch so the cancelled fit's queued gui_updater is dropped silently by its guard,
+      //  rather than reaching updateGuiWithModelFitResults() (which would warn about a null fcn).
+      ++m_autoFitEpoch;
 
-    setWidgetStateForFitBeingDone();
-  }//if( m_currentFitFcn )
+      setWidgetStateForFitBeingDone();
+    }//if( m_currentFitFcn )
+  }// end lock on m_currentFitFcnMutex
+
+  restorePreFitValues();
 }//void cancelModelFitWithNoUpdate()
 
 
@@ -11023,7 +11120,11 @@ void ShieldingSourceDisplay::updateGuiWithModelFitProgress( std::shared_ptr<Shie
     status.numFcnCalls = progress->numFcnCalls;
     status.elapsedTime = progress->elapsedTime;
     status.parameters = progress->parameters;
+    status.provisional = progress->provisional;
   }
+
+  if( status.provisional )
+    showProvisionalFitValues( status.provisional );
 
   status.chi2 = floor(10.0*status.chi2 + 0.5) / 10.0;
   status.elapsedTime = floor(10.0*status.elapsedTime + 0.5) / 10.0;
@@ -11038,6 +11139,293 @@ void ShieldingSourceDisplay::updateGuiWithModelFitProgress( std::shared_ptr<Shie
   
   wApp->triggerUpdate();
 }//void updateGuiWithModelFitProgress( std::shared_ptr<ModelFitProgress> progress )
+
+
+void ShieldingSourceDisplay::showProvisionalFitValues( const std::shared_ptr<const ShieldingSourceFitCalc::ModelFitResults> &prov )
+{
+  // Once the user changes the model, the running fit is stale (a live fit gets relaunched).
+  if( !prov || !m_fitInProgress || m_modelChangedDuringFit || m_provisionalStopped )
+    return;
+
+  if( m_provisional && (m_provisional->m_shown == prov) )
+    return;
+
+  vector<ShieldingSelect *> selects;
+  for( WWidget *widget : m_shieldingSelects->children() )
+  {
+    ShieldingSelect * const select = dynamic_cast<ShieldingSelect *>( widget );
+    if( select )
+      selects.push_back( select );
+  }
+
+  if( (prov->final_shieldings.size() != selects.size()) || (prov->geometry != geometry()) )
+    return;
+
+  // Writing into the model fires dataChanged -> updateChi2Chart -> markModelChanged; this guard
+  //  makes that a no-op, so no auto-fit is triggered, and no undo step is made.
+  const bool prev_applying = m_applyingFitResults;
+  m_applyingFitResults = true;
+  BOOST_SCOPE_EXIT( this_, prev_applying ){
+    this_->m_applyingFitResults = prev_applying;
+  } BOOST_SCOPE_EXIT_END
+  UndoRedoManager::BlockUndoRedoInserts undo_blocker;
+
+  if( !m_provisional )
+  {
+    m_provisional = std::make_unique<ProvisionalFitDisplay>();
+    m_provisional->m_orig_sources = m_sourceModel->underlyingData();
+    addStyleClass( "SsdProvisional" );
+    m_chi2Plot->setAttributeValue( "data-prov-txt", WString::tr("ssd-fit-in-progress") );
+
+    // A live (or phone) fit leaves the tool editable; the user's first click, key or focus in it,
+    //  other than on the chart, calls stopProvisionalDisplay() before that event is processed.
+    if( m_lastFitWasAuto || (m_specViewer && m_specViewer->isPhone()) )
+      doJavaScript( "(function(){"
+                      "const el=" + jsRef() + ";"
+                      "if(!el) return;"
+                      "el.ssdProvArmed=true;"
+                      "if(el.ssdProvLsn) return;"
+                      "el.ssdProvLsn=function(e){"
+                        "if(!el.ssdProvArmed) return;"
+                        "const c=" + m_chi2Plot->jsRef() + ";"
+                        "if(c && c.contains(e.target)) return;"
+                        "el.ssdProvArmed=false;"
+                        + m_provisionalInteractionJS->createCall( {} ) + ";"
+                      "};"
+                      "['mousedown','touchstart','keydown','focusin'].forEach(function(t){"
+                        "el.addEventListener(t,el.ssdProvLsn,true);"
+                      "});"
+                    "})();" );
+  }
+
+  ProvisionalFitDisplay &rec = *m_provisional;
+  rec.m_shown = prov;
+
+  // The writes below emit signals; defensively, stop if a handler dropped the record (e.g., by
+  //  serializing, which restores the pre-fit values).
+  const auto record_gone = [this,&rec]() -> bool { return (m_provisional.get() != &rec); };
+
+  // Best effort: dont overwrite a field the user may be typing in (Wt only knows the focus as of the
+  //  last client event).
+  const auto focus_within = []( const WWidget * const ancestor ) -> bool {
+    for( const WWidget *w = wApp->focusedWidget(); ancestor && w; w = w->parent() )
+    {
+      if( w == ancestor )
+        return true;
+    }
+    return false;
+  };
+
+  // Sources: only the values change, so fit-flag changes stay as they are.
+  if( !focus_within( m_nuclideDisplay ) )
+  {
+    vector<ShieldingSourceFitCalc::SourceFitDef> rows = m_sourceModel->underlyingData();
+    for( ShieldingSourceFitCalc::SourceFitDef &row : rows )
+    {
+      for( const ShieldingSourceFitCalc::SourceFitDef &src : prov->fit_src_info )
+      {
+        if( src.nuclide != row.nuclide )
+          continue;
+        row.activity = src.activity;
+        row.age = src.age;
+        row.activityUncertainty.reset();
+        row.ageUncertainty.reset();
+      }
+    }//for( loop over source rows )
+
+    m_sourceModel->setUnderlyingData( rows );
+    if( record_gone() )
+      return;
+    rec.m_written_sources = m_sourceModel->underlyingData();
+  }//if( user not in a nuclide field )
+
+  for( size_t i = 0; i < selects.size(); ++i )
+  {
+    if( record_gone() )
+      return;
+
+    ShieldingSelect * const select = selects[i];
+    const ShieldingSourceFitCalc::FitShieldingInfo &fit = prov->final_shieldings[i];
+    if( select->isGenericMaterial() != fit.m_isGenericMaterial )
+      continue;
+
+    if( fit.m_isGenericMaterial )
+    {
+      const double ad_units = PhysicalUnits::gram / PhysicalUnits::cm2;
+      if( fit.m_fitDimensions[0] && !select->m_atomicNumberEdit->hasFocus() )
+        rec.set_float( select->m_atomicNumberEdit, static_cast<float>(fit.m_dimensions[0]) );
+      if( fit.m_fitDimensions[1] && !select->m_arealDensityEdit->hasFocus() )
+        rec.set_float( select->m_arealDensityEdit, static_cast<float>(fit.m_dimensions[1] / ad_units) );
+    }else
+    {
+      WLineEdit *edits[3] = { nullptr, nullptr, nullptr };
+      switch( fit.m_geometry )
+      {
+        case GeometryType::Spherical:
+          edits[0] = select->m_thicknessEdit;
+          break;
+        case GeometryType::CylinderEndOn:
+        case GeometryType::CylinderSideOn:
+          edits[0] = select->m_cylRadiusEdit;
+          edits[1] = select->m_cylLengthEdit;
+          break;
+        case GeometryType::Rectangular:
+          edits[0] = select->m_rectWidthEdit;
+          edits[1] = select->m_rectHeightEdit;
+          edits[2] = select->m_rectDepthEdit;
+          break;
+        case GeometryType::NumGeometryType:
+          break;
+      }//switch( fit.m_geometry )
+
+      for( size_t dim = 0; dim < 3; ++dim )
+      {
+        if( edits[dim] && fit.m_fitDimensions[dim] && !edits[dim]->hasFocus() )
+          rec.set_length( edits[dim], PhysicalUnits::printToBestLengthUnits( fit.m_dimensions[dim] ) );
+      }
+    }//if( generic ) / else
+
+    // Trace source activities are shown in the shielding.
+    for( const ShieldingSourceFitCalc::SourceFitDef &src : prov->fit_src_info )
+    {
+      if( (src.sourceType != ShieldingSourceFitCalc::ModelSourceType::Trace)
+         || !select->isTraceSourceForNuclide( src.nuclide ) )
+        continue;
+
+      Wt::WLineEdit * const act_edit = select->traceSourceActivityEdit( src.nuclide );
+      if( act_edit && act_edit->hasFocus() )
+        continue;  //don't overwrite what the user is typing
+
+      auto pos = std::find_if( begin(rec.m_traces), end(rec.m_traces),
+                               [select,&src]( const ProvisionalFitDisplay::TraceValue &v ){
+                                 return (v.select.get() == select) && (v.nuc == src.nuclide);
+                               } );
+      if( pos == end(rec.m_traces) )
+      {
+        ProvisionalFitDisplay::TraceValue value;
+        value.select = select;
+        value.edit = act_edit;
+        value.nuc = src.nuclide;
+        if( act_edit )
+          act_edit->addStyleClass( "SsdProvisionalVal" );
+        value.orig = select->traceSourceTotalActivity( src.nuclide );
+        for( const ShieldingSourceFitCalc::SourceFitDef &orig : rec.m_orig_sources )
+        {
+          if( (orig.nuclide == src.nuclide) && orig.activityUncertainty.has_value() )
+            value.orig_uncert = *orig.activityUncertainty;
+        }
+        rec.m_traces.push_back( value );
+        pos = end(rec.m_traces) - 1;
+      }//if( first write to this trace source )
+
+      select->setTraceSourceTotalActivity( src.nuclide, src.activity, -1.0, false );
+      if( record_gone() )
+        return;
+      pos->written = select->traceSourceTotalActivity( src.nuclide );
+    }//for( loop over sources )
+  }//for( loop over shieldings )
+
+  // Show the provisional chart directly, rather than recomputing one from the GUI.
+  m_chi2Plot->setData( *prov );
+  m_chi2ChartNeedsUpdating = false;
+}//void showProvisionalFitValues(...)
+
+
+void ShieldingSourceDisplay::restorePreFitValues()
+{
+  if( !m_provisional )
+    return;
+
+  const std::unique_ptr<ProvisionalFitDisplay> rec = std::move( m_provisional );
+  typedef ProvisionalFitDisplay PFD;
+
+  const bool prev_applying = m_applyingFitResults;
+  m_applyingFitResults = true;
+  BOOST_SCOPE_EXIT( this_, prev_applying ){
+    this_->m_applyingFitResults = prev_applying;
+  } BOOST_SCOPE_EXIT_END
+  UndoRedoManager::BlockUndoRedoInserts undo_blocker;
+
+  removeStyleClass( "SsdProvisional" );
+  doJavaScript( "{const el=" + jsRef() + "; if(el) el.ssdProvArmed=false;}" );
+
+  // Each value is put back only if it is still what we wrote.
+  if( !rec->m_written_sources.empty() )
+  {
+    bool changed = false;
+    vector<ShieldingSourceFitCalc::SourceFitDef> rows = m_sourceModel->underlyingData();
+    for( ShieldingSourceFitCalc::SourceFitDef &row : rows )
+    {
+      const ShieldingSourceFitCalc::SourceFitDef *written = nullptr, *orig = nullptr;
+      for( const ShieldingSourceFitCalc::SourceFitDef &w : rec->m_written_sources )
+        written = (w.nuclide == row.nuclide) ? &w : written;
+      for( const ShieldingSourceFitCalc::SourceFitDef &o : rec->m_orig_sources )
+        orig = (o.nuclide == row.nuclide) ? &o : orig;
+
+      if( !written || !orig
+         || !PFD::same_value( row.activity, written->activity )
+         || !PFD::same_value( row.age, written->age ) )
+        continue;
+
+      row.activity = orig->activity;
+      row.activityUncertainty = orig->activityUncertainty;
+      row.age = orig->age;
+      row.ageUncertainty = orig->ageUncertainty;
+      changed = true;
+    }//for( loop over source rows )
+
+    if( changed )
+      m_sourceModel->setUnderlyingData( rows );
+  }//if( we wrote any sources )
+
+  for( const PFD::LengthValue &value : rec->m_lengths )
+  {
+    if( !value.edit )
+      continue;
+    value.edit->removeStyleClass( "SsdProvisionalVal" );
+    if( value.edit->text() == value.written )
+      value.edit->setText( value.orig );
+  }
+
+  for( const PFD::FloatValue &value : rec->m_floats )
+  {
+    if( !value.edit )
+      continue;
+    value.edit->removeStyleClass( "SsdProvisionalVal" );
+    if( PFD::same_value( value.edit->value(), value.written ) )
+      value.edit->setValue( value.orig );
+  }
+
+  for( const PFD::TraceValue &value : rec->m_traces )
+  {
+    if( value.edit )
+      value.edit->removeStyleClass( "SsdProvisionalVal" );
+
+    try
+    {
+      if( value.select && value.select->isTraceSourceForNuclide( value.nuc )
+         && PFD::same_value( value.select->traceSourceTotalActivity( value.nuc ), value.written ) )
+        value.select->setTraceSourceTotalActivity( value.nuc, value.orig, value.orig_uncert, false );
+    }catch( std::exception &e )
+    {
+      cerr << "restorePreFitValues: trace source: " << e.what() << endl;
+    }
+  }//for( loop over trace sources )
+
+  // The chart is recomputed from the (restored) GUI, unless fit results are applied next.
+  m_chi2ChartNeedsUpdating = true;
+  scheduleRender();
+}//void restorePreFitValues()
+
+
+void ShieldingSourceDisplay::stopProvisionalDisplay()
+{
+  if( !m_fitInProgress )
+    return;
+
+  m_provisionalStopped = true;
+  restorePreFitValues();
+}//void stopProvisionalDisplay()
 
 
 void ShieldingSourceDisplay::updateGuiWithModelFitResults( std::shared_ptr<ShieldingSourceFitCalc::ModelFitResults> results )
@@ -11078,6 +11466,23 @@ void ShieldingSourceDisplay::updateGuiWithModelFitResults( std::shared_ptr<Shiel
     if( undoRedo )
       block_auto_undo = std::make_unique<UndoRedoManager::BlockUndoRedoInserts>();
   }
+
+  // Put the pre-fit values back first, so the undo step below records them (not in-progress
+  //  values) as the "before" state, and a failed or cancelled fit leaves the original values.
+  restorePreFitValues();
+
+  // A live fit whose model the user changed while it ran is stale, and its relaunch is pending (the
+  //  debounce timer is running) - applying it would overwrite the user's edit.
+  if( m_lastFitWasAuto && m_modelChangedDuringFit )
+  {
+    {
+      std::lock_guard<std::mutex> lock( m_currentFitFcnMutex );
+      m_currentFitFcn.reset();
+    }
+    m_modelNeedsFit = true;
+    setWidgetStateForFitBeingDone();
+    return;
+  }//if( stale live fit )
 
   ShieldSourceChange state_undo_creator( this, "Fit activity/shielding" );
 
@@ -11779,6 +12184,12 @@ std::shared_ptr<ShieldingSourceFitCalc::ModelFitResults> ShieldingSourceDisplay:
   }
   const std::size_t launch_epoch = ++m_autoFitEpoch;
 
+  // Put back any in-progress values of a fit being replaced, so they never become fit inputs (a fit's
+  //  answer must not depend on when it was started).
+  restorePreFitValues();
+  m_modelChangedDuringFit = false;
+  m_provisionalStopped = false;
+
   // Remember whether this launch was auto-triggered so updateGuiWithModelFitResults() can suppress
   //  the per-fit undo step (live fits debounce many times and would otherwise flood the stack).
   m_lastFitWasAuto = autoTriggered;
@@ -11877,15 +12288,17 @@ std::shared_ptr<ShieldingSourceFitCalc::ModelFitResults> ShieldingSourceDisplay:
   results->successful = ShieldingSourceFitCalc::ModelFitResults::FitStatus::InvalidOther;
 
   auto progress = std::make_shared<ShieldingSourceFitCalc::ModelFitProgress>();
+  // Best-so-far values are only shown for background fits (a blocking fit can't show them anyway).
+  progress->want_provisional = fitInBackground;
 
   // Wt4: these updaters are dispatched to the session thread via WServer::post() from fit_model(),
   //  possibly after this widget is destroyed (the dtor waits for the worker thread, but updaters
   //  already queued to the session thread can still run post-destruction).  Re-resolve via
   //  findById() instead of capturing a raw `this` -> avoids use-after-free.
   const string thisid = id();
-  std::function<void()> progress_updater = [thisid, progress](){
+  std::function<void()> progress_updater = [thisid, progress, launch_epoch](){
     ShieldingSourceDisplay *self = dynamic_cast<ShieldingSourceDisplay *>( wApp->domRoot() ? wApp->domRoot()->findById(thisid) : nullptr );
-    if( self )
+    if( self && (self->m_autoFitEpoch == launch_epoch) )
       self->updateGuiWithModelFitProgress( progress );
   };
 
