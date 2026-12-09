@@ -24,7 +24,7 @@
     公称値は ISO 11929 の最良推定値です。すなわち、あり得ない負の放射能に対応する部分を
     取り除いた後の信号分布の平均です。常に生の過剰カウント以上であり、信号が臨界レベルを
     十分に上回ると両者は一致します。</message>
-  <message id="dlt-limit-lt-zero"><![CDATA[限界: < 0{1}]]></message>
+  <message id="dlt-limit-lt-zero">限界: &lt; 0{1}</message>
   <message id="dlt-sig-fewer-counts">(ROIのカウントが予測より大幅に少ない)</message>
   <message id="dlt-fewer-counts-tt">関心領域で観測されたカウントが
     隣接チャンネルによって予測されたよりも大幅に少ない。</message>
@@ -133,9 +133,14 @@
   <message id="dlt-tt-detection-limit">カリーの&quot;検出限界&quot;、L<sub>d</sub>に対応し、
     これは<i>事前に</i>検出につながると期待される
     &quot;真の&quot;正味信号レベルです。</message>
-  <message id="dlt-tt-detector-intrinsic-eff">検出器面に当たるガンマが
-    全エネルギーピークで検出される効率。</message>
-  <message id="dlt-tt-solid-angle-fraction">指定された距離で検出器面が占める立体角の分数。</message>
+  <message id="dlt-tt-detector-intrinsic-eff">検出器結晶の面に当たったガンマ線が全エネルギーピークで検出される、
+    遠距離での効率。
+    検出器がジオメトリをモデル化した応答を持つ場合、この計算で実際に使用される効率はその応答から
+    求められるため、この値と下の立体角分数の積とは厳密には一致しません。検出器の近くでは、
+    ガンマ線が結晶面ではなく結晶内のある程度奥で相互作用するため、この積は近似になります。</message>
+  <message id="dlt-tt-solid-angle-fraction">検出器面から指定された距離にある線源に対して、検出器結晶の面が
+    占める立体角の割合（結晶は検出器面から検出器のセットバック分だけ奥にあります）。この2つの積が
+    使用される効率と必ずしも一致しない理由は、上の固有効率の注記を参照してください。</message>
   <message id="dlt-tt-shielding-transmission">このエネルギーでのガンマの分数で、相互作用せずに遮蔽を通過します。</message>
   <message id="dlt-tt-air-transmission">このエネルギーでのガンマの分数で、相互作用せずに空気（海面を仮定）を通過します。</message>
   <message id="dlt-tt-branching-ratio">このエネルギーで放出されるガンマ線の数、放射性

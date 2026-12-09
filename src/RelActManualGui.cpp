@@ -2124,7 +2124,7 @@ void RelActManualGui::calculateSolution()
       }
     }//for( auto w : m_nuclidesDisp->children() )
 
-    WServer::instance()->ioService().boost::asio::io_service::post( std::bind(
+    boost::asio::post( WServer::instance()->ioService(), std::bind(
       [setup_output, sessionId, solution, updater, errmsg, err_updater](){
         try
         {

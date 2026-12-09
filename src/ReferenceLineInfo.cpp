@@ -2677,8 +2677,8 @@ void ReferenceLineInfo::toJson( string &json ) const
   vector<string> decay_strs;
   map<string,size_t> decay_str_indexs;
   
-  jsons << "{\"color\":\"" << (m_input.m_color.isDefault() ? "#0000FF" : m_input.m_color.cssText(false)) << "\","
-  << "\"parent\":\"" << m_input.m_input_txt << "\",";
+  jsons << "{\"color\":" << jsQuote( m_input.m_color.isDefault() ? string("#0000FF") : m_input.m_color.cssText(false) ) << ","
+  << "\"parent\":" << jsQuote( m_input.m_input_txt ) << ",";
   
   if( m_input.m_promptLinesOnly )
     jsons << "\"prompt\":true,";
@@ -4067,9 +4067,11 @@ std::shared_ptr<ReferenceLineInfo> ReferenceLineInfo::generateRefLineInfo( RefLi
     
     const vector<SandiaDecay::NuclideActivityPair> activities = mixture.activity( age );
     
-    // x-rays are slightly problematic - we can *almost* treat them like gammas, but for
-    //  some decays they essentially get duplicated - so instead we'll be a little inefficient
-    //  and track them separately.
+    // The same x-ray energies show up on several transitions: a parent's branches to each isomer of
+    //  one daughter each carry that daughter element's lines, and chain members feeding the same
+    //  element repeat them too.  Rather than one reference line per transition, we take the
+    //  per-energy totals from NuclideMixture::xrays(...), and attach each total to the first
+    //  transition (below) that emits that energy.
     vector<SandiaDecay::EnergyRatePair> xrays = use_particle[SandiaDecay::ProductType::XrayParticle]
                                                 ? mixture.xrays( age )
                                                 : vector<SandiaDecay::EnergyRatePair>{};
@@ -4162,11 +4164,12 @@ std::shared_ptr<ReferenceLineInfo> ReferenceLineInfo::generateRefLineInfo( RefLi
               
               nuc_lines.push_back( line );
               
-              // Erase this x-ray so we dont double-count it
+              // This energy's total is now on a line; erase it so later transitions emitting the
+              //  same energy dont add it again.
               xrays.erase( begin( xrays ) + index );
             } else
             {
-              // We've already accounted for this energy.
+              // This energy's total is already on a line from an earlier transition.
             }
             
             continue;

@@ -3055,7 +3055,7 @@ void MakeDrf::startBackgroundMc()
 
   m_bgMcRunning = true;
   wApp->enableUpdates( true );
-  WServer::instance()->ioService().boost::asio::io_service::post( worker );
+  boost::asio::post( WServer::instance()->ioService(), worker );
   updateBackgroundMcRow();
 }//startBackgroundMc()
 
@@ -4706,7 +4706,7 @@ void MakeDrf::fitFwhmEqn( std::vector< std::shared_ptr<const PeakDef> > peaks )
     }//try / catch fit FWHM
   };
   
-  WServer::instance()->ioService().boost::asio::io_service::post( worker );
+  boost::asio::post( WServer::instance()->ioService(), worker );
 }//void fitFwhmEqn( std::vector< std::shared_ptr<const PeakDef> > peaks )
 
 
@@ -4894,7 +4894,7 @@ void MakeDrf::fitEffEqn( std::vector<MakeDrfFit::EffFitPoint> data, std::shared_
     } ) );
   };
   
-  WServer::instance()->ioService().boost::asio::io_service::post( worker );
+  boost::asio::post( WServer::instance()->ioService(), worker );
 }//void fitEffEqn(...)
 
 

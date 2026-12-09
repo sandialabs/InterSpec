@@ -264,6 +264,14 @@
   <message id="app-mi-view-compact-x">Eje X compacto</message>
   <message id="app-mi-view-normal-x">Eje X normal</message>
   <message id="app-mi-view-show-leg">Mostrar leyenda del espectro</message>
+  <message id="app-mi-view-leg-titles">Leyenda: mostrar títulos de espectros</message>
+  <message id="app-mi-view-leg-types">Leyenda: mostrar primer plano/fondo</message>
+  <message id="app-mi-view-leg-compact">Leyenda compacta</message>
+  <message id="app-mi-view-leg-full">Leyenda detallada</message>
+  <message id="legend-tt-title">Título: {1}</message>
+  <message id="legend-tt-file">Archivo: {1}</message>
+  <message id="legend-tt-samples">Muestras: {1}</message>
+  <message id="legend-tt-dets">Detectores: {1}</message>
   <message id="app-mi-view-show-slider">Mostrar deslizador de energía</message>
   <message id="app-mi-view-hide-slider">Ocultar deslizador de energía</message>
   <message id="app-mi-view-show-scaler">Mostrar escaladores del eje Y</message>

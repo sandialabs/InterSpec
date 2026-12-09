@@ -26,6 +26,7 @@
 #include <string>
 #include <vector>
 #include <memory>
+#include <limits>
 #include <iostream>
 
 
@@ -37,6 +38,8 @@
 #include "SpecUtils/Filesystem.h"
 
 #include "InterSpec/InterSpec.h"
+#include "InterSpec/PhysicalUnits.h"
+#include "InterSpec/MassAttenuationTool.h"
 #include "InterSpec/GadrasShieldScatter.h"
 
 
@@ -175,3 +178,89 @@ BOOST_AUTO_TEST_CASE( ZeroShielding )
   for( float v : ans )
     BOOST_CHECK_EQUAL( v, 0.0f );
 }
+
+
+// The table is not extrapolated past its atomic-number and hydrogen axes.
+// Extrapolated, Z=3 gave three times carbon's scatter at 662 keV and 60 g/cm2
+// (where neither photoabsorbs), and pure hydrogen 3E7 scattered photons per
+// uncollided one at 140 keV and 30 g/cm2.  Instead:
+//  - a lighter (non-hydrogen) part is scattered like the lightest tabulated
+//    element (carbon), at the same areal density;
+//  - a hydrogen-richer shield is scattered like the hydrogen-richest tabulated
+//    mixture with the same total atomic number, at the areal density holding the
+//    same electrons per cm2 (hydrogen has one electron per nucleon, the other
+//    light elements a half) - so pure hydrogen is not under-scattered, and a
+//    trace of a heavy element is not inflated to 86% of the mixture.
+BOOST_AUTO_TEST_CASE( TableAxesNotExtrapolated )
+{
+  ensure_loaded();
+  BOOST_REQUIRE( g_new );
+
+  const double min_an = g_new->minAtomicNumber();
+  const double max_h = g_new->maxHydrogenMassFraction();
+  BOOST_CHECK_CLOSE( min_an, 6.0, 1.0E-6 );
+  BOOST_CHECK( (max_h > 0.1) && (max_h < 0.2) );
+
+  // Scattered photons per uncollided one, summed over the groups.
+  auto total = []( const double energy, const double an, const double ad, const double frac_h ) -> double {
+    vector<double> scatter;
+    g_new->computeShieldScatter( energy, an, ad, frac_h, 0.0, scatter );
+    double sum = 0.0;
+    for( const double v : scatter )
+      sum += v;
+    return sum;
+  };
+
+  // Electrons per gram relative to the hydrogen-richest tabulated mixture.
+  auto electron_ratio = [max_h]( const double frac_h ) -> double {
+    const double h_epn = 1.0 / 1.00794, other_epn = 0.5;
+    return (frac_h*h_epn + (1.0 - frac_h)*other_epn) / (max_h*h_epn + (1.0 - max_h)*other_epn);
+  };
+  BOOST_CHECK_CLOSE( electron_ratio( 1.0 ), 1.737, 0.1 );
+
+  for( const double energy : { 60.0, 140.0, 661.7, 1332.5 } )
+  {
+    for( const double ad : { 5.0, 20.0, 60.0 } )
+    {
+      const double carbon = total( energy, min_an, ad, 0.0 );
+      BOOST_REQUIRE( std::isfinite( carbon ) && (carbon > 0.0) );
+
+      for( const double an : { 1.0, 3.0, 4.0, 5.0 } )
+        BOOST_CHECK_MESSAGE( total( energy, an, ad, 0.0 ) == carbon,
+                             "Z=" << an << " at " << energy << " keV, " << ad << " g/cm2 gives "
+                             << total( energy, an, ad, 0.0 ) << " scattered per uncollided; carbon "
+                             << carbon );
+
+      // Hydrogen beyond the table, the rest oxygen; the atomic number passed includes the hydrogen.
+      const double z_rest = 8.0;
+      for( const double frac_h : { 0.2, 0.5, 0.9, 1.0 } )
+      {
+        const double an = frac_h + (1.0 - frac_h)*z_rest;
+        const double equivalent = total( energy, an, ad*electron_ratio( frac_h ), max_h );
+        BOOST_CHECK_CLOSE( total( energy, an, ad, frac_h ), equivalent, 1.0E-3 );
+      }
+
+      // A trace of lead in hydrogen is hydrogen, not lead.
+      const double pure_h = total( energy, 1.0, ad, 1.0 );
+      const double h_with_pb = total( energy, 0.999 + 0.001*82.0, ad, 0.999 );
+      BOOST_CHECK_MESSAGE( std::isfinite( pure_h ) && (pure_h > 0.0)
+                           && (h_with_pb > 0.9*pure_h) && (h_with_pb < 1.1*pure_h),
+                           "At " << energy << " keV, " << ad << " g/cm2: pure hydrogen gives " << pure_h
+                           << ", with 0.1% lead " << h_with_pb );
+
+      // NaN in gives no scatter (not the table's edge).
+      BOOST_CHECK_EQUAL( total( energy, 8.0, ad, std::numeric_limits<double>::quiet_NaN() ), 0.0 );
+    }//for( const double ad : { 5.0, 20.0, 60.0 } )
+  }//for( const double energy : ... )
+
+  // getContinuum's own transmission for pure hydrogen: all of it is hydrogen (this used to divide
+  //  0 by 0 and throw).
+  vector<float> binning( 1024 ), answer;
+  for( size_t i = 0; i < binning.size(); ++i )
+    binning[i] = 200.0f * i / 1023.0f;
+  float transmitted = -1.0f;
+  BOOST_REQUIRE_NO_THROW( transmitted = g_new->getContinuum( answer, 140.0f, 1.0f, 1.0f, 10.0f, 1.0f, binning ) );
+  const double mu_h = MassAttenuation::massAttenuationCoefficientElement( 1, 140.0 )
+                      / (PhysicalUnits::cm2 / PhysicalUnits::g);
+  BOOST_CHECK_CLOSE( transmitted, std::exp( -10.0 * mu_h ), 1.0E-3 );
+}//BOOST_AUTO_TEST_CASE( TableAxesNotExtrapolated )

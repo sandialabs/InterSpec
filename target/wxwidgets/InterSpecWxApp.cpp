@@ -36,6 +36,7 @@
 #include "wx/utils.h"
 #include "wx/config.h"
 #include "wx/filefn.h"
+#include "wx/fileconf.h"
 #include "wx/msgdlg.h"
 #include "wx/cmdline.h"
 #include "wx/filename.h"
@@ -107,7 +108,15 @@ namespace
     const wxStandardPaths &paths = wxStandardPaths::Get();
 
     sm_base_dir = ".";
+#if( defined(__WXGTK__) )
+    sm_user_data_dir = InterSpecWxUtils::linux_user_data_dir();
+    // Parents too: ~/.config itself may not exist yet (fresh accounts, minimal installs)
+    if( !SpecUtils::is_directory( sm_user_data_dir )
+       && !wxFileName::Mkdir( wxString::FromUTF8( sm_user_data_dir ), wxS_DIR_DEFAULT, wxPATH_MKDIR_FULL ) )
+      wxLogError( "Failed to create user data directory '%s'", sm_user_data_dir );
+#else
     sm_user_data_dir = paths.GetUserDataDir().utf8_string();
+#endif
 
     const std::string exe_path = paths.GetExecutablePath().utf8_string();
     const std::string exe_parent = SpecUtils::parent_path( exe_path );
@@ -290,6 +299,13 @@ InterSpecWxApp::InterSpecWxApp() :
     m_checker(nullptr),
     m_ipc_server(nullptr)
   {
+#if( defined(__WXGTK__) )
+    // wx would otherwise name the app after the executable, `interspec`; the app name is used for
+    //  the single-instance lock and dialog titles.  The class name is the Wayland app id
+    //  (wxWidgets >= 3.3.1), which must match interspec.desktop - see also main() in wxMain.cpp.
+    SetAppName( "InterSpec" );
+    SetClassName( "interspec" );
+#endif
   }
 
 
@@ -347,8 +363,16 @@ InterSpecWxApp::InterSpecWxApp() :
     if (!wxApp::OnCmdLineParsed(parser))
       return false;
 
-    for (size_t i = 0; i < parser.GetParamCount(); ++i)
-      m_command_line_args.push_back(parser.GetParam(i));
+    for( size_t i = 0; i < parser.GetParamCount(); ++i )
+    {
+      wxString arg = parser.GetParam( i );
+#if( defined(__WXGTK__) )
+      // Desktop launchers (the `%U` in interspec.desktop) may pass files as file:// URIs.
+      if( arg.StartsWith( "file://" ) )
+        arg = wxFileName::URLToFileName( arg ).GetFullPath();
+#endif
+      m_command_line_args.push_back( arg );
+    }
 
     
     if( parser.FoundSwitch( "test-load" ) == wxCMD_SWITCH_ON )
@@ -370,7 +394,7 @@ InterSpecWxApp::InterSpecWxApp() :
       if( (sm_server_port < 0) 
         || (sm_server_port > std::numeric_limits<unsigned short int>::max()) )
       {
-        wxLogMessage( "Invalid negative server port number specified (%i); setting to zero.", sm_server_port );
+        wxLogMessage( "Invalid negative server port number specified (%ld); setting to zero.", sm_server_port );
         sm_server_port = 0;
       }
     }//if( parser.Found( "port", &port_val ) )
@@ -484,6 +508,25 @@ InterSpecWxApp::InterSpecWxApp() :
       close_all_windows_and_exit();
     }//if( sm_test_load_only )
   }//void session_loaded( InterSpecWebFrame *frame );
+
+
+  bool InterSpecWxApp::fail_test_load( const std::string &reason )
+  {
+    if( !sm_test_load_only )
+      return false;
+
+    std::cerr << "--test-load failed: " << reason << std::endl;
+    sm_overide_rc = true;
+    sm_rc_override_value = -13;
+    if( sm_check_load_timer )
+    {
+      sm_check_load_timer->Stop();
+      sm_check_load_timer.reset();
+    }
+    close_all_windows_and_exit();
+
+    return true;
+  }//bool fail_test_load( const std::string &reason )
 
 
   void InterSpecWxApp::close_all_windows_and_exit()
@@ -629,7 +672,14 @@ InterSpecWxApp::InterSpecWxApp() :
     //  per-user/per-build suffix so client and server always agree.
     const wxString app_name = GetAppName() + '-' + wxGetUserId()
                               + "-" + std::to_string(AppUtils::compile_date_as_int());
-    const bool did_create = m_checker->Create( app_name );
+#if( defined(__WXGTK__) )
+    // The lock file goes next to the IPC socket ($XDG_RUNTIME_DIR), not wx's default of $HOME,
+    //  where users would see it (and keep seeing it after a crash).
+    const wxString lock_dir = wxFileName( service ).GetPath();
+#else
+    const wxString lock_dir;
+#endif
+    const bool did_create = m_checker->Create( app_name, lock_dir );
 
     // `did_create` will be true, even if another instance of the program is running; it only indicated
     //  a failure to allocate a Windows named mutex or whatever (which I assume is excedingly rare to
@@ -731,6 +781,12 @@ InterSpecWxApp::InterSpecWxApp() :
 
     set_data_dirs();
 
+#if( defined(__WXGTK__) )
+    // wx's default config file on Unix is ~/.InterSpec; keep it with the rest of our data instead.
+    const std::string wx_config_file = SpecUtils::append_path( sm_user_data_dir, "wxInterSpec.conf" );
+    wxConfigBase::Set( new wxFileConfig( GetAppName(), wxEmptyString, wxString::FromUTF8( wx_config_file ),
+                                         wxEmptyString, wxCONFIG_USE_LOCAL_FILE ) );
+#endif
     
     InterSpecApp::setJavascriptErrorHandler( []( std::string errormsg, std::string app_token ){
       InterSpecWxUtils::handle_javascript_error( errormsg, app_token );
@@ -868,12 +924,16 @@ InterSpecWxApp::InterSpecWxApp() :
     {
       const wxStandardPaths &paths = wxStandardPaths::Get();
 
-      wxMessageBox("Error starting InterSpec (" + std::to_string(host_port) + ")\n"
-      + "\tUserDataDir: " + paths.GetUserDataDir() + "\n"
+      const wxString msg = "Error starting InterSpec (" + std::to_string(host_port) + ")\n"
+        + "\tUserDataDir: " + wxString::FromUTF8( sm_user_data_dir ) + "\n"
         + "\tExePath: " + paths.GetExecutablePath() + "\n"
-        + "\tbase_dir: " + sm_user_data_dir,
-        "Error"
-      );
+        + "\tbase_dir: " + wxString::FromUTF8( sm_base_dir );
+
+      // No dialog for --test-load: it runs unattended, and would wait on it forever
+      if( sm_test_load_only )
+        std::cerr << "--test-load failed: " << msg.utf8_string() << std::endl;
+      else
+        wxMessageBox( msg, "Error" );
       return false;
     }
 
@@ -888,6 +948,7 @@ InterSpecWxApp::InterSpecWxApp() :
     wxConfigBase* config = wxConfigBase::Get(true);
     const long num_load_attempts = config->ReadLong("/NumLoadAttempts", 0);
     config->Write("/NumLoadAttempts", num_load_attempts + 1);
+    config->Flush(); // A wxFileConfig (Linux) only writes on Flush(); a crash while loading must still count
     //wxLogMessage("Have attempted to load %i times.", static_cast<int>(num_load_attempts));
 
 
@@ -936,7 +997,7 @@ InterSpecWxApp::InterSpecWxApp() :
     wxLogMessage("Serving InterSpec at: %s", m_url.c_str());
 
     if( sm_max_runtime_seconds > 0 )
-      wxLogMessage( "Will limit execution to max time of %i seconds", sm_max_runtime_seconds );
+      wxLogMessage( "Will limit execution to max time of %ld seconds", sm_max_runtime_seconds );
 
     return true;
   }

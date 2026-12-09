@@ -10,6 +10,8 @@
   <message id="pm-err-use-fit-no-nuc">遮蔽/線源フィッティングに使用する前に、ピークに核種を関連付ける必要があります。</message>
   <message id="pm-err-use-cal-no-nuc">校正に使用する前に、ピークに核種、X線、または反応を関連付ける必要があります。</message>
   <message id="pm-err-use-rel-act-no-nuc">核種ガンマに関連付けられたピークのみが相対放射能分析に使用できます。</message>
+  <message id="pm-sum-peak">サムピーク</message>
+  <message id="pm-src-sum-peak">{1} サム</message>
   <message id="pm-warn-use-xray-fit">警告: 線源核種フィッティングにX線を使用するのは通常良いアイデアではないため、注意してください。</message>
   
   <message id="pm-hdr-diff">差分</message>
@@ -17,7 +19,7 @@
   <message id="pm-hdr-rel-act">相対放射能</message>
   <message id="pm-hdr-label">ラベル</message>
   <message id="pm-hdr-color">色</message>
-  <message id="pm-hdr-skew-amp">歪度振幅</message>
+  <message id="pm-hdr-skew-amp">歪み量</message>
   <message id="pm-hdr-peak-type">ピークタイプ</message>
   <message id="pm-hdr-low-energy">下限エネルギー</message>
   <message id="pm-hdr-up-energy">上限エネルギー</message>

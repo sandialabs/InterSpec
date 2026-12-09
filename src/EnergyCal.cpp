@@ -97,7 +97,7 @@ Eigen::VectorXd solve_lls_equilibrated( Eigen::MatrixX<double> A,
     A.col(col) *= col_scale(col);
   }//for( loop over columns of A )
 
-#if( EIGEN_VERSION_AT_LEAST( 3, 4, 1 ) )
+#if( EIGEN_VERSION_AT_LEAST( 3, 4, 90 ) )
   const Eigen::JacobiSVD<Eigen::MatrixX<double>,Eigen::ComputeThinU | Eigen::ComputeThinV> svd(A);
 #else
   const Eigen::BDCSVD<Eigen::MatrixX<double>> svd(A, Eigen::ComputeThinU | Eigen::ComputeThinV );

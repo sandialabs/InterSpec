@@ -193,6 +193,34 @@ public:
    */
   static std::map<std::string,std::string> summed_detectors( const SpecUtils::SpecFile &file );
   
+  /** The sample numbers, as a range string (e.g., "1-5,8"), shortened at a comma and ended with ",…" if
+   longer than `max_chars`.
+   */
+  static std::string briefSampleNumbers( const std::set<int> &samples, size_t max_chars );
+  
+  /** Returns if a spectrum title says nothing about the spectrum: empty, no letters or numbers (Unicode spaces
+   and invisible characters don't count), or a placeholder like "Title", "Spectrum" or "Untitled".  A role like "Background" is not generic, since a
+   file's record titled that way (e.g., in a PCF) tells which record it is.
+   */
+  static bool isGenericTitle( std::string title );
+  
+  /** The (trimmed) title shared by the records of the given samples and detectors, if they have exactly
+   one title that isn't #isGenericTitle; otherwise an empty string.
+   
+   An empty `detectors` means all detectors.
+   */
+  std::string meaningfulTitle( const std::set<int> &samples, const std::vector<std::string> &detectors ) const;
+  
+  /** A short label for the given samples and detectors of this file, for the spectrum legend.
+   
+   It is the #meaningfulTitle of the records, if they have one.  Otherwise it is the leaf filename,
+   followed by the displayed sample numbers (e.g., ", 1-15") if the file has more than one sample number.
+   Returns an empty string if there is no usable title or filename.
+   
+   An empty `detectors` means all detectors.
+   */
+  std::string displayLabel( const std::set<int> &samples, const std::vector<std::string> &detectors ) const;
+  
   std::shared_ptr<DetectorPeakResponse> detector();
   std::shared_ptr<const DetectorPeakResponse> detector() const;
 

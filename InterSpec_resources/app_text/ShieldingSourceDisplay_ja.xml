@@ -10,7 +10,44 @@
     有効な単位：meters、m、cm、mm、km、feet、
     ft、'、in、inches、または"。複数の距離を追加することもでき、
     '3ft 4in'や'3.6E-2 m 12 cm'のように記述でき、
-    それぞれ40インチと15.6cmに相当します。
+    それぞれ40インチと15.6cmに相当します。検出器の幾何形状を
+    モデル化した検出器応答では、線源とその遮蔽が検出器と重ならない限り、
+    距離をゼロまたは負にすることもできます。その場合、線源は検出器の
+    横（「軸外」をチェックした場合）または後方に位置します。
+  </message>
+  <message id="ssd-offset-check">軸外</message>
+  <message id="ssd-tt-offset-check">
+    線源/遮蔽の集合体全体を検出器軸から外れた位置に移動します。チェックすると、
+    （ジオメトリに応じて）1つまたは2つのオフセット入力が表示され、
+    検出器が向いている方向の横に配置できます。オフセットはユーザー入力であり、
+    フィットされることはありません。検出器の幾何形状をモデル化した検出器応答では、
+    線源とその遮蔽が検出器自体と重ならない限り、線源を検出器面の横や
+    後方に配置することもできます。
+  </message>
+  <message id="ssd-offset-spherical">オフセット:</message>
+  <message id="ssd-offset-radial">径方向オフセット:</message>
+  <message id="ssd-offset-axial">軸方向オフセット:</message>
+  <message id="ssd-offset-width">幅方向オフセット:</message>
+  <message id="ssd-offset-height">高さ方向オフセット:</message>
+  <message id="ssd-tt-offset-spherical">
+    線源を検出器軸から横方向にずらす距離です。負の値も
+    指定できます。点/球状ジオメトリでは大きさのみが意味を持ちます。
+  </message>
+  <message id="ssd-tt-offset-radial">
+    円筒軸に垂直な方向の線源の変位です（検出器が向いている方向の
+    横方向）。負の値も指定できます。
+  </message>
+  <message id="ssd-tt-offset-axial">
+    円筒軸に沿った方向の線源の変位です（一方の端またはもう一方の端の方向）。
+    負の値も指定できます。
+  </message>
+  <message id="ssd-tt-offset-width">
+    検出器軸からの線源の水平方向の変位です（箱の幅方向）。
+    負の値も指定できます。
+  </message>
+  <message id="ssd-tt-offset-height">
+    検出器軸からの線源の垂直方向の変位です（箱の高さ方向）。
+    負の値も指定できます。
   </message>
   <message id="ssd-geom-point">点/球状</message>
   <message id="ssd-geom-cyl-end">円筒状：端面</message>
@@ -38,13 +75,73 @@
   <message id="ssd-mi-from-db">データベースから開く...</message>
   <message id="ssd-mi-save-to-db">データベースに保存...</message>
   <message id="ssd-mi-clone-db-entry">データベースでクローン...</message>
+  <!-- Redesign (Phase 1): section captions, add-shielding footer, footer model controls -->
+  <message id="ssd-cap-peaks">ピーク</message>
+  <message id="ssd-cap-nuclides">核種</message>
+  <message id="ssd-cap-shielding">遮蔽</message>
+  <message id="ssd-add-shielding">+ 遮蔽追加</message>
+  <message id="ssd-mi-material-layer">材料層</message>
+  <message id="ssd-mi-generic-shielding">汎用遮蔽</message>
+  <message id="ssd-show-diagram">図を表示</message>
+  <message id="ssd-calc-log">計算ログ</message>
+  <message id="ssd-tt-export-model">現在のモデルをXML設定としてエクスポート/ダウンロードします。</message>
+  <message id="ssd-tt-import-model">以前にエクスポートしたモデルをXMLファイルからインポートします。</message>
+  <message id="ssd-tt-database">データベースでこのモデルを開く、保存する、またはクローンします。</message>
+  <message id="ssd-preset">プリセット</message>
+  <message id="ssd-preset-choose">選択...</message>
+  <message id="ssd-preset-from-package">{1} ({2})</message>
+  <message id="ssd-preset-from-db">{1}（データベース）</message>
+  <message id="ssd-tt-preset">保存された設定を読み込みます: ご自身の設定、インストール済みパッケージの設定、または以前のInterSpecでデータベースに保存された設定です。</message>
+  <message id="ssd-tt-save-preset">この設定をプリセットとして保存し、プリセットメニューに表示されるようにします（パッケージに含めて共有することもできます）。</message>
+  <message id="ssd-save-preset-title">プリセットとして保存</message>
+  <message id="ssd-save-preset-msg">この設定の名前:</message>
+  <message id="ssd-save-preset-placeholder">例: 鋼製ドラム、1 m</message>
+  <message id="ssd-save-preset-replace">プリセット「{1}」は既に存在します。置き換えますか？</message>
+  <message id="ssd-save-preset-replace-btn">置換</message>
+  <message id="ssd-save-preset-done">プリセット「{1}」を保存しました。</message>
+  <message id="ssd-save-preset-error">プリセットを保存できませんでした: {1}</message>
+  <!-- Phase 2: per-nuclide card display (sfn- = SourceFitNuclideDisplay) -->
+  <message id="sfn-activity">放射能</message>
+  <message id="sfn-age">年齢</message>
+  <message id="sfn-fit">フィット</message>
+  <message id="sfn-mass">質量 =</message>
+  <message id="sfn-mass-approx">質量 &#8776;</message>
+  <message id="sfn-act-tref">放射能(T<sub>ref</sub>)</message>
+  <message id="sfn-act-tref-undetermined">決定不可</message>
+  <message id="sfn-tt-act-tref-before">遡及基準時刻 {1} における放射能です。これは測定開始の {2} 前（{4} の半減期の {3} 倍）です。</message>
+  <message id="sfn-tt-act-tref-after">遡及基準時刻 {1} における放射能です。これは測定開始の {2} 後（{4} の半減期の {3} 倍）です。</message>
+  <message id="sfn-tref-unknown-date">日付不明</message>
+  <message id="sfn-foot-tref">T<sub>ref</sub>: {1}</message>
+  <message id="sfn-foot-before">（測定の {1} 前）</message>
+  <message id="sfn-foot-after">（測定の {1} 後）</message>
+  <message id="sfn-show-decay">壊変を表示</message>
+  <message id="sfn-tt-show-decay">「核種崩壊情報」ツールを開き、遡及基準時刻の放射能から、測定開始を経て、両者の間隔の3倍の時間まで壊変させて表示します（基準時刻が測定より後の場合は、測定時点から開始します）。各核種は遡及壊変計算で求めたその時点の年齢で追加されるため、測定時点の放射能はフィットで得られた値になります。基準時刻での放射能を決定できなかった核種、または負になった核種は除外されます。</message>
+  <message id="sfn-via-progeny">子孫核種経由</message>
+  <message id="sfn-tag-trace">トレース線源</message>
+  <message id="sfn-tag-shield-src">遮蔽体線源</message>
+  <!-- Phase 4 (phone): nested-peak accordion strings -->
+  <message id="sfn-kev">keV</message>
+  <message id="sfn-peaks-in-fit"><![CDATA[<b>{1}</b> keV をフィットに使用]]></message>
+  <message id="sfn-no-peaks-selected">ピーク未選択</message>
+  <message id="sfn-peaks-n-of-m">ピーク · {2} 中 {1} 使用</message>
+  <message id="sfn-peak-xray">X線</message>
+  <message id="sfn-peak-escape">エスケープピーク</message>
+  <message id="ssd-err-empty-material">材料が選択されていない遮蔽があります。フィットの前に、材料を選択するか、その遮蔽を削除してください。</message>
+  <!-- Phase 3: live/manual fit split-button -->
+  <message id="ssd-fit-mode-auto">ライブ（自動更新）</message>
+  <message id="ssd-fit-mode-manual">手動更新</message>
+  <message id="ssd-tt-fit-mode">変更を加えるたびにモデルを自動的に再フィットする（「ライブ」）か、ボタンをクリックしたときのみ再フィットする（「手動」）かを選択します。</message>
+  <message id="ssd-fit-up-to-date">最新</message>
+  <message id="ssd-fit-updating">更新中…</message>
+  <message id="ssd-tt-fit-needed">前回のフィット以降にモデルが変更されました — クリックして結果を更新してください。</message>
   <message id="ssd-to-small-for-chart">(χ<sup>2</sup>を表示するにはウィンドウを高くしてください)</message>
   <message id="ssd-tt-chi2-switch">現在のモデルの各ピークのχを表示するか、現在のモデルと観測ピーク間の相対ピーク面積倍数を表示するかを切り替え。</message>
   <message id="ssd-cb-all-peaks">全ピーク</message>
   <message id="ssd-multi-iso-per-peak">干渉補正</message>
-  <message id="ssd-options-title">オプション</message>
+  <message id="ssd-options-title">フィットオプション</message>
   <message id="ssd-tt-multi-iso-per-peak">このオプションをチェックすると、ピークに割り当てられた核種以外でフィットされている他の核種が、観測ピークの期待カウントに寄与できるようになります。これは例えば、185 keV付近にピークを持つHo166mとU235の両方をフィットする際に有用です。</message>
   <message id="ssd-cluster-width-label">干渉幅 (num σ):</message>
+  <message id="ssd-grouping-width-label">グループ化幅</message>
   <message id="ssd-tt-cluster-width">任意の核種からのガンマ線がピークの平均から離れた
     シグマ数で、合計されピークに帰属されます。デフォルト値は1.25シグマですが、
     干渉により明らかに広がっているピークや不適合の場合、この値を増加させることができます。
@@ -54,10 +151,148 @@
   <message id="ssd-cb-atten-for-air">空気減衰を考慮</message>
   <message id="ssd-tt-atten-for-air">チェックすると、線源または外側遮蔽と検出器間の空気による減衰が計算に考慮されます。</message>
   <message id="ssd-cb-sub-back-peaks">バックグラウンドピークを差し引く</message>
+  <message id="ssd-tt-sub-back-peaks">チェックすると、前景ピークの1シグマ以内にあるバックグラウンドピークの面積を、
+    バックグラウンドを前景にスケーリングした後（バックグラウンドの表示スケール係数、なければライブタイムの比を使用）、
+    その前景ピークから差し引きます。バックグラウンドスペクトルの自動ピーク検索で、
+    バックグラウンドでまだフィットしていないピークが前景ピークの下に見つかった場合は、
+    それらをフィットして追加するよう提案されます。</message>
   <message id="ssd-cb-same-el-same-age">同一Z同一年齢</message>
   <message id="ssd-tt-same-el-same-age">同一元素の同位体が全て同じ年齢を持つことを強制します。</message>
   <message id="ssd-cb-corr-for-decay">測定中の壊変を補正</message>
   <message id="ssd-tt-corr-for-decay">測定時間中に起こる壊変および生成効果を補正します。算出された放射能は測定開始時点に対応します。解の探索に追加の計算時間がかかる場合があります。</message>
+  <message id="ssd-drf-uncert-label">検出器効率の不確かさ</message>
+  <message id="ssd-drf-uncert-none">使用しない</message>
+  <message id="ssd-drf-uncert-prop">結果に伝播</message>
+  <message id="ssd-drf-uncert-like">フィットで使用</message>
+  <message id="ssd-tt-drf-uncert">検出器応答が効率の不確かさ（近いエネルギー間の相関を含む）を持つ場合に、それをどのように使用するかを指定します:
+    「使用しない」- ピークの計数統計による不確かさのみを使用します（従来の動作）。
+    「結果に伝播」（デフォルト）- 最適フィットの放射能/遮蔽は「使用しない」と同じですが、報告される不確かさが効率の不確かさを含むよう拡大されます。通常はこれが望ましい設定です: 検出器全体に共通する効率の誤差が、ピーク間で平均化されて消えることなく、答えを動かさずに報告される放射能の不確かさに反映されます。
+    「フィットで使用」- 相関のある効率の不確かさをフィット自体に組み込むため、効率の帯の範囲内でピーク同士が一致しない場合には最適値も変わり得ます。このとき残差チャートには一貫したオフセットが表示されます。理由はヘルプを参照してください。</message>
+  <message id="ssd-cb-drf-uncert-assumed">仮定の {1}% を含める</message>
+  <message id="ssd-tt-drf-uncert-assumed">この検出器応答は、効率がどの程度正確に分かっているかを記載していません。検出器の幾何形状を記述しているため、InterSpec はその効率曲線に仮定の不確かさ 5% を割り当てます。これは、同梱の GADRAS 検出器の効率を、それらが記述する幾何形状のモンテカルロシミュレーションと比較した結果に基づきます（偏差の中央値は LaBr3、NaI、CZT で 2.3%〜3.0%、HPGe で 5.8%）。この値は、効率曲線がお使いの検出器をどれだけよく記述しているかを反映するものではないため、これをチェックした場合にのみ使用されます。不確かさのうち幾何モデルによる部分（近距離や軸外の位置に対するもの）は、どちらの場合も使用されます。</message>
+  <message id="ssd-drf-uncert-status-none">検出器応答には効率の不確かさの記載がありません。</message>
+  <message id="ssd-drf-uncert-status-off">未使用: 不確かさは計数統計のみによるものです。</message>
+  <message id="ssd-drf-uncert-status-stated">検出器応答に記載された {1}%（{2} keV において）を使用しています。</message>
+  <message id="ssd-drf-uncert-status-stated-model">検出器応答に記載された {1}%（{2} keV において）を使用しています。これには幾何モデルによる {3}% が含まれます。</message>
+  <message id="ssd-drf-uncert-status-model-only">幾何モデルのみによる {1}%（{2} keV において）を使用しています。検出器応答自体には不確かさの記載がなく、仮定の {3}% は使用されません。</message>
+  <message id="ssd-drf-uncert-status-assumed">仮定の {3}% を含む {1}%（{2} keV において）を使用しています — 検出器応答自体には不確かさの記載がありません。</message>
+  <message id="ssd-drf-uncert-status-assumed-unused">検出器応答自体には効率の不確かさの記載がありません。仮定の {1}% は使用されません。</message>
+  <message id="ssd-cb-cascade-corr">カスケードサム補正</message>
+  <message id="ssd-tt-cascade-corr">真の同時計数（カスケード）サム効果について、期待ピーク計数を補正します:
+    同時に放出されるガンマ線（例: Co-60、Eu-152、Ba-133 のカスケード）は検出器内で加算されることがあり、
+    近接ジオメトリでは全エネルギーピークが減少（サムアウト）または増加（サムイン）します。
+    検出器応答に全効率の情報（例: モンテカルロによる特性評価から）が必要です。遮蔽された線源には
+    GADRAS の遮蔽散乱モデルを使用し、体積線源では積分の中で体積要素ごとに
+    補正を適用します。</message>
+  <message id="ssd-tt-cascade-negligible">この距離ではカスケードサム効果の予測値が無視できる程度（約0.3%未満）であるか、
+    または検出器応答に全効率の情報がありません。</message>
+  <message id="ssd-cascade-need-total-eff-title">検出器応答の情報が不足</message>
+  <message id="ssd-cascade-need-total-eff-msg">現在の検出器応答には、カスケードサム補正に必要な全効率の
+    情報がありません。検出器エディタを開いてモンテカルロによる特性評価（または全効率曲線）を
+    添付してから、このオプションを再度有効にしてください。</message>
+  <message id="ssd-cascade-fixed-geom-no-info-msg">この固定ジオメトリ検出器応答には、カスケードサム補正に必要な、
+    そのジオメトリに対する全効率の情報がありません。補正に対応した
+    固定ジオメトリ応答は、モンテカルロ検出器モデルを持つ検出器応答から、「遮蔽」の横にある「MC効率作成」リンクで
+    作成できます。</message>
+  <message id="ssd-cascade-open-drf-editor">検出器エディタを開く</message>
+  <message id="ssd-cb-random-sum">偶発サム補正</message>
+  <message id="ssd-tt-random-sum">偶発（パイルアップ）サムについて期待ピーク計数を補正します: 高計数率では
+    無関係な2つの光子が1つのパルスとして記録されることがあり、これによりすべてのピークから計数が失われ、
+    サムピークに加わります。分解時間 tau と真の計数率 n（高計数率では記録された計数率よりやや高い）に対し、
+    各ピークは計数の exp(-2 tau n) を保持します。これはどのピークでもほぼ同じなので、tau はサムピークからしか決定
+    できません: ピークマネージャでサムピークをマークし（例: 核種として「Cs137 661.66+661.66 keV」と入力）、
+    「フィット」をチェックしてください。そうでない場合は tau をマイクロ秒単位で入力します。何も入力しない場合は、検出器応答
+    自体の分解時間があればそれが使用されます（「検出器応答作成」で記録され、検出器エディタで
+    入力することもできます）。各ピークの光子の偶発サムが他のピークに重なる場合は、
+    それらのピークにも加算されます。</message>
+  <message id="ssd-random-sum-time-placeholder">tau</message>
+  <message id="ssd-random-sum-time-units">us</message>
+  <message id="ssd-cb-random-sum-fit">フィット</message>
+  <message id="ssd-random-sum-invalid-time">偶発サムの分解時間 '{1}' が無効です: マイクロ秒単位の数値を入力してください。後に単位（ns、us、ms）を付けることもできます。</message>
+  <message id="ssd-random-sum-time-too-long">偶発サムの分解時間 '{1}' は、デッドタイムと計数率から許される {2} us より長く、あり得ない値です。単位を確認してください（数値のみの場合はマイクロ秒とみなされます）。</message>
+  <message id="ssd-random-sum-n-marked">分解時間を決定するため、{1} 個のサムピークがフィット用にマークされています。</message>
+  <message id="ssd-random-sum-n-marked-cascade-off">分解時間を決定するため、{1} 個のサムピークがフィット用にマークされています。そのうち {2} 個は一部がカスケードサムである可能性がありますが、これは「カスケードサム補正」をチェックした場合にのみモデル化されます。</message>
+  <message id="ssd-random-sum-none-marked">フィット用にマークされたサムピークがないため、入力された時間を使用します。</message>
+  <message id="ssd-random-sum-need-time">サムピークをフィット用にマークするか、分解時間を入力してください。</message>
+  <message id="ssd-random-sum-detector-time">フィット用にマークされたサムピークがないため、検出器応答の {1} us を使用します。</message>
+  <message id="ssd-random-sum-result-fit">フィット値 {1} us。各ピークの {2}% がサム効果で失われます。</message>
+  <message id="ssd-random-sum-result-fixed">{1} us。各ピークの {2}% がサム効果で失われます。</message>
+  <message id="ssd-random-sum-assign">サムピーク候補 {1} 個をマーク</message>
+  <message id="ssd-cb-back-decay">遡及壊変</message>
+  <message id="ssd-tt-back-decay">別の時点（例: 照射終了時、放出時、または別の測定時）における放射能も表示します。
+    測定開始前の期間、または日時（スペクトルファイルのタイムゾーン）で入力します。
+    フィットは変わりません。フィット対象の別の核種からも生成される核種（例: Te132 からの I132）は、
+    その核種自身の寄与分として表示されます。年齢が遡及時間より短い親核種は、基準時刻において純粋であるとみなされます。
+    約47半減期を超えて遡ることはできません。詳細はヘルプを参照してください。</message>
+  <message id="ssd-back-decay-mode-duration">測定前の時間</message>
+  <message id="ssd-back-decay-mode-date">日時を指定</message>
+  <message id="ssd-back-decay-ph-duration">例: 3.5 d</message>
+  <message id="ssd-back-decay-ph-date">例: 2026-01-31 14:30</message>
+  <message id="ssd-back-decay-before">測定開始の {1} 前</message>
+  <message id="ssd-back-decay-after">測定開始の {1} 後</message>
+  <message id="ssd-back-decay-status-dated">= {1} ({2})</message>
+  <message id="ssd-back-decay-status-undated">({1})</message>
+  <message id="ssd-back-decay-enter-value">時間を入力</message>
+  <message id="ssd-back-decay-err-duration">「{1}」を期間として解釈できませんでした</message>
+  <message id="ssd-back-decay-err-date">「{1}」を日時として解釈できませんでした</message>
+  <message id="ssd-back-decay-err-no-start">スペクトルの開始時刻が不明です。代わりに期間を入力してください</message>
+  <message id="ssd-lbl-vol-eff">検出器効率モデル</message>
+  <message id="ssd-tt-vol-eff">フィット内のすべての線源に使用される検出器効率モデルです -
+    集合体中心の点線源と、体積で積分されるトレース線源や自己減衰（体積）線源の
+    両方に適用されます。「自動」は検出器応答が持つ最良のものを使用します: 添付された
+    モンテカルロまたは転送モデル、なければ測定効率をその幾何形状を通じて EFFTRAN で効率転送したもの、
+    それもなければ平面円板です。「モンテカルロ」は DRF に添付された MC モデルを評価します（近距離および
+    軸外でも正確）。「EFFTRAN」は DRF の測定効率をこのジオメトリへ効率転送します
+    （決定論的、近距離でも正確）。「平面円板」は従来の遠距離立体角
+    近似で、点線源と体積線源の両方に同様に適用されます。「インポート効率グリッド」は
+    Genie/ISOCS の .par ファイルからインポートされた検出器応答の場合にのみ表示され、その場合に「自動」が
+    選択するものです: そのファイルの効率グリッドをそのまま使用します。これを使ったカスケードサム補正には
+    モンテカルロによる全効率が必要で、検出器の「変更」ダイアログで
+    追加できます。右側のステータスには、
+    現在の検出器応答でフィットが実際に使用するモデルが表示されます。計算ログには
+    両方の線源種別についてそれが記載されます。距離はすべて検出器の前面から
+    測定されます。</message>
+  <message id="ssd-vol-eff-auto">自動</message>
+  <message id="ssd-vol-eff-mc">モンテカルロ</message>
+  <message id="ssd-vol-eff-efftran">EFFTRAN</message>
+  <message id="ssd-vol-eff-flatdisk">平面円板</message>
+  <message id="ssd-vol-eff-grid">インポート効率グリッド</message>
+  <message id="ssd-vol-eff-name-mc">MC転送</message>
+  <message id="ssd-vol-eff-name-efftran">EFFTRAN転送</message>
+  <message id="ssd-vol-eff-name-flatdisk">平面円板</message>
+  <message id="ssd-vol-eff-name-grid">インポート効率グリッド</message>
+  <message id="ssd-vol-eff-resolved">&#8594; {1}</message>
+  <message id="ssd-fixed-geom-mc-btn">MC効率作成</message>
+  <message id="ssd-tt-fixed-geom-mc">正確な線源/遮蔽シーン全体に対して CeeLo モンテカルロを実行し
+    （散乱、近距離応答、全効率を含む）、この設定を組み込んだ固定ジオメトリ
+    検出器応答を作成してそれに切り替えます。以後、シーンの遮蔽は
+    応答の一部となります。カスケードサム補正は引き続き使用できます: 点線源では厳密に、
+    トレース線源や自己減衰線源では体積平均で適用されます。遮蔽寸法を
+    フィットしておらず、線源分布が1つで、トレース線源や自己減衰線源に対してカスケードサム補正を
+    行っておらず、かつ検出器応答にモンテカルロ検出器モデルが添付されている（検出器エディタで追加できます）
+    場合にのみ表示されます。数分かかります。</message>
+  <message id="ssd-fixed-geom-locked-note">この固定ジオメトリ検出器応答は、以下の
+    シーンに対して計算されたものです。線源、遮蔽、空気は既に応答に含まれているため、遮蔽は
+    追加で適用されません。シーンを変更するには、別の検出器応答を選択してください。{1}</message>
+  <message id="ssd-emb-scene"><div>{1}、検出器面から中心まで {2}:</div>{3}</message>
+  <message id="ssd-emb-dims-sphere">、厚さ {1}</message>
+  <message id="ssd-emb-dims-sphere-inner">、半径 {1}</message>
+  <message id="ssd-emb-dims-cyl">、径方向厚さ {1}、各端 {2}</message>
+  <message id="ssd-emb-dims-cyl-inner">、半径 {1}、半長 {2}</message>
+  <message id="ssd-emb-dims-rect">、厚さ {1} / {2} / {3}（幅 / 高さ / 深度）</message>
+  <message id="ssd-emb-dims-rect-inner">、半幅 {1}、半高 {2}、半深度 {3}</message>
+  <message id="ssd-emb-layer-srcs">（線源: {1}）</message>
+  <message id="ssd-emb-no-layers">裸の点線源</message>
+  <message id="ssd-fixed-geom-mc-blocked-fitting">遮蔽寸法をフィットしている間、または汎用遮蔽がある間は使用できません。</message>
+  <message id="ssd-fixed-geom-mc-blocked-offset">線源が軸外にオフセットされている間は使用できません: 固定ジオメトリ応答は軸上で計算されます。</message>
+  <message id="ssd-fixed-geom-mc-blocked-multi-src-layer">複数の遮蔽がトレース線源または自己減衰線源を持つ間は使用できません: 固定ジオメトリ応答は単一の線源分布を記述します。</message>
+  <message id="ssd-fixed-geom-mc-blocked-mixed-src">点線源がトレース線源または自己減衰線源と一緒にフィットされている間は使用できません: 固定ジオメトリ応答は単一の線源分布を記述するため、点線源が体積線源の効率でフィットされてしまいます。</message>
+  <message id="ssd-fixed-geom-mc-blocked-cascade-vol">「カスケードサム補正」がチェックされ、トレース線源または自己減衰線源が定義されている間は使用できません: 固定ジオメトリ応答は体積平均した効率でしかサム補正を適用できず、検出器の近くにある広がった線源ではサム効果の補正が不足します。それでも作成するには、サム補正のチェックを外してください。</message>
+  <message id="ssd-fixed-geom-mc-running-title">固定ジオメトリ応答を計算中</message>
+  <message id="ssd-fixed-geom-mc-running-msg">現在のシーンに対してモンテカルロを実行しています。通常、
+    数分かかります。</message>
+  <message id="ssd-fixed-geom-mc-needs-model">固定ジオメトリ応答を計算するには、検出器応答にモンテカルロ検出器
+    モデルが（検出器エディタで）添付されている必要があります。</message>
   <message id="ssd-tt-geometry">「トレース」線源または自己減衰線源のモデリングに使用するジオメトリ。
     <br />
     <br />
@@ -73,6 +308,23 @@
   <message id="ssd-phone-tab-source-peaks">線源ピーク</message>
   <message id="ssd-phone-tab-source-isotopes">線源同位体</message>
   <message id="ssd-phone-tab-shielding">遮蔽</message>
+  <!-- Phase 4 (phone): 3-tab labels + sticky bottom status/fit bar + nested-peak accordion -->
+  <message id="ssd-phone-tab-nuclides">核種</message>
+  <message id="ssd-phone-tab-physical">物理配置</message>
+  <message id="ssd-phone-tab-options">オプション</message>
+  <message id="ssd-phone-dist-tt">線源–検出器間距離 — タップして変更</message>
+  <message id="ssd-phone-updating">フィット更新中…</message>
+  <message id="ssd-phone-live">ライブ</message>
+  <message id="ssd-phone-fit-btn">フィット</message>
+  <message id="ssd-phone-warn-pill">{1} &#9888;</message>
+  <message id="ssd-phone-results-title">フィット結果</message>
+  <message id="ssd-phone-results-none">フィット結果はまだありません — 値を編集する（ライブ）か、「フィット」をタップしてください。</message>
+  <message id="ssd-phone-col-nuclide">核種</message>
+  <message id="ssd-phone-col-activity">放射能</message>
+  <message id="ssd-phone-col-age">年齢</message>
+  <message id="ssd-phone-col-act-tref">放射能(T<sub>ref</sub>)</message>
+  <message id="ssd-phone-view-log">計算ログを表示</message>
+  <message id="ssd-phone-done">完了</message>
   <message id="ssd-warn-no-back-peaks">バックグラウンドピークが定義されていないため、差し引きを行いません</message>
   <message id="ssd-warn-no-back-spec">バックグラウンドスペクトルが読み込まれていないため、前景からバックグラウンドピーク面積を差し引くことができません。</message>
   <message id="ssd-warn-no-back-peaks-toggle">
@@ -80,6 +332,8 @@
     差し引く可能性のあるピークを同定してから、現在の前景/バックグラウンドの組み合わせに
     戻してください。
   </message>
+  <message id="ssd-err-overlaps-detector">線源またはその遮蔽が検出器と重なっています。</message>
+  <message id="ssd-err-behind-needs-response">線源が検出器面の横または後方にあります。その位置では、検出器の幾何形状をモデル化した検出器応答のみ使用できます - 平面円板効率は検出器を正面から見た場合のみを記述します。</message>
   <message id="ssd-scaled-shield-to-be-less-dist">遮蔽厚さが検出器距離未満になるようスケーリングされました。</message>
   <message id="ssd-err-fit-only-one-an">一度にフィットできる汎用遮蔽の原子番号は1つだけです。</message>
   <message id="ssd-warn-invalid-chi2-for-energy">{1} keVに対して無効なchi2が計算されました。他の結果も無効である可能性があります</message>
@@ -87,6 +341,7 @@
   <message id="ssd-calc-log-export-txt">TXTファイル</message>
   <message id="ssd-calc-log-html-title">計算ログ</message>
   <message id="ssd-template-text-log">標準ログ（テキスト）</message>
+  <message id="ssd-template-from-package">{1} ({2})</message>
   <message id="ssd-template-html-report">放射能フィットレポート (HTML)</message>
   <message id="ssd-no-fit-results">表示可能なフィット結果がありません。</message>
   <message id="ssd-error-creating-html-log">HTML計算ログ作成エラー: {1}</message>
@@ -127,6 +382,25 @@
   <message id="ssd-error-create-tool">放射能/遮蔽フィット表示の作成エラー: {1}</message>
   <message id="ssd-shield-source-diagram">遮蔽/線源図</message>
   <message id="ssd-show-model-diagram">モデル図を表示</message>
+  <message id="ssd-diag-show-lines">積分線</message>
+  <message id="ssd-diag-tt-show-lines">
+    フィットが自己減衰線源またはトレース線源を積分する、検出器を通る線の一部を描画します。
+    線は選択したガンマ線エネルギーでの寄与の大きさに比例して選ばれるため、
+    線が密集している場所が計数の発生源です。オレンジは線の計数の90%が
+    放出される範囲（線源の奥深くでは、外へ出る途中で吸収されます）、
+    青はその光子の90%が結晶内で相互作用する範囲を示します。
+  </message>
+  <message id="ssd-diag-tt-line-energy">寄与に基づいて線を選ぶガンマ線エネルギー。</message>
+  <message id="ssd-diag-line-energy">{1} keV</message>
+  <message id="ssd-diag-lines-none">フィットは線に沿って線源を積分していません: それには、自己減衰線源またはトレース線源、ジオメトリを持つ検出器応答、および平面円板以外の検出器効率モデルが必要です。</message>
+  <message id="ssd-diag-lines-none-at">{1} keV で寄与する線はありません。</message>
+  <message id="ssd-diag-lines-err">積分線を計算できませんでした: {1}</message>
+  <message id="ssd-diag-lines-src">線源: 計数の90%が放出される範囲</message>
+  <message id="ssd-diag-lines-crystal">結晶: 光子の90%が相互作用する範囲</message>
+  <message id="ssd-diag-lines-path">線の残りの部分</message>
+  <message id="ssd-diag-lines-caption">{3} keV での寄与による積分線 {2} 本中 {1} 本</message>
+  <message id="ssd-diag-to-surface">表面まで:</message>
+  <message id="ssd-diag-to-center">中心まで:</message>
 
   <!-- SourceFitModel quantities -->
   <message id="sfm-tt-header-isotope">核種はフィットに使用されるフォトピークに応じて追加または削除されるため、このテーブルでは編集できません</message>
@@ -158,4 +432,34 @@
   <message id="x2g-tt-counts-abbrev">cts</message>
   <message id="x2g-tt-br-abbrev">br</message>
   <message id="x2g-dev-label"><![CDATA[<偏差>]]></message>
+  <!-- {1} is the coherent efficiency-driven offset magnitude (in sigma).  Shown on the Chi chart only
+       when "Use in fit" (Likelihood) folds a correlated detector-efficiency band into the fit, where
+       every peak's pull shares one common offset - see the "Detector-efficiency uncertainty" help. -->
+  <message id="x2g-eff-corr-note">検出器効率の相関により残差がゼロから約{1}σ偏っています — 理由はヘルプを参照してください。</message>
+
+  <!-- Pull-trend interpretation messages.  {1} is the confidence qualifier (x2g-trend-conf-*), {2}
+       an optional hint clause (x2g-trend-hint-*, or empty).  The diagnosis tests whether changing
+       the shielding amount (or adding shielding), or its effective atomic number, explains the
+       per-peak residuals significantly better than the fitted model. -->
+  <message id="x2g-trend-shield-too-low">ピーク残差は、モデルの遮蔽が少なすぎることを{1}{2}。</message>
+  <message id="x2g-trend-shield-too-high">ピーク残差は、モデルの遮蔽が多すぎることを{1}{2}。</message>
+  <message id="x2g-trend-lacks-shielding">ピーク残差は、モデルに遮蔽が欠けていることを{1}{2}。</message>
+  <message id="x2g-trend-an-too-low">ピーク残差は、遮蔽の実効原子番号が低すぎることを{1}{2}。</message>
+  <message id="x2g-trend-an-too-high">ピーク残差は、遮蔽の実効原子番号が高すぎることを{1}{2}。</message>
+  <message id="x2g-trend-other-inconsistency">遮蔽を変えても説明できない、エネルギー依存の残差の傾向が残っています — 距離、ジオメトリ、年齢、または検出器応答を確認してください。</message>
+  <message id="x2g-trend-hint-amount">。合計で約 {1} が最もよく適合します</message>
+  <message id="x2g-trend-hint-no-shield">。ピークは遮蔽がほとんどないか全くない場合に最もよく適合します</message>
+  <message id="x2g-trend-hint-lacks-z">。ピークは約 {1} の{2}物質と整合します</message>
+  <message id="x2g-trend-hint-lacks-feeq">。ピークは約 {1} の鉄換算遮蔽と整合します</message>
+  <message id="x2g-trend-hint-z">。ピークは {1} 付近の実効原子番号を支持します</message>
+  <message id="x2g-trend-zclass-water">非常に低Z（水やプラスチックのような）</message>
+  <message id="x2g-trend-zclass-al">低Z（アルミニウムのような）</message>
+  <message id="x2g-trend-zclass-fe">中Z（鉄のような）</message>
+  <message id="x2g-trend-zclass-sn">高Z（スズのような）</message>
+  <message id="x2g-trend-zclass-pb">非常に高Z（鉛のような）</message>
+  <message id="x2g-trend-summing-caveat">線源が検出器に近く、カスケードサム補正がオフのため、サム効果も寄与している可能性があります。</message>
+  <message id="x2g-trend-conf-tentative">示している可能性があります</message>
+  <message id="x2g-trend-conf-weak">示唆しています</message>
+  <message id="x2g-trend-conf-moderate">おそらく示しています</message>
+  <message id="x2g-trend-conf-strong">強く示しています</message>
 </messages>

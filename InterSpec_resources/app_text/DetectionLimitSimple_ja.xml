@@ -67,14 +67,14 @@
   <message id="dls-assumed-br=1">（放射能はBR=1.0を仮定）</message>
   <message id="dls-Limit">限界</message>
   <message id="dls-continuum-area">コンティニューア面積</message>
-  <message id="dls-DOF" remark="Degrees of freedom abbreviation">DOF</message>
+  <message id="dls-DOF" remark="Degrees of freedom abbreviation">自由度</message>
   <message id="dls-Upper">上限</message>
   <message id="dls-Lower">下限</message>
   <message id="dls-Best">最適</message>
   <message id="dls-ROI-range-label">ROI範囲 (keV)</message>
   <message id="dls-ROI-Channels-label">ROIチャンネル</message>
   <message id="dls-ROI-Width">ROI幅</message>
-  <message id="dls-det-intrinsic-eff">検出器内在効率</message>
+  <message id="dls-det-intrinsic-eff">検出器固有効率</message>
   <message id="dls-solid-angle-frac">立体角比</message>
   <message id="dls-air-trans">空気透過率</message>
   <message id="dls-gamma-intensity">ガンマ強度</message>

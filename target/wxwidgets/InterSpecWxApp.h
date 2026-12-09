@@ -63,6 +63,11 @@ public:
 
   static void handle_javascript_error( const std::string error_msg, const std::string app_token );
 
+  /** If started with `--test-load`, ends the program with a failure exit code and returns true;
+   otherwise just returns false.  For errors that would otherwise wait on a modal dialog.
+   */
+  bool fail_test_load( const std::string &reason );
+
   /* Some function to retrieve app-level config settings. 
   Not valid until OnInit() has been called.
   Also, should probably only be called from the wxWidgets main thread.

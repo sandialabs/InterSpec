@@ -134,8 +134,9 @@ if not exist %BOOST_BUILT_FILE% (
     )
 
 
+    rem Boost.Log and Boost.Wave aren't used; see README.md ("Boost libraries") for others that aren't.
     echo "Building boost release"
-    .\b2.exe runtime-link=static link=static threading=multi variant=release address-model=64 cxxstd=20 architecture=x86 --prefix="%MY_PREFIX%" --build-dir=win_build_release -j8 install && (
+    .\b2.exe --without-log --without-wave runtime-link=static link=static threading=multi variant=release address-model=64 cxxstd=20 architecture=x86 --prefix="%MY_PREFIX%" --build-dir=win_build_release -j8 install && (
         rmdir /s /q win_build_release
         echo Done building boost release
     ) || (
@@ -145,7 +146,7 @@ if not exist %BOOST_BUILT_FILE% (
 
     if defined builddebug (
         echo "Building boost debug"
-        .\b2.exe runtime-link=static link=static threading=multi variant=debug address-model=64 cxxstd=20 architecture=x86 --prefix="%MY_PREFIX%" --build-dir=win_build_debug -j8 install && (
+        .\b2.exe --without-log --without-wave runtime-link=static link=static threading=multi variant=debug address-model=64 cxxstd=20 architecture=x86 --prefix="%MY_PREFIX%" --build-dir=win_build_debug -j8 install && (
             rmdir /s /q win_build_debug
             echo Done building boost debug
         ) || (
@@ -496,6 +497,10 @@ set WX_TAR="wxWidgets-3.2.1.zip"
 set WX_DIR="wxWidgets-3.2.1"
 set WX_BUILT_FILE=built_%WX_DIR%
 set WX_REQUIRED_SHA256=cc8868c3c8ec4eddaf659a8b81589a3d83126d5afde012350f61031a607a56d8
+rem The app uses only wx's base, core, net and webview libraries, so the others aren't built.  (HTML
+rem  off also needs its help controller and wxRichTextCtrl off.)  The bundled png/jpeg/tiff/zlib/regex/
+rem  expat libraries stay: CMake's FindwxWidgets looks for them on Windows.
+set WX_TRIM_OPTIONS=-DwxUSE_STC=OFF -DwxUSE_AUI=OFF -DwxUSE_RIBBON=OFF -DwxUSE_PROPGRID=OFF -DwxUSE_RICHTEXT=OFF -DwxUSE_XRC=OFF -DwxUSE_HTML=OFF -DwxUSE_WXHTML_HELP=OFF -DwxUSE_MEDIACTRL=OFF -DwxUSE_OPENGL=OFF -DwxUSE_WEBREQUEST=OFF -DwxUSE_DEBUGREPORT=OFF
 
 if not exist %WX_BUILT_FILE% (
     mkdir %WX_DIR%
@@ -525,8 +530,7 @@ if not exist %WX_BUILT_FILE% (
     mkdir build_msvc
     cd build_msvc
 
-    rem TODO: we could/should turn off a lot of wxWidgets components
-    cmake -DCMAKE_PREFIX_PATH=%MY_PREFIX% -DCMAKE_INSTALL_PREFIX=%MY_PREFIX% -DwxUSE_WEBVIEW_EDGE=ON -DwxUSE_WEBVIEW_EDGE_STATIC=ON -DwxBUILD_USE_STATIC_RUNTIME=ON -DwxBUILD_SHARED=OFF .. && (
+    cmake -DCMAKE_PREFIX_PATH=%MY_PREFIX% -DCMAKE_INSTALL_PREFIX=%MY_PREFIX% -DwxUSE_WEBVIEW_EDGE=ON -DwxUSE_WEBVIEW_EDGE_STATIC=ON -DwxBUILD_USE_STATIC_RUNTIME=ON -DwxBUILD_SHARED=OFF %WX_TRIM_OPTIONS% .. && (
         echo Configured wxWidgets
     ) || (
         echo Failed to configure wxWidgets

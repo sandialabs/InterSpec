@@ -49,4 +49,11 @@
   <message id="d3sdd-candidates">उम्मीदवार:</message>
   <message id="d3sdd-use-arrows-to-select">(चयन के लिए ↑ और ↓ उपयोग करें)</message>
   <message id="d3sdd-templateDefaultTitle">टेम्पलेट</message>
+  <message id="d3sdd-legendCounts">({1} काउंट)</message>
+  <message id="d3sdd-legendTipCounts">काउंट: {1}</message>
+  <message id="d3sdd-neutronsInTime">{2} s में {1} न्यूट्रॉन</message>
+  <message id="d3sdd-legendShowTitles">स्पेक्ट्रम शीर्षक दिखाएं</message>
+  <message id="d3sdd-legendShowTypes">अग्रभूमि/पृष्ठभूमि दिखाएं</message>
+  <message id="d3sdd-legendCompact">संक्षिप्त लीजेंड</message>
+  <message id="d3sdd-legendExpand">लीजेंड विवरण दिखाएं</message>
 </messages>

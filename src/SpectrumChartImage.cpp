@@ -241,7 +241,12 @@ bool paintSpectrum( Wt::WPaintDevice &device, const SpectrumOptions &options )
 
     // A legend (spectrum titles, counts, times, ...), as the D3 chart shows, when there is room.
     if( large )
+    {
       chart.enableLegend();
+      chart.setLegendTitles( options.legend_shows_titles, options.foreground_legend_title,
+                             options.secondary_legend_title, options.background_legend_title );
+      chart.setCompactLegend( options.compact_legend );
+    }
   }//if( thumbnail ) / else
 
   // Reference lines; the first is the "current" one, the others persisted.
@@ -530,15 +535,22 @@ std::string renderImage( const int width, const int height, const std::string &f
 
 double estimatedTextWidth( const Wt::WString &text, const double font_px )
 {
-  // Count UTF-8 code points, so the estimate is the same on every platform.
-  const std::string utf8 = text.toUTF8();
-  const size_t num_chars = std::count_if( begin(utf8), end(utf8), []( const char c ){
-    return ((static_cast<unsigned char>( c ) & 0xC0) != 0x80);
-  } );
+  // Count code points (not platform-dependent wide characters), so the estimate is the same everywhere; East
+  //  Asian characters (CJK, Hangul, and full-width forms) are about 1 em wide.
+  double num_ems = 0.0;
+  for( const char32_t c : text.toUTF32() )
+  {
+    const bool wide = ((c >= 0x1100) && (c <= 0x115F)) || ((c >= 0x2E80) && (c <= 0xA4CF))
+                      || ((c >= 0xAC00) && (c <= 0xD7A3)) || ((c >= 0xF900) && (c <= 0xFAFF))
+                      || ((c >= 0xFE30) && (c <= 0xFE4F)) || ((c >= 0xFF00) && (c <= 0xFF60))
+                      || ((c >= 0xFFE0) && (c <= 0xFFE6)) || ((c >= 0x20000) && (c <= 0x3FFFD));
 
-  // Digits are 0.556 em in Helvetica/Arial, but 0.636 em in DejaVu Sans - the sans-serif of many Linux
-  //  browsers (and the only font in the HTTP MCP container), and plutovg's font.
-  return 0.65 * font_px * num_chars;
+    // Digits are 0.556 em in Helvetica/Arial, but 0.636 em in DejaVu Sans - the sans-serif of many Linux
+    //  browsers (and the only font in the HTTP MCP container), and plutovg's font.
+    num_ems += (wide ? 1.0 : 0.65);
+  }
+
+  return font_px * num_ems;
 }//estimatedTextWidth(...)
 
 

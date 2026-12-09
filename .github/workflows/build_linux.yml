@@ -124,7 +124,7 @@ jobs:
       - name: Generate SBOM
         shell: bash
         run: |
-          python3 target/wxWidgets/sbom/make_sbom.py \
+          python3 target/wxwidgets/sbom/make_sbom.py \
             --repo "${GITHUB_WORKSPACE}" \
             --git-sha "${{ github.sha }}" \
             --timestamp "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
@@ -355,8 +355,8 @@ jobs:
             console.log("Fallback recovered a broken sandbox: relaunched --no-sandbox and loaded a session");
           ' "$RESULT"
 
-      # The release prunes assets by the `Dangerously_Experimental` pattern, and every name has to say
-      # what the build is, so rename only now - every check above uses electron-builder's names.
+      # The release prunes assets by the `experimental_v1.1.0_preview` pattern, and every name has to
+      # say what the build is, so rename only now - every check above uses electron-builder's names.
       - name: Rename packages for the release
         shell: bash
         run: |
@@ -366,7 +366,7 @@ jobs:
           mkdir -p "${OUT}"
           for ext in deb rpm AppImage tar.gz; do
             SRC=$(ls "${DIST_DIR}"/InterSpec_app_*."${ext}")
-            cp "${SRC}" "${OUT}/InterSpec_Linux_x64_Dangerously_Experimental_${BUILD_DATE}.${ext}"
+            cp "${SRC}" "${OUT}/InterSpec_Linux_Electron_x64_experimental_v1.1.0_preview_${BUILD_DATE}.${ext}"
           done
           ls -lh "${OUT}"
 

@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<messages>
+  <!-- dgd- is short for DetectorGeometryDiagram: the tooltip text of the geometry
+       drawing beside the detector geometry form.  Keep the English in sync with the fallback
+       table in DetectorGeometryDiagram.cpp (used when there is no session). -->
+  <message id="dgd-front">前面（線源側）</message>
+  <message id="dgd-crystal">結晶の有感体積</message>
+  <message id="dgd-dead">不感層（結晶の非有感部）</message>
+  <message id="dgd-bore">中心孔（空洞）</message>
+  <message id="dgd-layer">層 {1}: {2}</message>
+  <message id="dgd-collimator">コリメータ: {1}</message>
+  <message id="dgd-material">{1}（{2} g/cm³）</message>
+  <message id="dgd-dims-cyl">直径 {1}、長さ {2}</message>
+  <message id="dgd-dims-box">{1} × {2} × {3}（幅 × 高さ × 長さ）</message>
+  <message id="dgd-fillet">前面縁の丸め半径 {1}</message>
+  <message id="dgd-bore-dims">直径 {1}、背面からの深さ {2}{3}</message>
+  <message id="dgd-bore-rounded">（先端丸型）</message>
+  <message id="dgd-dead-dims">前面 {1}、側面 {2}</message>
+  <message id="dgd-dead-dims-back">前面 {1}、側面 {2}、背面 {3}</message>
+  <message id="dgd-layer-dims">前面 {1}、側面 {2}、外径 {3}</message>
+  <message id="dgd-layer-back">背面板 {1}</message>
+  <message id="dgd-coll-dims">厚さ {1}、検出器面から {2} 前方へ突出、内径 {3}</message>
+  <message id="dgd-volume">体積: {1} cm³</message>
+  <message id="dgd-mass">質量: {1}</message>
+  <message id="dgd-void">（空）</message>
+  <!-- A layer left blank on the geometry form: it is a real gap, named for the tooltip. -->
+  <message id="dgd-vacuum">真空</message>
+</messages>

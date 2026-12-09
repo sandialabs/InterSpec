@@ -23,8 +23,11 @@
 
 #include "InterSpec_config.h"
 
-#include <wx/file.h>
+#include <cstdlib>
+
 #include <wx/log.h>
+#include <wx/file.h>
+#include <wx/utils.h>
 #include <wx/filedlg.h>
 #include <wx/dirdlg.h>
 #include <wx/msgdlg.h>
@@ -179,3 +182,18 @@ namespace InterSpecWxUtils
     set_wx_native_directory_picker( &browse_for_directory );
   }
 }//namespace InterSpecWxUtils
+
+
+#if( defined(__WXGTK__) )
+std::string InterSpecWxUtils::linux_user_data_dir()
+{
+  const char * const xdg_config = std::getenv( "XDG_CONFIG_HOME" );
+  if( xdg_config && (xdg_config[0] == '/') )
+    return SpecUtils::append_path( xdg_config, "InterSpec" );
+
+  const char * const home = std::getenv( "HOME" );
+  const std::string home_dir = (home && home[0]) ? std::string( home ) : wxGetHomeDir().utf8_string();
+
+  return SpecUtils::append_path( SpecUtils::append_path( home_dir, ".config" ), "InterSpec" );
+}//std::string linux_user_data_dir()
+#endif

@@ -49,4 +49,11 @@
   <message id="d3sdd-candidates">প্রার্থী:</message>
   <message id="d3sdd-use-arrows-to-select">(নির্বাচন করতে ↑ এবং ↓ ব্যবহার করুন)</message>
   <message id="d3sdd-templateDefaultTitle">টেমপ্লেট</message>
+  <message id="d3sdd-legendCounts">({1} কাউন্ট)</message>
+  <message id="d3sdd-legendTipCounts">কাউন্ট: {1}</message>
+  <message id="d3sdd-neutronsInTime">{2} সে-এ {1} নিউট্রন</message>
+  <message id="d3sdd-legendShowTitles">স্পেকট্রাম শিরোনাম দেখান</message>
+  <message id="d3sdd-legendShowTypes">ফোরগ্রাউন্ড/ব্যাকগ্রাউন্ড দেখান</message>
+  <message id="d3sdd-legendCompact">কমপ্যাক্ট লেজেন্ড</message>
+  <message id="d3sdd-legendExpand">লেজেন্ডের বিস্তারিত দেখান</message>
 </messages>

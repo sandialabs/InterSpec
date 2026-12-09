@@ -2271,7 +2271,7 @@ void SpecFileQueryWidget::basePathChanged()
   {
     m_numberFiles->setText( "Updating # of files" );
     const size_t maxsize_mb = static_cast<size_t>(maxsize*1024*1024);
-    server->ioService().boost::asio::io_service::post( [basepath, recursive, filter, maxsize_mb,
+    boost::asio::post( server->ioService(), [basepath, recursive, filter, maxsize_mb,
         queryWidget = this, sessionId = wApp->sessionId(), widgetDeleted = m_widgetDeleted,
         database](){
       SpecFileQueryWidget::updateNumberFiles( basepath, recursive, filter, maxsize_mb,
@@ -2614,7 +2614,7 @@ void SpecFileQueryWidget::searchRequestedCallback( const std::string &queryJson 
       database = std::make_shared<SpecFileQueryDbCache>( false, basepath, m_eventXmlFilters );
     
     m_stopUpdate->store( false );
-    WServer::instance()->ioService().boost::asio::io_service::post(
+    boost::asio::post( WServer::instance()->ioService(),
         [this, basepath, options, maxsize, test, sessionId = wApp->sessionId(),
          database, stopUpdate = m_stopUpdate, widgetDeleted = m_widgetDeleted](){
           doSearch( basepath, options, maxsize, test, sessionId, database, stopUpdate, widgetDeleted );

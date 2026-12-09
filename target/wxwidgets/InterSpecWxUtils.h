@@ -57,6 +57,17 @@ namespace InterSpecWxUtils
       the executable, so wx static state does not survive that boundary.
   */
   void register_native_directory_picker();
+
+#if( defined(__WXGTK__) )
+  /** The user data directory on Linux (and other GTK platforms): `$XDG_CONFIG_HOME/InterSpec`,
+   normally `~/.config/InterSpec`.
+
+   This is the directory the Electron build used, so switching to this build keeps the user's
+   saved states, detector responses, preferences, etc.  (wxWidgets' own choice would be
+   `~/.InterSpec`, which also collides with its default config *file* of that name.)
+   */
+  std::string linux_user_data_dir();
+#endif
 }//namespace InterSpecWxUtils
 
 

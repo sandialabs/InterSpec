@@ -35,7 +35,7 @@
     changing detection distance to scale for 1/r2.<br />
     <br />
     Fixed Geometry: For when characterization data geometry and distance matches measurements,
-    and you will want to calculate total activity of the source (e.x. Marinelli beaker).\n
+    and you will want to calculate total activity of the source (e.x. Marinelli beaker).<br />
     <br />
     Fixed per cm2: similar to total activity, but when calibration data and measurements are
     for surface contamination, with values given per square centimeter.<br />

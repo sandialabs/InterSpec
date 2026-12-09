@@ -110,6 +110,16 @@ namespace SpectrumChartImage
     /** Title drawn above the chart, if not empty (and the image is wide enough). */
     std::string title;
 
+    /** If true, the legend labels each spectrum by its legend title below (if not empty), without its
+     counts, as the GUI does with `D3SpectrumDisplayDiv::legendShowsTitles()`; see
+     `SpectrumChart::setLegendTitles(...)`.
+     */
+    bool legend_shows_titles = false;
+    std::string foreground_legend_title, background_legend_title, secondary_legend_title;
+
+    /** One line per spectrum in the legend, as `D3SpectrumDisplayDiv::compactLegend()`. */
+    bool compact_legend = false;
+
     /** For small thumbnails: axis lines without labels, a thin spectrum line, and (if
      `logo_path` is not empty) the logo in the upper right.
      */

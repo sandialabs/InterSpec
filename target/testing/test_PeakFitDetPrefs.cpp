@@ -54,6 +54,10 @@ BOOST_AUTO_TEST_CASE( test_default_construction )
     BOOST_CHECK( !prefs.m_lower_energy_skew[i].has_value() );
     BOOST_CHECK( !prefs.m_upper_energy_skew[i].has_value() );
   }
+
+#if( ALLOW_USE_LEGACY_ROI_CONTINUUM_RULES )
+  BOOST_CHECK( !prefs.m_legacy_roi_rules );
+#endif
 }//test_default_construction
 
 
@@ -77,6 +81,13 @@ BOOST_AUTO_TEST_CASE( test_equality_operators )
 
   a.m_source = PeakFitDetPrefs::LoadingSource::UserInputInGui;
   BOOST_CHECK( a != b );
+
+#if( ALLOW_USE_LEGACY_ROI_CONTINUUM_RULES )
+  b.m_source = a.m_source;
+  BOOST_CHECK( a == b );
+  a.m_legacy_roi_rules = true;
+  BOOST_CHECK( a != b );
+#endif
 }//test_equality_operators
 
 
@@ -135,6 +146,9 @@ BOOST_AUTO_TEST_CASE( test_xml_roundtrip_full )
   orig.m_lower_energy_skew[3] = 5.0;
   // SkewPar3 for DSCB is not energy dependent
   orig.m_source = PeakFitDetPrefs::LoadingSource::UserInputInGui;
+#if( ALLOW_USE_LEGACY_ROI_CONTINUUM_RULES )
+  orig.m_legacy_roi_rules = true;
+#endif
 
   // Serialize to XML
   rapidxml::xml_document<char> doc;
@@ -162,6 +176,9 @@ BOOST_AUTO_TEST_CASE( test_xml_roundtrip_full )
   parsed.fromXml( pfp_node );
 
   BOOST_CHECK( parsed == orig );
+#if( ALLOW_USE_LEGACY_ROI_CONTINUUM_RULES )
+  BOOST_CHECK( parsed.m_legacy_roi_rules );
+#endif
 }//test_xml_roundtrip_full
 
 
@@ -182,6 +199,9 @@ BOOST_AUTO_TEST_CASE( test_xml_roundtrip_minimal )
   string xml_str;
   rapidxml::print( back_inserter( xml_str ), doc, 0 );
 
+  // The legacy ROI rules are only written when set, so files saved without them are unchanged
+  BOOST_CHECK( xml_str.find( "LegacyRoiRules" ) == string::npos );
+
   rapidxml::xml_document<char> doc2;
   vector<char> xml_copy( xml_str.begin(), xml_str.end() );
   xml_copy.push_back( '\0' );
@@ -199,6 +219,40 @@ BOOST_AUTO_TEST_CASE( test_xml_roundtrip_minimal )
 }//test_xml_roundtrip_minimal
 
 
+BOOST_AUTO_TEST_CASE( test_xml_roundtrip_roi_independent_skew )
+{
+  // ROI-independent skew is written as "true"; it must read back as true (it once only accepted "1").
+  PeakFitDetPrefs orig;
+  orig.m_det_type = PeakFitUtils::CoarseResolutionType::High;
+  orig.m_peak_skew_type = PeakDef::ExpGaussExp;
+  orig.m_roi_independent_skew = true;
+
+  rapidxml::xml_document<char> doc;
+  rapidxml::xml_node<char> *root = doc.allocate_node( rapidxml::node_element, "Root" );
+  doc.append_node( root );
+  orig.toXml( root, &doc );
+
+  string xml_str;
+  rapidxml::print( back_inserter( xml_str ), doc, 0 );
+
+  rapidxml::xml_document<char> doc2;
+  vector<char> xml_copy( xml_str.begin(), xml_str.end() );
+  xml_copy.push_back( '\0' );
+  doc2.parse<rapidxml::parse_default>( xml_copy.data() );
+
+  const rapidxml::xml_node<char> *root2 = doc2.first_node( "Root" );
+  BOOST_REQUIRE( root2 );
+  const rapidxml::xml_node<char> *pfp_node = root2->first_node( "PeakFitDetPrefs" );
+  BOOST_REQUIRE( pfp_node );
+
+  PeakFitDetPrefs parsed;
+  parsed.fromXml( pfp_node );
+
+  BOOST_CHECK( parsed.m_roi_independent_skew );
+  BOOST_CHECK( parsed == orig );
+}//test_xml_roundtrip_roi_independent_skew
+
+
 BOOST_AUTO_TEST_CASE( test_url_roundtrip_full )
 {
   PeakFitDetPrefs orig;
@@ -207,6 +261,9 @@ BOOST_AUTO_TEST_CASE( test_url_roundtrip_full )
   orig.m_lower_energy_skew[0] = 1.23;
   orig.m_upper_energy_skew[0] = 4.56;
   orig.m_source = PeakFitDetPrefs::LoadingSource::FromDetectorPeakResponse;
+#if( ALLOW_USE_LEGACY_ROI_CONTINUUM_RULES )
+  orig.m_legacy_roi_rules = true;
+#endif
 
   const string url_parts = orig.toUrlQueryParts();
   BOOST_CHECK( !url_parts.empty() );
@@ -231,6 +288,9 @@ BOOST_AUTO_TEST_CASE( test_url_roundtrip_full )
   // Source is not preserved in URL format (defaults to Default)
   BOOST_CHECK( parsed.m_det_type == orig.m_det_type );
   BOOST_CHECK( parsed.m_peak_skew_type == orig.m_peak_skew_type );
+#if( ALLOW_USE_LEGACY_ROI_CONTINUUM_RULES )
+  BOOST_CHECK( parsed.m_legacy_roi_rules );
+#endif
 
   // Check skew params
   BOOST_REQUIRE( parsed.m_lower_energy_skew[0].has_value() );
@@ -248,6 +308,7 @@ BOOST_AUTO_TEST_CASE( test_url_roundtrip_minimal )
 
   const string url_parts = orig.toUrlQueryParts();
   BOOST_CHECK( !url_parts.empty() );
+  BOOST_CHECK( url_parts.find( "LR=" ) == string::npos );  // only written when set
 
   map<string, string> parts;
   {

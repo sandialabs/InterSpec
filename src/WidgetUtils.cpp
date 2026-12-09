@@ -162,7 +162,15 @@ Wt::WWidget *WidgetHandle::resolve() const
   //  (WCompositeWidget::findById forwards to its implementation, and WTemplate::iterateChildren
   //  walks the bound widgets) and inside layouts/WStackedWidgets (WContainerWidget::iterateChildren
   //  walks children_ *and* layout_->iterateWidgets).
+#if( WT_VERSION >= 0x040D0200 )
   return app->findById( m_id );
+#else
+  // What WApplication::findById (added in Wt 4.13.2) does
+  Wt::WWidget *result = app->domRoot() ? app->domRoot()->findById( m_id ) : nullptr;
+  if( !result && app->domRoot2() )
+    result = app->domRoot2()->findById( m_id );
+  return result;
+#endif
 }
 
 
@@ -217,6 +225,25 @@ void revealAndFocus( Wt::WFormWidget *w )
                      "if(e&&e.scrollIntoView)e.scrollIntoView({block:'center',inline:'nearest'});"
                    "},0);" );
 }//void revealAndFocus( Wt::WFormWidget *w )
+
+
+void compensateRowHandleLeak( Wt::WContainerWidget *layoutOwner )
+{
+#if( WT_VERSION < 0x040D0300 )
+  if( !layoutOwner )
+    return;
+
+  // Counts the handles each time, so is correct (0) when no row is resizable.  Wt calls this both
+  //  to lay out (r=0; we return the vertical correction) and to pass a preferred size up to parent
+  //  layouts (r = that size, which must be returned, corrected).
+  layoutOwner->setJavaScriptMember( "wtGetPS",
+    "function(c,w,d,r){"
+      "if(d!==1)return r;"
+      "var n=w.querySelectorAll(':scope > .Wt-hrh2').length;"
+      "return r-n*5;"
+    "}" );
+#endif
+}//void compensateRowHandleLeak( Wt::WContainerWidget *layoutOwner )
 
 
 namespace

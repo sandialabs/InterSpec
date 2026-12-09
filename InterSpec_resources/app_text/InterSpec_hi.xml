@@ -264,6 +264,14 @@
   <message id="app-mi-view-compact-x">संक्षिप्त X-अक्ष</message>
   <message id="app-mi-view-normal-x">सामान्य X-अक्ष</message>
   <message id="app-mi-view-show-leg">स्पेक्ट्रम लीजेंड दिखाएं</message>
+  <message id="app-mi-view-leg-titles">लीजेंड: स्पेक्ट्रम शीर्षक दिखाएं</message>
+  <message id="app-mi-view-leg-types">लीजेंड: अग्रभूमि/पृष्ठभूमि दिखाएं</message>
+  <message id="app-mi-view-leg-compact">संक्षिप्त लीजेंड</message>
+  <message id="app-mi-view-leg-full">विस्तृत लीजेंड</message>
+  <message id="legend-tt-title">शीर्षक: {1}</message>
+  <message id="legend-tt-file">फ़ाइल: {1}</message>
+  <message id="legend-tt-samples">नमूने: {1}</message>
+  <message id="legend-tt-dets">डिटेक्टर: {1}</message>
   <message id="app-mi-view-show-slider">ऊर्जा स्लाइडर दिखाएं</message>
   <message id="app-mi-view-hide-slider">ऊर्जा स्लाइडर छिपाएं</message>
   <message id="app-mi-view-show-scaler">Y-अक्ष स्केलर दिखाएं</message>

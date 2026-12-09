@@ -8,7 +8,8 @@
 #
 # On every push to the branch it builds, and publishes to the `wt4-bleeding-edge` release:
 #   - the apps: the macOS .dmg (build_macos.yml), the Windows .zip (below), and the Linux .deb,
-#     .rpm, AppImage and tarball (build_linux.yml);
+#     .rpm, AppImage and tarball of both the Electron app (build_linux.yml) and the wxWidgets app
+#     (build_linux_wx.yml);
 #   - the stdio MCP server for all three (build_mcp_stdio.yml).
 # The dependency prefixes are cached (.github/actions/{macos,linux}_deps_prefix and setup_dev_env),
 # and so are the compiled objects (ccache/sccache), so a normal run is the time to compile what
@@ -41,7 +42,7 @@ env:
   # The name is the warning.  This is what the user sees after unzipping, so it says what the
   # build is rather than which branch it came from - "Wt4" means nothing to someone downloading
   # it.  Referenced by every step of the windows-build job.
-  INSTALL_DIR_NAME: InterSpec_Win32_Dangerously_Experimental
+  INSTALL_DIR_NAME: InterSpec_Win32_experimental_v1.1.0_preview
 
 concurrency:
   # Must not collide with the group used by any workflow this one calls (build_macos.yml uses
@@ -195,6 +196,14 @@ jobs:
     # For LEAFLET_KEY, which the called workflow declares required.
     secrets: inherit
 
+  # The wxWidgets Linux app (to replace the Electron one there): tar.gz/AppImage/DEB/RPM for x86_64
+  #  and aarch64, plus a build from Fedora's packages.
+  linux-wx-build:
+    name: Linux wxWidgets app
+    needs: guard
+    uses: ./.github/workflows/build_linux_wx.yml
+    secrets: inherit
+
   mcp-stdio:
     name: stdio MCP server
     needs: guard
@@ -202,12 +211,12 @@ jobs:
     # For the macOS signing and notarization secrets.
     secrets: inherit
 
-  # Publishes whatever built, as long as all three apps did: a stdio MCP server failure leaves the
-  # run red, but does not hold back the apps.  An asset is only replaced by a new one of the same
-  # kind, so a platform that failed keeps its previous (dated) build on the release.
+  # Publishes whatever built, as long as all three apps did: a stdio MCP server or Linux wxWidgets
+  # failure leaves the run red, but does not hold back the apps.  An asset is only replaced by a new
+  # one of the same kind, so a platform that failed keeps its previous (dated) build on the release.
   release:
     name: Publish
-    needs: [guard, macos-build, windows-build, linux-build, mcp-stdio]
+    needs: [guard, macos-build, windows-build, linux-build, linux-wx-build, mcp-stdio]
     if: >-
       ${{ !cancelled() && needs.guard.result == 'success'
           && needs.macos-build.result == 'success'
@@ -222,10 +231,10 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       RELEASE_TAG: wt4-bleeding-edge
       # Every asset this workflow publishes carries this - the apps' (INSTALL_DIR_NAME above, the .dmg
-      # name in build_macos.yml, the packages in build_linux.yml) and the stdio MCP server's (which
-      # deliberately do not start with "InterSpec_", so no one downloads one mistaking it for the
-      # app) - which is the only reason one pattern can match them all.
-      ASSET_PATTERN: '*_Dangerously_Experimental_*'
+      # name in build_macos.yml, the packages in build_linux.yml and build_linux_wx.yml) and the
+      # stdio MCP server's (which deliberately do not start with "InterSpec_", so no one downloads
+      # one mistaking it for the app) - which is the only reason one pattern can match them all.
+      ASSET_PATTERN: '*_experimental_v1.1.0_preview_*'
     steps:
       # EndBug/latest-tag below runs git commands against the workspace, so this job needs a
       # checkout even though it builds nothing.  (build_app.yml gets away without one in its
@@ -253,10 +262,18 @@ jobs:
       - name: Delete the previous run's assets
         run: |
           set -euo pipefail
-          # An asset's kind: its name without the _YYYY-MM-DD date.  The stdio MCP server's assets were
-          #  first published as InterSpec_MCP_stdio_*, so those count as the same kind as today's
-          #  MCP_stdio_*, and are replaced by them.
-          kind() { printf '%s\n' "$1" | sed -E -e 's/_[0-9]{4}-[0-9]{2}-[0-9]{2}([._])/\1/' -e 's/^InterSpec_MCP_stdio_/MCP_stdio_/'; }
+          # An asset's kind: its name without the _YYYY-MM-DD date.  Assets published under earlier
+          #  names count as the same kind as today's, so they are replaced by them: the stdio MCP
+          #  server's InterSpec_MCP_stdio_* (now MCP_stdio_*), _Dangerously_Experimental_ (now
+          #  _experimental_v1.1.0_preview_), the Electron app's InterSpec_Linux_x64_* (now
+          #  InterSpec_Linux_Electron_x64_*), and the wxWidgets app's InterSpec_Linux_wx_EL8-9_* and
+          #  InterSpec_Linux_wx_* (now InterSpec_Linux_webkit2gtk-4.0_* and _webkit2gtk-4.1_*).
+          kind() { printf '%s\n' "$1" | sed -E -e 's/_[0-9]{4}-[0-9]{2}-[0-9]{2}([._])/\1/' \
+                     -e 's/^InterSpec_MCP_stdio_/MCP_stdio_/' \
+                     -e 's/_Dangerously_Experimental/_experimental_v1.1.0_preview/' \
+                     -e 's/^InterSpec_Linux_x64_/InterSpec_Linux_Electron_x64_/' \
+                     -e 's/^InterSpec_Linux_wx_EL8-9_/InterSpec_Linux_webkit2gtk-4.0_/' \
+                     -e 's/^InterSpec_Linux_wx_/InterSpec_Linux_webkit2gtk-4.1_/'; }
           NEW_KINDS=$(find ./artifacts -type f -printf '%f\n' | while read -r f; do kind "${f}"; done | sort -u)
           echo "This run produced:"; printf '  %s\n' ${NEW_KINDS}
 
@@ -273,13 +290,14 @@ jobs:
             exit 0
           fi
 
+          # per_page: the default page is only 30 assets.
           curl -sS -H "Authorization: token ${GH_TOKEN}" \
-            "https://api.github.com/repos/${{ github.repository }}/releases/${RELEASE_ID}/assets" \
+            "https://api.github.com/repos/${{ github.repository }}/releases/${RELEASE_ID}/assets?per_page=100" \
             | jq -c '.[]?' | while read -r asset; do
               NAME=$(echo "${asset}" | jq -r '.name')
               ID=$(echo "${asset}" | jq -r '.id')
               case "${NAME}" in
-                ${ASSET_PATTERN})
+                ${ASSET_PATTERN}|*_Dangerously_Experimental_*)
                   # A here-string, not `printf | grep -q`: grep -q exits at its first match, and the
                   #  SIGPIPE that can give printf would read as "no match" under pipefail.
                   if grep -qxF "$(kind "${NAME}")" <<< "${NEW_KINDS}"; then
@@ -293,6 +311,111 @@ jobs:
                 *) echo "Keeping: ${NAME}" ;;
               esac
             done
+
+      # GitHub always lists a release's assets alphabetically, so the notes carry the download links,
+      #  in the order people look for them: Windows, macOS, Linux, then the stdio MCP server.  The
+      #  names carry their build date, so the links are made from the assets the release has once
+      #  this run publishes: this run's files, plus any previous build the step above kept.
+      - name: Write the release notes
+        run: |
+          set -euo pipefail
+          NEW="${RUNNER_TEMP}/new_assets.txt"
+          NAMES="${RUNNER_TEMP}/all_assets.txt"
+          find ./artifacts -type f -printf '%f\n' | sort -u > "${NEW}"
+          RELEASE_ID=$(curl -sS -H "Authorization: token ${GH_TOKEN}" \
+            "https://api.github.com/repos/${{ github.repository }}/releases/tags/${RELEASE_TAG}" \
+            | jq -r '.id // empty')
+          {
+            cat "${NEW}"
+            if [ -n "${RELEASE_ID}" ]; then
+              curl -sS -H "Authorization: token ${GH_TOKEN}" \
+                "https://api.github.com/repos/${{ github.repository }}/releases/${RELEASE_ID}/assets?per_page=100" \
+                | jq -r '.[]?.name'
+            fi
+          } | sort -u > "${NAMES}"
+
+          URL="https://github.com/${{ github.repository }}/releases/download/${RELEASE_TAG}"
+          INFIX="${ASSET_PATTERN//\*/}"
+
+          # Links to the assets named <$1><INFIX><date>.<type>, one per file type; one kept from an
+          #  earlier run (this run's build of it failed) is marked with its date.
+          links() {
+            local out="" ext name date
+            for ext in zip dmg deb rpm AppImage tar.gz; do
+              name=$(awk -v p="$1${INFIX}" -v e=".${ext}" \
+                       'index($0, p) == 1 && substr($0, length($0) - length(e) + 1) == e' "${NAMES}" | tail -n 1)
+              [ -n "${name}" ] || continue
+              out="${out:+${out} · }[${ext}](${URL}/${name})"
+              if ! grep -qxF "${name}" "${NEW}"; then
+                date="${name#"$1${INFIX}"}"
+                out="${out} (previous build, ${date%".${ext}"})"
+              fi
+            done
+            printf '%s' "${out:-*not available*}"
+          }
+          arches() { printf 'x86_64: %s<br>aarch64: %s' "$(links "$1_x86_64")" "$(links "$1_aarch64")"; }
+          row() { printf '| %s | %s | %s |\n' "$1" "$2" "$3"; }
+
+          {
+          cat <<'EOF'
+          ## Expect this to be broken
+
+          These are automated builds of the `upgrade/Wt4` development branch. It is **far less
+          stable than anything else published here** and has many known issues. It is what will
+          eventually become v1.1, but it is not that yet, and no testing whatsoever has been
+          performed on these builds.
+
+          If you want a build that is merely *untested* rather than actively broken, use the
+          [Development Build](https://github.com/sandialabs/InterSpec/releases/tag/bleeding-edge)
+          instead. If you want something dependable, use the latest stable release.
+
+          Please do not use these builds for any analysis you care about.
+
+          | Platform | Download | Notes |
+          | --- | --- | --- |
+          EOF
+          row "**Windows**" "$(links InterSpec_Win32)" \
+              "64-bit. Requires Windows 10 or 11, and the Edge browser runtime (normally already installed). Unzip and run \`InterSpec.exe\`."
+          row "**macOS**" "$(links InterSpec_macOS)" \
+              "Requires macOS 13.3 (Ventura) or later. Universal (Intel + Apple silicon), signed and notarized."
+          row "**Linux** (Electron)" "x86_64: $(links InterSpec_Linux_Electron_x64)" \
+              "glibc 2.28 or later (RHEL 8, Debian 10, Ubuntu 20.04, Fedora 29, or newer). Rendered using Electron."
+          row "**Linux** (webkit2gtk-4.1)" "$(arches InterSpec_Linux_webkit2gtk-4.1)" \
+              "Rendered using wxWidgets, which in turn uses the system's WebKitGTK (webkit2gtk-4.1). Ubuntu 22.04, Debian 12, Fedora 37, RHEL/Alma/Rocky 10, openSUSE Tumbleweed or Leap 16, Arch, or newer. Where both webkit2gtk-4.0 and 4.1 are available (e.g., Ubuntu 22.04, Debian 12), either build works; prefer this one."
+          row "**Linux** (webkit2gtk-4.0)" "$(arches InterSpec_Linux_webkit2gtk-4.0)" \
+              "Rendered using wxWidgets, which in turn uses the system's WebKitGTK (webkit2gtk-4.0). RHEL, Alma, Rocky and Oracle Linux 8 and 9; may also work on other distributions with webkit2gtk-4.0 and glibc 2.28 or later (untested)."
+          cat <<'EOF'
+
+          The Electron and wxWidgets `.deb` and `.rpm` packages have the same package name and
+          install to the same place, so only one of them can be installed at a time; to switch from
+          the wxWidgets package to the Electron one, uninstall the wxWidgets one first.  The
+          wxWidgets `.tar.gz` runs from wherever it is unpacked; its `install-desktop-integration.sh`
+          adds it to your applications menu.
+
+          ### The stdio MCP server
+
+          The `MCP_stdio_*` assets are not the InterSpec app: if you just want to run InterSpec, you do
+          not need them.
+
+          `InterSpec-mcp-stdio` lets LLM coding or productivity tools use InterSpec's analysis tools:
+          loading spectra, fitting peaks, identifying sources, activity and shielding fits, isotopics,
+          and so on. It runs with no window, launched by the tool.
+          Unpack the archive anywhere and follow `InterSpec-mcp-stdio/share/interspec/README.md`.
+
+          | Platform | Download | Notes |
+          | --- | --- | --- |
+          EOF
+          row "**Windows**" "$(links MCP_stdio_Win64)" "64-bit Windows 10 or 11. Not code-signed."
+          row "**macOS**" "$(links MCP_stdio_macOS_arm64)" "Apple silicon, macOS 13.3 or later. Signed and notarized."
+          row "**Linux**" "x86_64: $(links MCP_stdio_Linux_x64)" "glibc 2.28 or later."
+          cat <<'EOF'
+
+          If a platform's build failed, its link is to its previous build, marked with that build's date.
+          Every file is also listed under Assets below.  Each archive contains a `build_info.txt`
+          recording the exact commit it was built from.
+          EOF
+          } > "${RUNNER_TEMP}/release_notes.md"
+          cat "${RUNNER_TEMP}/release_notes.md"
 
       # softprops/action-gh-release creates a missing tag, but never MOVES an existing one - so
       # without this the tag would stay pinned to the first commit ever released.  It has to run
@@ -316,44 +439,7 @@ jobs:
           make_latest: false
           fail_on_unmatched_files: true
           files: "./artifacts/**"
-          body: |
-            ## Expect this to be broken
-
-            These are automated builds of the `upgrade/Wt4` development branch. It is **far less
-            stable than anything else published here** and has many known issues. It is what will
-            eventually become v1.1, but it is not that yet, and no testing whatsoever has been
-            performed on these builds.
-
-            If you want a build that is merely *untested* rather than actively broken, use the
-            [Development Build](https://github.com/sandialabs/InterSpec/releases/tag/bleeding-edge)
-            instead. If you want something dependable, use the latest stable release.
-
-            Please do not use these builds for any analysis you care about.
-
-            | Asset | Notes |
-            | --- | --- |
-            | `InterSpec_macOS_Dangerously_Experimental_<date>.dmg` | Requires macOS 13.3 (Ventura) or later. Universal (Intel + Apple silicon), signed and notarized. |
-            | `InterSpec_Win32_Dangerously_Experimental_<date>.zip` | 64-bit. Requires Windows 10 or 11, and the Edge browser runtime (normally already installed). Unzip and run `InterSpec.exe`. |
-            | `InterSpec_Linux_x64_Dangerously_Experimental_<date>.deb` / `.rpm` / `.AppImage` / `.tar.gz` | x86_64, glibc 2.28 or later (RHEL 8, Debian 10, Ubuntu 20.04, Fedora 29, or newer). |
-
-            ### The stdio MCP server
-
-            The `MCP_stdio_*` assets are not the InterSpec app: if you just want to run InterSpec, you do
-            not need them.
-
-            `InterSpec-mcp-stdio` lets LLM coding or productivity tools use InterSpec's analysis tools:
-            loading spectra, fitting peaks, identifying sources, activity and shielding fits, isotopics,
-            and so on. It runs with no window, launched by the tool.
-            Unpack the archive anywhere and follow `InterSpec-mcp-stdio/share/interspec/README.md`.
-
-            | Asset | Notes |
-            | --- | --- |
-            | `MCP_stdio_macOS_arm64_Dangerously_Experimental_<date>.zip` | Apple silicon, macOS 13.3 or later. Signed and notarized. |
-            | `MCP_stdio_Win64_Dangerously_Experimental_<date>.zip` | 64-bit Windows 10 or 11. Not code-signed. |
-            | `MCP_stdio_Linux_x64_Dangerously_Experimental_<date>.tar.gz` | x86_64, glibc 2.28 or later. |
-
-            If one platform's build failed, its asset is the previous one - check the date in its name.
-            Each archive contains a `build_info.txt` recording the exact commit it was built from.
+          body_path: ${{ runner.temp }}/release_notes.md
 
   # Each compiler-cache family (see the `ccache`/`sccache` steps and the Linux `Restore ccache`
   # steps) saves a new, timestamped entry every run, and restores the newest.  Delete the rest, so
@@ -362,7 +448,7 @@ jobs:
   # third-party actions run, holds a token that can delete caches.  Best effort: never fails a run.
   prune-caches:
     name: Prune superseded compiler caches
-    needs: [guard, macos-build, windows-build, linux-build, mcp-stdio]
+    needs: [guard, macos-build, windows-build, linux-build, linux-wx-build, mcp-stdio]
     if: ${{ always() && needs.guard.result == 'success' }}
     runs-on: ubuntu-latest
     continue-on-error: true
@@ -377,9 +463,13 @@ jobs:
           set -uo pipefail
           # The keys as stored: ccache-action prefixes its `key` with the variant (`ccache-` or
           # `sccache-`).  No family may be a string prefix of another.
+          # The linux-wx-deps-* families are the Linux wx app's dependency prefixes (one per flavor
+          # and arch), which are re-keyed whenever dep_build_linux.sh or a containerfile changes.
           for family in ccache-wt4-macos-app- ccache-wt4-macos-stdio- \
                         sccache-wt4-win-app- sccache-wt4-win-stdio- \
-                        linux-ccache-wt4-app- linux-ccache-wt4-stdio- ; do
+                        linux-ccache-wt4-app- linux-ccache-wt4-stdio- \
+                        linux-wx-deps-v1-modern-x86_64- linux-wx-deps-v1-modern-aarch64- \
+                        linux-wx-deps-v1-el8-x86_64- linux-wx-deps-v1-el8-aarch64- ; do
             ids=$(gh cache list -R "${GITHUB_REPOSITORY}" --ref "${GITHUB_REF}" --key "${family}" \
                     --sort created_at --order desc --limit 100 --json id,key --jq '.[] | "\(.id) \(.key)"')
             first=1
@@ -394,9 +484,3 @@ jobs:
               fi
             done <<< "${ids}"
           done
-
-# ------------------------------------------------------------------------------------------------
-# Unrelated wart worth fixing sometime, but not here: git contains BOTH `target/wxWidgets/sbom/`
-# and `target/wxwidgets/`.  It only works because Windows and macOS checkouts are case-insensitive
-# and collapse them into one directory; on a case-sensitive Linux checkout they are two.
-# ------------------------------------------------------------------------------------------------

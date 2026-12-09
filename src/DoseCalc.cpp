@@ -113,10 +113,111 @@ namespace DoseCalc
 
    
   
+  ShieldMaterial ShieldMaterial::generic( const float atomic_number )
+  {
+    ShieldMaterial answer;
+    answer.atomic_number = atomic_number;
+    return answer;
+  }//ShieldMaterial::generic(...)
+
+
+  ShieldMaterial ShieldMaterial::from_material( const Material &material )
+  {
+    ShieldMaterial answer;
+    float total = 0.0f, protium = 0.0f;
+    for( const Material::ElementFractionPair &p : material.elements )
+    {
+      answer.mass_fractions.emplace_back( p.first->atomicNumber, p.second );
+      total += p.second;
+      protium += (p.first->atomicNumber == 1) ? p.second : 0.0f;
+    }
+    for( const Material::NuclideFractionPair &p : material.nuclides )
+    {
+      answer.mass_fractions.emplace_back( p.first->atomicNumber, p.second );
+      total += p.second;
+      protium += ((p.first->atomicNumber == 1) && (p.first->massNumber == 1)) ? p.second : 0.0f;
+    }
+    answer.protium_fraction = (total > 0.0f) ? (protium / total) : 0.0f;
+
+    // A material with no elements (e.g., "void") is left a generic shield of atomic number zero,
+    //  as callers treated it before materials were passed whole.
+    return answer;
+  }//ShieldMaterial::from_material(...)
+
+
+  bool ShieldMaterial::is_generic() const
+  {
+    return mass_fractions.empty();
+  }
+
+
+  float ShieldMaterial::effective_atomic_number() const
+  {
+    if( is_generic() )
+      return atomic_number;
+
+    // Same as Material::massWeightedAtomicNumber()
+    float total = 0.0f, an_sum = 0.0f;
+    for( const pair<int,float> &p : mass_fractions )
+    {
+      total += p.second;
+      an_sum += p.second * p.first;
+    }
+    return (total > 0.0f) ? (an_sum / total) : 0.0f;
+  }//float ShieldMaterial::effective_atomic_number() const
+
+
+  float ShieldMaterial::hydrogen_mass_fraction() const
+  {
+    if( is_generic() )
+      return 0.0f;
+
+    if( protium_fraction >= 0.0f )
+      return std::min( 1.0f, protium_fraction );
+
+    float total = 0.0f, hydrogen = 0.0f;
+    for( const pair<int,float> &p : mass_fractions )
+    {
+      total += p.second;
+      hydrogen += (p.first == 1) ? p.second : 0.0f;
+    }
+    return (total > 0.0f) ? std::min( 1.0f, std::max( 0.0f, hydrogen / total ) ) : 0.0f;
+  }//float ShieldMaterial::hydrogen_mass_fraction() const
+
+
+  double ShieldMaterial::mass_attenuation_coefficient( const float energy ) const
+  {
+    if( is_generic() )
+      return MassAttenuation::massAttenuationCoefficientFracAN( atomic_number, energy );
+
+    // The sum GammaInteractionCalc::transmition_length_coefficient makes for the
+    //  Activity/Shielding fit, without the density.
+    double mu = 0.0;
+    for( const pair<int,float> &p : mass_fractions )
+      mu += p.second * MassAttenuation::massAttenuationCoefficientElement( p.first, energy );
+    return mu;
+  }//double ShieldMaterial::mass_attenuation_coefficient(...) const
+
+
+  double air_transmission( const float energy, const float distance )
+  {
+    // The partial densities (PhysicalUnits; 0.00129 g/cm3 in all) of
+    //  GammaInteractionCalc::transmission_length_coefficient_air's air, repeated here so DoseCalc
+    //  does not depend on GammaInteractionCalc; test_DoseCalc.cpp checks they agree.
+    static const pair<int,double> air_def[] = { {7,6.08133411407}, {8,1.86634886265}, {18,0.103864975274} };
+
+    double mu = 0.0;
+    for( const pair<int,double> &p : air_def )
+      mu += p.second * MassAttenuation::massAttenuationCoefficientElement( p.first, energy );
+
+    return std::exp( -mu * distance );
+  }//double air_transmission(...)
+
+  
   double gamma_dose_with_shielding( const vector<float> &energies,
                                     const vector<float> &intensity,
+                                    const ShieldMaterial &shield,
                                     const float areal_density,
-                                    const float atomic_number,
                                     const float distance,
                                     const GadrasShieldScatter &scatter )
   {
@@ -126,72 +227,148 @@ namespace DoseCalc
     const float maxenergy = *std::max_element( energies.begin(), energies.end() );
     
     vector<float> energy_groups( 1024 );
-    vector<double>  continuum( 1024, 0.0 );  //double to avoid numerical issues with repeated adding
     for( size_t i = 0; i < energy_groups.size(); ++i )
       energy_groups[i] = (maxenergy*i) / (energy_groups.size() - 1);
     
-    if( distance <= 0.0 )
+    if( !(distance > 0.0) )  //Also catches NaN
       throw runtime_error( "gamma_dose_with_shielding(): Distance must be greater than zero." );
     
     // The upper areal-density bound comes from the scatter database itself
     // (sandia.shieldscatter.db). Values above this would be extrapolated in
     // log-scaled scatter space, so we reject them rather than returning a
     // bogus dose.
+    //
+    // A shield of zero areal density is no shield, so its atomic number is not checked - e.g., the
+    //  "void" material, which has no elements.
     const double max_ad = scatter.maxArealDensity();
-    if( atomic_number < 1 || atomic_number > 98
-        || areal_density < 0.0
+    const float atomic_number = shield.effective_atomic_number();
+    const bool invalid_an = (areal_density > 0.0f) && (!(atomic_number >= 1) || (atomic_number > 98));
+    if( invalid_an
+        || !(areal_density >= 0.0)  //Also catches NaN
         || (areal_density*PhysicalUnits::cm2/PhysicalUnits::g) > max_ad )
       throw runtime_error( "gamma_dose_with_shielding(): Invalid shielding;"
                            " atomic number must be between 1 and 98, and areal"
                            " density between zero and " + std::to_string(max_ad)
                            + " g/cm2." );
     
-    //Treat the air between source and detector as an additional shield: its
-    //  areal density grows with distance, and its (low) Z is combined with any
-    //  user shield as an areal-density-weighted average.  Applied at all
-    //  distances (GADRAS convention) - e.g. at 3 m, 59 keV gammas are
-    //  attenuated ~6.5%, so ignoring air noticeably overestimates dose.  Since
-    //  distance > 0 (checked above), air_ad > 0 and the denominator is safe.
+    // The photons cross two layers, each handled on its own: the shield, then the air between
+    //  source and point of interest.  Each layer's uncollided transmission is exact (by element
+    //  for a material and for air), and the GADRAS table supplies only that layer's scatter per
+    //  uncollided photon, at the layer's own atomic number and areal density.  Merging the layers
+    //  into one areal-density-weighted atomic number instead (until 2026-11-30) put 60-88 keV
+    //  photons behind lead on the wrong side of the W or Pb K edge, and made a fixed shield's
+    //  transmission change with distance.
+    const bool has_shield = (areal_density > 0.0f);
+    const float shield_ad_g_cm2 = static_cast<float>( areal_density*PhysicalUnits::cm2/PhysicalUnits::g );
+    
+    // The scatter table takes the atomic number with the hydrogen included, and removes it using
+    //  the hydrogen fraction; it keeps both within its tabulated ranges (e.g., pure hydrogen is
+    //  scattered like the table's hydrogen-richest mixture), see GadrasShieldScatter.
+    const float shield_hydrogen_frac = shield.hydrogen_mass_fraction();
+
+    // Air is applied at all distances (GADRAS convention) - e.g. at 3 m, 59 keV gammas are
+    //  attenuated ~6.5%, so ignoring air noticeably overestimates dose.  Its transmission is the
+    //  air the Activity/Shielding fit and the Detection Limit tool use (see #air_transmission); its
+    //  scatter is the table's at air's atomic number.
     const float air_an = 7.3737f;  //Gadras uses 7.2
-    const float air_density = static_cast<float>( 0.00129 * PhysicalUnits::g / PhysicalUnits::cm3 );
-    const float air_ad = air_density * distance; //0.00129*A(61)*DISTANCE
-    const float an = (atomic_number*areal_density + air_an*air_ad) / (areal_density + air_ad);
-    const float ad = areal_density + air_ad;
+    const double air_density_g_cm3 = 0.00129;
+    const float air_ad_g_cm2 = static_cast<float>( air_density_g_cm3 * distance / PhysicalUnits::cm );
     
-    const double areal_density_g_cm2 = ad*PhysicalUnits::cm2/PhysicalUnits::g;
+    // Scatter out of the shield, as it leaves the shield (the air attenuates it below), and the
+    //  air's own scatter of the photons that crossed both layers uncollided.  Doubles to avoid
+    //  numerical issues with repeated adding.
+    vector<double> shield_continuum( energy_groups.size(), 0.0 );
+    vector<double> air_continuum( energy_groups.size(), 0.0 );
+    vector<float> layer_continuum;
     
-    double dose_nonscatter = 0.0f;
+    double dose_nonscatter = 0.0;
     vector< pair<float,float> > uncollided_lines;
     
     for( size_t energyInd = 0; energyInd < energies.size(); ++energyInd )
     {
       const float energy = energies[energyInd];
-      const float I_0 = intensity[energyInd];
-//      const double mu = MassAttenuation::massAttenuationCoefficientFracAN( an, energy );
-//      const double transmittion = exp( -mu * areal_density );
+      double uncollided = intensity[energyInd];
       
-      const float hydrogen_frac_ad = 0.0f;
-      vector<float> thiscontinuum;
-      const float uncollided
-             = scatter.getContinuum( thiscontinuum, energy, I_0,
-                                     an, areal_density_g_cm2, hydrogen_frac_ad,
+      if( has_shield )
+      {
+        uncollided *= std::exp( -shield.mass_attenuation_coefficient( energy ) * areal_density );
+        
+        scatter.getScatterContinuum( layer_continuum, energy, static_cast<float>(uncollided),
+                                     atomic_number, shield_ad_g_cm2, shield_hydrogen_frac,
                                      energy_groups );
+        
+        assert( layer_continuum.size() == shield_continuum.size() );
+        for( size_t i = 0; i < layer_continuum.size(); ++i )
+          shield_continuum[i] += layer_continuum[i];
+      }//if( has_shield )
       
-      uncollided_lines.push_back( make_pair(energy, uncollided) ) ;
+      uncollided *= air_transmission( energy, distance );
       
-      assert( thiscontinuum.size() == energy_groups.size() );
-      assert( continuum.size() == thiscontinuum.size() );
+      scatter.getScatterContinuum( layer_continuum, energy, static_cast<float>(uncollided),
+                                   air_an, air_ad_g_cm2, 0.0f, energy_groups );
+      
+      assert( layer_continuum.size() == air_continuum.size() );
+      for( size_t i = 0; i < layer_continuum.size(); ++i )
+        air_continuum[i] += layer_continuum[i];
+      
+      uncollided_lines.push_back( make_pair(energy, static_cast<float>(uncollided)) ) ;
       
       //Add in the dose from the uncoloided gamma, pre geom factor
       dose_nonscatter += uncollided * gamma_dose( energy );
-      
-      if( ad > 0 )
-      {
-        for( size_t i = 0; i < thiscontinuum.size(); ++i )
-          continuum[i] += thiscontinuum[i];
-      }
     }//for( size_t energyGroup = 0; energyGroup < energies.size(); ++energyGroup )
     
+    // The energy each continuum group's dose is evaluated at: its mean.
+    const size_t nbin = energy_groups.size();
+    auto group_energy = [&energy_groups,nbin]( const size_t i ) -> float {
+      if( (i + 1) < nbin )
+        return 0.5f*(energy_groups[i] + energy_groups[i+1]);
+      return energy_groups[nbin-1] + 0.5f*(energy_groups[nbin-1] - energy_groups[nbin-2]);
+    };
+    
+    // The shield's scattered photons then cross the air, at their own energies.
+    vector<double> continuum( air_continuum );
+    for( size_t i = 0; i < nbin; ++i )
+    {
+      if( shield_continuum[i] > 0.0 )
+      {
+        shield_continuum[i] *= air_transmission( group_energy(i), distance );
+        continuum[i] += shield_continuum[i];
+      }
+    }//for( size_t i = 0; i < nbin; ++i )
+
+    // The air also scatters the shield's scattered photons.  Leaving that out would put the dose
+    //  low by up to ~1.5% at 1 m, ~7% at 5 m, and ~22% at 20 m (low-energy photons behind a thick,
+    //  strongly scattering shield, e.g. Xe-133 behind 20 cm of concrete; air is 0.129 g/cm2 per
+    //  meter).  A table evaluation per group would cost 1024 per dose, so the groups are collapsed
+    //  into coarse bins, each scattered as a line at its mean energy; that differs from the
+    //  group-by-group result by under 0.05% of the dose at 1 m, and 0.5% at 20 m.
+    if( has_shield )
+    {
+      const size_t num_coarse = 32;
+      const size_t per_coarse = nbin / num_coarse;
+      assert( (per_coarse * num_coarse) == nbin );
+      for( size_t coarse = 0; coarse < num_coarse; ++coarse )
+      {
+        double sum = 0.0, energy_sum = 0.0;
+        for( size_t i = coarse*per_coarse; i < (coarse + 1)*per_coarse; ++i )
+        {
+          sum += shield_continuum[i];
+          energy_sum += shield_continuum[i] * group_energy(i);
+        }
+
+        if( sum <= 0.0 )
+          continue;
+
+        scatter.getScatterContinuum( layer_continuum, static_cast<float>(energy_sum / sum),
+                                     static_cast<float>(sum), air_an, air_ad_g_cm2, 0.0f,
+                                     energy_groups );
+
+        assert( layer_continuum.size() == continuum.size() );
+        for( size_t i = 0; i < layer_continuum.size(); ++i )
+          continuum[i] += layer_continuum[i];
+      }//for( loop over coarse bins )
+    }//if( has_shield )
+
     if( false )
     {//begin write a debug output...
       std::cerr << "\nWrtingin flux_out.csv file!\n";
@@ -199,12 +376,9 @@ namespace DoseCalc
       output << "energy,counts" << endl;
       vector<double> specoutput = continuum;
       
-//      for( size_t i = 0; i < energies.size(); ++i )
       for( size_t i = 0; i < uncollided_lines.size(); ++i )
       {
-//        const double mu = MassAttenuation::massAttenuationCoeficient( (int)atomic_number, energies[i] );
-        const double uncollided_intensity = uncollided_lines[i].second; //intensity[i] * exp( -mu * areal_density );
-//        const size_t pos = std::lower_bound( energy_groups.begin(), energy_groups.end(), energies[i] ) - energy_groups.begin();
+        const double uncollided_intensity = uncollided_lines[i].second;
         const size_t pos = std::lower_bound( energy_groups.begin(), energy_groups.end(), uncollided_lines[i].first ) - energy_groups.begin();
         specoutput[pos] += uncollided_intensity;
       }//for( size_t i = 0; i < energies.size(); ++i )
@@ -215,12 +389,8 @@ namespace DoseCalc
     
     //Compute the dose from the continuum.
     double dose_continuum = 0.0;
-    const size_t nbin = energy_groups.size();
-    for( size_t i = 0; i < (nbin-1); ++i )
-      dose_continuum += continuum[i]*gamma_dose( 0.5*(energy_groups[i] + energy_groups[i+1]) );
-    
-    //Get the last energy froup in the continuum
-    dose_continuum += continuum[nbin-1]*gamma_dose( energy_groups[nbin-1] + 0.5*(energy_groups[nbin-1] - energy_groups[nbin-2]) );
+    for( size_t i = 0; i < nbin; ++i )
+      dose_continuum += continuum[i]*gamma_dose( group_energy(i) );
     
     const double surfacearea = (4.0*PhysicalUnits::pi*distance*distance);
     
@@ -228,9 +398,21 @@ namespace DoseCalc
   }//double gamma_dose_with_shielding(...)
 
 
+  double gamma_dose_with_shielding( const vector<float> &energies,
+                                    const vector<float> &intensity,
+                                    const float areal_density,
+                                    const float atomic_number,
+                                    const float distance,
+                                    const GadrasShieldScatter &scatter )
+  {
+    return gamma_dose_with_shielding( energies, intensity, ShieldMaterial::generic( atomic_number ),
+                                      areal_density, distance, scatter );
+  }//double gamma_dose_with_shielding(...)
+
+
   double fit_areal_density( const vector<float> &energies,
                             const vector<float> &intensities,
-                            const float atomic_number,
+                            const ShieldMaterial &shield,
                             const double user_entered_dose,
                             const double distance,
                             const GadrasShieldScatter &scatter )
@@ -240,8 +422,15 @@ namespace DoseCalc
     // target/testing/test_DoseCalc.cpp. The root is bracketed by f(0) > 0
     // and f(max_ad) < 0; if either guard fails the inverse problem has no
     // physical solution and we throw.
+    // gamma_dose_with_shielding does not check the shield's atomic number at zero areal density,
+    //  so check it here, before the zero-shielding dose below.
+    const float atomic_number = shield.effective_atomic_number();
+    if( !(atomic_number >= 1.0f) || (atomic_number > 98.0f) )
+      throw runtime_error( "fit_areal_density(): Invalid shielding; atomic number must be between"
+                           " 1 and 98." );
+
     const double dose_no_shielding = gamma_dose_with_shielding(
-        energies, intensities, 0.0f, atomic_number, distance, scatter );
+        energies, intensities, shield, 0.0f, distance, scatter );
 
     if( dose_no_shielding < user_entered_dose )
       throw runtime_error( "Dose from source specified is less than"
@@ -255,7 +444,7 @@ namespace DoseCalc
       = static_cast<float>( max_ad_g_cm2 * PhysicalUnits::g / PhysicalUnits::cm2 );
 
     const double dose_at_max_ad = gamma_dose_with_shielding(
-        energies, intensities, max_ad_internal, atomic_number, distance, scatter );
+        energies, intensities, shield, max_ad_internal, distance, scatter );
 
     if( dose_at_max_ad > user_entered_dose )
       throw runtime_error( "Over " + std::to_string(max_ad_g_cm2)
@@ -265,7 +454,7 @@ namespace DoseCalc
       const float ad_internal
         = static_cast<float>( ad_g_cm2 * PhysicalUnits::g / PhysicalUnits::cm2 );
       const double dose = gamma_dose_with_shielding(
-          energies, intensities, ad_internal, atomic_number, distance, scatter );
+          energies, intensities, shield, ad_internal, distance, scatter );
       return dose - user_entered_dose;
     };
 
@@ -286,6 +475,18 @@ namespace DoseCalc
 
     const double ad_g_cm2 = 0.5 * ( bracket.first + bracket.second );
     return ad_g_cm2 * PhysicalUnits::g / PhysicalUnits::cm2;
+  }//double fit_areal_density(...)
+
+
+  double fit_areal_density( const vector<float> &energies,
+                            const vector<float> &intensities,
+                            const float atomic_number,
+                            const double user_entered_dose,
+                            const double distance,
+                            const GadrasShieldScatter &scatter )
+  {
+    return fit_areal_density( energies, intensities, ShieldMaterial::generic( atomic_number ),
+                              user_entered_dose, distance, scatter );
   }//double fit_areal_density(...)
 }//namespace DoseCalc
 

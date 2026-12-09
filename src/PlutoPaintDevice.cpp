@@ -464,8 +464,13 @@ void PlutoPaintDevice::drawImage( const WRectF &, const WAbstractDataInfo *, int
 }
 
 
+#if( WT_VERSION >= 0x040D0000 )
 void PlutoPaintDevice::drawText( const WRectF &rect, WFlags<AlignmentFlag> flags, TextFlag,
                                  const WTextF &text, const WPointF *clipPoint )
+#else
+void PlutoPaintDevice::drawText( const WRectF &rect, WFlags<AlignmentFlag> flags, TextFlag,
+                                 const WString &text, const WPointF *clipPoint )
+#endif
 {
   if( clipPoint && m_painter && !m_painter->clipPath().isEmpty() )
   {
@@ -475,7 +480,11 @@ void PlutoPaintDevice::drawText( const WRectF &rect, WFlags<AlignmentFlag> flags
   }
 
   plutovg_font_face_t * const face = font_face();
+#if( WT_VERSION >= 0x040D0000 )
   const std::string utf8 = text.text().toUTF8();
+#else
+  const std::string utf8 = text.toUTF8();
+#endif
   if( !face || utf8.empty() )
     return;
 

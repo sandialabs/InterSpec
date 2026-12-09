@@ -56,7 +56,9 @@ public:
    \param answer  Output bin counts; resized and zeroed.
    \param sourceEnergy  Incident gamma energy, in keV.
    \param sourceIntensity  Number of source gammas before shielding.
-   \param atomicNumber  Effective atomic number of the shielding (1..max in db).
+   \param atomicNumber  Effective (mass-weighted) atomic number of the shielding, hydrogen
+                        included; evaluated within the table's ranges (see #minAtomicNumber,
+                        #maxAtomicNumber, #maxHydrogenMassFraction).
    \param arealDensity  Areal density of shielding, g/cm^2.
    \param fractionAdHydrogen  Mass fraction of hydrogen in the shield (0..1).
    \param binning  Lower-edge energies (keV) for the output bins.
@@ -73,6 +75,29 @@ public:
                       const float fractionAdHydrogen,
                       const std::vector<float> &binning,
                       const float shapeFactor = 0.0f ) const;
+
+  /** The scattered continuum of a layer whose uncollided transmission the caller computed itself -
+   for example exactly, from a material's elements, where #getContinuum would use the table's
+   fractional-atomic-number attenuation at `atomicNumber`.
+
+   The table supplies only the scatter per uncollided leakage photon, evaluated at `atomicNumber`,
+   `arealDensity` and `fractionAdHydrogen`; the continuum is that times `uncollidedIntensity`.
+   #getContinuum is this call with `uncollidedIntensity` = `sourceIntensity` times the table's own
+   transmission.
+
+   \param uncollidedIntensity  Photons at `sourceEnergy` that leave the layer uncollided.
+   \param atomicNumber  Effective atomic number of the layer, including any hydrogen (it is removed
+                        using `fractionAdHydrogen`), e.g. Material::massWeightedAtomicNumber().
+   Other parameters are as for #getContinuum.
+   */
+  void getScatterContinuum( std::vector<float> &answer,
+                            const float sourceEnergy,
+                            const float uncollidedIntensity,
+                            const float atomicNumber,
+                            const float arealDensity,
+                            const float fractionAdHydrogen,
+                            const std::vector<float> &binning,
+                            const float shapeFactor = 0.0f ) const;
 
   /** Direct interface mirroring the GADRAS C function. Returns scatter
    intensities PER UNCOLLIDED LEAKAGE PHOTON on the database's native group
@@ -110,6 +135,22 @@ public:
    Current value (sandia.shieldscatter.db, May 2026): 94 (Pu).
    */
   double maxAtomicNumber() const;
+
+  /** Minimum tabulated atomic number (Z) in the scatter database.
+   `computeShieldScatter`/`getContinuum` evaluate a lighter (non-hydrogen)
+   atomic number at this one, rather than extrapolate.
+   Current value (sandia.shieldscatter.db, May 2026): 6 (C).
+   */
+  double minAtomicNumber() const;
+
+  /** Maximum tabulated hydrogen mass fraction in the scatter database.
+   `computeShieldScatter`/`getContinuum` evaluate a hydrogen-richer shield as
+   the mixture of this hydrogen fraction with the same total (mass-weighted)
+   atomic number, at the areal density holding the same electrons per cm2,
+   rather than extrapolate (which, past this point, grows without bound).
+   Current value (sandia.shieldscatter.db, May 2026): 0.144 (about polyethylene).
+   */
+  double maxHydrogenMassFraction() const;
 
 private:
   // Internal database; defined in the .cpp file.

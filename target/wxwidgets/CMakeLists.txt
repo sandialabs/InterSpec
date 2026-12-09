@@ -6,6 +6,26 @@ endif()
 
 project( wxInterSpec )
 
+if( UNIX AND NOT APPLE )
+  # Linux installs to one self-contained app directory (see the install section below), which in
+  #  the default /usr/local would scatter data/, InterSpec_resources/, etc. across it; so install
+  #  into the build tree unless a prefix was asked for.
+  if( CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT )
+    set( CMAKE_INSTALL_PREFIX "${CMAKE_BINARY_DIR}/install" CACHE PATH "Install prefix" FORCE )
+  endif()
+
+  option( INTERSPEC_LINUX_PACKAGE_LAYOUT
+          "Install with the RPM/DEB layout (opt/InterSpec + usr/share, relative to the prefix) instead of one relocatable app directory"
+          OFF )
+
+  # glibc stays dynamic, and so must its libm and librt: their static archives need glibc's static
+  #  libc.  TRY_TO_STATIC_LINK makes find_library() prefer `.a` files, which distributions that ship
+  #  glibc's static archives (Debian/Ubuntu always do) would then pick for muparserx's
+  #  find_library( M_LIBRARY m ) and InterSpecLib's find_library( RT_LIB rt ); so name them up front.
+  set( M_LIBRARY "m" CACHE STRING "The C math library; linked dynamically, as glibc is" FORCE )
+  set( RT_LIB "rt" CACHE STRING "The POSIX realtime library; linked dynamically, as glibc is" FORCE )
+endif( UNIX AND NOT APPLE )
+
 set( BUILD_AS_WX_WIDGETS_APP ON CACHE BOOL "Set to build wxWidget target" )
 set( TRY_TO_STATIC_LINK ON CACHE BOOL "Lets statically link everything" )
 set( BUILD_AS_LOCAL_SERVER OFF CACHE BOOL "N/A" )
@@ -63,7 +83,8 @@ if( NOT InterSpec_FETCH_DEPENDENCIES )
   # `net` is needed for wxTCPServer/wxTCPClient, which is the backend of
   #  wxWidgets IPC (wxServer/wxClient) on Unix. Without it, single-instance
   #  open-file forwarding silently fails on Linux multilib builds.
-  find_package( wxWidgets REQUIRED core base net webview stc )
+  #  These four are all the app uses (the Windows deps script doesn't build the others).
+  find_package( wxWidgets REQUIRED core base net webview )
 
 #  set(wxBUILD_SHARED OFF CACHE BOOL "")
 #  if(WIN32)
@@ -113,6 +134,12 @@ list(APPEND sources
   InterSpecWebFrame.cpp
   wxMain.cpp
 )
+
+if( USE_BATCH_CLI_TOOLS AND UNIX AND NOT APPLE )
+  # On Linux the one `interspec` executable also runs the batch commands, as the Electron build's
+  #  did (`interspec --batch-peak-fit ...`; see wxMain.cpp), so there is no InterSpec_batch.
+  list( APPEND sources ../batch/BatchMain.h ../batch/BatchMain.cpp )
+endif()
 
 if( APPLE )
   # Bundle data/, InterSpec_resources/, and Wt resources into InterSpec.app at
@@ -173,7 +200,7 @@ if( APPLE )
 endif( APPLE )
 
 
-if( USE_BATCH_CLI_TOOLS )
+if( USE_BATCH_CLI_TOOLS AND (WIN32 OR APPLE) )
   add_subdirectory( ${CMAKE_CURRENT_SOURCE_DIR}/../batch InterSpec_batch )
   add_dependencies( ${PROJECT_NAME} InterSpec_batch )
 
@@ -209,10 +236,10 @@ if( USE_BATCH_CLI_TOOLS )
       BUILD_WITH_INSTALL_RPATH 1
     )
   endif(APPLE)
-endif( USE_BATCH_CLI_TOOLS )
+endif( USE_BATCH_CLI_TOOLS AND (WIN32 OR APPLE) )
 
 if( InterSpec_FETCH_DEPENDENCIES )
-  target_link_libraries(${PROJECT_NAME} PUBLIC wx::core wx::base wx::webview wx::stc ${wxWidgets_LIBRARIES} )
+  target_link_libraries(${PROJECT_NAME} PUBLIC wx::core wx::base wx::net wx::webview ${wxWidgets_LIBRARIES} )
 else( InterSpec_FETCH_DEPENDENCIES )
   # Not sure what wxWidgets_USE_FILE actually buys us 
   include( ${wxWidgets_USE_FILE} )
@@ -233,6 +260,22 @@ endif( InterSpec_FETCH_DEPENDENCIES )
 
 target_link_libraries(${PROJECT_NAME} PUBLIC ${CMAKE_JS_LIB} InterSpecLib )
 set_target_properties(${PROJECT_NAME} PROPERTIES OUTPUT_NAME "InterSpec")
+
+if( UNIX AND NOT APPLE )
+  # InterSpecWebFrame calls GTK directly, to hand window moves to the window manager.
+  find_package( PkgConfig REQUIRED )
+  pkg_check_modules( GTK3 REQUIRED IMPORTED_TARGET gtk+-3.0 )
+  target_link_libraries( ${PROJECT_NAME} PRIVATE PkgConfig::GTK3 )
+
+  # Keep the statically linked libraries' symbols out of the dynamic symbol table, and don't
+  #  record a dependency on shared libraries nothing uses (Fedora's linker doesn't default to it).
+  #  libstdc++ stays a shared library - see target/electron/linux/check_elf_compat.py.
+  target_link_options( ${PROJECT_NAME} PRIVATE "LINKER:--exclude-libs,ALL" "LINKER:--as-needed" )
+
+  # Same executable name, app id and install location as the Electron build had on Linux, so this
+  #  build replaces it (desktop entry, file associations, `interspec` on the PATH).
+  set_target_properties( ${PROJECT_NAME} PROPERTIES OUTPUT_NAME "interspec" )
+endif( UNIX AND NOT APPLE )
 
 # Turn off "note: The practice of declaring the Bind placeholders (_1, _2, ...) in the global namespace is deprecated...."
 # warnings (these come from Wt I think, not our code)
@@ -263,7 +306,7 @@ if( APPLE )
     BUNDLE DESTINATION . COMPONENT Runtime
     RUNTIME DESTINATION bin COMPONENT Runtime
   )
-else( APPLE )
+elseif( WIN32 )
   set( RESOURCE_DEST_DIR "bin/.." )
   
   set(CPACK_BINARY_ZIP ON)
@@ -280,6 +323,44 @@ else( APPLE )
     #  is defined for it.
     install( TARGETS InterSpecLib RUNTIME DESTINATION "bin/.." )
   endif( USE_BATCH_CLI_TOOLS AND WIN32 )
+else()
+  # Linux: everything in one app directory - `interspec` with data/, InterSpec_resources/, etc.
+  #  beside it (it finds them relative to itself), plus a share/ tree with the desktop entry,
+  #  icons, MIME types and AppStream metadata.  The portable layout is the app directory itself
+  #  (the tar.gz and AppImage; install-desktop-integration.sh registers it for the user); the
+  #  package layout puts it at /opt/InterSpec with the share/ tree in /usr/share.
+  if( INTERSPEC_LINUX_PACKAGE_LAYOUT )
+    set( RESOURCE_DEST_DIR "opt/InterSpec" )
+    set( LINUX_SHARE_DEST_DIR "usr/share" )
+    set( INTERSPEC_DESKTOP_EXEC "/opt/InterSpec/interspec" )
+  else()
+    set( RESOURCE_DEST_DIR "." )
+    set( LINUX_SHARE_DEST_DIR "share" )
+    set( INTERSPEC_DESKTOP_EXEC "interspec" )
+  endif()
+
+  install( TARGETS ${PROJECT_NAME} RUNTIME DESTINATION "${RESOURCE_DEST_DIR}" )
+
+  set( LINUX_ASSETS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/linux" )
+  set( ELECTRON_LINUX_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../electron/linux" )
+
+  configure_file( "${LINUX_ASSETS_DIR}/interspec.desktop.in" "${CMAKE_CURRENT_BINARY_DIR}/interspec.desktop" @ONLY )
+  install( FILES "${CMAKE_CURRENT_BINARY_DIR}/interspec.desktop" DESTINATION "${LINUX_SHARE_DEST_DIR}/applications" )
+
+  foreach( ICON_SIZE 16 32 48 64 128 256 512 )
+    install( FILES "${ELECTRON_LINUX_DIR}/icons/${ICON_SIZE}x${ICON_SIZE}.png"
+             DESTINATION "${LINUX_SHARE_DEST_DIR}/icons/hicolor/${ICON_SIZE}x${ICON_SIZE}/apps"
+             RENAME "interspec.png" )
+  endforeach()
+
+  install( FILES "${ELECTRON_LINUX_DIR}/gov.sandia.InterSpec.xml" DESTINATION "${LINUX_SHARE_DEST_DIR}/mime/packages" )
+  install( FILES "${ELECTRON_LINUX_DIR}/gov.sandia.InterSpec.metainfo.xml" DESTINATION "${LINUX_SHARE_DEST_DIR}/metainfo" )
+
+  if( NOT INTERSPEC_LINUX_PACKAGE_LAYOUT )
+    install( PROGRAMS "${LINUX_ASSETS_DIR}/install-desktop-integration.sh"
+                      "${LINUX_ASSETS_DIR}/uninstall-desktop-integration.sh"
+             DESTINATION "${RESOURCE_DEST_DIR}" )
+  endif()
 endif( APPLE )
 
 
@@ -331,12 +412,16 @@ install(
 #
 # This has to run after those subprojects install, which it does: CMake emits install rules in
 #  the order the commands appear, and the add_subdirectory() calls are far above this point.
+#
+# Not done on Linux, where the prefix may well be shared (e.g. a system-packages build installed to
+#  ~/.local); nothing else installs there anyway since VoigtDistribution only declares its install
+#  rules when it is the top-level project.
 if( APPLE )
   # `bin` is a real destination on macOS (see the RUNTIME DESTINATION above), so leave it alone.
   install( CODE [[
     file( REMOVE_RECURSE "${CMAKE_INSTALL_PREFIX}/include" "${CMAKE_INSTALL_PREFIX}/lib" )
   ]] )
-else( APPLE )
+elseif( WIN32 )
   install( CODE [[
     file( REMOVE_RECURSE "${CMAKE_INSTALL_PREFIX}/include"
                          "${CMAKE_INSTALL_PREFIX}/lib"
@@ -355,6 +440,10 @@ set(CPACK_PACKAGE_VERSION "${INTERSPEC_VERSION}")
 #set(CPACK_PACKAGE_VERSION_PATCH "0")
 #CPACK_INSTALL_PREFIX
 #set(CPACK_PACKAGE_INSTALL_DIRECTORY "release_builds/InterSpec-${CMAKE_SYSTEM_NAME}-x64")
+
+if( UNIX AND NOT APPLE )
+  include( "${CMAKE_CURRENT_SOURCE_DIR}/linux/LinuxPackaging.cmake" )
+endif()
 
 
 include(CPack)

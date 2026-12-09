@@ -305,7 +305,9 @@ T peaks_too_close_punishment( const T &reldist, const double punishment_factor )
 
 
 /** Fits a peak following a user click (or the automated peak search using the same
- entry point).
+ entry point), together with `coFitPeaks` (all sharing one continuum), over
+ [roiLowerEnergy, roiUpperEnergy] with a `continuum_type` continuum - the caller's choice (see
+ `PeakRoiPolicy`); a co-fit ROI whose continuum has fixed parameters keeps their values.
 
  If `cancel_flag` is non-null and `*cancel_flag == true`, the Ceres minimizer aborts
  at its next iteration callback (returning empty results).  Used so the automated
@@ -318,6 +320,7 @@ void fit_peak_for_user_click_LM( std::vector< std::shared_ptr<const PeakDef> > &
                                 const double area0,
                                 const float roiLowerEnergy,
                                 const float roiUpperEnergy,
+                                const PeakContinuum::OffsetType continuum_type,
                                 const std::shared_ptr<const PeakFitDetPrefs> &fitPrefs,
                                 const std::shared_ptr<const DetectorPeakResponse> &drf,
                                 std::shared_ptr<const std::atomic<bool>> cancel_flag = nullptr );

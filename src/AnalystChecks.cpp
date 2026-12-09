@@ -46,6 +46,7 @@
 #include "InterSpec/PeakFitLM.h"
 #include "InterSpec/PeakFitUtils.h"
 #include "InterSpec/PeakModel.h"
+#include "InterSpec/PeakRoiPolicy.h"
 #include "InterSpec/ColorTheme.h"
 #include "InterSpec/PeakFitDetPrefs.h"
 #include "InterSpec/PhysicalUnits.h"
@@ -1158,9 +1159,11 @@ namespace AnalystChecks
    `setup` (for bounds not given) to include ROIs being combined.
 
    An existing ROI is combined with the new one (its peaks fit together with the requested ones) if:
-   - no ROI bounds were given, and a requested peak is close to one of its peaks, or the ROI the
-     data suggests for the requested peaks overlaps it substantially - the same criteria as when a
-     user double-clicks to add a peak near an existing one (see `combine_peaks_to_roi(...)`).
+   - no ROI bounds were given, and a requested peak is near enough to share its continuum (by the ROI
+     policy shared with every peak fit, `policy`; see `PeakRoiPolicy::should_join`), or it has a peak
+     inside the new ROI.  With the legacy ROI rules (`policy` null): a requested peak is close to one
+     of its peaks, or the ROI the data suggests for the requested peaks overlaps it substantially - the
+     criteria a double-click used (see `combine_peaks_to_roi(...)`).
    - ROI bounds were given, and at least half the existing ROI is inside them, or all its peaks are.
    An existing ROI that overlaps the new ROI, but isn't combined, is left as-is if none of its peaks
    are inside the new ROI (the ROIs just share an edge); otherwise it's an error, as what is wanted
@@ -1171,7 +1174,8 @@ namespace AnalystChecks
    Throws with a message intended for the LLM to act on.
    */
   void resolve_existing_rois( ExplicitRoiSetup &setup, const deque<shared_ptr<const PeakDef>> &existing,
-                              const bool lower_given, const bool upper_given, const bool isHPGe )
+                              const bool lower_given, const bool upper_given, const bool isHPGe,
+                              const PeakRoiPolicy *policy, const vector<PeakRoiPolicy::Line> &request_lines )
   {
     setup.cofit_peaks.clear();
     setup.replaced_peaks.clear();
@@ -1216,9 +1220,15 @@ namespace AnalystChecks
         if( lower_given && upper_given )
         {
           do_combine = (num_inside( roi ) == roi.size()) || (overlap >= 0.5*(range.second - range.first));
+        }else if( policy )
+        {
+          do_combine = policy->should_join( request_lines, roi );
+
+          // A ROI with a peak inside the new ROI must be combined
+          do_combine |= (num_inside( roi ) > 0);
         }else
         {
-          // The double-click criteria (`combine_peaks_to_roi(...)`): near in sigma, or the ROIs
+          // The legacy double-click criteria (`combine_peaks_to_roi(...)`): near in sigma, or the ROIs
           //  overlap by enough of the new ROI.
           const double overlap_frac = overlap / (setup.roi_upper - setup.roi_lower);
           for( const shared_ptr<const PeakDef> &p : roi )
@@ -1458,12 +1468,34 @@ namespace AnalystChecks
         throw runtime_error( "The External continuumType can not be used when adding a peak." );
     }//if( request.continuumType )
 
-    // ROI bounds not given: the ROI limit found from the data for the outer peaks (like for a
-    //  single peak ROI), but at least 1.5 FWHM past them; this is then widened to include any
-    //  existing ROIs combined with it.
+    // The ROI policy shared with every other peak fit (see PeakRoiPolicy), unless the spectrum's
+    //  peak-fit preferences ask for the rules used before it.
+    std::unique_ptr<PeakRoiPolicy> policy;
+    vector<PeakRoiPolicy::Line> request_lines;
+    if( !PeakFitDetPrefs::legacy_roi_rules( setup.fitPrefs ) )
+    {
+      policy = std::make_unique<PeakRoiPolicy>( data, setup.fitPrefs, setup.drf, setup.energies.front(), setup.fwhms.front() );
+      vector<shared_ptr<const PeakDef>> obstacles( begin(*meas_peaks), end(*meas_peaks) );
+      if( auto_peaks )
+        obstacles.insert( end(obstacles), begin(*auto_peaks), end(*auto_peaks) );
+      policy->set_obstacles( obstacles );
+      for( const double energy : setup.energies )
+        request_lines.push_back( policy->line_at( energy ) );
+    }//if( use the shared ROI policy )
+
+    // ROI bounds not given: the policy's ROI for the requested peaks - with the legacy rules, the ROI
+    //  limit found from the data for the outer peaks (like for a single peak ROI), but at least 1.5
+    //  FWHM past them; this is then widened to include any existing ROIs combined with it.
     setup.roi_lower = request.lowerEnergy.value_or( 0.0 );
     setup.roi_upper = request.upperEnergy.value_or( 0.0 );
-    if( !request.lowerEnergy.has_value() )
+    PeakRoiPolicy::RoiChoice policy_roi;
+    if( policy && (!request.lowerEnergy.has_value() || !request.upperEnergy.has_value()) )
+      policy_roi = policy->choose_new_roi( request_lines );
+
+    if( !request.lowerEnergy.has_value() && policy_roi.valid )
+    {
+      setup.roi_lower = policy_roi.lower;
+    }else if( !request.lowerEnergy.has_value() )
     {
       const PeakDef low_peak( setup.energies.front(), setup.fwhms.front() / PhysicalUnits::fwhm_nsigma, 100.0 );
       double lower = 0.0, upper = 0.0;
@@ -1471,7 +1503,10 @@ namespace AnalystChecks
       setup.roi_lower = std::min( lower, setup.energies.front() - 1.5*setup.fwhms.front() );
     }
 
-    if( !request.upperEnergy.has_value() )
+    if( !request.upperEnergy.has_value() && policy_roi.valid )
+    {
+      setup.roi_upper = policy_roi.upper;
+    }else if( !request.upperEnergy.has_value() )
     {
       const PeakDef high_peak( setup.energies.back(), setup.fwhms.back() / PhysicalUnits::fwhm_nsigma, 100.0 );
       double lower = 0.0, upper = 0.0;
@@ -1493,7 +1528,61 @@ namespace AnalystChecks
                              + " to " + kev_str(setup.roi_upper) + "); each energy must be within roiLowerEnergy and roiUpperEnergy." );
     }
 
-    resolve_existing_rois( setup, *meas_peaks, request.lowerEnergy.has_value(), request.upperEnergy.has_value(), isHPGe );
+    resolve_existing_rois( setup, *meas_peaks, request.lowerEnergy.has_value(), request.upperEnergy.has_value(), isHPGe,
+                           policy.get(), request_lines );
+
+    // With the policy, bounds not given are re-chosen for all the ROI's lines, kept clear of the ROIs not
+    //  combined, and never inside a combined ROI's range.
+    if( policy && (!request.lowerEnergy.has_value() || !request.upperEnergy.has_value()) )
+    {
+      vector<PeakRoiPolicy::Line> lines = request_lines;
+      const vector<PeakRoiPolicy::Line> cofit_lines = PeakRoiPolicy::lines_for( setup.cofit_peaks );
+      lines.insert( end(lines), begin(cofit_lines), end(cofit_lines) );
+
+      double lines_lo = std::numeric_limits<double>::infinity(), lines_hi = -lines_lo;
+      for( const PeakRoiPolicy::Line &line : lines )
+      {
+        lines_lo = std::min( lines_lo, line.energy );
+        lines_hi = std::max( lines_hi, line.energy );
+      }
+
+      double combined_lo = std::numeric_limits<double>::infinity(), combined_hi = -combined_lo;
+      double lower_limit = -std::numeric_limits<double>::infinity();
+      double upper_limit = std::numeric_limits<double>::infinity();
+      for( const vector<shared_ptr<const PeakDef>> &roi : peaks_by_roi( *meas_peaks ) )
+      {
+        bool combined = false;
+        double roi_lo = std::numeric_limits<double>::infinity(), roi_hi = -roi_lo;
+        for( const shared_ptr<const PeakDef> &p : roi )
+        {
+          combined |= (std::find( begin(setup.cofit_peaks), end(setup.cofit_peaks), p ) != end(setup.cofit_peaks))
+                      || (std::find( begin(setup.replaced_peaks), end(setup.replaced_peaks), p ) != end(setup.replaced_peaks));
+          roi_lo = std::min( roi_lo, p->lowerX() );
+          roi_hi = std::max( roi_hi, p->upperX() );
+        }
+
+        if( combined )
+        {
+          combined_lo = std::min( combined_lo, roi_lo );
+          combined_hi = std::max( combined_hi, roi_hi );
+        }else if( roi_hi <= lines_lo )
+        {
+          lower_limit = std::max( lower_limit, roi_hi );
+        }else if( roi_lo >= lines_hi )
+        {
+          upper_limit = std::min( upper_limit, roi_lo );
+        }
+      }//for( loop over existing ROIs )
+
+      const PeakRoiPolicy::RoiChoice choice = policy->choose_new_roi( lines, lower_limit, upper_limit );
+      if( choice.valid )
+      {
+        if( !request.lowerEnergy.has_value() )
+          setup.roi_lower = std::min( choice.lower, combined_lo );
+        if( !request.upperEnergy.has_value() )
+          setup.roi_upper = std::max( choice.upper, combined_hi );
+      }
+    }//if( re-choose the bounds not given, for all the lines )
 
     // Defaulted bounds stay within the spectrum
     if( !request.lowerEnergy.has_value() )
@@ -1505,10 +1594,30 @@ namespace AnalystChecks
       throw runtime_error( "The ROI (" + kev_str(setup.roi_lower) + " to " + kev_str(setup.roi_upper)
                            + ") extends past the spectrum energy range (" + kev_str(spec_lower) + " to " + kev_str(spec_upper) + ")." );
 
-    // Without a requested continuum: the default for the number of peaks, or a combined ROI's
-    //  continuum if it is a higher order (as `fit_peak_for_user_click_LM(...)` does)
+    // Without a requested continuum: the policy's for the ROI and its lines; with the legacy rules, the
+    //  default for the number of peaks, or a combined ROI's continuum if it is a higher order (as
+    //  `fit_peak_for_user_click_LM(...)` was given)
     const size_t num_roi_peaks = npeaks + setup.cofit_peaks.size();
-    if( !request.continuumType.has_value() )
+    if( !request.continuumType.has_value() && policy )
+    {
+      vector<PeakRoiPolicy::Line> lines = request_lines;
+      const vector<PeakRoiPolicy::Line> cofit_lines = PeakRoiPolicy::lines_for( setup.cofit_peaks );
+      lines.insert( end(lines), begin(cofit_lines), end(cofit_lines) );
+      setup.continuum_type = policy->choose_continuum( setup.roi_lower, setup.roi_upper, lines );
+
+      // A combined ROI whose continuum the user fixed keeps its type (as for a double-click).
+      for( const vector<shared_ptr<const PeakDef>> *peaks : { &setup.cofit_peaks, &setup.replaced_peaks } )
+      {
+        for( const shared_ptr<const PeakDef> &p : *peaks )
+        {
+          const shared_ptr<const PeakContinuum> cont = p->continuum();
+          const vector<bool> fit_for = cont->fitForParameter();
+          const bool any_fixed = std::find( begin(fit_for), end(fit_for), false ) != end(fit_for);
+          if( any_fixed && (cont->type() != PeakContinuum::OffsetType::External) )
+            setup.continuum_type = cont->type();
+        }
+      }//for( combined and replaced peaks )
+    }else if( !request.continuumType.has_value() )
     {
       setup.continuum_type = (num_roi_peaks < (isHPGe ? 3 : 2)) ? PeakContinuum::OffsetType::Linear
                                                                 : PeakContinuum::OffsetType::Quadratic;
@@ -2146,7 +2255,7 @@ namespace AnalystChecks
       auto bg_setup = make_shared<ExplicitRoiSetup>( *setup );
       bg_setup->data = make_shared<SpecUtils::Measurement>( *setup->data );
 
-      server->ioService().boost::asio::io_service::post( [=](){
+      boost::asio::post( server->ioService(), [=](){
         const shared_ptr<ExplicitRoiFitResult> fit = make_shared<ExplicitRoiFitResult>();
         const shared_ptr<string> bg_error = make_shared<string>();
         try
@@ -2265,7 +2374,7 @@ namespace AnalystChecks
       shared_ptr<string> bg_error = make_shared<string>();
 
       // Stage B (background thread): run the expensive peak search
-      server->ioService().boost::asio::io_service::post( std::bind( [=](){
+      boost::asio::post( server->ioService(), std::bind( [=](){
         try
         {
           double pixelPerKev = -1.0; // Triggers "automed" peak fit
@@ -3206,7 +3315,7 @@ namespace AnalystChecks
       shared_ptr<FitPeaksForNuclides::PeakFitResult> fit_result
         = make_shared<FitPeaksForNuclides::PeakFitResult>();
 
-      server->ioService().boost::asio::io_service::post( std::bind( [=](){
+      boost::asio::post( server->ioService(), std::bind( [=](){
         fit_result->status = RelActCalcAuto::RelActAutoSolution::Status::Success;
         fit_result->error_message.clear();
 

@@ -78,7 +78,10 @@ cmake --version | head -n 1
 
 # The dependency build applies patches with `git apply` and clones Eigen/Ceres; git wants to be
 #  told the (runner-owned) source tree is safe to read from as root.
-git config --global --add safe.directory "${InterSpecCodePath}" || true
+#  (Added once, so a run outside a container doesn't grow ~/.gitconfig.)
+if ! git config --global --get-all safe.directory 2> /dev/null | grep -qxF "${InterSpecCodePath}"; then
+  git config --global --add safe.directory "${InterSpecCodePath}" || true
+fi
 GIT_HASH=$(git -C "${InterSpecCodePath}" rev-parse HEAD 2>/dev/null || echo "unknown")
 
 
@@ -179,6 +182,12 @@ else
   echo "Wt's sqlite3 is bundled into libwtdbosqlite3.a (${_sqlite_syms} sqlite3_open* symbols) - good."
 fi
 
+# With BUILD_WXWIDGETS=1 (the wxWidgets desktop app's prefix; target/wxwidgets/linux) wx must be there too.
+if [ "${BUILD_WXWIDGETS:-0}" = "1" ] && [ ! -x "${DepsPrefix}/bin/wx-config" ]; then
+  echo "Error: BUILD_WXWIDGETS=1, but ${DepsPrefix}/bin/wx-config is missing."
+  exit 1
+fi
+
 # The sentinel is both a "this prefix is complete" flag and a provenance record.  build_app.yml
 #  prints it on every run - including cache hits - so "which prefix am I linking against?" is
 #  answerable from the run log rather than by inference.
@@ -189,6 +198,7 @@ fi
   echo "arch=$(uname -m)"
   echo "cc=$(cc --version | head -n 1)"
   echo "cmake=$(cmake --version | head -n 1)"
+  echo "build_wxwidgets=${BUILD_WXWIDGETS:-0}"
   echo "dep_script_sha256=$(sha256sum "${InterSpecCodePath}/target/dep_build/dep_build_linux.sh" | awk '{print $1}')"
   # A digest over every patch dep_build_linux.sh applies, rather than one named patch: Wt 4 needs
   #  no source patching, so the file this used to hash no longer exists, and the set of patches is

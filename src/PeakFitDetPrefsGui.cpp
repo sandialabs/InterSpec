@@ -25,6 +25,7 @@
 
 #include <memory>
 #include <cassert>
+#include <iostream>
 
 #include <Wt/WText.h>
 #include <Wt/WImage.h>
@@ -44,6 +45,7 @@
 #include "InterSpec/SkewParamsGrid.h"
 #include "InterSpec/PeakFitDetPrefs.h"
 #include "InterSpec/UndoRedoManager.h"
+#include "InterSpec/UserPreferences.h"
 #include "InterSpec/PeakFitDetPrefsGui.h"
 #include "InterSpec/DetectorPeakResponse.h"
 
@@ -105,6 +107,9 @@ PeakFitDetPrefsGui::PeakFitDetPrefsGui( InterSpec *viewer, const bool compactMod
     m_skewTypeCombo( nullptr ),
     m_skewParamsGrid( nullptr ),
     m_roiIndepCb( nullptr ),
+#if( ALLOW_USE_LEGACY_ROI_CONTINUUM_RULES )
+    m_legacyRoiCb( nullptr ),
+#endif
     m_fitSkewLink( nullptr ),
     m_sourceLabel( nullptr ),
     m_pendingFwhmMethod( PeakFitDetPrefs::FwhmMethod::Normal )
@@ -328,6 +333,19 @@ void PeakFitDetPrefsGui::init()
   m_fitSkewLink->addStyleClass( "PfdpgFitSkewLink");
   m_fitSkewLink->setHidden( true);
   m_fitSkewLink->clicked().connect( this, &PeakFitDetPrefsGui::showFitSkewDialog);
+
+#if( ALLOW_USE_LEGACY_ROI_CONTINUUM_RULES )
+  // Use the pre-PeakRoiPolicy ROI extent / join / continuum rules for clicked and searched peaks
+  //  (its own row, as the skew row above is hidden when there is no skew)
+  //  - not shown in Make DRF, as a DRF never carries this setting.
+  WContainerWidget *legacyRow = contentDiv->addNew<WContainerWidget>();
+  legacyRow->addStyleClass( "PfdpgCheckRow" );
+  legacyRow->setHidden( !m_compactMode );
+  m_legacyRoiCb = legacyRow->addNew<WCheckBox>( WString::tr( "pfdpg-legacy-roi-rules" ));
+  m_legacyRoiCb->setToolTip( WString::tr( "pfdpg-tt-legacy-roi-rules" ) );
+  m_legacyRoiCb->setChecked( false );
+  m_legacyRoiCb->changed().connect( this, &PeakFitDetPrefsGui::userChangedLegacyRoiRules );
+#endif
 
   // Source label
   m_sourceLabel = contentDiv->addNew<WText>();
@@ -650,6 +668,10 @@ void PeakFitDetPrefsGui::userChangedValue()
 
   newPrefs->m_roi_independent_skew = m_roiIndepCb->isChecked();
 
+#if( ALLOW_USE_LEGACY_ROI_CONTINUUM_RULES )
+  newPrefs->m_legacy_roi_rules = m_legacyRoiCb->isChecked();
+#endif
+
   // When ROI-independent, fixed skew values don't apply — clear them
   if( newPrefs->m_roi_independent_skew )
   {
@@ -713,6 +735,64 @@ void PeakFitDetPrefsGui::userChangedValue()
 }//void userChangedValue()
 
 
+#if( ALLOW_USE_LEGACY_ROI_CONTINUUM_RULES )
+void PeakFitDetPrefsGui::userChangedLegacyRoiRules()
+{
+  if( m_programmaticUpdate )
+    return;
+
+  // Newly loaded spectra follow the user's last choice
+  const auto set_legacy_pref = []( const bool legacy, InterSpec *viewer ){
+    try
+    {
+      UserPreferences::setPreferenceValue( "LegacyRoiRules", legacy, viewer );
+    }catch( std::exception &e )
+    {
+      cerr << "Failed to set LegacyRoiRules preference: " << e.what() << endl;
+    }
+  };
+
+  const bool legacy = m_legacyRoiCb->isChecked();
+  set_legacy_pref( legacy, m_viewer );
+
+  const shared_ptr<SpecMeas> meas = m_viewer
+    ? m_viewer->measurment( SpecUtils::SpectrumType::Foreground )
+    : nullptr;
+  if( !meas )
+    return;
+
+  // Only the flag changes: the prefs keep their source (so they still follow a DRF change), and as
+  //  the peak shape is unchanged, no other tool is told (e.g., Isotopics by nuclides doesnt re-run).
+  const shared_ptr<const PeakFitDetPrefs> oldPrefs = meas->peakFitDetPrefs();
+  const shared_ptr<PeakFitDetPrefs> newPrefs = oldPrefs ? make_shared<PeakFitDetPrefs>( *oldPrefs )
+                                                        : make_shared<PeakFitDetPrefs>();
+  newPrefs->m_legacy_roi_rules = legacy;
+  meas->setPeakFitDetPrefs( newPrefs );
+
+  UndoRedoManager *undoManager = m_viewer->undoRedoManager();
+  if( undoManager && undoManager->canAddUndoRedoNow() )
+  {
+    const weak_ptr<SpecMeas> weakMeas = meas;
+    const auto apply = [weakMeas, set_legacy_pref]( const shared_ptr<const PeakFitDetPrefs> &prefs,
+                                                    const bool legacy ){
+      InterSpec *viewer = InterSpec::instance();
+      set_legacy_pref( legacy, viewer );
+      const shared_ptr<SpecMeas> m = weakMeas.lock();
+      if( m )
+        m->setPeakFitDetPrefs( prefs );
+      if( viewer )
+        viewer->peakFitDetPrefsChanged().emit();  // updates this widget
+    };
+
+    const shared_ptr<const PeakFitDetPrefs> redoPrefs = newPrefs;
+    undoManager->addUndoRedoStep( [apply, oldPrefs, legacy](){ apply( oldPrefs, !legacy ); },
+                                  [apply, redoPrefs, legacy](){ apply( redoPrefs, legacy ); },
+                                  WString::tr( "pfdpg-legacy-roi-rules" ).toUTF8() );
+  }//if( undoManager )
+}//void userChangedLegacyRoiRules()
+#endif
+
+
 void PeakFitDetPrefsGui::handlePrefsChanged()
 {
   // Our own controls already show a change the user just made here
@@ -735,6 +815,9 @@ void PeakFitDetPrefsGui::updateFromSpecMeas()
     m_detTypeCombo->setCurrentIndex( det_type_to_index( PeakFitUtils::CoarseResolutionType::Unknown ) );
     m_fwhmMethodCombo->setCurrentIndex( 0); // Normal
     m_skewTypeCombo->setCurrentIndex( 0); // NoSkew
+#if( ALLOW_USE_LEGACY_ROI_CONTINUUM_RULES )
+    m_legacyRoiCb->setChecked( false );
+#endif
     updateSkewParamRows();
     m_sourceLabel->setText( "");
     m_programmaticUpdate = false;
@@ -750,6 +833,9 @@ void PeakFitDetPrefsGui::updateFromSpecMeas()
     m_detTypeCombo->setCurrentIndex( det_type_to_index( PeakFitUtils::CoarseResolutionType::Unknown ) );
     m_fwhmMethodCombo->setCurrentIndex( 0);
     m_skewTypeCombo->setCurrentIndex( 0);
+#if( ALLOW_USE_LEGACY_ROI_CONTINUUM_RULES )
+    m_legacyRoiCb->setChecked( false );
+#endif
     updateSkewParamRows();
     m_sourceLabel->setText( WString::tr( "pfdpg-source-label" )
                            + WString::tr( "pfdpg-src-default" ));
@@ -789,6 +875,10 @@ void PeakFitDetPrefsGui::updateFromSpecMeas()
   // Set ROI-independent skew checkbox
   m_roiIndepCb->setChecked( prefs->m_roi_independent_skew);
 
+#if( ALLOW_USE_LEGACY_ROI_CONTINUUM_RULES )
+  m_legacyRoiCb->setChecked( prefs->m_legacy_roi_rules );
+#endif
+
   // Rebuild skew param rows and update checkbox/params visibility
   updateSkewParamRows();
 
@@ -819,6 +909,9 @@ void PeakFitDetPrefsGui::setControlsEnabled( const bool enabled )
   m_fwhmMethodCombo->setEnabled( enabled);
   m_skewTypeCombo->setEnabled( enabled);
   m_roiIndepCb->setEnabled( enabled);
+#if( ALLOW_USE_LEGACY_ROI_CONTINUUM_RULES )
+  m_legacyRoiCb->setEnabled( enabled );
+#endif
 
   m_skewParamsGrid->setEditable( enabled );
 }//void setControlsEnabled( bool )

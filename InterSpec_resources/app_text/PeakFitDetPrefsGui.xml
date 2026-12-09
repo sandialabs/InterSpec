@@ -13,6 +13,8 @@
   <message id="pfdpg-skew-type-label">Skew Type</message>
   <message id="pfdpg-skew-params-label">Skew Params</message>
   <message id="pfdpg-roi-indep-skew">ROI-indep. skew</message>
+  <message id="pfdpg-legacy-roi-rules">Legacy ROI rules</message>
+  <message id="pfdpg-tt-legacy-roi-rules">Use the ROI extent, ROI joining, and continuum-type rules InterSpec used before they were shared with "Fit peaks for sources", for peaks you click, search for, or add.</message>
   <message id="pfdpg-source-label">Source: </message>
 
   <!-- Detector type combo box items -->

@@ -7,7 +7,7 @@
          the @media breakpoint use the real width instead of a default ~980px layout viewport (which
          made everything overflow when shown in the narrow phone calc-log dialog). -->
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>{{ Filename }} Results</title>
+    <title>{{ htmlEscape(Filename) }} Results</title>
 
     
     <!-- <script src="https://d3js.org/d3.v3.min.js"></script> -->
@@ -132,7 +132,7 @@
 
 <body>
   <h1 class="title">
-  Results for {{ Filename }}
+  Results for {{ htmlEscape(Filename) }}
   </h1>
 
 
@@ -149,7 +149,7 @@
   <div id="warnings" style="width: 90vw; margin-left: auto; margin-right: auto; margin-bottom: 20px; color: orange; border: solid 1px orange;">
 ## for warning in Warnings
     <div style="width: 90%; margin-left: auto; margin-right: auto; margin-bottom: 5px; margin-bottom: 5px; border: solid 1px grey; padding: 3px;">
-      {{ warning }}
+      {{ htmlEscape(warning) }}
     </div>
 ## endfor
   </div>
@@ -234,24 +234,24 @@
             {% if existsIn(foreground,"SpectrumTitle") %}
             <tr>
                 <th>Title:</th>
-                <td colspan="3"> {{ foreground.SpectrumTitle }} </td>
+                <td colspan="3"> {{ htmlEscape(foreground.SpectrumTitle) }} </td>
             </tr>
             {% endif %}
 
             <tr>
                 <th>Manufacturer:</th>
-                <td> {% if existsIn(foreground,"Manufacturer") %} {{ foreground.Manufacturer }} {% else %} -- {% endif %} </td>
+                <td> {% if existsIn(foreground,"Manufacturer") %} {{ htmlEscape(foreground.Manufacturer) }} {% else %} -- {% endif %} </td>
 
                 <th>Det. Type:</th>
                 <td> {% if existsIn(foreground,"DetectorType") %} {{ foreground.DetectorType }} {% else %} -- {% endif %} </td>
 
                 <th>Inst. Model:</th>
-                <td> {% if existsIn(foreground,"InstrumentModel") %} {{ foreground.InstrumentModel }} {% else %} -- {% endif %} </td>
+                <td> {% if existsIn(foreground,"InstrumentModel") %} {{ htmlEscape(foreground.InstrumentModel) }} {% else %} -- {% endif %} </td>
             </tr>
             
             <tr>
                 <th>Serial Number:</th>
-                <td> {% if existsIn(foreground,"SerialNumber") %} {{ foreground.SerialNumber }} {% else %} -- {% endif %} </td>
+                <td> {% if existsIn(foreground,"SerialNumber") %} {{ htmlEscape(foreground.SerialNumber) }} {% else %} -- {% endif %} </td>
                 {% if foreground.HasGps %}
                 <th>lat/lon:</th>
                 <td colspan="2"> <a target="_blank" rel="noopener noreferrer" href="https://maps.google.com/?q={{ printFixed(foreground.Latitude,7) }},{{ printFixed(foreground.Longitude,7) }}">{{ printFixed(foreground.Latitude,7) }},{{ printFixed(foreground.Longitude,7) }}</a> </td>
@@ -260,7 +260,7 @@
             {% if foreground.HasInstrumentRid %}
             <tr> 
                 <th>Inst. RID:</th>
-                <td colspan="3"> {{ foreground.InstrumentRidSummary }} </td>
+                <td colspan="3"> {{ htmlEscape(foreground.InstrumentRidSummary) }} </td>
             </tr>
             {% endif %}
         </table>
@@ -316,7 +316,7 @@
             {% if existsIn(background,"SpectrumTitle") %}
             <tr>
                 <th>Title:</th>
-                <td colspan="3"> {{ background.SpectrumTitle }} </td>
+                <td colspan="3"> {{ htmlEscape(background.SpectrumTitle) }} </td>
             </tr>
             {% endif %}
 
@@ -334,7 +334,7 @@
         <table class="InfoTable">
             <tr>
                 <th>Name:</th>
-                <td>{{ Detector.Name }}</td>
+                <td>{{ htmlEscape(Detector.Name) }}</td>
                 {% if Detector.Radius_cm > 0.0 %}
                     <th>Radius:</th>
                     <td>{{ printFixed(Detector.Radius_cm,1) }}</td>
@@ -480,7 +480,7 @@ Activities back-decayed to {% if BackDecay.RefTimeIsValid %}{{ BackDecay.RefTime
 {% if BackDecay.HasWarnings %}
 <ul>
 ## for warning in BackDecay.Warnings
-  <li>{{ warning }}</li>
+  <li>{{ htmlEscape(warning) }}</li>
 ## endfor
 </ul>
 {% endif %}
@@ -989,8 +989,8 @@ Contributions to peaks from fit model:
 {% if existsIn(Shieldings,"Shields") %}
 ##for shield in Shieldings.Shields
 {% if shield.FitAnyMassFraction %}
-<div class="mass_frac_{{ shield.Name }}" style="margin-top: 15px">
-Mass fractions for {{ shield.Name }}:
+<div class="mass_frac_{{ htmlEscape(shield.Name) }}" style="margin-top: 15px">
+Mass fractions for {{ htmlEscape(shield.Name) }}:
 <table class="InfoTable">
   <thead><tr><th>Nuclide</th><th>Mass Fraction</th><th>Fit Mass Frac?</th><th>Mass Fraction Uncert</th><th>Activity</th><th>ActivityUncert</th></tr></thead>
   <tbody>
@@ -1054,7 +1054,7 @@ Shielding:
       <td></td>
 {% endfor %}
 {% else %}
-      <td>{{ shield.Name }}</td>
+      <td>{{ htmlEscape(shield.Name) }}</td>
       <td class="Wrap">{% if existsIn(shield,"CompositionStr") %}{{ shield.CompositionStr }}{% endif %}</td>
       <td>{{ shield.DensityStr }}</td>
 {% for dimNum in range(Shieldings.NumDimensions) %}
@@ -1076,7 +1076,7 @@ Shielding:
       <th>Energy (keV)</th>
       <th>Nuclide</th>
 {% for shield in Shieldings.Shields %}
-      <th>{% if shield.IsGeneric %}Generic{% else %}{{ shield.Name }}{% endif %}</th>
+      <th>{% if shield.IsGeneric %}Generic{% else %}{{ htmlEscape(shield.Name) }}{% endif %}</th>
 {% endfor %}
     </tr>
   </thead>

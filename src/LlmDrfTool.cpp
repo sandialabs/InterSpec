@@ -245,7 +245,7 @@ namespace
 
         Wt::WServer * const server = Wt::WServer::instance();
         if( server )
-          server->ioService().boost::asio::io_service::post( answer );
+          boost::asio::post( server->ioService(), answer );
         else
           answer();
       }//if( a peak shape fit is owed an answer )
@@ -277,7 +277,7 @@ namespace
 
         Wt::WServer * const server = Wt::WServer::instance();
         if( server )
-          server->ioService().boost::asio::io_service::post( answer );
+          boost::asio::post( server->ioService(), answer );
         else
           answer();
       }//if( calls are waiting )
@@ -4092,7 +4092,7 @@ static void mc_start( WorkspaceHolder &holder, const json &params )
 #else
   try
   {
-    server->ioService().boost::asio::io_service::post( [shared_job, session_id, run_id, run_slot]() mutable {
+    boost::asio::post( server->ioService(), [shared_job, session_id, run_id, run_slot]() mutable {
       try
       {
         const shared_ptr<const McOutcome> outcome = make_shared<const McOutcome>( run_mc_job( *shared_job ) );
@@ -4614,7 +4614,7 @@ static void executeFitPeakShape( const nlohmann::json &params, InterSpec *inters
 
     try
     {
-      server->ioService().boost::asio::io_service::post( [job, cancel, session_id, only_source_rois, options](){
+      boost::asio::post( server->ioService(), [job, cancel, session_id, only_source_rois, options](){
         const shared_ptr<MakeDrfCalc::SkewFit> fit = make_shared<MakeDrfCalc::SkewFit>();
         try
         {

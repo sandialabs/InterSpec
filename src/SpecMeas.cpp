@@ -25,6 +25,7 @@
 
 #include <deque>
 #include <cmath>
+#include <cctype>
 #include <memory>
 #include <string>
 #include <vector>
@@ -735,7 +736,7 @@ void SpecMeas::save2012N42FileInClientThread( std::shared_ptr<SpecMeas> info,
   {
     // Qualified call bypasses WIOService::post()'s internal strand (which would
     // otherwise serialize all background work).  See WIOService::schedule().
-    server->ioService().boost::asio::io_service::post( worker );
+    boost::asio::post( server->ioService(), worker );
   }else
   {
     //Probably wont ever get here - but just incase
@@ -3310,6 +3311,131 @@ map<string,string> SpecMeas::summed_detectors( const SpecUtils::SpecFile &file )
   
   return answer;
 }//map<string,string> summed_detectors( const SpecUtils::SpecFile &file )
+
+
+namespace
+{
+  /** The length, in bytes, of the Unicode space or invisible character (no-break or wide space, zero-width
+   character, byte order mark, ...) that starts at `pos` of UTF-8 `s`, or 0 if there isn't one there.
+   */
+  size_t invisible_char_len( const std::string &s, const size_t pos )
+  {
+    const auto byte = [&s]( const size_t i ) -> unsigned {
+      return (i < s.size()) ? static_cast<unsigned char>( s[i] ) : 0u;
+    };
+    const unsigned b0 = byte( pos ), b1 = byte( pos + 1 ), b2 = byte( pos + 2 );
+    
+    if( (b0 == 0xC2) && (b1 == 0xA0) )  // U+00A0
+      return 2;
+    if( (b0 == 0xE2) && (b1 == 0x80) && (((b2 >= 0x80) && (b2 <= 0x8F)) || ((b2 >= 0xA8) && (b2 <= 0xAF))) )
+      return 3;                         // U+2000 to U+200F, U+2028 to U+202F
+    if( (b0 == 0xE2) && (b1 == 0x81) && (b2 >= 0x9F) && (b2 <= 0xA4) )  // U+205F to U+2064
+      return 3;
+    if( ((b0 == 0xE3) && (b1 == 0x80) && (b2 == 0x80))     // U+3000
+        || ((b0 == 0xEF) && (b1 == 0xBB) && (b2 == 0xBF)) ) // U+FEFF
+      return 3;
+    return 0;
+  }//invisible_char_len(...)
+}//namespace
+
+
+bool SpecMeas::isGenericTitle( std::string title )
+{
+  SpecUtils::trim( title );
+  SpecUtils::to_lower_ascii( title );
+  
+  // No letters or numbers; any other non-ASCII character counts as a letter
+  bool hasContent = false;
+  for( size_t i = 0; !hasContent && (i < title.size()); )
+  {
+    const size_t ninvisible = invisible_char_len( title, i );
+    const unsigned char c = static_cast<unsigned char>( title[i] );
+    hasContent = !ninvisible && ((c >= 0x80) || std::isalnum( c ));
+    i += (ninvisible ? ninvisible : 1);
+  }
+  if( !hasContent )
+    return true;
+  
+  // Placeholders only; a role word like "Background" is a real title (e.g., a PCF's background record)
+  static const char * const generic_titles[] = {
+    "title", "spectrum", "untitled", "no title", "none", "n/a", "na", "null", "unknown", "sample",
+    "measurement", "default", "gamma"
+  };
+  
+  for( const char *generic : generic_titles )
+  {
+    if( title == generic )
+      return true;
+  }
+  
+  return false;
+}//bool isGenericTitle( std::string title )
+
+
+namespace
+{
+  string trimmed_title( const SpecUtils::Measurement &m )
+  {
+    string title = m.title();
+    SpecUtils::trim( title );
+    return title;
+  }
+}//namespace
+
+
+std::string SpecMeas::meaningfulTitle( const std::set<int> &samples,
+                                       const std::vector<std::string> &detectors ) const
+{
+  set<string> titles;
+  for( const shared_ptr<const SpecUtils::Measurement> &m : measurements() )
+  {
+    if( !m || !samples.count( m->sample_number() ) )
+      continue;
+    
+    if( !detectors.empty()
+        && (std::find( begin(detectors), end(detectors), m->detector_name() ) == end(detectors)) )
+      continue;
+    
+    string title = trimmed_title( *m );
+    if( !isGenericTitle( title ) )
+      titles.insert( std::move(title) );
+  }//for( loop over measurements )
+  
+  return (titles.size() == 1) ? *begin(titles) : string();
+}//std::string meaningfulTitle(...) const
+
+
+std::string SpecMeas::briefSampleNumbers( const std::set<int> &samples, const size_t max_chars )
+{
+  string answer = SpecUtils::sequencesToBriefString( samples );  // only ASCII, so any cut is valid UTF-8
+  if( answer.size() > max_chars )
+  {
+    const size_t pos = answer.rfind( ',', max_chars );
+    answer = answer.substr( 0, (pos == string::npos) ? max_chars : pos ) + ",\xE2\x80\xA6";  // ",…"
+  }
+  return answer;
+}//std::string briefSampleNumbers( const std::set<int> &samples, const size_t max_chars )
+
+
+std::string SpecMeas::displayLabel( const std::set<int> &samples,
+                                    const std::vector<std::string> &detectors ) const
+{
+  // A title is used as is; the sample numbers are in the legend's tooltip
+  const string title = meaningfulTitle( samples, detectors );
+  if( !title.empty() )
+    return title;
+  
+  // No title, or a sum of differently-titled records: use the file name, and which samples are shown
+  const string fname = SpecUtils::filename( filename() );
+  if( fname.empty() )
+    return "";
+  
+  const bool multipleSamples = (sample_numbers().size() > 1);
+  if( !multipleSamples || samples.empty() )
+    return fname;
+  
+  return fname + ", " + briefSampleNumbers( samples, 60 );
+}//std::string displayLabel( const std::set<int> &, const std::vector<std::string> & ) const
 
 
 SpecUtils::DetectorType SpecMeas::guessDetectorTypeFromFileName( std::string name )

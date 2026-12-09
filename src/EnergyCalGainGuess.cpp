@@ -1309,7 +1309,7 @@ void EnergyCalGainGuess::startCalc()
     return;
   }
 
-  server->ioService().boost::asio::io_service::post( [=](){
+  boost::asio::post( server->ioService(), [=](){
     // --- worker thread: the CPU-heavy search on the (immutable) spectrum snapshot ---
     const vector<GuessedCal> results = GainGuessCalc::guess_energy_cal( meas, options );
 

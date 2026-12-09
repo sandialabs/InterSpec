@@ -36,11 +36,18 @@
   <message id="rpd-opt-xray">X線表示</message>
   <message id="rpd-opt-alphas">アルファ表示</message>
   <message id="rpd-opt-betas">ベータ表示</message>
-  <message id="rpd-opt-cascade">カスケード和</message>
+  <message id="rpd-opt-cascade">カスケードサム</message>
   <message id="rpd-cascade-dist">距離:</message>
-  <message id="rpd-tt-cascade-dist">同時計数サム推定に用いる線源–検出器間の想定距離。近いほどサミングが大きくなります。単位付きで入力してください（例: 2.54 cm）。</message>
+  <message id="rpd-tt-cascade-dist">同時計数サミングの推定に用いる、線源から検出器前面までの想定距離。近いほどサミングが大きくなります。単位付きで入力してください（例: 2.54 cm）。</message>
   <message id="rpd-warn-cascade-example-drf">検出器なし。加算は例のHPGe効率を使用。</message>
   <message id="rpd-warn-cascade-approx-drf">加算の全効率は例の検出器から。</message>
+  <message id="rpd-opt-random-sums">偶発サム</message>
+  <message id="rpd-opt-tt-random-sums">
+    核種の崩壊で同時に放出されることのない2本のラインの和で、パイルアップ
+    （偶発サム）によってのみ生じます。例：Eu-152の121.8 + 344.3 keV、Cs-137の661.7 + 661.7 keV。
+    このようなピークをサムピークとしてマークすると、「放射能/遮蔽フィット」でパイルアップの分解時間を求めることができます。
+    高さは互いの相対値にすぎず、これらのピークの実際の大きさは計数率に依存します。
+  </message>
   <message id="rpd-opt-escapes">エスケープピーク</message>
   <message id="rpd-prev-nucs">前の核種</message>
   <message id="rpd-det-nucs">検出器RID核種</message>
@@ -74,7 +81,8 @@
   <message id="rpd-tbl-xray">X線</message>
   <message id="rpd-tbl-reaction">反応</message>
   <message id="rpd-tbl-norm">NORM</message>
-  <message id="rpd-tbl-cascade-sum">カスケード和</message>
+  <message id="rpd-tbl-cascade-sum">カスケードサム</message>
+  <message id="rpd-tbl-random-sum">偶発サム</message>
 
   <message id="rpd-tbl-hdr-energy">エネルギー (keV)</message>
   <message id="rpd-tbl-hdr-br">分岐比</message> <!-- branching ratio -->

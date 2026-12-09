@@ -264,6 +264,14 @@
   <message id="app-mi-view-compact-x">紧凑X轴</message>
   <message id="app-mi-view-normal-x">正常X轴</message>
   <message id="app-mi-view-show-leg">显示谱图例</message>
+  <message id="app-mi-view-leg-titles">图例：显示谱标题</message>
+  <message id="app-mi-view-leg-types">图例：显示前景/本底</message>
+  <message id="app-mi-view-leg-compact">紧凑图例</message>
+  <message id="app-mi-view-leg-full">详细图例</message>
+  <message id="legend-tt-title">标题：{1}</message>
+  <message id="legend-tt-file">文件：{1}</message>
+  <message id="legend-tt-samples">样本：{1}</message>
+  <message id="legend-tt-dets">探测器：{1}</message>
   <message id="app-mi-view-show-slider">显示能量滑块</message>
   <message id="app-mi-view-hide-slider">隐藏能量滑块</message>
   <message id="app-mi-view-show-scaler">显示Y轴缩放器</message>

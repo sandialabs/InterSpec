@@ -4456,7 +4456,7 @@ void DetectionLimitTool::startBandCalculation()
     }//try / catch
   };//auto worker
 
-  WServer::instance()->ioService().boost::asio::io_service::post( worker );
+  boost::asio::post( WServer::instance()->ioService(), worker );
 }//void DetectionLimitTool::startBandCalculation()
 
 

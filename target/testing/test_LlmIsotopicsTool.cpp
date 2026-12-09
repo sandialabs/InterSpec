@@ -2102,13 +2102,18 @@ json runShippedPreset( const ShippedPresetCase &c, string detail = "" )
  Re-recorded 2026-11-27 for "HPGe U (120-1001 keV)" and "CZT-std U (130-1010 keV)" when auto-simplify was
  turned off in the U presets (U235 0.2046 -> 0.2057, with its uncertainty 0.0072 -> 0.0212; CZT 0.03808 ->
  0.03805, the CZT value having drifted from the recorded 0.0406 before that).  "HPGe U (63-205 keV)" gives the
- same mass fractions either way. */
+ same mass fractions either way.
+
+ Re-recorded 2026-12-06 for "HPGe U (120-1001 keV)" and "CZT-std U (130-1010 keV)" when SandiaDecay's U-235
+ 163.357 keV line went from 5.08 % to 4.93 % (the old value was the 163.1 + 163.4 keV doublet, so Th-231's
+ 163.105 keV line was counted twice): U235 0.2057 -> 0.1983 (0.4 sigma), CZT 0.0381 -> 0.0418 (the CBNM-446
+ standard is 4.46 %).  "HPGe U (63-205 keV)" moved 0.04459 -> 0.04455. */
 const map<string,vector<pair<string,double>>> sm_expected_mass_fractions = {
-  { "CZT-std U (130-1010 keV)", { {"U235", 0.038051688803968788}, {"U238", 0.9619483111960313} } },
+  { "CZT-std U (130-1010 keV)", { {"U235", 0.041764357131616137}, {"U238", 0.95823564286838392} } },
   { "HPGe Pu (120-420 keV)", { {"Pu238", 9.293840998526055e-05}, {"Pu239", 0.923192306971821}, {"Pu240", 0.06353425238470363}, {"Pu241", 0.0004909319216582095} } },
   { "HPGe Pu (120-780 keV)", { {"Pu239", 0.9224852766592837}, {"Pu240", 0.06422638546895362}, {"Pu241", 0.0004903886706477549}, {"Pu238", 7.552428048979734e-05} } },
   { "HPGe Pu (610-775 keV)", { {"Pu239", 0.92260244967133309}, {"Pu240", 0.061435132320896806}, {"Pu241", 0.0031719900850912435}, {"Pu238", 9.613327189927968e-05} } },
-  { "HPGe U (120-1001 keV)", { {"U235", 0.20572533225331366}, {"U238", 0.79412004344053055}, {"U234", 0.00015462430554752087}, {"U232", 6.08272737010782e-13} } },
+  { "HPGe U (120-1001 keV)", { {"U235", 0.19834651375721429}, {"U238", 0.80149966926375449}, {"U234", 0.00015381697854737058}, {"U232", 4.8390083873516005e-13} } },
   { "HPGe U (63-205 keV)", { {"U235", 0.044590382732383596}, {"U238", 0.95504163320694813}, {"U234", 0.0003688347720086629} } },
 };
 

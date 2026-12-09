@@ -2,26 +2,28 @@
 <messages>
   <!-- pe- is short for PeakEdit -->
   <message id="pe-value">値</message>
-  <message id="pe-uncertainty">不確実性</message>
+  <message id="pe-uncertainty">不確かさ</message>
   <message id="pe-parameter">パラメータ</message>
   <message id="pe-label">ラベル</message>
   <message id="pe-peak-type">ピークタイプ</message>
   <message id="pe-peak-model-gaussian">ガウシアン</message>
   <message id="pe-peak-model-data">データ領域</message>
-  <message id="pe-skew-type">歪度タイプ</message>
+  <message id="pe-skew-type">歪みタイプ</message>
   <message id="pe-btn-refit">再フィット</message>
   <message id="pe-btn-refit-roi-standard">ROI再フィット: 関連半値幅</message>
   <message id="pe-btn-refit-roi-independent">ROI再フィット: 独立半値幅</message>
   <message id="pe-btn-refit-roi-fine">ROI再フィット: 微調整</message>
   <message id="pe-btn-refit-roi-independent-fine">ROI再フィット: 独立半値幅で微調整</message>
   
-  <message id="pe-label-centroid">重心</message>
+  <message id="pe-label-centroid">中心値</message>
   <message id="pe-label-drf-fwhm">DRF予測半値幅</message>
-  <message id="pe-label-amp">振幅</message>
-  <message id="pe-label-skew0">歪度0</message>
-  <message id="pe-label-skew1">歪度1</message>
-  <message id="pe-label-skew2">歪度2</message>
-  <message id="pe-label-skew3">歪度3</message>
+  <message id="pe-label-amp">面積</message>
+  <message id="pe-label-skew0">歪み0</message>
+  <message id="pe-label-skew1">歪み1</message>
+  <message id="pe-label-skew2">歪み2</message>
+  <message id="pe-label-skew3">歪み3</message>
+  <message id="pe-label-skew4">歪み4</message>
+  <message id="pe-label-skew5">歪み5</message>
   <message id="pe-label-cont-p0">連続成分P0</message>
   <message id="pe-label-cont-p1">連続成分P1</message>
   <message id="pe-label-cont-p2">連続成分P2</message>
@@ -29,7 +31,7 @@
   <message id="pe-label-cont-p4">連続成分P4</message>
   <message id="pe-label-roi-start">ROI開始 (keV)</message>
   <message id="pe-label-roi-end">ROI終了 (keV)</message>
-  <message id="pe-label-chi2-dof">𝜒²/DOF</message>
+  <message id="pe-label-chi2-dof">𝜒²/自由度</message>
   <message id="pe-label-peak-color">ピーク色</message>
 
   <message id="pe-multipeak-in-roi">ROI内のピーク{1} / {2}</message>
@@ -43,7 +45,7 @@
   <message id="pe-failed-est-lin-cont">ROI端からの連続成分推定に失敗: {1}</message>
 
   <!-- Skew parameter labels for Bortel (Exp*Gauss) -->
-  <message id="pe-label-skew-bortel-tau">歪度 &alpha;</message>
+  <message id="pe-label-skew-bortel-tau">歪み &alpha;</message>
 
   <!-- Skew parameter labels for DoubleBortel -->
   <message id="pe-label-skew-doublebortel-tau1">&tau;<sub>1</sub></message>
@@ -55,62 +57,83 @@
   <message id="pe-label-skew-gaussplusbortel-tau">Bortel &tau;</message>
 
   <!-- Skew parameter labels for GaussExp -->
-  <message id="pe-label-skew-gaussexp-k">歪度 k</message>
+  <message id="pe-label-skew-gaussexp-k">歪み k</message>
 
   <!-- Skew parameter labels for CrystalBall -->
-  <message id="pe-label-skew-crystalball-alpha">歪度 &alpha;</message>
-  <message id="pe-label-skew-crystalball-n">歪度 n</message>
+  <message id="pe-label-skew-crystalball-alpha">歪み &alpha;</message>
+  <message id="pe-label-skew-crystalball-n">歪み n</message>
 
   <!-- Skew parameter labels for ExpGaussExp -->
-  <message id="pe-label-skew-expgaussexp-kl">歪度 k<sub>L</sub></message>
-  <message id="pe-label-skew-expgaussexp-kh">歪度 k<sub>H</sub></message>
+  <message id="pe-label-skew-expgaussexp-kl">歪み k<sub>L</sub></message>
+  <message id="pe-label-skew-expgaussexp-kh">歪み k<sub>H</sub></message>
 
   <!-- Skew parameter labels for DoubleSidedCrystalBall -->
-  <message id="pe-label-skew-dscb-alphalow">歪度 &alpha;<sub>low</sub></message>
-  <message id="pe-label-skew-dscb-nlow">歪度 n<sub>low</sub></message>
-  <message id="pe-label-skew-dscb-alphahigh">歪度 &alpha;<sub>high</sub></message>
-  <message id="pe-label-skew-dscb-nhigh">歪度 n<sub>high</sub></message>
+  <message id="pe-label-skew-dscb-alphalow">歪み &alpha;<sub>low</sub></message>
+  <message id="pe-label-skew-dscb-nlow">歪み n<sub>low</sub></message>
+  <message id="pe-label-skew-dscb-alphahigh">歪み &alpha;<sub>high</sub></message>
+  <message id="pe-label-skew-dscb-nhigh">歪み n<sub>high</sub></message>
 
   <!-- Skew parameter labels for VoigtPlusBortel -->
   <message id="pe-label-skew-voigtplusbortel-gamma">ローレンツ &gamma;</message>
   <message id="pe-label-skew-voigtplusbortel-r">混合比 R</message>
   <message id="pe-label-skew-voigtplusbortel-tau">Bortel &tau;</message>
 
+  <!-- Skew parameter labels for GADRAS (generic and CZT/CdTe) -->
+  <message id="pe-label-skew-gadras-0">低エネルギー側歪み</message>
+  <message id="pe-label-skew-gadras-1">高エネルギー側歪み</message>
+  <message id="pe-label-skew-gadras-2">低エネルギー側歪みべき指数</message>
+  <message id="pe-label-skew-gadras-3">高エネルギー側歪みべき指数</message>
+  <message id="pe-label-skew-gadras-4">低エネルギー側歪み広がり</message>
+  <message id="pe-label-skew-gadras-5">高エネルギー側歪み広がり</message>
+
   <!-- Tooltips for skew parameters -->
-  <message id="pe-tt-skew-bortel-tau">Exp*Gauss（指数修正ガウシアン）の指数減衰定数。低エネルギー側テールの特性長を表します。有効範囲: 0.0〜15 σ、典型値: 0.5〜3 σ。</message>
+  <message id="pe-tt-skew-bortel-tau">Exp*Gauss（指数関数で歪んだガウシアン）の指数減衰定数。低エネルギー側テールの特性長を表します。有効範囲: 0.0〜15 σ、典型値: 0.5〜3 σ。</message>
 
   <message id="pe-tt-skew-doublebortel-tau1">第1指数減衰定数、通常σに近い値。主要な低エネルギーテール成分を制御します。有効範囲: 0.01〜15 σ。</message>
 
-  <message id="pe-tt-skew-doublebortel-deltatau2">第2指数の追加減衰: τ₂ = τ₁ + Δτ₂。拡張テール成分を制御します。有効範囲: 0.0〜10 σ。</message>
+  <message id="pe-tt-skew-doublebortel-deltatau2">第2指数の追加減衰定数: τ₂ = τ₁ + Δτ₂。拡張テール成分を制御します。有効範囲: 0.0〜10 σ。</message>
 
   <message id="pe-tt-skew-doublebortel-eta">第2指数成分の重み。η=0で単一Exp*Gauss(τ₁)、η=1で純粋なExp*Gauss(τ₂)。有効範囲: 0.0〜1.0。</message>
 
-  <message id="pe-tt-skew-gaussplusbortel-r">ガウシアンとExp*Gaussの混合比。R=0は純粋なガウシアン、R=1は純粋なExp*Gauss。有効範囲: 0.0〜1.0、典型: 0.2〜0.8。</message>
+  <message id="pe-tt-skew-gaussplusbortel-r">ガウシアンとExp*Gaussの混合比。R=0は純粋なガウシアン、R=1は純粋なExp*Gauss。有効範囲: 0.0〜1.0、典型値: 0.2〜0.8。</message>
 
   <message id="pe-tt-skew-gaussplusbortel-tau">混合中のExp*Gauss成分の指数減衰定数。有効範囲: 0.01〜15 σ、典型値: 0.5〜3 σ。</message>
 
-  <message id="pe-tt-skew-gaussexp-k">指数テールが始まる閾値（μ - k·σ）と減衰率の両方を制御します。有効範囲: 0.15〜3.25、典型: 0.5〜2.0。</message>
+  <message id="pe-tt-skew-gaussexp-k">指数テールが始まる閾値（μ - k·σ）と減衰率の両方を制御します。有効範囲: 0.15〜3.25、典型値: 0.5〜2.0。</message>
 
-  <message id="pe-tt-skew-crystalball-alpha">べき乗則テールが始まるσ単位の閾値: x = μ - α·σ。有効範囲: 0.5〜4.0、典型: 1.0〜3.0。</message>
+  <message id="pe-tt-skew-crystalball-alpha">べき乗則テールが始まるσ単位の閾値: x = μ - α·σ。有効範囲: 0.5〜4.0、典型値: 1.0〜3.0。</message>
 
-  <message id="pe-tt-skew-crystalball-n">低エネルギーテールのべき乗則指数: (x - μ + α·σ)^(-n)。nが大きいほど急峻な減衰。有効範囲: 1.05〜100、典型: 2〜10。</message>
+  <message id="pe-tt-skew-crystalball-n">低エネルギーテールのべき乗則指数: (x - μ + α·σ)^(-n)。nが大きいほど急峻な減衰。有効範囲: 1.05〜100、典型値: 2〜10。</message>
 
-  <message id="pe-tt-skew-expgaussexp-kl">下側（左）エネルギーテールの閾値と減衰を制御します。有効範囲: 0.15〜3.25、典型: 0.5〜2.0。</message>
+  <message id="pe-tt-skew-expgaussexp-kl">下側（左）エネルギーテールの閾値と減衰を制御します。有効範囲: 0.15〜3.25、典型値: 0.5〜2.0。</message>
 
-  <message id="pe-tt-skew-expgaussexp-kh">上側（右）エネルギーテールの閾値と減衰を制御します。有効範囲: 0.15〜3.25、典型: 0.5〜2.0。</message>
+  <message id="pe-tt-skew-expgaussexp-kh">上側（右）エネルギーテールの閾値と減衰を制御します。有効範囲: 0.15〜3.25、典型値: 0.5〜2.0。</message>
 
-  <message id="pe-tt-skew-dscb-alphalow">低エネルギーべき乗則テールが始まるσ単位の下側閾値。有効範囲: 0.5〜4.0、典型: 1.0〜3.0。</message>
+  <message id="pe-tt-skew-dscb-alphalow">低エネルギーべき乗則テールが始まるσ単位の下側閾値。有効範囲: 0.5〜4.0、典型値: 1.0〜3.0。</message>
 
-  <message id="pe-tt-skew-dscb-nlow">低エネルギーテールのべき乗則指数。有効範囲: 1.05〜100、典型: 2〜10。</message>
+  <message id="pe-tt-skew-dscb-nlow">低エネルギーテールのべき乗則指数。有効範囲: 1.05〜100、典型値: 2〜10。</message>
 
-  <message id="pe-tt-skew-dscb-alphahigh">高エネルギーべき乗則テールが始まるσ単位の上側閾値。有効範囲: 0.5〜4.0、典型: 1.0〜3.0。</message>
+  <message id="pe-tt-skew-dscb-alphahigh">高エネルギーべき乗則テールが始まるσ単位の上側閾値。有効範囲: 0.5〜4.0、典型値: 1.0〜3.0。</message>
 
-  <message id="pe-tt-skew-dscb-nhigh">高エネルギーテールのべき乗則指数。有効範囲: 1.05〜100、典型: 2〜10。</message>
+  <message id="pe-tt-skew-dscb-nhigh">高エネルギーテールのべき乗則指数。有効範囲: 1.05〜100、典型値: 2〜10。</message>
 
   <message id="pe-tt-skew-voigtplusbortel-gamma">自然X線線幅を表すローレンツHWHM（半値半幅）。有効範囲: 0.0〜10.0 keV、X線の典型値: 0.01〜0.5 keV。</message>
 
   <message id="pe-tt-skew-voigtplusbortel-r">VoigtプロファイルとExp*Gaussの混合比。R=0は純粋なVoigt（自然線幅のみ）、R=1は純粋なExp*Gauss（検出器テールのみ）。有効範囲: 0.0〜1.0。</message>
 
   <message id="pe-tt-skew-voigtplusbortel-tau">Exp*Gauss成分の指数減衰定数。不完全電荷収集テールを表します。有効範囲: 0.01〜10 σ。</message>
+
+  <!-- Tooltips for GADRAS skew parameters (generic and CZT/CdTe) -->
+  <message id="pe-tt-skew-gadras-0">低エネルギー側テールの大きさ（661 keVにおけるGADRASの歪みの大きさ）。値が大きいほど低エネルギー側テールが顕著になります。負の値（一部のGADRAS検出器ファイルに見られます）はテール割合に加算されますが、低エネルギー側テールは生じません。フィット可能なパラメータです。</message>
+
+  <message id="pe-tt-skew-gadras-1">高エネルギー側テールの大きさ（661 keVにおけるGADRASの歪みの大きさ）。値が大きいほど高エネルギー側テールが顕著になります。負の値はテール割合に加算されますが、高エネルギー側テールは生じません。フィット可能なパラメータです。</message>
+
+  <message id="pe-tt-skew-gadras-2">低エネルギー側テールの大きさのエネルギー依存性を表す指数（0〜5。GADRASは負の値を0として扱います）。検出器固有の固定値です。</message>
+
+  <message id="pe-tt-skew-gadras-3">高エネルギー側テールの大きさのエネルギー依存性を表す指数（0〜5。GADRASは負の値を0として扱います）。検出器固有の固定値です。</message>
+
+  <message id="pe-tt-skew-gadras-4">低エネルギー側テールの傾き・広がりの形状調整（-100〜30）。正の値でテールが長くなり、負の値で短くなります。検出器固有の固定値です。</message>
+
+  <message id="pe-tt-skew-gadras-5">高エネルギー側テールの傾き・広がりの形状調整（-100〜30）。正の値でテールが長くなり、負の値で短くなります。検出器固有の固定値です。</message>
 
 </messages>

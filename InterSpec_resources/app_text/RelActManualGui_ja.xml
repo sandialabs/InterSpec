@@ -20,9 +20,13 @@
   <message id="mrend-X(a,a)">{1}からの非弾性アルファ散乱</message>
   <message id="mrend-annih">消滅ガンマ</message>
   <message id="mrend-unknown-rxctn">未知の反応</message>
+  <message id="mrend-xrays-title">{1} X線</message>
+  <message id="mrend-fluor-xrays">{1}の蛍光X線で、独自の相対放射能でフィットされます。物理モデルを使用し、自己減衰材料に{1}が含まれ、使用するX線ピークが少なくとも{2} keVの範囲にわたる場合（例: Kα線とKβ線）、材料内で不均一に生成されることが補正されます。</message>
   <message id="mrend-X(,)"></message>
   <message id="mrend-cb-decay-during-meas">測定中の崩壊</message>
   <message id="mrend-tt-decay-during-meas">チェックすると、測定中の核種崩壊が考慮され、引用される相対放射能は測定開始時の放射能になります。</message>
+  <message id="mrend-cb-profile-uncert">プロファイル不確かさ</message>
+  <message id="mrend-tt-profile-uncert">チェックすると、この核種の不確かさをプロファイル尤度スキャンで計算します。フィット後、対象の量をフィット値から動かしながら他のすべてをその周りで再フィットし、カイ二乗が対応する量だけ増加した位置から68.3%および95.4%の信頼区間を読み取ります。スキャンする量は、問題内にその元素の同位体が複数ある場合はこの核種の元素内の質量分率、それ以外の場合は相対放射能です。これにより、標準的な共分散に基づく不確かさが信頼できない物理的境界（分率では0%と100%、放射能ではゼロ）の近くでも有効な、非対称な区間が得られます。通常、フィット解から開始する追加フィットが6〜8回必要ですが、追加時間はたいてい1秒を大きく下回ります。結果はグラフのタイトルと質量分率テーブルの下に表示されます。</message>
 
   <!-- Message on the general GUI interface -->
   <message id="ramg-eqn-form-label">方程式形式</message>
@@ -70,18 +74,34 @@
   </message>
   <message id="ramg-add-uncert-label">追加不確かさ</message>
   <message id="ramg-tt-add-uncert">
-    各フィット光電ピークの相対効率直線に追加する付加的不確かさ。
+    相対効率フィットにおける各ピークの重み付け方法と、得られた不確かさの報告方法。
     <br />
-    1つまたは少数の高統計ピークの検出効率の小さな偏差は、統計的不確かさのみを使用すると
-    効率曲線が他の点から著しく逸脱する原因となります。追加不確かさを加えると、
-    相対効率はすべてのデータ点をよりよく通過し、限定的なテストからより正確な結果が
-    得られます。これは各検出光電ピークにピーク間で無相関な系統的不確かさを
-    追加すると考えることができます。限定的なテストでは使用する値は非常に重要ではなく、
-    何らかの値があれば十分です。重み付けなしフィットも選択でき、
-    この場合各ピークは統計的不確かさに関わらず均等にフィットに寄与します。
+    <b>統計のみ</b>（デフォルト）は、各ピークをそれ自身の計数統計で重み付けします。その結果、
+    ピークがフィット曲線の周りにそれらの不確かさで説明できる以上にばらつく場合（効率モデルは
+    決して完全ではないため、これが普通です）、報告される不確かさは実際のばらつきに合わせて
+    拡大されます。この拡大ではフィットから大きく外れた少数のピークは無視されるため、
+    1つの悪いピークがすべてを膨らませることはありません。
+    <br />
+    <b>自動</b>も同じことを行いますが、拡大を最終結果ではなく各ピークの不確かさに最初から
+    適用するため、グラフのエラーバーで確認できます。すべてのピークが同じ係数でスケーリング
+    されるので、フィット値は「統計のみ」と同一で、不確かさの示し方だけが異なります。
+    <br />
+    <b>厳密統計</b>は、効率モデルが完全に正しいと仮定した、純粋に統計的な不確かさを
+    報告します。実際のスペクトルでは通常小さすぎるため、統計的な値が特に必要な場合に
+    のみ使用してください。
+    <br />
+    <b>1%〜100%</b>は、各ピークの面積に比例した固定の不確かさを加えます。これはピーク同士の
+    相対的な重み付けを変え（高統計ピークの影響が小さくなります）、認証済みウラン標準物質に
+    対しては、フィットされた濃縮度を下方にずらすことがわかっています（約0.2〜2パーセント
+    ポイント。割合とともに大きくなり、約25%で頭打ちになります）。これらは互換性のため、
+    および曲線がすべての点をより均等に通過するようにしたい場合のために残されています。
+    <br />
+    <b>重み付けなし</b>は、統計的不確かさに関わらず、すべてのピークを均等に寄与させます。
   </message>
   <message id="ramg-unweighted-label">重み付けなし</message>
   <message id="ramg-stat-only-label">統計のみ</message>
+  <message id="ramg-auto-uncert-label">自動</message>
+  <message id="ramg-stat-only-nowiden-label">厳密統計</message>
   <message id="ramg-back-sub-cb">バックグラウンド減算</message>
   <message id="ramg-html-export-label">HTMLレポート</message>
   <message id="ramg-nucs-label">核種</message>
@@ -92,6 +112,7 @@
   <message id="ramg-mi-chart">グラフ</message>
   <message id="ramg-back-sub-neg">バックグラウンド減算後、{1} keVのピークは負のカウントとなったため使用されませんでした。</message>
   <message id="ramg-warn-reaction">反応光電ピークの使用は、ガンマが単一の物体から均一に放出される場合を除き、有効でない可能性があります。</message>
+  <message id="ramg-warn-ext-shield-fluor">{1}は外部遮蔽に含まれていますが、遮蔽内で生成される蛍光X線はモデル化されていません。{1}のX線は線源から放出されたものとして扱われますが、これは薄い遮蔽の場合にのみ妥当です。</message>
   <message id="ramg-warn-no-bkg-sub-used">バックグラウンドピークの減算が選択されましたが、選択された前景ピークに一致するバックグラウンドピークがありませんでした。</message>
   <message id="ramg-warn-rel-eff-u/pu-xray">相対効率曲線はX線吸収端を考慮しません。UまたはPu問題で120 keV未満のピークの使用は推奨されません。</message>
   <message id="ramg-warn-rel-eff-other-xray">相対効率曲線は潜在的な遮蔽のX線吸収端を考慮しません。使用するピークが遮蔽の吸収端をまたがないことを確認してください。</message>
@@ -103,14 +124,16 @@
   <message id="ramg-result-error-msg">エラー: {1}</message>
   <message id="ramg-result-warn-msg">警告: {1}</message>
   <message id="ramg-and-there-were">および</message>
-  <message id="ramg-dof">DOF</message> <!-- Degrees of freedom -->
+  <message id="ramg-dof">自由度</message> <!-- Degrees of freedom -->
   <message id="ramg-fit-unweighted-txt">フィットは重み付けなしでした。不確かさは正しくない可能性があります。</message>
+  <message id="ramg-fit-stat-only-nowiden">不確かさは純粋に統計的なもので、ピークがフィット曲線からどれだけ離れているかに応じた拡大は行われていません。そのため、上記の&chi;<sup>2</sup>/自由度が大きい場合、不確かさは小さすぎる可能性が高いです。</message>
   <message id="ramg-fit-stat-only">不確かさは統計的不確かさのみです。</message>
   <message id="ramg-fit-uncert-increased">不確かさは「追加不確かさ」により人為的に増加されています。</message>
+  <message id="ramg-fit-auto-stat-mult">ピークの不確かさを、フィットに対するピークのばらつきから推定した{1}倍にスケーリングしました。これはフィット値を変えずに不確かさを拡大します。表示されている&chi;<sup>2</sup>/自由度は、引き続きピークの統計的不確かさに基づく値です。</message>
   <message id="ramg-consider-add-uncert-u">ウラン問題では「追加不確かさ」の追加を検討してください。</message>
   <message id="ramg-you-using-add-uncert-u">「追加不確かさ」が適用されています。計算された不確かさは慎重に解釈してください。</message>
   <message id="ramg-you-using-add-uncert-non-u">現在「追加不確かさ」が適用されており、計算された不確かさが正確でなくなります。</message>
-  <message id="ramg-chart-info-title">χ²/dof = {1}/{2}{3}{4}</message>
+  <message id="ramg-chart-info-title">χ²/自由度 = {1}/{2}{3}{4}</message>
   <message id="ramg-pval"> (p値={1})</message>
   <message id="ramg-1-pval"> (1-p値={1})</message>
 </messages>

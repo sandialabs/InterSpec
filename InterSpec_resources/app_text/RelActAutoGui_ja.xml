@@ -7,10 +7,31 @@
   <message id="raag-presets">プリセット</message>
   <message id="raag-preset-blank">空白</message>
   <message id="raag-user-preset">ユーザー: {1}</message>
+  <message id="raag-package-preset">{1} ({2})</message>
   
   <!-- Status messages -->
   <message id="raag-not-calculated">未計算。</message>
   <message id="raag-calculating">計算中...</message>
+
+  <!-- Calculation progress, shown in place of "Calculating..."; raag-calc-elapsed[-min] append the time since the start. -->
+  <message id="raag-calc-elapsed">{1} ({2} s)</message>
+  <message id="raag-calc-elapsed-min">{1} ({2} m {3} s)</message>
+  <message id="raag-calc-phase-step">{1} - {2}</message>
+  <message id="raag-calc-iteration">{1}: 反復 {2}、&#967;&#178;/自由度={3}</message>
+  <message id="raag-calc-phase-roi-refine">ROIを調整中</message>
+  <message id="raag-calc-phase-roi-refine-n">ROIを調整中（パス {1}/{2}）</message>
+  <message id="raag-calc-phase-nested-source">各線源が必要か確認中</message>
+  <message id="raag-calc-phase-merged-curve">単一の相対効率曲線と比較中</message>
+  <message id="raag-calc-phase-tied-enrich">全曲線で同一の同位体比の場合と比較中</message>
+  <message id="raag-calc-phase-profile">プロファイル尤度区間を計算中</message>
+  <message id="raag-calc-step-setup">問題を設定中</message>
+  <message id="raag-calc-step-peak-search">ピークを探索中</message>
+  <message id="raag-calc-step-initial-estimate">初期放射能を推定中</message>
+  <message id="raag-calc-step-pre-fit">予備フィット中</message>
+  <message id="raag-calc-step-main-fit">フィット中</message>
+  <message id="raag-calc-step-alt-starts">別の初期点を試行中（{1}/{2}）</message>
+  <message id="raag-calc-step-simplify">モデルの簡略化を検証中（第{1}回）</message>
+  <message id="raag-calc-step-uncertainties">不確かさを計算中</message>
   
   <!-- General options -->
   <message id="raag-spectrum-peak-options">スペクトルとピークオプション</message>
@@ -22,9 +43,21 @@
   <message id="raag-back-sub">バックグラウンド減算</message>
   <message id="raag-fwhm-est">半値幅推定</message>
   <message id="raag-fwhm-form">半値幅形式</message>
-  <message id="raag-peak-skew">ピーク歪度</message>
+  <message id="raag-peak-skew">ピーク歪み</message>
   <message id="raag-lorentzian-xrays">Lorentzian X線</message>
-  <message id="raag-add-uncert">追加不確実性</message>
+  <message id="raag-skew-source">設定元</message>
+  <message id="raag-skew-source-prefs">ピークフィット設定</message>
+  <message id="raag-skew-source-custom">カスタム</message>
+  <message id="raag-skew-type">タイプ</message>
+  <message id="raag-skew-roi-indep-note">ピークフィット設定はROIに依存しない歪みを使用しているため、歪みタイプのみが使用されます。</message>
+  <message id="raag-skew-use-fit">フィット値を使用</message>
+  <message id="raag-add-uncert">追加不確かさ</message>
+  <message id="raag-auto-simplify">モデル自動簡略化</message>
+  <message id="raag-auto-simplify-dchi2">最大&#967;&#178;増加</message>
+  <message id="raag-auto-profile-mass-frac">制約の弱い質量分率をプロファイル</message>
+  <message id="raag-tt-auto-profile-mass-frac">局所的な共分散から信頼できる質量分率の不確かさが得られない場合に、範囲制約付きのプロファイル尤度を使用します。堅牢な解法でのみ適用されます。</message>
+  <message id="raag-robust-solve">堅牢な解法（低速）</message>
+  <message id="raag-tt-robust-solve">悪い局所最小値に陥った結果を防ぐために、大幅に多くの計算を費やします。多数の決定論的な初期点を試し、通常の不確かさが信頼できない質量分率については範囲制約付きのプロファイル尤度区間を計算します。これにより、フィットにかかる時間が数秒から数分以上に延びることがあります。オフにしても結果が誤解を招くものになることはありません（信頼できない不確かさは引き続き信頼できないと報告されます）。ただ、範囲制約付きの区間で置き換えることができないだけです。</message>
   <message id="raag-yield-info">収率情報</message>
   
   <!-- FWHM estimation methods -->
@@ -48,6 +81,11 @@
   <message id="raag-rel-eff">相対効率</message>
   <message id="raag-result">結果</message>
   
+  <!-- Phone sub-tab labels -->
+  <message id="raag-subtab-options">オプション</message>
+  <message id="raag-subtab-nucs">核種</message>
+  <message id="raag-subtab-rois">エネルギー範囲</message>
+  
   <!-- Menu Items -->
   <message id="raag-apply-energy-cal">エネルギー較正適用</message>
   <message id="raag-show-ref-lines">参照ガンマ線表示</message>
@@ -56,6 +94,7 @@
   <message id="raag-show-background">バックグラウンド表示</message>
   <message id="raag-hide-background">バックグラウンド非表示</message>
   <message id="raag-roi-options">ROIオプション：</message>
+  <message id="raag-dont-force-full-range">全範囲強制を解除</message>
   <message id="raag-remove-roi">ROI削除</message>
   <message id="raag-combine-roi-left">左のROIと結合</message>
   <message id="raag-combine-roi-right">右のROIと結合</message>
@@ -69,9 +108,29 @@
     </ul>
   </message>
   <message id="raag-tt-fwhm-form">エネルギーの関数としてピークFWHMをモデル化する方程式タイプ。</message>
-  <message id="raag-tt-skew-type">ピークに適用するスキュータイプ；スキューパラメータがフィットされます。</message>
-  <message id="raag-tt-lorentzian-xrays">チェックすると、X線ピークは自然X線線幅に設定されたLorentzian幅を持つVoigtプロファイルを使用します。これはX線ラインの固有のLorentzian形状を考慮します。NoSkewまたはGaussPlusBortelピークスキュータイプとのみ互換性があります。</message>
+  <message id="raag-tt-skew-type">ピークに適用する歪みタイプ。タイプを選択すると、そのパラメータ値は、ピークフィット設定（このタイプのものである場合）、なければ検出器応答関数、それもなければデフォルト値から開始します。</message>
+  <message id="raag-tt-skew-source">ピーク歪みの設定元。<br /><b>ピークフィット設定</b>: 計算実行時に、スペクトルのピークフィット設定の歪みタイプとパラメータ値が使用されます（そのため、保存した設定は、一緒に使用するスペクトルに追従します）。ピークフィット設定で値が与えられているパラメータはその値に固定され、それ以外はフィットされるか、通常固定されるパラメータについては検出器の値（またはデフォルト値）に固定されます。ピークフィット設定に歪みがない場合、歪みは使用されません。<br /><b>カスタム</b>: 歪みタイプ、パラメータ値、およびフィットするパラメータをここで設定します（設定とともに保存されます）。</message>
+  <message id="raag-tt-skew-simplified">フィットに不要だったため、自動簡略化によりこのパラメータは歪みなし（ガウシアン）の値に固定されました。</message>
+  <message id="raag-tt-skew-energy-dep-simplified">フィットに不要だったため、自動簡略化によりこのパラメータのエネルギー依存性が除去されました。全エネルギーで1つの値になります。</message>
+  <message id="raag-tt-skew-use-fit">前回のフィットのパラメータ値を使用してカスタム歪みに切り替えます。その後、パラメータのチェックを外すと、その値に固定できます。</message>
+  <message id="raag-tt-lorentzian-xrays">チェックすると、X線ピークは自然X線線幅に設定されたLorentzian幅を持つVoigtプロファイルを使用します。これはX線ラインの固有のLorentzian形状を考慮します。NoSkewまたはGaussPlusBortelピーク歪みタイプとのみ互換性があります。</message>
+  <message id="raag-tt-auto-simplify">チェックすると、初期フィットの後、ソルバーがほぼ縮退した、または冗長な自由度を除去します（経験的補正、次に外部減衰体、次に高次の多項式項の順）。各除去は、フィットの&#967;&#178;の悪化が設定値以下の場合にのみ採用されます。データが実際には制約できないパラメータを除くことで、より堅牢で正確な結果が得られます。自己減衰と線源は除去されません。</message>
+  <message id="raag-tt-auto-simplify-dchi2">1つのパラメータの除去で&#967;&#178;が増加しても採用される上限値です。小さい値（~1）は「&#967;&#178;の1〜2程度の差は物理的に意味がないので、より単純なモデルを優先する」ことを意味し、値が大きいほど積極的に除去します。</message>
   <message id="raag-tt-u-pu-data-source">ウランとプルトニウムのガンマ分岐比の核データソース。</message>
+
+  <!-- Multi-curve separation status (shown appended to the chi2/dof status line; the tooltip carries
+       the interpretation, matching RelActAutoSolution::finalize_curve_separation_status() /
+       curve_separation_verdict()).  Detection evidence (enrichment-difference z, single-vs-multi
+       curve delta-chi2) takes priority: a clearly-detected distinct pair never reads
+       "indistinguishable". -->
+  <message id="raag-curve-sep-well">曲線は分離</message>
+  <message id="raag-curve-sep-distinct">曲線は異なる（注記参照）</message>
+  <message id="raag-curve-sep-poor">曲線の分離が不十分</message>
+  <message id="raag-curve-sep-degen">曲線を区別できず</message>
+  <message id="raag-tt-curve-sep-well">相対効率曲線は、データによって互いに比較的独立に制約されています。曲線ごとの結果は、報告された不確かさとともに使用できます。曲線が実際に異なるかどうかは、結果タブの分離ブロックにある検出に関する項目（濃縮度差のz、および単一曲線対複数曲線の&#916;&#967;&#178;）で判断されます。</message>
+  <message id="raag-tt-curve-sep-distinct">データは、相対効率曲線が実際に異なることを示しています（濃縮度差のz &#8805; 3、または単一に統合した曲線のフィットが有意に悪い）。ただし、曲線ごとの値の一部は、個別に分離されたピークからは決まっていません。それらの核種が共有するエネルギー領域では、フィットされた減衰物理/曲線形状を通じて、フィットが計数を曲線間に配分します（帰属割合 &lt; 0.3 は個別に分離されたピークがないこと、&gt; 0.8 は核種が固有のピークを持つことを意味します）。この配分はスペクトル全体に制約された有効なフィット結果であり、報告される（既に拡大された）不確かさがその精度を表します。統計的な事前分布は適用されません（遮蔽の任意設定「ADバイアス」がチェックされている場合を除く）。各核種の計数が曲線間でどう配分されるかを含む分離の詳細は、結果タブを参照してください。</message>
+  <message id="raag-tt-curve-sep-poor">このデータでは相対効率曲線が十分に分離されていません。いずれかの曲線に、個別に分離されたピークを持つ核種がない（その曲線のすべての核種で帰属割合 &lt; 0.3。&gt; 0.8 なら核種が固有のピークを持つことを意味します）、かつ/または、ランク落ちしたフィットで曲線の規格化が互いにトレードオフしています。共有ピークの曲線間の配分は、ピークごとに分離されるのではなく、減衰物理/曲線形状を通じてフィットされます &#8212; 統計的な事前分布は適用されません（遮蔽の任意設定「ADバイアス」がチェックされている場合を除く）。合算/合計の量を優先してください。濃縮度などの曲線内の比は依然として制約されている可能性があり、残りは（既に拡大された）不確かさが反映します。分離の詳細は結果タブを参照してください。</message>
+  <message id="raag-tt-curve-sep-degen">データは相対効率曲線を区別できません。単一に統合した曲線でも実質的に同等にフィットでき、かつ/または、曲線間の放射能の配分がフィットで制約されない方向になっています。積層ジオメトリでは、これはまさに単一濃縮度の単一材料と同じ見え方です（同じ材料の積層は1枚の厚い層と同一です）。したがって、エラーではなく単に正しい答えである可能性があります。合算した量を報告してください。報告される曲線ごとの配分はフィットモデルから得られたもので、それに応じた大きな不確かさを持ちます。統計的な事前分布は適用されません（遮蔽の任意設定「ADバイアス」がチェックされている場合を除く）。分離の詳細は結果タブを参照してください。</message>
   <message id="raag-tt-add-source">ソースを追加。</message>
   <message id="raag-tt-add-energy-range">エネルギー範囲を追加。</message>
 
@@ -79,7 +138,9 @@
   <message id="raag-add-free-peaks">フリーピーク追加</message>
   <message id="raag-clear-all-ranges">全範囲クリア</message>
   <message id="raag-html-report">HTMLレポート</message>
+  <message id="raag-html-report-short">HTML</message>
   <message id="raag-xml-config">XML設定</message>
+  <message id="raag-xml-config-short">XML</message>
   
   <!-- Dialog titles and messages -->
   <message id="raag-clear-energy-ranges-title">エネルギー範囲をクリア？</message>
@@ -103,10 +164,10 @@
   <message id="raag-sort-energy-ranges-tt">エネルギー範囲をソート。</message>
   <message id="raag-remove-all-ranges-tt">すべてのエネルギー範囲を削除。</message>
   <message id="raag-remove-free-peaks-tt">すべてのフリーピークを削除し、フリーピーク入力を非表示。</message>
-  <message id="raag-free-peaks-tt">「フリーピーク」は特定のエネルギーを持ち、核種に関連付けられておらず、振幅がデータに最適な値にフィットされるピークです。ピークは任意で関数半値幅制約からも解放される場合があります。<br />フリーピークは反応のピークや未識別核種のピークを処理するのに有用です。</message>
+  <message id="raag-free-peaks-tt">「フリーピーク」は特定のエネルギーを持ち、核種に関連付けられておらず、面積がデータに最適な値にフィットされるピークです。ピークは任意で関数半値幅制約からも解放される場合があります。<br />フリーピークは反応のピークや未識別核種のピークを処理するのに有用です。</message>
   
   <!-- Peak uncertainty dialog -->
-  <message id="raag-peaks-uncert-based-on-fit">ピーク不確実性は、再フィットを選択しない限り、全相対効率フィット（例：ピークが互いに協力して不確実性を減少）に基づきます。再フィットを選択した場合、相対効率曲線や半値幅関数形式に制約されません。</message>
+  <message id="raag-peaks-uncert-based-on-fit">ピークの不確かさは、再フィットを選択しない限り、全相対効率フィット（例：ピークが互いに協力して不確かさを減少）に基づきます。再フィットを選択した場合、相対効率曲線や半値幅関数形式に制約されません。</message>
   
   <!-- User messages with energy formatting -->
   <message id="raag-energy-already-in-range">{1} keVは既にエネルギー範囲[{2}, {3}] keV内にあります - 操作は行われません。</message>
@@ -137,7 +198,7 @@
   <message id="raag-and-background-period">およびバックグラウンド</message>
 
   <!-- Error messages -->
-  <message id="raag-error-creating-tool">相対放射能同位体比ツール作成エラー: {1}</message>
+  <message id="raag-error-creating-tool">核種別同位体比ツール作成エラー: {1}</message>
   <message id="raag-handle-double-click-error">handleDoubleLeftClickエラー: {1}</message>
   <message id="raag-expected-state-info">'{1}'の期待される状態情報が利用できません - これは予期されていません - 申し訳ありません！</message>
   <message id="raag-state-info-not-saved">'{1}'の状態情報は以前に保存できませんでした - これは予期されていません - 申し訳ありません！</message>

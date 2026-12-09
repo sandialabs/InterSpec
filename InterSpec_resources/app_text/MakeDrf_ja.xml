@@ -6,6 +6,7 @@
   -->
   <message id="dp-back-sub-txt">バックグラウンドに{1} cpsを減算</message>
   <message id="dp-no-peak-preview">プレビューを生成できません</message>
+  <message id="dp-use-cb">使用</message>
 
   <message id="dsfs-sample">サンプル</message>
   <message id="dsfs-samples">サンプル</message>
@@ -13,12 +14,16 @@
   <message id="dsfs-back-peak-txt">これらのピークは他のサンプルから減算されます</message>
   <message id="dsfs-is-background-cb">バックグラウンド？</message>
   <message id="dsfs-all-peaks-cb">全ピーク</message>
+  <message id="dsfs-edit-peaks-btn">ピーク編集...</message>
+  <message id="md-pe-window-title">{1}のピーク</message>
+  <message id="md-pe-cancel-tt">ピークを、このウィンドウを開いた時点の状態に戻します。</message>
+  <message id="md-pe-instructions">ROIの端をドラッグすると範囲を変更できます。ピークを右クリックすると、再フィットや、連続成分または歪みタイプの変更ができます。変更はスペクトルとともに保持され、変更するたびに検出器応答に反映されます。</message>
   
   <message id="md-det-diam">検出器直径</message>
   <message id="md-det-setback">Det. セットバック</message>
   <message id="md-eqn-in-kev">方程式(keV)</message>
   <message id="md-eqn-in-mev">方程式(MeV)</message>
-  <message id="md-geom-intrinsic-eff">内在効率</message>
+  <message id="md-geom-intrinsic-eff">固有効率</message>
   <message id="md-geom-fixed-geom">固定ジオメトリ</message>
   <message id="md-geom-fixed-cm2">固定: per cm2</message>
   <message id="md-geom-fixed-m2">固定: per m2</message>
@@ -48,6 +53,56 @@
     <br />
     これは低エネルギーまたは大きな校正距離で影響が大きくなります。
   </message>
+  <message id="md-summing-cb">サム補正</message>
+  <message id="md-tt-summing">
+    各効率点を、その校正スペクトル中の同時計数サムについて補正し、効率フィットが
+    そのガンマ線単独のものになるようにします。対象は、真の同時計数（カスケード）サム
+    （同じ崩壊の他のガンマ線とのサムで失われる分と、他のガンマ線の組がサムとして加わる分）と、
+    スペクトルの計数率での偶発（パイルアップ）サムです。各点はそのサム補正係数（ツールチップに表示）で
+    割られます。係数は放射能/遮蔽フィットと同じ方法で計算され、その際のDRFは測定どおりの点に
+    フィットしたものです。
+    <br />
+    カスケードサムには検出器の全効率が必要で、検出器の完全なジオメトリのモンテカルロから得られます。
+    その簡易版がバックグラウンド処理で作成されます（ジオメトリツールで生成した応答があればそれを使用します）。
+    影響が最も大きいのは、検出器に近いカスケード核種（Co-60、Eu-152、Ba-133、Na-22など）です。パイルアップには
+    検出器の分解時間が必要ですが、これは任意です（入力するか、スペクトル中でマークしたサムピークに
+    フィットします）。DRFは分解時間を記録し、放射能/遮蔽フィットはその値を使用します。
+  </message>
+  <message id="md-summing-tau-label">パイルアップ時間</message>
+  <message id="md-summing-tau-fit-n">{1}個のサムピークにフィット</message>
+  <message id="md-summing-tau-placeholder">任意</message>
+  <message id="md-summing-tau-fit-placeholder">フィット</message>
+  <message id="md-summing-tau-units">us</message>
+  <message id="md-tt-summing-tau">
+    パイルアップ（偶発サム）の分解時間（マイクロ秒）。検出器ごとに1つの値で、入力は任意です。
+    入力しない場合は、カスケードサムのみが補正されます。パイルアップ除去機能付きのHPGe用エレクトロニクスでは
+    典型値は0.5〜2 usです。校正スペクトルにフィットに使えるサムピークがある場合（ピークマネージャで
+    マークしたもの。例: 線源を"Cs137 661.66+661.66 keV"としたピーク）、「フィット」をチェックすると代わりにそれらにフィットします。
+  </message>
+  <message id="md-summing-status-pending">サム補正を計算中...</message>
+  <message id="md-summing-status-error">サム未補正: {1}</message>
+  <message id="md-summing-status-fit">サム補正済み: τ {1} us（{3}スペクトル中の{2}個のサムピークにフィット）、係数 {4}。</message>
+  <message id="md-summing-status-entered">サム補正済み: τ {1} us（入力値）、係数 {2}。</message>
+  <message id="md-summing-status-no-tau">カスケードサム補正済み（係数 {1}）。分解時間がないため、偶発サムは補正されていません。</message>
+  <message id="md-summing-status-with-notes">{1} 注記{2}件 - マウスを重ねると表示されます。</message>
+  <message id="md-summing-err-need-geom">検出器の全効率が必要なため、直径だけでなく完全なジオメトリ（上の「検出器ジオメトリ」）が必要です。</message>
+  <message id="md-summing-err-mc-pending">検出器の全効率を得るための、ジオメトリの簡易モンテカルロ（検出器セクション）を待っています。</message>
+  <message id="md-summing-err-mc-failed">検出器の全効率を得るための、ジオメトリの簡易モンテカルロが失敗しました: {1}</message>
+  <message id="md-bgmc-waiting">ジオメトリの変更が止まると、チャート上の破線曲線とサム補正のために、記述された検出器がシミュレーション（簡易モンテカルロ）されます。</message>
+  <message id="md-bgmc-running">チャート上の破線曲線とサム補正のために、記述された検出器をシミュレーション中（簡易モンテカルロ）...</message>
+  <message id="md-bgmc-failed">ジオメトリの簡易モンテカルロが失敗しました: {1}</message>
+  <message id="md-tt-bgmc">
+    ジオメトリが変更されるたびに、記述された検出器の簡易モンテカルロ（軸上、各エネルギーで1%）が
+    バックグラウンド処理で作成されます。結果はシミュレーション値としてチャートに破線で描かれるため、記述が
+    測定とどの程度一致しているかを確認でき、またサム補正に検出器の全効率を与えます。作成されるDRFは
+    これによって変更されません。DRFにモンテカルロ応答を含めるには、「線源位置への対応」で手法を選んで
+    生成してください。生成した応答は、ここでも代わりに使用されます。
+  </message>
+  <message id="md-mc-curve-label">モンテカルロ（未補正）</message>
+  <message id="md-summing-err-fixed-geom">距離を指定した線源に対してのみ行われます。</message>
+  <message id="md-summing-point-tt">サム補正係数 {1}（カスケード {2}、パイルアップ {3}）。</message>
+  <message id="md-summing-point-tt-no-cascade">サム補正係数 {1}（パイルアップ {3}、カスケードは未計算）。</message>
+  <message id="md-peak-fit-prefs-title">ピークフィット設定</message>
   <message id="md-show-fwhm-markers">半値幅点表示</message>
   <message id="md-mi-peaks-phone">使用ピーク</message>
   <message id="md-export-btn">保存/エクスポート...</message>
@@ -71,10 +126,19 @@
     自動的に読み込まれ使用されるようにします。
   </message>
   <message id="md-tt-export-n42">
-    このDRFの作成に使用されたすべてのスペクトルとピークを含むN42ファイルをエクスポート。
-    線源と遮蔽情報も通常ファイルに保存され、
-    原則的に、検出器直径と方程式次数を除いて、
-    DRF作成に使用されたすべての入力情報を提供します。
+    この特性評価の完全な記録となるN42ファイルをエクスポートします。使用したすべてのスペクトルと
+    ピーク、入力したとおりの各線源（放射能とその不確かさ、検定日、距離、遮蔽）、
+    および検出器応答を含みます。
+    このファイルをInterSpecで開き、続いてこのツールを開くと、線源、検出器の記述、
+    フィットオプションが復元されるため、作業を確認したり、続けたりできます。
+  </message>
+  <message id="md-export-drf-xml">検出器効率XMLをエクスポート。</message>
+  <message id="md-tt-export-drf-xml">
+    検出器応答関数をXMLファイル（InterSpec自身が検出器応答を保存する形式）としてエクスポートします。
+    効率と半値幅の方程式、それらの不確かさ、測定点、および（指定されていれば）
+    検出器ジオメトリとその応答を含みます。<br />
+    検出器の記録として保管したり、別の環境のInterSpecで
+    &quot;検出器応答選択&quot;ツールを使ってインポートしたりするのに使用します。
   </message>
   <message id="md-export-as-csv">DRFをCSVでエクスポート。</message>
   <message id="md-tt-export-as-csv">
@@ -84,20 +148,134 @@
   <message id="md-export-quick-ref">簡易参照カードエクスポート</message>
   <message id="md-tt-export-quick-ref">検出器性能の簡潔な要約を含む3x5スタイルのカードをエクスポート。</message>
   <message id="md-det-name-not-valid">検出器名が無効です。</message>
-  <message id="md-eqn-not-valid">内在効率方程式が無効です。</message>
+  <message id="md-eqn-not-valid">固有効率方程式が無効です。</message>
   <message id="md-err-creating-drf">DRF作成エラー: {1}</message>
   <message id="md-err-saving-to-db">DetectorPeakResponseのデータベース保存エラー: {1}</message>
   <message id="md-saved-to-db">'{1}'を内部データベースに保存しました。</message>
   <message id="md-peak-counts">{1} {2} keV、ピーク{3}カウント</message>
   <message id="md-peak-no-nuc">関連核種なし、{1} keV、ピーク{2}カウント</message>
+  <message id="md-err-det-diam-invalid">検出器直径が有効な距離ではないため、効率はフィットされませんでした。</message>
   
   <message id="md-n-fit-pars">{1}フィットパラメータ</message>
   <message id="md-html-eff-table-caption">全エネルギー検出効率（全ガンマの%）</message>
   <message id="md-html-Intrinsic">内在</message>
-  <message id="md-chart-data-intrinsic-eff-label">データ内在効率</message>
+  <message id="md-eqn-x-units">(x = エネルギー [{1}])</message>
+  <message id="md-html-rel-eff">相対効率 {1}%（3x3 NaI比、IEEE 325）</message>
+  <message id="md-html-rel-eff-approx">相対効率 ≈{1}%（3x3 NaI比、IEEE 325）</message>
+  <message id="md-html-fwhm-661">半値幅(661)={1}%</message>
+  <message id="md-chart-data-intrinsic-eff-label">データ固有効率</message>
   <message id="md-chart-data-fwhm-label">データ半値幅</message>
-  <message id="md-chart-fit-intrinsic-eff-label">フィット内在効率</message>
-  <message id="md-chart-intrinsic-eff-plus-label">内在効率+2σ</message>
-  <message id="md-chart-intrinsic-eff-minus-label">フィット内在効率-2σ</message>
+  <message id="md-chart-fit-intrinsic-eff-label">フィット固有効率</message>
+  <message id="md-chart-intrinsic-eff-plus-label">固有効率+2σ</message>
+  <message id="md-chart-intrinsic-eff-minus-label">フィット固有効率-2σ</message>
   <message id="md-chart-fit-fwhm-label">フィット半値幅</message>
+  <message id="md-chart-key-used">フィットに使用</message>
+  <message id="md-chart-key-unused">フィットに未使用</message>
+  <message id="md-chart-key-offscale">未使用、範囲外（値を表示）</message>
+
+  <!-- msd- is short for MakeDrfSrcDef -->
+  <message id="msd-distance">距離</message>
+  <message id="msd-distance-uncert">距離不確かさ</message>
+  <message id="msd-distance-uncert-ph">任意、例: 0.5 cm</message>
+  <message id="msd-activity">放射能</message>
+  <message id="msd-total-act">総放射能</message>
+  <message id="msd-act-per-cm2">放射能/cm2</message>
+  <message id="msd-act-per-m2">放射能/m2</message>
+  <message id="msd-act-per-gram">放射能/グラム</message>
+  <message id="msd-act-uncert">放射能不確かさ</message>
+  <message id="msd-assay-date">検定日</message>
+  <message id="msd-spec-date">測定日</message>
+  <message id="msd-age-at-assay">検定時年齢</message>
+  <message id="msd-age-at-assay-ph">任意、例: 2 y</message>
+  <message id="msd-assay-act">検定時放射能</message>
+  <message id="msd-aging-res">測定時</message>
+  <message id="msd-use-age-cb">年齢？</message>
+  <message id="msd-shielded-cb">遮蔽あり？</message>
+  <message id="msd-non-specified-nuc">核種未指定</message>
+  <message id="msd-tt-lib-src">ユーザーデータディレクトリ内のSource.libファイルで定義された線源。<br/>このボタンをクリックすると、この核種のすべての線源のメニューが表示され、項目を選択するとその情報が入力されます。</message>
+  <!-- Tool-tips for inputs whose text does not match what is expected -->
+  <message id="msd-tt-dist-format">距離。例: 50 cm または 1.5 ft</message>
+  <message id="msd-tt-act-format">放射能。例: 10 uCi または 370 kBq</message>
+  <message id="msd-tt-age-format">時間。例: 2 y、6 months、1.5 HL</message>
+  <!-- What is wrong with a sources inputs; shown in the source box, and in the list under the chart -->
+  <message id="msd-err-dist-missing">線源から検出器面までの距離を入力してください。</message>
+  <message id="msd-err-dist-invalid">距離: 有効な距離ではありません（例: 50 cm）。</message>
+  <message id="msd-err-dist-nonpos">距離はゼロより大きくなければなりません。</message>
+  <message id="msd-err-dist-uncert-invalid">距離不確かさ: 有効な距離ではありません（例: 0.5 cm）。または空欄にしてください。</message>
+  <message id="msd-err-dist-uncert-range">距離不確かさは距離より小さくなければなりません。</message>
+  <message id="msd-err-act-missing">線源の放射能を入力してください。</message>
+  <message id="msd-err-act-invalid">放射能: 有効な放射能ではありません（例: 10 uCi または 370 kBq）。</message>
+  <message id="msd-err-act-nonpos">放射能はゼロより大きくなければなりません。</message>
+  <message id="msd-err-act-uncert">放射能不確かさは0〜100のパーセント値でなければなりません。</message>
+  <message id="msd-err-assay-date-missing">検定日をyyyy-mm-dd形式で入力してください。</message>
+  <message id="msd-err-spec-date-missing">スペクトルの測定日をyyyy-mm-dd形式で入力してください。</message>
+  <message id="msd-err-date-invalid">{1}: 日付ではありません - yyyy-mm-dd形式を使用してください（例: 2019-01-15）。</message>
+  <message id="msd-err-date-ambiguous">{1}: &quot;{2}&quot;は日/月とも月/日とも解釈できます - yyyy-mm-dd形式を使用してください（例: 2019-01-15）。</message>
+  <message id="msd-err-assay-after-spec">検定日（{1}）がスペクトルの測定日（{2}）より後です。</message>
+  <message id="msd-err-age-invalid">検定時年齢: 有効な時間ではありません（例: 2 y）。または空欄にしてください。</message>
+  <message id="msd-err-age-neg">検定時年齢は負にできません。</message>
+  <message id="msd-err-shield-material">遮蔽: 材料を入力してください（例: Fe または Pb）。</message>
+  <message id="msd-err-shield-thick">遮蔽: 有効な厚さを入力してください（例: 1 mm）。</message>
+  <message id="msd-err-shield-an">遮蔽: 1〜100の原子番号を入力してください。</message>
+  <message id="msd-err-shield-ad">遮蔽: 有効な面密度をg/cm2単位で入力してください。</message>
+
+  <message id="md-geom-mode-diameter">直径のみ</message>
+  <message id="md-geom-mode-geometry">検出器ジオメトリ</message>
+  <message id="md-tt-geom-mode">検出器についてどの程度わかっているか。必要なのは結晶の直径だけです。結晶の材質と寸法（およびエンドキャップ）を記述すると、検出器の近傍や軸外でも応答を正しく評価でき、オプションでモンテカルロによる特性評価も行えます。</message>
+  <message id="md-geom-guidance">通常は結晶の直径だけで十分です。結晶の材質、長さ、エンドキャップもわかっている場合は、&quot;検出器ジオメトリ&quot;に切り替えると、近距離や軸外でより良い結果が得られます。</message>
+  <message id="md-det-setback-ph">任意、例: 0.5 cm</message>
+  <message id="md-eff-multiple">スカラー倍数</message>
+  <message id="md-tt-eff-multiple">直径またはジオメトリがそのうち1つだけを記述している場合に、各スペクトル（1スペクトル、1ライブタイム）にまとめられている同一検出器素子の数です。例えば、H3D M400の2x2 CZTアレイを1つの結晶としてモデル化する場合は4です。フィットされる効率は1素子のもので、検出器応答が報告するすべての効率はその値のこの倍数になります。通常の検出器や、別々のスペクトルとして記録される検出器（例: ポータルの8台の検出器）では空欄（1）のままにしてください。InterSpecはそれらをライブタイムとともに合算するため、その合計はすでに検出器1台分の効率を持ちます。</message>
+  <message id="md-err-eff-multiple-invalid">スカラー倍数はゼロより大きい数値にするか、空欄にしてください。</message>
+  <message id="md-tt-det-diam">検出器の有感結晶の直径（ハウジングではありません）。セットバックは検出器の外面から結晶までの距離です。不明な場合は空欄にしてください。</message>
+  <message id="md-fit-warning-birge">効率点のばらつきが記載された不確かさで許容される範囲を超えているため、係数の不確かさをそれに合わせて{1}倍に拡大しました。</message>
+  <message id="md-err-geometry-invalid">検出器ジオメトリが不完全または無効です。修正するか、&quot;直径のみ&quot;に切り替えてください。</message>
+  <message id="md-err-geometry">検出器ジオメトリ: {1}</message>
+  <message id="md-err-det-diam-missing">検出器結晶の直径を入力してください。</message>
+  <message id="md-err-det-diam-nonpos">検出器直径はゼロより大きくなければなりません。</message>
+  <message id="md-warn-det-diam-unusual">検出器直径{1}は通常とは異なります - 単位を確認してください。</message>
+  <message id="md-err-setback-invalid">検出器セットバックはゼロ以上の距離にするか、空欄にしてください。</message>
+  <message id="md-err-peak-br">{1} keVピークには核種がないため、0〜1の分岐比が必要です。</message>
+  <message id="md-warn-peak-no-src-gammas">{1} keVピークは使用されません: 入力された線源はそのエネルギーにガンマ線を放出しません - 放射能、日付、年齢を確認してください。</message>
+  <message id="md-warn-peak-no-net-area">{1} keVピークは使用されません: バックグラウンドを減算するとカウントが残りません。</message>
+  <message id="md-warn-peak-needs-bad-src">{1} keVのピークは使用されません: {2}もそのエネルギーにガンマ線を放出しており、その入力に問題があります。</message>
+  <message id="md-warn-det-type-crystal">ピークフィット設定の検出器タイプは{1}ですが、結晶は{2}です。</message>
+  <message id="md-warn-det-type-peaks">ピークフィット設定の検出器タイプは{1}ですが、ピーク幅は{2}のように見えます。</message>
+
+  <!-- Store/Export when a Monte-Carlo response was asked for, but is not there (yet) -->
+  <message id="md-mc-none-title">モンテカルロ未生成</message>
+  <message id="md-mc-none-body"><em>線源位置への対応</em>でモンテカルロ手法を選択しましたが、この検出器ジオメトリの応答はまだ生成されていません。<br/><br/>今すぐ生成するか（数分かかる場合があり、完了すると保存/エクスポートダイアログが開きます）、モンテカルロなしで検出器応答を保存して、代わりに測定効率曲線からの即時の効率転送を使用できます（検出器の近傍や軸外では精度が下がります）。</message>
+  <message id="md-mc-cant-body"><em>線源位置への対応</em>でモンテカルロ手法を選択しましたが、まだ生成できません: {1}<br/><br/>モンテカルロなしで検出器応答を保存できます。</message>
+  <message id="md-mc-running-title">モンテカルロ実行中</message>
+  <message id="md-mc-running-body">この検出器ジオメトリのモンテカルロ応答はまだ生成中です。<br/><br/>完了時に保存/エクスポートダイアログを開くか、今すぐモンテカルロなしで検出器応答を保存して、代わりに測定効率曲線からの即時の効率転送を使用できます（検出器の近傍や軸外では精度が下がります）。</message>
+  <message id="md-mc-generate-then-store">生成して保存</message>
+  <message id="md-mc-store-when-done">完了時に保存</message>
+  <message id="md-mc-store-without">MCなしで保存</message>
+  <message id="md-mc-will-store">モンテカルロが完了すると保存/エクスポートダイアログが開きます。</message>
+  <message id="md-mc-not-started">モンテカルロを開始できませんでした: {1}</message>
+  <message id="md-mc-not-stored">モンテカルロが完了しなかったため、検出器応答は保存されませんでした。</message>
+
+  <!-- The setup sidebar -->
+  <message id="md-section-detector">検出器</message>
+  <message id="md-section-eff">効率フィット</message>
+  <message id="md-section-fwhm">半値幅フィット</message>
+  <message id="md-lbl-eqn-terms">パラメータ</message>
+  <message id="md-lbl-eqn-units">エネルギー単位</message>
+  <message id="md-lbl-eff-type">タイプ</message>
+  <message id="md-lbl-fwhm-form">方程式</message>
+  <message id="md-fit-needs-data">フィットするには、ピークを選択し、その線源を入力してください。</message>
+  <message id="md-det-not-used-fixed">固定ジオメトリ効率では使用されません。</message>
+  <message id="md-tab-setup">設定</message>
+  <message id="md-tab-chart">チャート</message>
+
+  <!-- The status under the chart -->
+  <message id="md-status-no-peaks">効率をフィットするには、下でピークを選択し、その線源の放射能と距離を入力してください。</message>
+  <message id="md-status-using">選択された{2}ピーク中{1}ピークを使用しています。</message>
+  <message id="md-prob-src">{1} ({2}): {3}</message>
+  <message id="md-prob-src-noloc">{1}: {3}</message>
+  <message id="md-make-without-data-btn">データなしで作成...</message>
+  <message id="md-export-n42-anchor">データをN42-2012ファイルとしてエクスポート。</message>
+  <message id="md-err-window-title">エラー</message>
+  <message id="md-drf-not-valid">申し訳ありませんが、DRFが無効です。</message>
+  <message id="md-qr-no-mc-note">注: このQRコードには検出器の形状が含まれますが、モンテカルロによる特性評価は含まれません（エンコードするには大きすぎるため）。スキャンすると効率曲線とジオメトリが得られます。応答はそのジオメトリから再度生成する必要があります。</message>
 </messages>

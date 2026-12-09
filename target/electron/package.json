@@ -9,7 +9,7 @@
     "type": "git"
   },
   "comments": {
-    "packaging": "Packaging is configured in electron-builder.js.  The `package-*` scripts below expect the CMake app directory to already exist - build it first with `cmake-js ... --target install` (see README.md).  Released Windows builds come from target/wxWidgets and released macOS builds from target/osx, so package-win/package-mac are development conveniences, not release paths."
+    "packaging": "Packaging is configured in electron-builder.js.  The `package-*` scripts below expect the CMake app directory to already exist - build it first with `cmake-js ... --target install` (see README.md).  Released Windows builds come from target/wxwidgets and released macOS builds from target/osx, so package-win/package-mac are development conveniences, not release paths."
   },
   "scripts": {
     "install": "cmake-js compile",

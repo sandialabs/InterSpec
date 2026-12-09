@@ -2333,7 +2333,7 @@ void EnergyCalGainMatch::launchSharedPeakSearch()
     return;
   }
 
-  server->ioService().boost::asio::io_service::post( [=](){
+  boost::asio::post( server->ioService(), [=](){
     // --- worker thread: the CPU-heavy peak search on the (immutable) summed spectra ---
     const vector<GainMatchCalc::SharedPeak> peaks
           = GainMatchCalc::findSharedPeaks( inputs, stage2, id_peaks, lower, upper );

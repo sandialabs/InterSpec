@@ -1,0 +1,15 @@
+#!/bin/sh
+# Puts `interspec` on the PATH through the alternatives system, as the Electron package did.  The
+# higher priority (200 vs its 100) keeps the link pointing here when upgrading from it.
+# The desktop, MIME and icon caches are refreshed by dpkg triggers, so nothing to do for those.
+set -e
+
+if [ "$1" = configure ]; then
+  # A plain symlink (not managed by update-alternatives) would make --install fail.
+  if [ -L /usr/bin/interspec ] && [ "$(readlink /usr/bin/interspec)" != /etc/alternatives/interspec ]; then
+    rm -f /usr/bin/interspec
+  fi
+  update-alternatives --install /usr/bin/interspec interspec /opt/InterSpec/interspec 200
+fi
+
+exit 0

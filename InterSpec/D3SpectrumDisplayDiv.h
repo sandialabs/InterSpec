@@ -136,6 +136,16 @@ public:
   /** Signal for when the x-axis label is made compact (true) or not (false). */
   Wt::Signal<bool> &xAxisCompactnessChanged();
   
+  /** Signal for when the user switches, using the legend's header button, between the legend showing the
+   spectrum titles (true; see #setLegendInfo) and the spectrum types ("Foreground", ...; false).
+   */
+  Wt::Signal<bool> &legendShowsTitlesChanged();
+  
+  /** Signal for when the user switches, using the legend's header button, to a compact (true) or full (false)
+   legend.
+   */
+  Wt::Signal<bool> &compactLegendChanged();
+  
   /** Performs the work for the primary spectrum display in InterSpec that causes the peaks
    in an existing ROI to get re-fit as the user drags the edge.  To get this behavior, you
    need to hook this function up to the #existingRoiEdgeDragUpdate() signal.
@@ -194,6 +204,27 @@ public:
   void scheduleUpdateForeground();
   void scheduleUpdateBackground();
   void scheduleUpdateSecondData();
+  
+  /** Sets the legend label for the foreground, background, or secondary spectrum, shown (instead of
+   "Foreground", etc.) when #legendShowsTitles, and the lines of the legend entry's hover tooltip.
+   
+   The values are sent with the spectrum, so call this before (or along with) #setData, #setBackground,
+   or #setSecondData to avoid sending the spectrum twice.
+   
+   \sa SpecMeas::displayLabel
+   */
+  void setLegendInfo( const SpecUtils::SpectrumType type, const std::string &title,
+                      const std::vector<std::string> &tooltip_lines );
+  
+  /** Sets if the legend shows each spectrum's legend title (see #setLegendInfo), when it has one, instead
+   of its type ("Foreground", etc).
+   */
+  void setLegendShowsTitles( const bool show );
+  bool legendShowsTitles() const;
+  
+  /** Sets if the legend shows one line per spectrum, with live/real time, neutrons, etc shown on hover. */
+  void setCompactLegend( const bool compact );
+  bool compactLegend() const;
 
 
   /** A single stacked-template histogram, drawn as a filled area beneath the spectrum lines.
@@ -565,6 +596,9 @@ protected:
   
   void setDynamicRefLinesToClient();
   
+  /** Sets the legend title and tooltip lines (see #setLegendInfo) of `type` into `opts`. */
+  void applyLegendInfo( D3SpectrumExport::D3SpectrumOptions &opts, const SpecUtils::SpectrumType type ) const;
+  
   virtual void render( Wt::WFlags<Wt::RenderFlag> flags );
   
   /** Flags */
@@ -630,6 +664,18 @@ protected:
   bool m_compactXAxisWithSliderChart;
   bool m_showYAxisScalers;
   
+  bool m_legendShowsTitles;
+  bool m_compactLegend;
+  
+  /** The legend label and tooltip lines of the foreground, secondary, and background; see #setLegendInfo. */
+  struct LegendInfo
+  {
+    std::string title;
+    std::vector<std::string> tooltip_lines;
+  };//struct LegendInfo
+  
+  LegendInfo m_foregroundLegendInfo, m_secondaryLegendInfo, m_backgroundLegendInfo;
+  
   std::vector<std::pair<double,double> > m_searchEnergies;
   
   //HighlightRegion is what is used to overlay a color on the chart.
@@ -688,6 +734,8 @@ protected:
   std::unique_ptr<Wt::JSignal<> > m_legendClosedJS;
   
   std::unique_ptr<Wt::JSignal<bool> > m_sliderDisplayed;
+  std::unique_ptr<Wt::JSignal<bool> > m_legendTitleModeChangedJS;
+  std::unique_ptr<Wt::JSignal<bool> > m_legendCompactChangedJS;
   std::unique_ptr<Wt::JSignal<std::string> > m_yAxisTypeChanged;
   Wt::WMemoryResource *m_downloadResource;
 
@@ -727,6 +775,8 @@ protected:
   Wt::Signal<bool> m_xAxisSliderShown;
   Wt::Signal<bool> m_yAxisLogLinChanged;
   Wt::Signal<bool> m_xAxisCompactnessChanged;
+  Wt::Signal<bool> m_legendShowsTitlesChanged;
+  Wt::Signal<bool> m_compactLegendChanged;
   
   
   // Signal Callbacks

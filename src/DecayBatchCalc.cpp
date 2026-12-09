@@ -1104,8 +1104,7 @@ BatchDecayResult decay( const vector<BatchNuclide> &inputs, const BatchDecayOpti
 
   // Enumerates the `want` emission lines of `mix` at time `t`, keeping the (parent -> child)
   //  transition context that NuclideMixture::decayParticle discards.  Reproduces that function's rate
-  //  (activity * intensity * branchRatio) and its vetoes: pure-E0 gammas and per-nuclide duplicate
-  //  x-rays (Br83-style GS/isomer repeats).
+  //  (activity * intensity * branchRatio) and its one veto: pure-E0 gammas.
   auto enumerate_lines = [&]( const SandiaDecay::NuclideMixture &mix, const double t,
                               const SandiaDecay::ProductType want ) -> vector<AttribLine> {
     vector<AttribLine> out;
@@ -1122,23 +1121,6 @@ BatchDecayResult decay( const vector<BatchNuclide> &inputs, const BatchDecayOpti
         const SandiaDecay::Transition * const tr = nuc->decaysToChildren[di];
         if( !tr )
           continue;
-
-        // Reproduce decayParticle's x-ray de-duplication across a nuclide's transitions.
-        if( want == SandiaDecay::XrayParticle )
-        {
-          bool duplicate = false;
-          for( size_t pj = 0; !duplicate && (pj < di); ++pj )
-          {
-            const SandiaDecay::Transition * const pt = nuc->decaysToChildren[pj];
-            duplicate = ( tr->parent && pt->parent && tr->child && pt->child
-                          && (tr->parent->atomicNumber == pt->parent->atomicNumber)
-                          && (tr->parent->massNumber == pt->parent->massNumber)
-                          && (tr->parent->isomerNumber == pt->parent->isomerNumber)
-                          && (tr->child->atomicNumber == pt->child->atomicNumber) );
-          }
-          if( duplicate )
-            continue;
-        }//if( want == XrayParticle )
 
         for( const SandiaDecay::RadParticle &p : tr->products )
         {

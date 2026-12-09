@@ -49,5 +49,12 @@
   <message id="d3sdd-candidates">候选：</message>
   <message id="d3sdd-use-arrows-to-select">（使用↑和↓选择）</message>
   <message id="d3sdd-templateDefaultTitle">模板</message>
+  <message id="d3sdd-legendCounts">({1} 计数)</message>
+  <message id="d3sdd-legendTipCounts">计数：{1}</message>
+  <message id="d3sdd-neutronsInTime">{2} 秒内 {1} 个中子</message>
+  <message id="d3sdd-legendShowTitles">显示谱标题</message>
+  <message id="d3sdd-legendShowTypes">显示前景/本底</message>
+  <message id="d3sdd-legendCompact">紧凑图例</message>
+  <message id="d3sdd-legendExpand">显示图例详情</message>
 </messages>
 

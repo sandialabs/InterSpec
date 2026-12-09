@@ -23,6 +23,7 @@
       その中にスペクトルを含むサブディレクトリを追加することで、独自の参照スペクトルディレクトリを追加することもできます）
     </div>
   </message>
+  <message id="rs-package-set">{1} ({2})</message>
   <message id="rs-some-dirs-removed">{1}ディレクトリは利用できなくなり、削除されました。</message>
   <message id="rs-dir-added-successfully">パス'{1}'を追加しました。</message>
   <message id="rs-show-as">読み込み方法</message>

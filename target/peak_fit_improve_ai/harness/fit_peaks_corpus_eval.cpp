@@ -126,6 +126,7 @@ struct Options
   // --search-only: score the automated peak search (see PeakSearchEval.h)
   bool search_only = false;
   bool search_recovery = true;
+  bool legacy_roi_rules = false;  // PeakFitDetPrefs::m_legacy_roi_rules for every fit and search
   bool search_decision_peaks = false;
   vector<pair<string,string>> search_sets;
   string search_sweep_name;
@@ -149,6 +150,8 @@ void print_usage()
   "  --sources a,b           force the requested sources for every selected problem\n"
   "  --order a,b             sequential mode: source order (default: the problem's sources)\n"
   "  --det-type T            PeakFitDetPrefs coarse type (default High)\n"
+  "  --legacy-roi-rules      use the pre-PeakRoiPolicy ROI extent/join/continuum rules for searched and\n"
+  "                          clicked peaks (PeakFitDetPrefs::m_legacy_roi_rules)\n"
   "  --background none|file  supply the file's background spectrum to the fit (default none)\n"
   "  --set name=value        override a PeakFitForNuclideConfig field (repeatable)\n"
   "  --config FILE           name=value lines of config overrides\n"
@@ -277,6 +280,14 @@ Options parse_options( const int argc, char **argv )
     else if( name == "force" )            opt.force = true;
     else if( name == "search-only" )      opt.search_only = true;
     else if( name == "no-recovery" )      opt.search_recovery = false;
+    else if( name == "legacy-roi-rules" )
+    {
+#if( ALLOW_USE_LEGACY_ROI_CONTINUUM_RULES )
+      opt.legacy_roi_rules = true;
+#else
+      throw runtime_error( "--legacy-roi-rules needs ALLOW_USE_LEGACY_ROI_CONTINUUM_RULES" );
+#endif
+    }
     else if( name == "search-decision-peaks" ) opt.search_decision_peaks = true;
     else if( (name == "set") || (name == "weight") || (name == "sweep") || (name == "search-set") || (name == "search-sweep") )
     {
@@ -480,8 +491,25 @@ struct FitContext
   string score_set = "observable";
   double fit_timeout = 900.0;
   bool truth_is_inject = false;   // truth came from a GADRAS inject file, not from hand fits
+  bool legacy_roi_rules = false;
   ScoreWeights weights;
 };
+
+
+/** The peak-fit prefs every fit and search of the run uses. */
+shared_ptr<PeakFitDetPrefs> make_fit_prefs( const PeakFitUtils::CoarseResolutionType det_type,
+                                            const bool legacy_roi_rules )
+{
+  auto prefs = make_shared<PeakFitDetPrefs>();
+  prefs->m_det_type = det_type;
+#if( ALLOW_USE_LEGACY_ROI_CONTINUUM_RULES )
+  prefs->m_legacy_roi_rules = legacy_roi_rules;
+#else
+  if( legacy_roi_rules )
+    throw runtime_error( "--legacy-roi-rules needs ALLOW_USE_LEGACY_ROI_CONTINUUM_RULES" );
+#endif
+  return prefs;
+}//make_fit_prefs(...)
 
 
 /** Runs one fit and scores it. */
@@ -498,8 +526,7 @@ ProblemResult run_variant( const Variant &v, const FitPeaksForNuclides::PeakFitF
   r.background = problem.background;
   r.truth_peaks = v.truth;
 
-  auto prefs = make_shared<PeakFitDetPrefs>();
-  prefs->m_det_type = ctx.det_type;
+  const shared_ptr<PeakFitDetPrefs> prefs = make_fit_prefs( ctx.det_type, ctx.legacy_roi_rules );
 
   const shared_ptr<const SpecUtils::Measurement> background = ctx.supply_background ? problem.background : nullptr;
 
@@ -636,8 +663,7 @@ vector<ProblemResult> run_sequential( const size_t problem_index, const vector<R
   const vector<shared_ptr<const PeakDef>> all_peaks = all_result.fitted_peaks;
   results.push_back( all_result );
 
-  auto prefs = make_shared<PeakFitDetPrefs>();
-  prefs->m_det_type = ctx.det_type;
+  const shared_ptr<PeakFitDetPrefs> prefs = make_fit_prefs( ctx.det_type, ctx.legacy_roi_rules );
   const shared_ptr<const SpecUtils::Measurement> background = ctx.supply_background ? problem.background : nullptr;
 
   for( const bool reversed : { false, true } )
@@ -1210,6 +1236,7 @@ int main( int argc, char **argv )
       search_settings.out = opt.out;
       search_settings.det_type = det_type;
       search_settings.recovery = opt.search_recovery;
+      search_settings.legacy_roi_rules = opt.legacy_roi_rules;
       search_settings.decision_peaks = opt.search_decision_peaks;
       search_settings.plot_data = opt.plot_data;
       search_settings.sets = opt.search_sets;
@@ -1230,8 +1257,7 @@ int main( int argc, char **argv )
     {
       const auto start = chrono::steady_clock::now();
       parallel_for( problems.size(), opt.threads, [&]( const size_t i ){
-        auto prefs = make_shared<PeakFitDetPrefs>();
-        prefs->m_det_type = det_type;
+        const shared_ptr<PeakFitDetPrefs> prefs = make_fit_prefs( det_type, opt.legacy_roi_rules );
         try
         {
           auto_peaks[i] = ExperimentalAutomatedPeakSearch::search_for_peaks( problems[i].foreground, nullptr, nullptr, true, prefs );
@@ -1248,6 +1274,7 @@ int main( int argc, char **argv )
     ctx.problems = &problems;
     ctx.auto_peaks = &auto_peaks;
     ctx.det_type = det_type;
+    ctx.legacy_roi_rules = opt.legacy_roi_rules;
     ctx.supply_background = (opt.background == "file");
     ctx.score_set = opt.score_set;
     ctx.fit_timeout = opt.fit_timeout;

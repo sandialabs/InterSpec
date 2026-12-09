@@ -530,7 +530,7 @@ void IsotopeSearchByEnergy::render( Wt::WFlags<Wt::RenderFlag> flags )
     // Initialize the mapping from energies to nuclides when we render this widget the first
     //  time, so this way it will be ever so slightly quicker when the user does the first search.
     const double minHl = m_minHl, minBr = m_minRelativeBr;
-    WServer::instance()->ioService().boost::asio::io_service::post( [minHl,minBr](){
+    boost::asio::post( WServer::instance()->ioService(), [minHl,minBr](){
       EnergyToNuclideServer::setLowerLimits( minHl, minBr );
       EnergyToNuclideServer::energyToNuclide();
     } );
@@ -2572,7 +2572,7 @@ void IsotopeSearchByEnergy::startSearch( const bool refreshBr )
     IsotopeSearchByEnergyModel::setSearchEnergies( workingspace, minRelBr, minHl, srcs,
         elements, nuclides, reactions, sessionId, updatefcnt );
   };
-  WServer::instance()->ioService().boost::asio::io_service::post( worker );
+  boost::asio::post( WServer::instance()->ioService(), worker );
   
   m_searching->show();
 }//void startSearch()

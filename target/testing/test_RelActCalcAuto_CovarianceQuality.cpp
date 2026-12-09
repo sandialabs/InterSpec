@@ -53,6 +53,34 @@ BOOST_AUTO_TEST_CASE( active_bound_is_quantity_specific_and_scale_aware )
   BOOST_CHECK_SMALL( unrelated.active_bound_fraction, 1.0e-15 );
 }
 
+BOOST_AUTO_TEST_CASE( held_out_bound_parameter_owns_all_sensitivity )
+{
+  // Parameter zero was held out of the tangent space at its bound (all-zero row of B),
+  // e.g. a mass-fraction carrier pinned at its constraint; parameter one is live.
+  const std::vector<std::vector<double>> basis{{0.0},{1.0}};
+  const std::vector<char> first_at_bound{1,0};
+
+  // Depends only on the held-out parameter: the covariance omits all of it.
+  const QuantityCovarianceDiagnostic only_held
+      = assess_quantity_covariance({0.01,0.0},basis,{},first_at_bound);
+  BOOST_REQUIRE( only_held.finite );
+  BOOST_CHECK( only_held.depends_on_active_bound );
+  BOOST_CHECK_CLOSE_FRACTION( only_held.active_bound_fraction, 1.0, 1.0e-12 );
+
+  // Also depends on a live parameter: judged as before, from the live part.
+  const QuantityCovarianceDiagnostic mixed
+      = assess_quantity_covariance({0.01,1.0},basis,{},first_at_bound);
+  BOOST_REQUIRE( mixed.finite );
+  BOOST_CHECK( !mixed.depends_on_active_bound );
+
+  // A parameter outside the tangent space that is NOT at a bound (held constant by the
+  // caller) is not a bound dependence.
+  const QuantityCovarianceDiagnostic constant_only
+      = assess_quantity_covariance({0.01,0.0},basis,{},std::vector<char>{0,0});
+  BOOST_REQUIRE( constant_only.finite );
+  BOOST_CHECK( !constant_only.depends_on_active_bound );
+}
+
 BOOST_AUTO_TEST_CASE( numerical_leakage_is_not_material )
 {
   const std::vector<std::vector<double>> basis{{1.0,0.0},{0.0,1.0}};

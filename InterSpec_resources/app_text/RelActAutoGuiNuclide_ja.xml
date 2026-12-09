@@ -23,6 +23,7 @@
   
   <!-- Checkboxes -->
   <message id="raagn-fit-age">年数フィット</message>
+  <message id="raagn-force-profile">プロファイル</message>
   
   <!-- Buttons -->
   <message id="raagn-add-constraint">制約追加</message>
@@ -31,6 +32,11 @@
   <message id="raagn-nuclide-tt">例: <b>U235</b>, <b>235 Uranium</b>, <b>U-235m</b> (準安定状態), <b>Cs137</b>, Pb, Fe(n,n) など。</message>
   <message id="raagn-remove-constraint-tt">この制約を削除</message>
   <message id="raagn-add-constraint-tt">この核種に制約を追加</message>
+  <message id="raagn-force-profile-tt">局所的な共分散が信頼できるように見える場合でも、この核種の質量分率について常に範囲制約付きのプロファイル尤度区間を計算します。その元素で唯一モデル化された同位体（質量分率が常に1）の場合は、代わりに相対放射能をプロファイルします。</message>
+  <message id="raagn-force-profile-ineligible-tt">現在の設定では、この量をプロファイルできません: {1}</message>
+  
+  <!-- Result summary -->
+  <message id="raagn-result-pending">相対放射能は再計算待ち</message>
   
   <!-- User messages -->
   <message id="raagn-invalid-nuclide">{1}は有効な核種、X線、または反応ではありません。</message>

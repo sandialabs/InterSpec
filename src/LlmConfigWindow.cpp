@@ -79,6 +79,29 @@ using ModelInfo = LlmConfig::LlmApi::ModelInfo;
 
 namespace
 {
+  /** Shows the text of a password edit in the clear, or masks it again.  WPasswordEdit only got
+   setTextVisible() in Wt 4.15; before that it always renders type="password" (its echo mode is
+   ignored), so we switch the input's type in the browser, and track the state with a style class. */
+  void setPasswordTextVisible( WPasswordEdit *edit, const bool visible )
+  {
+#if( WT_VERSION >= 0x040F0000 )
+    edit->setTextVisible( visible );
+#else
+    edit->toggleStyleClass( "LcwTextVisible", visible );
+    edit->doJavaScript( edit->jsRef() + ".type=\"" + std::string(visible ? "text" : "password") + "\";" );
+#endif
+  }
+
+  bool passwordTextVisible( const WPasswordEdit *edit )
+  {
+#if( WT_VERSION >= 0x040F0000 )
+    return edit->isTextVisible();
+#else
+    return edit->hasStyleClass( "LcwTextVisible" );
+#endif
+  }
+
+
   /** Extract the host portion of a URL for display (best-effort, no exceptions). */
   string host_from_url( const string &url )
   {
@@ -431,8 +454,8 @@ void LlmConfigWindow::buildUi()
   } ) );
   m_mcpTokenShow = mcpTokRow->addNew<WPushButton>( WString::tr("lcw-show") );
   m_mcpTokenShow->clicked().connect( std::bind( [this](){
-    const bool reveal = !m_mcpToken->isTextVisible();
-    m_mcpToken->setTextVisible( reveal );
+    const bool reveal = !passwordTextVisible( m_mcpToken );
+    setPasswordTextVisible( m_mcpToken, reveal );
     m_mcpTokenShow->setText( reveal ? WString::tr("lcw-hide") : WString::tr("lcw-show") );
   } ) );
   m_mcpTokenWarn = m_mcpDetail->addNew<WText>( WString::tr("lcw-mcp-token-invalid") );
@@ -914,7 +937,7 @@ void LlmConfigWindow::buildProviderCard( const size_t pi )
   WPasswordEdit *tokEdit = tokRow->addNew<WPasswordEdit>();
   tokEdit->setNativeControl( true );  // a plain password input, without WPasswordEdit's validator
   tokEdit->addStyleClass( "LcwInput LcwMono" );
-  tokEdit->setTextVisible( ui.tokenRevealed );
+  setPasswordTextVisible( tokEdit, ui.tokenRevealed );
   tokEdit->setText( WString::fromUTF8(prov.bearerToken) );
   tokEdit->setPlaceholderText( WString::tr("lcw-token-ph") );
   tokEdit->changed().connect( std::bind( [this,pi,tokEdit](){
@@ -930,7 +953,7 @@ void LlmConfigWindow::buildProviderCard( const size_t pi )
     if( pi >= m_uiState.size() )
       return;
     m_uiState[pi].tokenRevealed = !m_uiState[pi].tokenRevealed;
-    tokEdit->setTextVisible( m_uiState[pi].tokenRevealed );
+    setPasswordTextVisible( tokEdit, m_uiState[pi].tokenRevealed );
     revealBtn->setText( m_uiState[pi].tokenRevealed ? WString::tr("lcw-hide") : WString::tr("lcw-show") );
   } ) );
   WPushButton *fetchBtn = tokRow->addNew<WPushButton>( ui.fetchInProgress ? WString::tr("lcw-fetching")

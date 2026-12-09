@@ -685,6 +685,12 @@ void write_displayed_spectra_d3_html( std::ostream &output, InterSpec *viewer )
 
     options.display_scale_factor = viewer->displayScaleFactor( type );
     options.spectrum_type = type;
+    
+    // The same legend label and tooltip as the app shows; the chart options say which label is used
+    const pair<string,vector<string>> legend_info = viewer->spectrumLegendInfo( type );
+    options.legend_title = legend_info.first;
+    options.legend_info = legend_info.second;
+    
     const std::set<int> samples = viewer->displayedSamples( type );
 
     std::shared_ptr<const deque< std::shared_ptr<const PeakDef> > > peaks = data->peaks(samples);

@@ -636,6 +636,67 @@ BOOST_AUTO_TEST_CASE( testXRay )
 }//BOOST_AUTO_TEST_CASE( testXRay )
 
 
+// The K x-rays per decay Reference Photopeaks shows for nuclides whose x-rays SandiaDecay's old "first transition
+//  into a daughter element only" de-duplication dropped (I-123, In-111 and Se-75 list a tiny branch to a daughter
+//  isomer first), that had none (Cs-131), or whose 2019 data repeated a daughter isomer's IT x-rays on the parent
+//  (Mo-99, Cd-109, Bi-207: these three, and Cs-131, fail if the pre-2026-12 data is read without the de-dup).
+//  Expected values are IAEA LiveChart / ENSDF, K lines >= 10 keV, of the parent's own decay (age 0: no daughter
+//  isomer yet).
+BOOST_AUTO_TEST_CASE( testNuclideXrayYields )
+{
+  SetDataDirs::set_data_dir();
+
+  struct Expect { const char *nuc; double lo_keV, hi_keV, k_per_decay, ka1_keV, ka1_per_decay, tol; };
+  const Expect expectations[] = {
+    { "I123",  26.0, 33.0, 0.8646, 27.472, 0.4586, 0.05 },  //Te K
+    { "In111", 22.0, 27.0, 0.8250, 23.174, 0.4433, 0.05 },  //Cd K
+    { "Se75",  10.0, 12.0, 0.5624, 10.544, 0.3210, 0.05 },  //As K
+    { "Cs131", 29.0, 35.0, 0.7405, 29.782, 0.3901, 0.05 },  //Xe K
+    { "Kr83m", 12.0, 15.0, 0.1617, 12.651, 0.0907, 0.10 },  //Kr K from the 41.6 keV IT (library 6-8 % above ENSDF)
+    { "Mo99",  17.0, 21.5, 0.0325, 18.367, 0.01771, 0.15 }, //Tc K of Mo-99's own decay (Tc-99m's are on Tc-99m)
+    { "Cd109", 21.0, 26.0, 0.6760, 22.163, 0.3623, 0.05 },  //Ag K of the EC (ENDF 0.680; Ag-109m's are on Ag-109m)
+    { "Bi207", 72.0, 88.0, 0.6642, 74.969, 0.3256, 0.05 }   //Pb K of the EC (IAEA/ENDF less Pb-207m's IT x-rays)
+  };
+
+  for( const Expect &expect : expectations )
+  {
+    RefLineInput input;
+    input.m_input_txt = expect.nuc;
+    input.m_age = "0 s";
+    input.m_lower_br_cutt_off = 0.0;
+    input.m_promptLinesOnly = false;
+    input.m_showGammas = true;
+    input.m_showXrays = true;
+    input.m_showAlphas = false;
+    input.m_showBetas = false;
+    input.m_showCascades = false;
+
+    std::shared_ptr<ReferenceLineInfo> ref_lines;
+    BOOST_REQUIRE_NO_THROW( ref_lines = ReferenceLineInfo::generateRefLineInfo(input) );
+    BOOST_REQUIRE( ref_lines && ref_lines->m_nuclide );
+
+    double k_sum = 0.0, ka1 = -1.0;
+    for( const ReferenceLineInfo::RefLine &line : ref_lines->m_ref_lines )
+    {
+      if( line.m_particle_type != ReferenceLineInfo::RefLine::Particle::Xray )
+        continue;
+      if( (line.m_energy >= expect.lo_keV) && (line.m_energy <= expect.hi_keV) )
+        k_sum += line.m_decay_intensity;
+      if( fabs(line.m_energy - expect.ka1_keV) < 0.01 )
+      {
+        BOOST_CHECK_MESSAGE( ka1 < 0.0, expect.nuc << ": more than one K-alpha1 line" );
+        ka1 = line.m_decay_intensity;
+      }
+    }//for( const ReferenceLineInfo::RefLine &line : ref_lines->m_ref_lines )
+
+    BOOST_CHECK_MESSAGE( fabs(k_sum - expect.k_per_decay) <= expect.tol*expect.k_per_decay,
+                         expect.nuc << ": " << k_sum << " K x-rays per decay, ENSDF " << expect.k_per_decay );
+    BOOST_CHECK_MESSAGE( fabs(ka1 - expect.ka1_per_decay) <= expect.tol*expect.ka1_per_decay,
+                         expect.nuc << ": K-alpha1 " << ka1 << " per decay, ENSDF " << expect.ka1_per_decay );
+  }//for( const Expect &expect : expectations )
+}//BOOST_AUTO_TEST_CASE( testNuclideXrayYields )
+
+
 BOOST_AUTO_TEST_CASE( testCustomEnergy )
 {
   SetDataDirs::set_data_dir();
