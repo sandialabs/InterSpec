@@ -290,6 +290,51 @@ padding-bottom: 1px;
 }
 
 
+/* While a calculation runs, the Spec. and Rel. Eff. tabs show the best fit so far, and the root gets
+   `RelActAutoProvisional` (see `RelActAutoGui::setProvisionalShown`); these mark it as not a result. */
+.RelActAutoGui .D3SpectrumDisplayDiv,
+.RelActAutoGui .RelEffChart
+{
+  position: relative; /* anchors the "Fit in progress" badge */
+}
+
+.RelActAutoGui.RelActAutoProvisional .D3SpectrumDisplayDiv::after,
+.RelActAutoGui.RelActAutoProvisional .RelEffChart::after
+{
+  content: attr(data-provisional-txt); /* translated text, set from C++ */
+  position: absolute;
+  top: 4px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 1px 8px;
+  border: 1px solid var(--interspec-warning-color);
+  border-radius: 9px;
+  background: var(--interspec-warning-background);
+  color: var(--interspec-warning-color);
+  font-size: 0.85em;
+  font-style: italic;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 1;
+}
+
+.RelActAutoGui.RelActAutoProvisional .D3SpectrumDisplayDiv .peakVis
+{
+  opacity: 0.6;
+}
+
+.RelActAutoGui.RelActAutoProvisional .RelEffChart path.line
+{
+  stroke-dasharray: 6 4;
+}
+
+.RelActAutoGui.RelActAutoProvisional .RelActAutoChi2Msg
+{
+  color: var(--interspec-warning-color);
+  font-style: italic;
+}
+
+
 .RelActAutoGui .RelActAutoGeneralOptionsRow
 {
   display: flex;

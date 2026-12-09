@@ -66,6 +66,15 @@ WT_DECLARE_WT_MEMBER
    if( !target )
      return;
 
+   /* Wt 4 positions popups with CSS `position-anchor`, which the browser only honours if the anchor
+      is laid out before the popup.  A menu created before the dialog holding its button (e.g., a
+      tool built, then put in its AuxWindow) sits earlier in the DOM root, so its anchor is ignored
+      and it lands off-screen; moving the popup to the end of the DOM root fixes that. */
+   const parent = target.parentNode;
+   if( parent && parent.classList && parent.classList.contains('Wt-domRoot')
+       && (parent.lastElementChild !== target) )
+     parent.appendChild( target );
+
    /* bring above all dialogs and popup menus
      getComputedStyle(el).zIndex returns either a number as a string, or the string "auto"
     */

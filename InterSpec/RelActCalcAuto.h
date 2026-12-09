@@ -3339,6 +3339,52 @@ struct RelActAutoSolution
 };//struct RelActAutoSolution
 
 
+/** The best point found so far by a `solve(...)` that is still running; see `SolveProgress::provisional`.
+
+ This is NOT a result: it has no uncertainties, the fit may still move a long way from it, and it may come
+ from a fit whose answer is later replaced (e.g., by a model comparison).  It is only for showing the user
+ where the fit is heading.
+ */
+struct ProvisionalSolution
+{
+  /** The chi2 (twice the Ceres cost) at this point; see `SolveProgress::chi2`. */
+  double chi2 = std::numeric_limits<double>::quiet_NaN();
+  /** See `SolveProgress::dof`. */
+  size_t dof = 0;
+
+  /** The peaks of every ROI, sorted by mean, in the foreground's original energy calibration - as
+   `RelActAutoSolution::m_fit_peaks_in_spectrums_cal` - so fit to the background-subtracted data, if
+   there is a background.
+   */
+  std::vector<PeakDef> fit_peaks;
+
+  /** If there is a background, `fit_peaks` with their continua re-fit to the foreground (as
+   `RelActAutoSolution::m_peaks_without_back_sub`), for showing on the foreground; empty otherwise.
+   */
+  std::vector<PeakDef> fit_peaks_without_back_sub;
+
+  struct Curve
+  {
+    std::string name;
+    RelActCalc::RelEffEqnForm form = RelActCalc::RelEffEqnForm::LnX;
+
+    /** The relative activities and ages; uncertainties and `gamma_energy_br` are not set. */
+    std::vector<NuclideRelAct> rel_activities;
+
+    /** As `RelActAutoSolution::rel_eff_eqn_js_function(...)`; empty if it could not be made. */
+    std::string rel_eff_js_fcn;
+
+    /** The mass fraction, within its element, of each uranium and plutonium nuclide of the curve (with the
+     Pu-242 correlation correction applied, if one is selected); nuclides it could not be computed for are
+     left out.
+     */
+    std::vector<std::pair<const SandiaDecay::Nuclide *,double>> mass_fractions;
+  };//struct Curve
+
+  std::vector<Curve> curves;
+};//struct ProvisionalSolution
+
+
 /** Progress of a `solve(...)`, passed to its optional `progress_fcn`.
 
  Reports are made synchronously, on the thread calling `solve(...)`, whenever a major step starts and
@@ -3411,6 +3457,15 @@ struct SolveProgress
   std::chrono::steady_clock::time_point start_time;
   /** When this report was made. */
   std::chrono::steady_clock::time_point report_time;
+
+  /** The best point of the current fit, or null if none yet; carried by every report until replaced.
+
+   Only made of the primary fit of the InitialFit and RoiRefinement phases (never of trial fits, comparison
+   models, or the profile likelihood): during its PreFit and MainFit steps when it improves, at most about
+   once a second (less often if making it is slow); then once more when it finishes, if it improved since;
+   and when an alternate start replaces it.  A new pointer means a new snapshot.
+   */
+  std::shared_ptr<const ProvisionalSolution> provisional;
 };//struct SolveProgress
 
 /** The callback must be cheap, and must not throw. */

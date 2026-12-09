@@ -33,6 +33,11 @@
   <message id="raag-calc-step-simplify">Testing model simplifications (round {1})</message>
   <message id="raag-calc-step-uncertainties">Computing uncertainties</message>
 
+  <!-- While a calculation runs, the Spec. and Rel. Eff. tabs show the best fit so far; these mark it as not a result. -->
+  <message id="raag-fit-in-progress">Fit in progress</message>
+  <message id="raag-provisional-enrich">{1} (fit in progress)</message>
+  <message id="raag-tt-provisional-enrich">The best fit found so far, while the calculation continues; it may still change a lot, and has no uncertainty.  The final result replaces it when the calculation finishes.</message>
+
   <!-- General options -->
   <message id="raag-spectrum-peak-options">Spectrum and Peak Options</message>
   <message id="raag-rel-eff-curve-options">Relative Efficiency Curve Options</message>
