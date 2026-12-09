@@ -5004,6 +5004,13 @@ namespace
 
       if( !nudged )
         break;
+
+      // Nudging each parameter on its own can break a joint limit the model enforces - e.g., a
+      //  source half-length at the detector-face cap, plus a shield thickness nudged off zero - and
+      //  a re-solve from a start the model rejects just fails (which Ceres logs as an error).
+      double nudged_cost = 0.0;
+      if( !problem.Evaluate( ceres::Problem::EvaluateOptions(), &nudged_cost, nullptr, nullptr, nullptr ) )
+        break;
     }//for( int attempt = 0; attempt < max_attempts; ++attempt )
 
     // If no solve attempt got a valid cost, the problem is unevaluatable at/near the

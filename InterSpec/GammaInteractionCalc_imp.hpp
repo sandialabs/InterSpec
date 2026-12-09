@@ -88,6 +88,10 @@ namespace ceres
 namespace GammaInteractionCalc
 {
 
+/** How close (within rounding) a ray-trace source is taken to be ON a surface, or AT its target; see
+ #cylinder_line_intersection_imp and #rectangle_exit_location_imp. */
+const double sm_ray_contact_tol = 1.0E-9 * PhysicalUnits::mm;
+
 /** Detector-side line set for the volumetric line integration - see
  VolumetricLineIntegration_imp.hpp (included at the end of this header). */
 struct VolumetricLineCache;
@@ -244,6 +248,21 @@ inline T cyl_side_exp_norm_factor( const T &u )
 }
 
 
+/** Distance between two points.  Coincident points give an exact zero with a zero derivative: for a
+ ceres::Jet the derivative of sqrt at 0 is 0/0, which makes every Jacobian lane NaN - e.g., the air
+ gap when the outermost shielding touches the detector face (a fitted dimension at its distance cap).
+
+ Accepted limitation for that air gap: its true one-sided derivative is nonzero (the gap shrinks as the
+ shield grows), so at contact the ~mu_air/cos(angle) air-attenuation term is dropped (measured <= 0.2%
+ of the capped parameter's derivative), and within rounding of contact that term is noise of the same
+ size.  Values are exact, and a parameter on its bound only uses the gradient's sign.  The `air_arg`
+ guard in eval_spherical behaves the same; the line-integration path is exact here (air = a[N-1]).
+
+ Exact fix, if ever needed: in eval_cylinder/eval_rect/eval_spherical take the air gap as
+ |detector - element| minus the summed chord lengths along the centre ray - not |exit - element|,
+ whose sqrt(0) comes back for a zero-thickness, unshielded source.  Downside: ~40 lines through all
+ three ray walks, and results stop being bit-identical to the current ones.
+ */
 template<typename T>
 inline T distance_imp( const T a[3], const T b[3] )
 {
@@ -253,8 +272,9 @@ inline T distance_imp( const T a[3], const T b[3] )
   const T dx = a[0] - b[0];
   const T dy = a[1] - b[1];
   const T dz = a[2] - b[2];
+  const T dist2 = dx*dx + dy*dy + dz*dz;
 
-  return sqrt( dx*dx + dy*dy + dz*dz );
+  return (scalar_of(dist2) == 0.0) ? T(0.0) : sqrt( dist2 );  //NaN stays NaN
 }//distance_imp(...)
 
 
@@ -593,6 +613,30 @@ T cylinder_line_intersection_imp( const T &radius, const T &half_length,
     return T(0.0);
   };//handle_line_outside_volume lamda
 
+  const bool toward_det = (direction == CylExitDir::TowardDetector);
+
+  // A source on the surface - e.g., the exit point of the shell within a shield of zero thickness -
+  //  lands up to rounding to either side of it.  Within `contact_tol` it is taken as on the surface,
+  //  so its chord comes from the ray parameter t, whose derivative there is finite and one-sided.
+  const double contact_tol = sm_ray_contact_tol;
+
+  // The early "line misses the volume" returns would zero that derivative, so toward the detector
+  //  they allow for contact.  Not away from it: from a source on the surface that crossing is the far
+  //  side of the cylinder, where callers expect the 0 of a source outside (see #cylinder_line_intersection).
+  const double miss_tol = toward_det ? contact_tol : 0.0;
+
+  // The returned distance, from the source-to-exit length along the direction of travel (>= 0 for a
+  //  source inside).  At contact that is 0 to within rounding, of either sign, so it is kept signed:
+  //  abs() would take the sign of its derivative from rounding.  Further behind, the exit is behind the
+  //  source: toward the detector that is a miss (see `is_miss`), away from it the source is outside, and
+  //  the distance is the magnitude.
+  const auto path_distance = [contact_tol]( const T &path ) -> T {
+    return (path > -contact_tol) ? path : -path;
+  };
+  const auto is_miss = [contact_tol, toward_det]( const T &path ) -> bool {
+    return toward_det && (path <= -contact_tol);
+  };
+
   if( (radius <= 0.0) || (half_length <= 0.0) )
     return handle_line_outside_volume();
 
@@ -605,12 +649,18 @@ T cylinder_line_intersection_imp( const T &radius, const T &half_length,
   // Get unit direction vector from source to final position
   T unit[3] = { detector[0] - source[0], detector[1] - source[1], detector[2] - source[2] };
 
-  {// begin scope on norm
-    const T norm = sqrt( unit[0]*unit[0] + unit[1]*unit[1] + unit[2]*unit[2] );
-    unit[0] /= norm;
-    unit[1] /= norm;
-    unit[2] /= norm;
-  }// end scope on norm
+  // A source at the target - e.g., the exit point of a shell whose face holds the detector - has no
+  //  path left toward it, and within rounding of it no meaningful direction.  The value is continuous
+  //  here, but the derivative with respect to an outer shell's thickness is 0, not the 1/cos(angle) of
+  //  just short of the target (see #distance_imp for what an exact one would take).
+  const T ray_len2 = unit[0]*unit[0] + unit[1]*unit[1] + unit[2]*unit[2];
+  if( scalar_of(ray_len2) <= (contact_tol*contact_tol) )
+    return handle_line_outside_volume();
+
+  const T ray_len = sqrt( ray_len2 );
+  unit[0] /= ray_len;
+  unit[1] /= ray_len;
+  unit[2] /= ray_len;
 
   // Check if parallel to z-axis
   if( (abs(unit[0]) < DBL_EPSILON) && (abs(unit[1]) < DBL_EPSILON) )
@@ -633,7 +683,11 @@ T cylinder_line_intersection_imp( const T &radius, const T &half_length,
         break;
     }//switch( direction )
 
-    const T dist = abs( exit_z - source[2] );
+    // exit_z's sign is the direction of travel along z.
+    const T path = (exit_z > 0.0) ? (exit_z - source[2]) : (source[2] - exit_z);
+    if( is_miss( path ) )
+      return handle_line_outside_volume();
+    const T dist = path_distance( path );
 
     exit_point[0] = source[0];
     exit_point[1] = source[1];
@@ -651,7 +705,7 @@ T cylinder_line_intersection_imp( const T &radius, const T &half_length,
   // Make sure both source and detector z-coordinates are not on the same end of the cylinder,
   //  and larger than the half length.
   if( (std::signbit(scalar_of(source[2])) == std::signbit(scalar_of(detector[2])))
-     && (abs(source[2]) > half_length)
+     && (abs(source[2]) > (half_length + miss_tol))
      && (abs(detector[2]) > half_length) )
   {
     return handle_line_outside_volume();
@@ -665,7 +719,7 @@ T cylinder_line_intersection_imp( const T &radius, const T &half_length,
 
   // A detector on the cylinder axis is never "on the same side" as the source, so this check does
   //  not apply to it (and the direction it is in is undefined).
-  if( (src_rad >= radius) && (det_rad > 0.0) )
+  if( (src_rad >= (radius + miss_tol)) && (det_rad > 0.0) )
   {
     const T src_unit_x = source[0] / src_rad;
     const T src_unit_y = source[1] / src_rad;
@@ -716,10 +770,10 @@ T cylinder_line_intersection_imp( const T &radius, const T &half_length,
   const T t_near = (t_root_a < t_root_b) ? t_root_a : t_root_b;
   const T t_far  = (t_root_a < t_root_b) ? t_root_b : t_root_a;
 
-  const bool toward_det = (direction == CylExitDir::TowardDetector);
   const T t_exit  = toward_det ? t_far  : t_near;
   const T t_other = toward_det ? t_near : t_far;
 
+  T t_path = t_exit;
   T x_exit = source[0] + t_exit*dx;
   T y_exit = source[1] + t_exit*dy;
   T z_exit = source[2] + t_exit*dz;
@@ -741,15 +795,19 @@ T cylinder_line_intersection_imp( const T &radius, const T &half_length,
     const T z_cap = ((z_exit < 0.0) ? -half_length : half_length);
     const T t_cap = (z_cap - source[2]) / dz;
 
+    t_path = t_cap;
     x_exit = source[0] + t_cap*dx;
     y_exit = source[1] + t_cap*dy;
     z_exit = z_cap;
   }//if( abs(z_exit) > half_length )
 
-  const T exit_dx = (source[0] - x_exit);
-  const T exit_dy = (source[1] - y_exit);
-  const T exit_dz = (source[2] - z_exit);
-  const T dist_scaler = sqrt( exit_dx*exit_dx + exit_dy*exit_dy + exit_dz*exit_dz );
+  // |exit - source| as |t|*ray_len, not sqrt(|exit - source|^2): a source on the exit surface makes
+  //  that sqrt(0), whose Jet derivative is 0/0, while t's is finite and exact.  Moving toward the
+  //  detector is +t, away from it -t.
+  const T path = (toward_det ? t_path : -t_path) * ray_len;
+  if( is_miss( path ) )
+    return handle_line_outside_volume();
+  const T dist_scaler = path_distance( path );
 
   exit_point[0] = x_exit;
   exit_point[1] = y_exit;
@@ -860,18 +918,24 @@ T rectangle_exit_location_imp( const T &half_width, const T &half_height,
   //  logic below still returns the far-surface exit (t > source-detector distance), which the caller
   //  caps at the true detector distance.  So we do not assert the detector is outside here.
 
-  assert( !((scalar_of(source[0]) == scalar_of(detector[0]))
-            && (scalar_of(source[1]) == scalar_of(detector[1]))
-            && (scalar_of(source[2]) == scalar_of(detector[2]))) );
+  T norm[3] = { detector[0] - source[0], detector[1] - source[1], detector[2] - source[2] };
+
+  // A source at the target - e.g., the exit point of a box whose face holds the detector - has no
+  //  path left toward it, and within rounding of it no meaningful direction.
+  const T total_dist2 = norm[0]*norm[0] + norm[1]*norm[1] + norm[2]*norm[2];
+  if( scalar_of(total_dist2) <= (sm_ray_contact_tol*sm_ray_contact_tol) )
+  {
+    for( int i = 0; i < 3; ++i )
+      exit_point[i] = source[i];   //may alias
+    return T(0.0);
+  }
 
 #ifndef NDEBUG
   // `exit_point` may alias `source`, so snapshot the source for the post-checks below.
   const double src_copy[3] = { scalar_of(source[0]), scalar_of(source[1]), scalar_of(source[2]) };
 #endif
 
-  T norm[3] = { detector[0] - source[0], detector[1] - source[1], detector[2] - source[2] };
-
-  const T total_dist = sqrt( norm[0]*norm[0] + norm[1]*norm[1] + norm[2]*norm[2] );
+  const T total_dist = sqrt( total_dist2 );
   norm[0] /= total_dist;
   norm[1] /= total_dist;
   norm[2] /= total_dist;
@@ -2014,7 +2078,7 @@ T DistributedSrcCalcT<T>::eval_spherical( const double xx[], const int ndim ) co
     //  zero air path is unit transmission, so take it directly with a zeroed lane.  Same class as the
     //  un-guard in sphere_exit_distance_scaled.
     const T air_arg = dx*dx + dy*dy + dz*dz;
-    const T air_dist = (scalar_of(air_arg) > 0.0) ? sqrt( air_arg ) : T(0.0);
+    const T air_dist = (scalar_of(air_arg) == 0.0) ? T(0.0) : sqrt( air_arg );
 
     const T air_atten = exp( -m_airTransLenCoef * air_dist );
     trans *= air_atten;

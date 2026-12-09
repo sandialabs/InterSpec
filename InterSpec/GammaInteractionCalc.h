@@ -361,7 +361,8 @@ enum class CylExitDir
  @param[out] exit_point The final exit point from the cylinder, where the path will no longer go through the volume.
  @returns The distance from source location to exit point.  Returns 0.0 if line does not intersect cylinder.  Note that this is not the
  distance in the cylinder, but the total distance from source to exit point, so if source is outside volume, may be larger than cylinder
- dimensions.  Note that if source is on radius of cylinder, the value returned will be 0.0., for all values of CylExitDir.
+ dimensions.  Note that if source is on radius of cylinder, the value returned will be 0.0 (to within rounding, for #TowardDetector),
+ for all values of CylExitDir.
  \code{.cpp}
  double exit_point[3];
  const double distance_in_m = cylinder_line_intersection( 0.5*m, 100*cm, {0,0.1*m,20*cm}, {0,0,10*m}, exit_point );

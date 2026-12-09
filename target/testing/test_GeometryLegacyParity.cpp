@@ -47,6 +47,8 @@
  Case 8 covers the point-source chord unification (the hand-rolled detector position and per-layer
  `switch` in ShieldingSourceChi2Fcn::energy_chi_contributions being replaced by
  detector_geom_from_config + center_ray_exit_distance).
+ Case 1 allows a few ulp (of the coordinates) on the cylinder distance, which is now formed from the
+ ray parameter (see its note).
 
  Case 9 instantiates the templates at `ceres::Jet` and requires the scalar lane to reproduce the
  double answer - the whole premise of collapsing the two copies is that both types run the same
@@ -112,11 +114,12 @@ struct Mismatch
 {
   int count = 0;
 
-  /** Compare two scalars, reporting at most sm_max_reported failures with the caller's context. */
+  /** Compare two scalars, reporting at most sm_max_reported failures with the caller's context.
+   The tolerance is `rel_tol` times the largest of `min_scale`, |lhs| and |rhs|. */
   void check( const double lhs, const double rhs, const double rel_tol,
-              const std::string &context )
+              const std::string &context, const double min_scale = 1.0 )
   {
-    const double scale = std::max( 1.0, std::max( std::fabs(lhs), std::fabs(rhs) ) );
+    const double scale = (std::max)( min_scale, (std::max)( std::fabs(lhs), std::fabs(rhs) ) );
     if( std::fabs(lhs - rhs) <= rel_tol*scale )
       return;
 
@@ -153,7 +156,8 @@ std::string vec_str( const double v[3] )
 
 // ------------------------------------------------------------------------------------------------
 //  Case 1 - the cylinder intersector.  Legacy and templated bodies are line-for-line identical
-//  (after commits c1f9983e and 4c85390a), so any disagreement is a transcription slip.
+//  (after commits c1f9983e and 4c85390a) except for how the returned distance is formed, so any
+//  other disagreement is a transcription slip.
 // ------------------------------------------------------------------------------------------------
 BOOST_AUTO_TEST_CASE( CylinderLegacyParityBitwise )
 {
@@ -228,7 +232,17 @@ BOOST_AUTO_TEST_CASE( CylinderLegacyParityBitwise )
         ctx << "cyl R=" << radius << " L=" << half_len << " src=" << vec_str(source)
             << " det=" << vec_str(detector)
             << " dir=" << ((dir == CylExitDir::TowardDetector) ? "toward" : "away");
-        mm.check_ray( legacy_d, legacy_pt, prod_d, prod_pt, sm_bitwise_tol, ctx.str() );
+        // The one divergence here: the distance is now |t|*|detector - source|, not |exit - source|
+        //  (a finite derivative for a source on the exit surface - see cylinder_line_intersection_imp).
+        //  The legacy form loses a few ulp *of the coordinates* to cancellation, so the distances agree
+        //  on that scale (<= 3.4 ulp seen), not the distance's.  The exit point is computed as before.
+        const double coord_scale = (std::max)( { std::fabs(source[0]), std::fabs(source[1]),
+                                                 std::fabs(source[2]), std::fabs(prod_pt[0]),
+                                                 std::fabs(prod_pt[1]), std::fabs(prod_pt[2]) } );
+        mm.check( legacy_d, prod_d, 8.0*DBL_EPSILON, ctx.str() + " dist", (std::max)( 1.0, coord_scale ) );
+        mm.check( legacy_pt[0], prod_pt[0], sm_bitwise_tol, ctx.str() + " x" );
+        mm.check( legacy_pt[1], prod_pt[1], sm_bitwise_tol, ctx.str() + " y" );
+        mm.check( legacy_pt[2], prod_pt[2], sm_bitwise_tol, ctx.str() + " z" );
         ++num_checked;
 
         // Independently: the production answer must also match the slab-interval reference, for

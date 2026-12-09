@@ -5096,6 +5096,120 @@ BOOST_AUTO_TEST_CASE( SelfAttenUraniumFarStartStuck )
 }//BOOST_AUTO_TEST_CASE( SelfAttenUraniumFarStartStuck )
 
 
+/** A fitted dimension at its distance cap puts the outermost shielding's face on the detector face, so
+ the air gap is exactly zero.  The autodiff derivative of that gap used to be 0/0, which made every
+ Jacobian entry NaN - so Ceres rejected each step to the cap, logging an "Error in evaluating the
+ ResidualBlock" warning for each.  Checks, for each geometry with such a cap, that the Jacobian at the
+ cap is finite and matches the one just inside the cap (to the dropped one-sided air-gap term).
+ */
+BOOST_AUTO_TEST_CASE( JacobianFiniteWithShieldingAtDetector )
+{
+  using GammaInteractionCalc::GeometryType;
+  typedef ceres::Jet<double,4> JetT;
+
+  set_data_dir();
+  BOOST_REQUIRE_NO_THROW( MaterialDB::initialize() );
+
+  const string n42 = SpecUtils::append_path( g_test_file_dir, "uranium_40pct_selfatten_HPGe_15cm.n42" );
+  SpecMeas specfile;
+  BOOST_REQUIRE( specfile.load_N42_file( n42 ) );
+
+  shared_ptr<const deque<shared_ptr<const PeakDef>>> peaks;
+  set<int> fg_samples;
+  for( const set<int> &samples : specfile.sampleNumsWithPeaks() )
+  {
+    shared_ptr<const deque<shared_ptr<const PeakDef>>> p = specfile.peaks( samples );
+    if( p && !p->empty() ){ peaks = p; fg_samples = samples; break; }
+  }
+  BOOST_REQUIRE( peaks && !peaks->empty() );
+
+  const vector<string> &dn = specfile.detector_names();
+  shared_ptr<const SpecUtils::Measurement> fg = specfile.measurement( *fg_samples.begin(),
+                                                                      dn.empty() ? string() : dn[0] );
+  if( !fg )
+    fg = specfile.measurements()[0];
+
+  // A U source (dimensions fit) inside 1 cm of Fe, 15 cm from the detector, with air attenuation on.
+  GammaInteractionCalc::ShieldSourceConfig base_config;
+  BOOST_REQUIRE_NO_THROW( base_config.deSerialize( specfile.shieldingSourceModel()->first_node() ) );
+  BOOST_REQUIRE( base_config.options.attenuate_for_air );
+
+  for( const GeometryType geom : { GeometryType::CylinderEndOn, GeometryType::CylinderSideOn, GeometryType::Rectangular } )
+  {
+    const bool is_rect = (geom == GeometryType::Rectangular);
+    GammaInteractionCalc::ShieldSourceConfig config = base_config;
+    config.geometry = geom;
+    for( ShieldingSourceFitCalc::ShieldingInfo &sh : config.shieldings )
+    {
+      const bool is_u = SpecUtils::icontains( sh.m_material->name, "uranium" );
+      sh.m_geometry = geom;
+      sh.m_dimensions[0] = sh.m_dimensions[1] = 1.0*PhysicalUnits::cm;
+      sh.m_dimensions[2] = is_rect ? 1.0*PhysicalUnits::cm : 0.0;
+      sh.m_fitDimensions[0] = sh.m_fitDimensions[1] = is_u;
+      sh.m_fitDimensions[2] = is_u && is_rect;
+    }
+
+    GammaInteractionCalc::ShieldingSourceChi2Fcn::ShieldSourceInput ci;
+    ci.config = config;
+    ci.detector = specfile.detector();
+    ci.foreground = fg;
+    ci.background = nullptr;
+    ci.foreground_peaks.assign( peaks->begin(), peaks->end() );
+    ci.background_peaks = nullptr;
+
+    const auto fcn_pars = GammaInteractionCalc::ShieldingSourceChi2Fcn::create( ci );
+    const vector<ShieldingSourceFitCalc::FitParameter> &pars = fcn_pars.second.parameters();
+
+    // The fitted U dimension along the detector direction is capped so the Fe stays short of the detector.
+    vector<size_t> var;
+    size_t capped = pars.size();
+    for( size_t i = 0; i < pars.size(); ++i )
+    {
+      if( pars[i].is_const )
+        continue;
+      var.push_back( i );
+      if( pars[i].has_upper && (pars[i].upper < 1.0*PhysicalUnits::m) && (pars[i].upper > 1.0) )
+        capped = i;
+    }
+    BOOST_REQUIRE( var.size() <= 4 );
+    BOOST_REQUIRE_MESSAGE( capped < pars.size(), GammaInteractionCalc::to_str(geom) << ": no distance-capped dimension" );
+
+    const auto expected_counts = [&]( const double capped_value ) -> vector<JetT> {
+      vector<JetT> full( pars.size() );
+      for( size_t i = 0; i < pars.size(); ++i )
+        full[i] = JetT( pars[i].value );
+      for( size_t k = 0; k < var.size(); ++k )
+        full[var[k]] = JetT( (var[k] == capped) ? capped_value : pars[var[k]].value, static_cast<int>(k) );
+
+      GammaInteractionCalc::ShieldingSourceChi2Fcn::NucMixtureCache cache;
+      return fcn_pars.first->expected_peak_counts_imp( full, cache );
+    };
+
+    const double cap = pars[capped].upper;
+    const vector<JetT> at_cap = expected_counts( cap );
+    const vector<JetT> inside = expected_counts( cap*(1.0 - 1.0E-9) );
+    BOOST_REQUIRE( !at_cap.empty() && (at_cap.size() == inside.size()) );
+
+    for( size_t i = 0; i < at_cap.size(); ++i )
+    {
+      double max_deriv = 0.0;
+      for( size_t k = 0; k < var.size(); ++k )
+        max_deriv = (std::max)( max_deriv, std::fabs(inside[i].v[k]) );
+
+      BOOST_CHECK_CLOSE_FRACTION( at_cap[i].a, inside[i].a, 1.0E-6 );
+      for( size_t k = 0; k < var.size(); ++k )
+      {
+        BOOST_CHECK_MESSAGE( std::isfinite( at_cap[i].v[k] ),
+                             GammaInteractionCalc::to_str(geom) << ": non-finite derivative at the cap, peak " << i );
+        BOOST_CHECK_MESSAGE( std::fabs(at_cap[i].v[k] - inside[i].v[k]) <= 1.0E-3*max_deriv,
+                             GammaInteractionCalc::to_str(geom) << ": peak " << i << " d/d" << pars[var[k]].name
+                             << " at the cap " << at_cap[i].v[k] << " vs inside " << inside[i].v[k] );
+      }
+    }//for( loop over peaks )
+  }//for( loop over geometries )
+}//BOOST_AUTO_TEST_CASE( JacobianFiniteWithShieldingAtDetector )
+
+
 BOOST_AUTO_TEST_CASE( FitAnalystShieldingSourcecases )
 {
   set_data_dir();

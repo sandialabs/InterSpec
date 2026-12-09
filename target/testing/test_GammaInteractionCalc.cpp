@@ -560,7 +560,7 @@ BOOST_AUTO_TEST_CASE( CylinderLineIntersection )
   detector_xyz[0] = 269.23999999999995; detector_xyz[1] = 0; detector_xyz[2] = 0;
   
   dist = cylinder_line_intersection( radius, half_length, source_xyz, detector_xyz, CylExitDir::TowardDetector, exit_point );
-  BOOST_CHECK_EQUAL( dist, 0.0 );
+  BOOST_CHECK_SMALL( dist, 1.0E-12 );  //source on the radius: 0 to within rounding
   
   dist = cylinder_line_intersection( radius, half_length, source_xyz, detector_xyz, CylExitDir::AwayFromDetector, exit_point );
   BOOST_CHECK_EQUAL( dist, 0.0 );
