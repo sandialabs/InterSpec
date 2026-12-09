@@ -73,6 +73,7 @@
   <message id="lcw-fetch-none">エンドポイントからモデルが返されませんでした。</message>
   <message id="lcw-fetch-http-error">取得に失敗しました（HTTP {1}）。下でモデルを手動で入力してください。</message>
   <message id="lcw-fetch-network-error">エンドポイントに接続できませんでした（ネットワーク/CORS）。下でモデルを手動で入力してください。</message>
+  <message id="lcw-fetch-native-error">エンドポイントに接続できませんでした：{1}。下でモデルを手動で入力してください。</message>
   <message id="lcw-fetch-parse-error">エンドポイントから返されたモデル一覧を解析できませんでした。</message>
   <message id="lcw-fetch-need-endpoint">先にAPIエンドポイントを設定してください。</message>
 

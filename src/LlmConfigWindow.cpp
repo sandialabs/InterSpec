@@ -27,12 +27,14 @@
 
 #include <map>
 #include <memory>
+#include <chrono>
 #include <string>
 #include <vector>
 #include <cassert>
 #include <cstring>
 #include <algorithm>
 #include <functional>
+#include <string_view>
 
 #include <Wt/WText.h>
 #include <Wt/WLabel.h>
@@ -1759,6 +1761,49 @@ void LlmConfigWindow::requestFetchModels( const size_t pi )
 
   rebuildProviders();  // reflect the "Fetching…" state
 
+#if( USE_NATIVE_HTTP_CLIENT )
+  // A "CORS fix" provider gets the same native HTTP stack (and Network-card overrides) for its
+  //  model listing as for chat, since the browser fetch would be blocked the same way.
+  if( (resolvedTransport(pi) == LlmConfig::LlmApi::HttpBackend::Native) && NativeHttp::available() )
+  {
+    NativeHttp::Request req;
+    req.url = modelsUrl;
+    req.method = "GET";
+    for( const auto &kv : headersJson.items() )
+      req.headers.emplace_back( kv.key(), kv.value().get<string>() );
+    req.idleTimeout = std::chrono::seconds( 20 );   // same ceiling as the browser fetch
+    req.totalTimeout = std::chrono::seconds( 20 );
+    req.maxResponseSize = 16 * 1024 * 1024;
+    req.proxyUrl = m_working.llmApi.httpProxyUrl;
+    req.caBundlePath = m_working.llmApi.httpCaBundlePath;
+    req.disableCertVerification = m_working.llmApi.httpDisableCertCheck;
+
+    // Callbacks are delivered on this session's thread, and destroying the Call (with this
+    //  window) guarantees none run afterwards, so capturing `this` is safe.
+    const std::shared_ptr<string> body = std::make_shared<string>();
+    NativeHttp::StreamHandler handler;
+    handler.onChunk = [body]( std::string_view chunk ){
+      body->append( chunk.data(), chunk.size() );
+      return true;
+    };
+    handler.onComplete = [this, body, reqId]( const NativeHttp::Completion &result ){
+      const bool transportFailed = static_cast<bool>( result.ec );
+      const bool ok = !transportFailed && (result.status >= 200) && (result.status < 300);
+      const WString errorMsg = transportFailed
+          ? WString::tr("lcw-fetch-native-error").arg( WString::fromUTF8(result.detail.empty()
+                                                                         ? result.ec.message()
+                                                                         : result.detail) )
+          : WString();
+      // Safe to destroy the Call from its own completion; `body` is kept alive by this handler.
+      m_nativeFetchCalls.erase( reqId );
+      handleFetchModelsResult( reqId, ok, result.status, *body, errorMsg );
+    };
+
+    m_nativeFetchCalls[reqId] = NativeHttp::start( req, handler, wApp->sessionId() );
+    return;
+  }//if( "CORS fix" provider )
+#endif //USE_NATIVE_HTTP_CLIENT
+
   const string call = "if(window.llmFetchModels){window.llmFetchModels("
     + std::to_string(reqId) + ","
     + WWebWidget::jsStringLiteral( modelsUrl ) + ","
@@ -1786,6 +1831,13 @@ void LlmConfigWindow::onFetchModelsResult( std::string payload )
     return;
   }
 
+  handleFetchModelsResult( reqId, ok, status, body, WString() );
+}//onFetchModelsResult()
+
+
+void LlmConfigWindow::handleFetchModelsResult( const int reqId, const bool ok, const int status,
+                                               const std::string &body, const WString &errorMsg )
+{
   // Find the provider awaiting this request (it may have been removed/reordered).
   size_t pi = m_uiState.size();
   for( size_t i = 0; i < m_uiState.size(); ++i )
@@ -1806,7 +1858,7 @@ void LlmConfigWindow::onFetchModelsResult( std::string payload )
     m_uiState[pi].fetchOk = false;
     m_uiState[pi].fetchStatusMsg = (status >= 400)
         ? WString::tr("lcw-fetch-http-error").arg(status)
-        : WString::tr("lcw-fetch-network-error");
+        : (errorMsg.empty() ? WString::tr("lcw-fetch-network-error") : errorMsg);
     rebuildProviders();
     return;
   }
@@ -1865,7 +1917,7 @@ void LlmConfigWindow::onFetchModelsResult( std::string payload )
   m_uiState[pi].fetchStatusMsg = ids.empty() ? WString::tr("lcw-fetch-none")
                                              : WString::tr("lcw-fetch-found").arg(static_cast<int>(ids.size()));
   rebuildProviders();
-}//onFetchModelsResult()
+}//handleFetchModelsResult()
 
 
 std::string LlmConfigWindow::deriveModelsUrl( const std::string &chatEndpoint )
