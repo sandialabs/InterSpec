@@ -10579,6 +10579,23 @@ struct RelActAutoCostFcn
 
     bool success = RelActCalcAuto::RelActAutoSolution::is_usable_status(solution.m_status);
 
+    // Once cancelled, the cost function returns all zeros, so nothing computed from it since - e.g., a
+    //  covariance - means anything; a still-usable solution is then reported as cancelled, without uncertainties.
+    const auto mark_if_cancelled = [&cancel_calc]( RelActCalcAuto::RelActAutoSolution &sol ){
+      if( !cancel_calc || !cancel_calc->load()
+         || !RelActCalcAuto::RelActAutoSolution::is_usable_status(sol.m_status) )
+        return;
+
+      sol.m_status = RelActCalcAuto::RelActAutoSolution::Status::UserCanceled;
+      sol.m_error_message += "Calculation was cancelled.";
+      sol.m_covariance.clear();
+      sol.m_phys_units_cov.clear();
+      sol.m_final_uncertainties.clear();
+      sol.m_rel_eff_covariance.clear();
+      sol.m_rel_act_covariance.clear();
+      sol.m_fwhm_covariance.clear();
+    };
+
     // `parameters` is now the primary fit's (polished) answer; show it through the steps below.
     if( progress && success )
       progress->snapshot_finished_fit( false );
@@ -11081,6 +11098,7 @@ struct RelActAutoCostFcn
                 + selected_name + "' by freshly evaluated full objective with semantic"
                   " tie-breaking." );
           solution = std::move( adopted );
+          mark_if_cancelled( solution );  //it may have been ranked on zeroed objectives
           restore_caller_source_order( solution, caller_options );
           return solution;
         }//if( an externally-solved candidate won )
@@ -11444,6 +11462,14 @@ struct RelActAutoCostFcn
 
     if( progress )
       progress->set_step( RelActCalcAuto::SolveProgress::Step::Uncertainties );
+
+    // A cancel after the fit converged (e.g., during auto-simplify, which then keeps the converged fit)
+    //  leaves `success` set; skip the covariance it would compute from the now-zeroed cost function.
+    if( success && cancel_calc && cancel_calc->load() )
+    {
+      success = false;
+      mark_if_cancelled( solution );
+    }
 
 #ifndef NDEBUG
     {
@@ -13549,6 +13575,9 @@ struct RelActAutoCostFcn
           solution.m_warnings.push_back( "Fitted-age derivative diagnostic: " + diagnostic );
       }
     }
+
+    // A cancel during the uncertainty computation, or after it, zeroed evaluations it used.
+    mark_if_cancelled( solution );
 
     restore_caller_source_order( solution, caller_options );
 
@@ -29448,6 +29477,10 @@ void RelActAutoSolution::compute_bound_limit_messages()
   }
   m_bound_limit_messages.clear();
 
+  // Only a usable fit has limits worth describing; e.g., a cancelled one may carry a garbage covariance.
+  if( !is_usable_status( m_status ) )
+    return;
+
   const size_t num_pars = m_final_parameters.size();
   if( !m_cost_functor || !num_pars || (m_param_at_bound.size() != num_pars)
       || (m_cost_functor->number_parameters() != num_pars) )
@@ -35306,7 +35339,8 @@ static RelActAutoSolution solve_given_options( const Options &input_options,
         // incumbent replaces a real fit with the mapped seed - measured as a U235 185.7 keV line at
         // z=50 whose ROI came back with a chi2 WORSE than no peaks at all, and was then filtered out.
         // Re-solve cold before giving up on the new ROI layout; keep the incumbent if that stalls too.
-        if( updated_sol.m_optimizer_returned_seed )
+        //  (Not once cancelled: the cancelled solution is handled below.)
+        if( updated_sol.m_optimizer_returned_seed && !(cancel_calc && cancel_calc->load()) )
         {
           RelActAutoSolution cold_sol = RelActCalcAutoImp::RelActAutoCostFcn::solve_ceres(
               updated_options, foreground, background, current_sol.m_drf,

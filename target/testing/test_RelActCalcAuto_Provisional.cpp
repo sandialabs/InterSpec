@@ -30,6 +30,7 @@
 #include "InterSpec_config.h"
 
 #include <cmath>
+#include <atomic>
 #include <chrono>
 #include <limits>
 #include <memory>
@@ -323,3 +324,69 @@ BOOST_AUTO_TEST_CASE( ProvisionalSnapshots )
                      without_progress.mass_enrichment_fraction( u235, 0 ).first );
 }//BOOST_AUTO_TEST_CASE( ProvisionalSnapshots )
 
+
+// A cancel that lands after the fit converged - e.g., the GUI superseding a calculation while it simplifies
+//  the model or computes uncertainties - must come back as cancelled: from then on the cost function returns
+//  zeros, so a covariance computed from it is garbage (which tripped an assert in `eval_eqn_uncertainty`).
+BOOST_AUTO_TEST_CASE( CancelAfterFitConverged )
+{
+  using Phase = RelActCalcAuto::SolveProgress::Phase;
+  using Step = RelActCalcAuto::SolveProgress::Step;
+
+  const UraniumProblem problem = load_uranium_problem();
+
+  struct CancelPoint
+  {
+    std::optional<Phase> phase;  //any phase, if not set
+    Step step;
+    bool auto_simplify;          //cancelling during auto-simplify keeps the converged fit
+    bool must_reach;
+  };
+
+  const vector<CancelPoint> cancel_points{
+    { std::nullopt, Step::ModelSimplification, true, true },
+    { std::nullopt, Step::Uncertainties, false, true },
+    { Phase::RoiRefinement, Step::Uncertainties, false, false }  //only if this problem re-sizes its ROIs
+  };
+
+  for( const CancelPoint &point : cancel_points )
+  {
+    const string desc = "cancel at step " + std::to_string( static_cast<int>(point.step) )
+               + (point.phase ? (" of phase " + std::to_string( static_cast<int>(*point.phase) )) : string());
+
+    const shared_ptr<std::atomic_bool> cancel = make_shared<std::atomic_bool>( false );
+    bool reached = false;
+    const RelActCalcAuto::SolveProgressFcn progress_fcn
+                                        = [&reached, &cancel, &point]( const RelActCalcAuto::SolveProgress &progress ){
+      if( progress.step.has_value() && (*progress.step == point.step)
+         && (!point.phase || (progress.phase == *point.phase)) )
+      {
+        reached = true;
+        cancel->store( true );
+      }
+    };
+
+    RelActCalcAuto::Options options = problem.options;
+    if( point.auto_simplify )
+      options.auto_simplify_model = true;
+
+    RelActCalcAuto::RelActAutoSolution sol;
+    BOOST_REQUIRE_NO_THROW( sol = RelActCalcAuto::solve( options, problem.foreground, problem.background,
+                                       problem.drf, {}, PeakFitUtils::coarse_det_type( problem.foreground, nullptr ),
+                                       cancel, nullptr, progress_fcn ) );
+
+    if( !reached )
+    {
+      BOOST_REQUIRE_MESSAGE( !point.must_reach, "Never reached the " << desc );
+      BOOST_TEST_MESSAGE( "Not reached for this problem: " << desc );
+      continue;
+    }
+
+    BOOST_CHECK_MESSAGE( sol.m_status == RelActCalcAuto::RelActAutoSolution::Status::UserCanceled,
+                         desc << " gave status " << static_cast<int>(sol.m_status)
+                         << " ('" << sol.m_error_message << "')" );
+    BOOST_CHECK_MESSAGE( sol.m_covariance.empty() && sol.m_rel_eff_covariance.empty(),
+                         desc << " left a covariance computed after the cancel." );
+    BOOST_CHECK_MESSAGE( sol.m_bound_limit_messages.empty(), desc << " gave parameter-limit messages." );
+  }//for( const CancelPoint &point : cancel_points )
+}//BOOST_AUTO_TEST_CASE( CancelAfterFitConverged )
