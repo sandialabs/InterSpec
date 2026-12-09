@@ -3490,6 +3490,12 @@ ShieldingSourceDisplay::ShieldingSourceDisplay( std::shared_ptr<PeakModel> peakM
   // Connect to display mode change signal to update m_showChiOnChart
   m_chi2Plot->displayModeChanged().connect( this, [this]( bool showChi ){ handleChi2ChartDisplayModeChanged( showChi ); } );
 
+#if( SHIELD_SOURCE_FIT_SHOW_UNUSED_SRC_PEAKS )
+  // Not on touch devices, where tapping a point to see its tooltip would also toggle it
+  m_chi2Plot->setClickToToggle( !(m_specViewer && m_specViewer->isMobile()) );
+  m_chi2Plot->dataPointClicked().connect( this, &ShieldingSourceDisplay::handleChi2ChartPeakClicked );
+#endif
+
   //The next line is kinda inefficient because if all that changed was
   //  fit activity or fit age, then we dont really need to update the chi2 chart
   m_sourceModel->dataChanged().connect( this, &ShieldingSourceDisplay::updateChi2Chart );
@@ -7905,6 +7911,47 @@ void ShieldingSourceDisplay::handleChi2ChartDisplayModeChanged( const bool showC
 }//void handleChi2ChartDisplayModeChanged( bool showChi )
 
 
+void ShieldingSourceDisplay::handleChi2ChartPeakClicked( const double peak_mean )
+{
+  // A manual fit locks the rest of the tool (setWidgetStateForFitStarting), and its results would
+  //  overwrite this edit, so ignore clicks until it finishes.
+  if( m_fitInProgress && !m_lastFitWasAuto )
+    return;
+
+  // The chart sends the full-precision mean, so a match is normally exact; a miss means the chart
+  //  is stale, so do nothing.
+  PeakModel::PeakShrdPtr peak;
+  WModelIndex index;
+  double best_diff = 0.01;  //keV
+  for( int row = 0; row < m_peakModel->rowCount(); ++row )
+  {
+    const WModelIndex row_index = m_peakModel->index( row, PeakModel::kUseForShieldingSourceFit );
+    const PeakModel::PeakShrdPtr p = m_peakModel->peak( row_index );
+    const double diff = p ? fabs( p->mean() - peak_mean ) : best_diff;
+    if( diff < best_diff )
+    {
+      best_diff = diff;
+      peak = p;
+      index = row_index;
+    }
+  }//for( loop over peaks )
+
+  if( !peak )
+    return;
+
+  // Other edits during a fit end the provisional display first (see showProvisionalFitValues), but
+  //  clicks on the chart are excluded from that, so do it here.
+  if( m_provisional )
+    stopProvisionalDisplay();
+
+  // Same as clicking the peaks "Use" checkbox: PeakModel adds the undo step, and the source model,
+  //  chart, and (live) fit all update from its signal.
+  const bool currently_used = peak->isSumPeak() ? peak->useForShieldingSourceFitAsSumPeak()
+                                                : peak->useForShieldingSourceFit();
+  m_peakModel->setData( index, !currently_used, ItemDataRole::Checked );
+}//void handleChi2ChartPeakClicked( const double peak_mean )
+
+
 void ShieldingSourceDisplay::updateTrendMessage( const std::shared_ptr<const ShieldSourcePullTrend::TrendResult> &trend,
                                                  const bool from_completed_fit )
 {
@@ -8024,6 +8071,16 @@ void ShieldingSourceDisplay::updateChi2ChartActual( std::shared_ptr<const Shield
       temp_results.numDOF = inputPrams.numVariable();
       temp_results.peak_comparisons.reset( new vector<GammaInteractionCalc::PeakResultPlotInfo>( chis ) );
       temp_results.peak_calc_details.reset( new vector<GammaInteractionCalc::PeakDetail>( peak_details ) );
+
+#if( SHIELD_SOURCE_FIT_SHOW_UNUSED_SRC_PEAKS )
+      try
+      {
+        ShieldingSourceFitCalc::compute_unused_peak_comparisons( *chi2Fcn, params, errors, temp_results );
+      }catch( std::exception &e )
+      {
+        cerr << "updateChi2ChartActual: failed to evaluate peaks not used in the fit: " << e.what() << endl;
+      }
+#endif
 
       // Diagnose the pull trend from the live (interactive) fit configuration, so the trend
       //  curve and message update as the user edits.  Uses the current fit-checkbox states.

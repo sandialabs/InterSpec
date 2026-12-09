@@ -2937,6 +2937,103 @@ BOOST_AUTO_TEST_CASE( ExpectedPeakCountsImpParity )
 }//BOOST_AUTO_TEST_CASE( ExpectedPeakCountsImpParity )
 
 
+/** `compute_unused_peak_comparisons` (the chi/mult chart's points for peaks not used in the fit):
+ only the not-used peaks of fit nuclides get a comparison, it agrees with the supplemental peak
+ info's ratio, and the not-used peak (with a wrong area) does not pull the used peaks off the model. */
+BOOST_AUTO_TEST_CASE( UnusedPeakComparisons )
+{
+  set_data_dir();
+
+  const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
+  BOOST_REQUIRE( db );
+
+  const double distance = 100*PhysicalUnits::cm;
+  auto detector = make_shared<DetectorPeakResponse>();
+  detector->fromExpOfLogPowerSeries( {0.0f, 0.0f}, {}, distance, 5*PhysicalUnits::cm, PhysicalUnits::keV,
+                                     0, 3000*PhysicalUnits::keV,
+                                     DetectorPeakResponse::EffGeometryType::FarFieldAbsolute );
+
+  GammaInteractionCalc::ShieldingSourceChi2Fcn::ShieldSourceInput chi_input
+    = make_ba133_point_input( detector, distance, 0.0, ShieldingSourceFitCalc::VolumetricEffMethod::FlatDisk );
+
+  // Areas the model gives at its starting activity, so the fit is exact for the used peaks.  Then
+  //  the 356 keV peak is not used, with 1.5 times its model area, and a Cs137 peak (not a fit
+  //  nuclide) is added, also not used.
+  const double unused_energy = 356.0129, unused_mult = 1.5;
+  deque<shared_ptr<const PeakDef>> peaks;
+  for( const shared_ptr<const PeakDef> &p : peaks_with_model_expected_areas( chi_input ) )
+  {
+    if( fabs(p->mean() - unused_energy) > 0.01 )
+    {
+      peaks.push_back( p );
+      continue;
+    }
+
+    auto unused = make_shared<PeakDef>( *p );
+    unused->setPeakArea( unused_mult * p->peakArea() );
+    unused->setPeakAreaUncert( sqrt(unused->peakArea()) );
+    unused->useForShieldingSourceFit( false );
+    peaks.push_back( unused );
+  }//for( loop over model-area peaks )
+
+  auto cs137_peak = make_test_peak( db->nuclide("Cs137"), 661.657, 1.0, 1.0E4 );
+  cs137_peak->useForShieldingSourceFit( false );
+  peaks.push_back( cs137_peak );
+  chi_input.foreground_peaks = peaks;
+
+  pair<shared_ptr<GammaInteractionCalc::ShieldingSourceChi2Fcn>, ShieldingSourceFitCalc::FitParameters> fcn_pars
+    = GammaInteractionCalc::ShieldingSourceChi2Fcn::create( chi_input );
+  const shared_ptr<ShieldingSourceFitCalc::FitParameters> inputPrams
+    = make_shared<ShieldingSourceFitCalc::FitParameters>( fcn_pars.second );
+
+  auto progress = make_shared<ShieldingSourceFitCalc::ModelFitProgress>();
+  auto results = make_shared<ShieldingSourceFitCalc::ModelFitResults>();
+  ShieldingSourceFitCalc::fit_model( "", fcn_pars.first, inputPrams, progress, [](){}, results, [](){} );
+
+  BOOST_REQUIRE( results->successful == ShieldingSourceFitCalc::ModelFitResults::FitStatus::Final );
+  BOOST_REQUIRE( results->peak_comparisons );
+  BOOST_REQUIRE_EQUAL( results->peak_comparisons->size(), size_t(4) );
+  for( const GammaInteractionCalc::PeakResultPlotInfo &pc : *results->peak_comparisons )
+    BOOST_CHECK_MESSAGE( fabs(pc.observedOverExpected - 1.0) < 1.0E-3,
+                         "Used peak at " << pc.energy << " keV has obs/exp " << pc.observedOverExpected );
+
+  // Evaluated directly, so this does not depend on SHIELD_SOURCE_FIT_SHOW_UNUSED_SRC_PEAKS
+  ShieldingSourceFitCalc::ModelFitResults unused;
+  ShieldingSourceFitCalc::compute_unused_peak_comparisons( *fcn_pars.first, results->paramValues,
+                                                           results->paramErrors, unused );
+  BOOST_REQUIRE( unused.unused_peak_comparisons && unused.unused_peak_calc_details );
+  BOOST_REQUIRE_EQUAL( unused.unused_peak_comparisons->size(), size_t(1) );
+  BOOST_REQUIRE_EQUAL( unused.unused_peak_calc_details->size(), size_t(1) );
+
+  const GammaInteractionCalc::PeakResultPlotInfo &comparison = unused.unused_peak_comparisons->front();
+  const GammaInteractionCalc::PeakDetail &detail = unused.unused_peak_calc_details->front();
+  BOOST_CHECK_SMALL( comparison.energy - unused_energy, 0.01 );
+  BOOST_CHECK_SMALL( detail.energy - unused_energy, 0.01 );   //the peak mean, which the chart click uses
+  BOOST_CHECK_MESSAGE( fabs(comparison.observedOverExpected - unused_mult) < 1.0E-3*unused_mult,
+                       "Unused peak obs/exp " << comparison.observedOverExpected << " vs " << unused_mult );
+
+  // Same number the supplemental peak info gives
+  bool found_supplemental = false;
+  for( const ShieldingSourceFitCalc::SupplementalPeakInfo &info : results->supplemental_peak_info )
+  {
+    if( !info.peak || (fabs(info.peak->mean() - unused_energy) > 0.01) )
+      continue;
+    found_supplemental = true;
+    BOOST_CHECK( !info.used_for_fit && info.model_evaluated );
+    BOOST_CHECK_CLOSE( info.ratio_to_fit, comparison.observedOverExpected, 1.0E-6 );
+  }
+  BOOST_CHECK( found_supplemental );
+
+#if( SHIELD_SOURCE_FIT_SHOW_UNUSED_SRC_PEAKS )
+  // fit_model fills the same thing in
+  BOOST_REQUIRE( results->unused_peak_comparisons && results->unused_peak_calc_details );
+  BOOST_REQUIRE_EQUAL( results->unused_peak_comparisons->size(), size_t(1) );
+  BOOST_CHECK_CLOSE( results->unused_peak_comparisons->front().observedOverExpected,
+                     comparison.observedOverExpected, 1.0E-6 );
+#endif
+}//BOOST_AUTO_TEST_CASE( UnusedPeakComparisons )
+
+
 /** A DRF that states no efficiency uncertainty of its own - as every GADRAS detector, a curve transferred
  through its geometry - reports the assumed CeeLoUtils::sm_default_anchor_frac_sigma beside its
  geometry-model envelope.  The fit uses only the envelope unless `drf_uncert_include_assumed`; a DRF

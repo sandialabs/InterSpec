@@ -3859,6 +3859,17 @@ static void fill_fit_results( std::shared_ptr<GammaInteractionCalc::ShieldingSou
                                        + string(e.what()) );
     }//try / catch
 
+#if( SHIELD_SOURCE_FIT_SHOW_UNUSED_SRC_PEAKS )
+    // For the chi/mult chart; a failure only loses the not-used points.
+    try
+    {
+      compute_unused_peak_comparisons( *chi2Fcn, params, errors, *results );
+    }catch( std::exception &e )
+    {
+      cerr << "fill_fit_results: failed to evaluate peaks not used in the fit: " << e.what() << endl;
+    }//try / catch
+#endif
+
     // Check if background subtraction is enabled, but no peaks actually background subtracted
     assert( results->peak_calc_details );
     if( results->peak_calc_details && chi2Fcn->options().background_peak_subtract )
@@ -3908,6 +3919,129 @@ namespace
   {
     info.caveats += string(info.caveats.empty() ? "" : "  ") + caveat;
   }//void add_supplemental_caveat( SupplementalPeakInfo &, const string & )
+
+
+  /** The model evaluated against a fit's peaks plus some it did not use; see `evaluate_with_added_peaks`. */
+  struct AddedPeaksEval
+  {
+    enum class Status { Ok, LayoutMismatch, CountMismatch };
+    Status status = Status::Ok;
+
+    /** The peaks evaluated - the original (un-flagged) peaks, in `createInput()` order - whether the
+     fit itself used each, and the models details for each; parallel vectors.
+     */
+    vector<shared_ptr<const PeakDef>> peaks;
+    vector<bool> used_by_fit;
+    vector<GammaInteractionCalc::PeakDetail> details;
+
+    /** The chart comparisons; one per entry of `peaks` that has a model entry (normally all). */
+    vector<GammaInteractionCalc::PeakResultPlotInfo> comparisons;
+  };//struct AddedPeaksEval
+
+
+  /** Evaluates the model, held at `params`, against the peaks `chi2Fcn` used plus `peaks_to_add` -
+   entries of `chi2Fcn.createInput().foreground_peaks` whose nuclide is already one of its sources -
+   by building a second function object from `chi2Fcn.createInput()` with those peaks flagged.
+
+   Returns with a non-Ok status (and nothing evaluated, or results not usable) if the parameter
+   layout or number of results is not as expected; throws if creating or evaluating the model fails.
+   */
+  AddedPeaksEval evaluate_with_added_peaks( const GammaInteractionCalc::ShieldingSourceChi2Fcn &chi2Fcn,
+                                            const set<shared_ptr<const PeakDef>> &peaks_to_add,
+                                            const vector<double> &params,
+                                            vector<double> errors )
+  {
+    AddedPeaksEval answer;
+
+    const GammaInteractionCalc::ShieldingSourceChi2Fcn::ShieldSourceInput &input = chi2Fcn.createInput();
+    const vector<bool> &fit_used = chi2Fcn.inputPeakUsed();
+
+    // Build the augmented peak list: same order, with the added peaks flagged so that `create(...)`
+    //  keeps them.  Everything else is passed through untouched.
+    GammaInteractionCalc::ShieldingSourceChi2Fcn::ShieldSourceInput aug_input = input;
+    aug_input.supplemental_options.compute = false;  //dont recurse
+
+    // Same scene, only more peaks - so re-window the fit's cascade calculator rather than paying to
+    //  re-enumerate every cascade and rebuild the shield-scatter table.  (Sharing the pointer would
+    //  be wrong: `evaluate()` returns one result per stored window, so the peaks we are adding here
+    //  would get no correction at all.)
+    aug_input.reuse_cascade_calc = chi2Fcn.cascadeCalc();
+    aug_input.foreground_peaks.clear();
+
+    for( const shared_ptr<const PeakDef> &peak : input.foreground_peaks )
+    {
+      if( peaks_to_add.count(peak) )
+      {
+        auto flagged = make_shared<PeakDef>( *peak );
+        flagged->useForShieldingSourceFit( true );
+        aug_input.foreground_peaks.push_back( flagged );
+
+        // A synthetic (not fitted) peak stays synthetic, so it is not taken as a constituent of the
+        //  random sums - which would change the used peaks' sum-in counts from the fit's.
+        if( std::find( begin(aug_input.synthetic_peaks), end(aug_input.synthetic_peaks), peak )
+            != end(aug_input.synthetic_peaks) )
+          aug_input.synthetic_peaks.push_back( flagged );
+      }else
+      {
+        aug_input.foreground_peaks.push_back( peak );
+      }
+    }//for( const shared_ptr<const PeakDef> &peak : input.foreground_peaks )
+
+    const pair<shared_ptr<GammaInteractionCalc::ShieldingSourceChi2Fcn>,
+               ShieldingSourceFitCalc::FitParameters> fcn_pars
+            = GammaInteractionCalc::ShieldingSourceChi2Fcn::create( aug_input );
+
+    const shared_ptr<GammaInteractionCalc::ShieldingSourceChi2Fcn> &aug_fcn = fcn_pars.first;
+
+    // Adding peaks whose nuclides are already fitted leaves the nuclide set - and therefore the
+    //  parameter layout - unchanged.  If that ever stopped being true, every parameter would
+    //  silently shift, and the results would be garbage; so check before evaluating.
+    const size_t num_aug_pars = fcn_pars.second.parameters().size();
+    const bool layout_matches = (aug_fcn->numNuclides() == chi2Fcn.numNuclides())
+                                && (num_aug_pars == params.size());
+    assert( layout_matches );
+
+    if( !layout_matches )
+    {
+      answer.status = AddedPeaksEval::Status::LayoutMismatch;
+      return answer;
+    }
+
+    // `energy_chi_contributions` requires the uncertainties to be the same length as the values,
+    //  but a fit that didnt converge clears them.
+    if( errors.size() != params.size() )
+      errors.resize( params.size(), 0.0 );
+
+    // Integrate the volumetric sources on the fit's own line quadrature, not the shipped default:
+    //  the polished line count and any non-default line-sample replica live on the fcn, not in
+    //  ShieldSourceInput, so create() started aug_fcn on the default set.  Reusing the fit's sets
+    //  keeps the used peaks' predictions matching the fit, leaving any difference due only to
+    //  genuine re-clustering.
+    if( chi2Fcn.hasVolumetricLineSets() )
+      aug_fcn->adoptVolumetricLineSets( chi2Fcn );
+
+    GammaInteractionCalc::ShieldingSourceChi2Fcn::NucMixtureCache mixcache;
+    answer.comparisons = aug_fcn->energy_chi_contributions( params, errors, mixcache, &answer.details );
+
+    // `details` is in the order of the peaks `create(...)` kept, which is the order they appear in
+    //  `aug_input.foreground_peaks`, filtered on the fit flag.
+    const vector<bool> &aug_used = aug_fcn->inputPeakUsed();
+    for( size_t i = 0; i < aug_input.foreground_peaks.size(); ++i )
+    {
+      const shared_ptr<const PeakDef> &p = aug_input.foreground_peaks[i];
+      if( p && (i < aug_used.size()) && aug_used[i] )
+      {
+        answer.peaks.push_back( input.foreground_peaks[i] );  //the original, un-flagged peak
+        answer.used_by_fit.push_back( (i < fit_used.size()) && fit_used[i] );
+      }
+    }
+
+    assert( answer.peaks.size() == answer.details.size() );
+    if( answer.peaks.size() != answer.details.size() )
+      answer.status = AddedPeaksEval::Status::CountMismatch;
+
+    return answer;
+  }//AddedPeaksEval evaluate_with_added_peaks(...)
 }//namespace
 
 
@@ -4013,18 +4147,6 @@ vector<SupplementalPeakInfo> compute_supplemental_peak_info(
     return answer;
   }
 
-  // Build the augmented peak list: same order, with the eligible not-used peaks flagged so that
-  //  `create(...)` keeps them.  Everything else is passed through untouched.
-  GammaInteractionCalc::ShieldingSourceChi2Fcn::ShieldSourceInput aug_input = input;
-  aug_input.supplemental_options.compute = false;  //dont recurse
-
-  // Same scene, only more peaks - so re-window the fit's cascade calculator rather than paying to
-  //  re-enumerate every cascade and rebuild the shield-scatter table.  (Sharing the pointer would
-  //  be wrong: `evaluate()` returns one result per stored window, so the peaks we are adding here
-  //  would get no correction at all.)
-  aug_input.reuse_cascade_calc = chi2Fcn.cascadeCalc();
-  aug_input.foreground_peaks.clear();
-
   set<shared_ptr<const PeakDef>> added_peaks;
   for( const size_t index : to_evaluate )
   {
@@ -4032,73 +4154,10 @@ vector<SupplementalPeakInfo> compute_supplemental_peak_info(
       added_peaks.insert( answer[index].peak );
   }
 
-  for( const shared_ptr<const PeakDef> &peak : input.foreground_peaks )
-  {
-    if( added_peaks.count(peak) )
-    {
-      auto flagged = make_shared<PeakDef>( *peak );
-      flagged->useForShieldingSourceFit( true );
-      aug_input.foreground_peaks.push_back( flagged );
-
-      // A synthetic (not fitted) peak stays synthetic, so it is not taken as a constituent of the
-      //  random sums - which would change the used peaks' sum-in counts from the fit's.
-      if( std::find( begin(aug_input.synthetic_peaks), end(aug_input.synthetic_peaks), peak )
-          != end(aug_input.synthetic_peaks) )
-        aug_input.synthetic_peaks.push_back( flagged );
-    }else
-    {
-      aug_input.foreground_peaks.push_back( peak );
-    }
-  }//for( const shared_ptr<const PeakDef> &peak : input.foreground_peaks )
-
-  vector<GammaInteractionCalc::PeakDetail> details;
-  shared_ptr<GammaInteractionCalc::ShieldingSourceChi2Fcn> aug_fcn;
-
+  AddedPeaksEval aug_eval;
   try
   {
-    const pair<shared_ptr<GammaInteractionCalc::ShieldingSourceChi2Fcn>,
-               ShieldingSourceFitCalc::FitParameters> fcn_pars
-            = GammaInteractionCalc::ShieldingSourceChi2Fcn::create( aug_input );
-
-    aug_fcn = fcn_pars.first;
-
-    // Adding peaks whose nuclides are already fitted leaves the nuclide set - and therefore the
-    //  parameter layout - unchanged.  If that ever stopped being true, every parameter would
-    //  silently shift, and the numbers below would be garbage; so check before evaluating.
-    const size_t num_aug_pars = fcn_pars.second.parameters().size();
-    const bool layout_matches = (aug_fcn->numNuclides() == chi2Fcn.numNuclides())
-                                && (num_aug_pars == params.size());
-    assert( layout_matches );
-
-    if( !layout_matches )
-    {
-      warnings.push_back( "The peaks not used in the fit could not be evaluated: adding them"
-                          " changed the fit parameter layout." );
-      for( SupplementalPeakInfo &info : answer )
-      {
-        if( info.not_evaluated_reason.empty() )
-          info.not_evaluated_reason = "the fit parameter layout could not be reproduced";
-        update_supplemental_description( info );
-      }
-      return answer;
-    }//if( !layout_matches )
-
-    // `energy_chi_contributions` requires the uncertainties to be the same length as the values,
-    //  but a fit that didnt converge clears them.
-    vector<double> errors = results.paramErrors;
-    if( errors.size() != params.size() )
-      errors.resize( params.size(), 0.0 );
-
-    // Integrate the volumetric sources on the fit's own line quadrature, not the shipped default:
-    //  the polished line count and any non-default line-sample replica live on the fcn, not in
-    //  ShieldSourceInput, so create() started aug_fcn on the default set.  Reusing the fit's sets
-    //  keeps the used peaks' predictions matching the fit, leaving the check below sensitive only
-    //  to genuine re-clustering.
-    if( chi2Fcn.hasVolumetricLineSets() )
-      aug_fcn->adoptVolumetricLineSets( chi2Fcn );
-
-    GammaInteractionCalc::ShieldingSourceChi2Fcn::NucMixtureCache mixcache;
-    aug_fcn->energy_chi_contributions( params, errors, mixcache, &details );
+    aug_eval = evaluate_with_added_peaks( chi2Fcn, added_peaks, params, results.paramErrors );
   }catch( std::exception &e )
   {
     warnings.push_back( "Failed to evaluate the fitted model for the peaks not used in the fit: "
@@ -4112,23 +4171,20 @@ vector<SupplementalPeakInfo> compute_supplemental_peak_info(
     return answer;
   }//try / catch
 
-  // `details` is in the order of the peaks `create(...)` kept, which is the order they appear in
-  //  `aug_input.foreground_peaks`, filtered on the fit flag.
-  vector<shared_ptr<const PeakDef>> evaluated_peaks;
-  vector<bool> evaluated_used;   //parallel to `evaluated_peaks`: was used by the fit
-  const vector<bool> &aug_used = aug_fcn->inputPeakUsed();
-  for( size_t i = 0; i < aug_input.foreground_peaks.size(); ++i )
+  if( aug_eval.status == AddedPeaksEval::Status::LayoutMismatch )
   {
-    const shared_ptr<const PeakDef> &p = aug_input.foreground_peaks[i];
-    if( p && (i < aug_used.size()) && aug_used[i] )
+    warnings.push_back( "The peaks not used in the fit could not be evaluated: adding them"
+                        " changed the fit parameter layout." );
+    for( SupplementalPeakInfo &info : answer )
     {
-      evaluated_peaks.push_back( input.foreground_peaks[i] );  //the original, un-flagged peak
-      evaluated_used.push_back( (i < fit_used.size()) && fit_used[i] );
+      if( info.not_evaluated_reason.empty() )
+        info.not_evaluated_reason = "the fit parameter layout could not be reproduced";
+      update_supplemental_description( info );
     }
-  }
+    return answer;
+  }//if( layout changed )
 
-  assert( evaluated_peaks.size() == details.size() );
-  if( evaluated_peaks.size() != details.size() )
+  if( aug_eval.status == AddedPeaksEval::Status::CountMismatch )
   {
     warnings.push_back( "The peaks not used in the fit could not be evaluated: the model returned"
                         " an unexpected number of results." );
@@ -4139,7 +4195,11 @@ vector<SupplementalPeakInfo> compute_supplemental_peak_info(
       update_supplemental_description( info );
     }
     return answer;
-  }//if( evaluated_peaks.size() != details.size() )
+  }//if( unexpected number of results )
+
+  const vector<shared_ptr<const PeakDef>> &evaluated_peaks = aug_eval.peaks;
+  const vector<bool> &evaluated_used = aug_eval.used_by_fit;   //parallel to `evaluated_peaks`
+  const vector<GammaInteractionCalc::PeakDetail> &details = aug_eval.details;
 
   // Adding peaks changes which peaks the models gamma lines get clustered to, and a line can in
   //  principle be pulled away from a peak the fit used.  If that happened the numbers below are not
@@ -4333,6 +4393,68 @@ vector<SupplementalPeakInfo> compute_supplemental_peak_info(
 
   return answer;
 }//vector<SupplementalPeakInfo> compute_supplemental_peak_info(...)
+
+
+void compute_unused_peak_comparisons( const GammaInteractionCalc::ShieldingSourceChi2Fcn &chi2Fcn,
+                                      const vector<double> &params,
+                                      const vector<double> &errors,
+                                      ModelFitResults &results )
+{
+  const GammaInteractionCalc::ShieldingSourceChi2Fcn::ShieldSourceInput &input = chi2Fcn.createInput();
+  const vector<bool> &fit_used = chi2Fcn.inputPeakUsed();
+  assert( fit_used.size() == input.foreground_peaks.size() );
+
+  set<const SandiaDecay::Nuclide *> fit_nuclides;
+  for( size_t i = 0; i < chi2Fcn.numNuclides(); ++i )
+    fit_nuclides.insert( chi2Fcn.nuclide( i ) );
+
+  // The not-used peaks `compute_supplemental_peak_info` evaluates, less sum and synthetic peaks,
+  //  which are not an observed line of a source.
+  set<shared_ptr<const PeakDef>> to_add;
+  for( size_t i = 0; i < input.foreground_peaks.size(); ++i )
+  {
+    const shared_ptr<const PeakDef> &peak = input.foreground_peaks[i];
+    const bool used = (i < fit_used.size()) && fit_used[i];
+    if( !peak || used || peak->isSumPeak() || !peak->hasSourceGammaAssigned()
+       || !fit_nuclides.count( peak->parentNuclide() ) )
+      continue;
+
+    if( std::find( begin(input.synthetic_peaks), end(input.synthetic_peaks), peak )
+        != end(input.synthetic_peaks) )
+      continue;
+
+    to_add.insert( peak );
+  }//for( loop over input peaks )
+
+  auto comparisons = make_unique<vector<GammaInteractionCalc::PeakResultPlotInfo>>();
+  auto details = make_unique<vector<GammaInteractionCalc::PeakDetail>>();
+
+  if( !to_add.empty() )
+  {
+    const AddedPeaksEval aug_eval = evaluate_with_added_peaks( chi2Fcn, to_add, params, errors );
+
+    if( aug_eval.status != AddedPeaksEval::Status::Ok )
+      throw runtime_error( "Could not evaluate the model for the peaks not used in the fit." );
+
+    // The comparisons skip peaks without a model entry, so they only pair up with the details
+    //  (by index) when there are none of those.
+    if( aug_eval.comparisons.size() != aug_eval.details.size() )
+      throw runtime_error( "Unexpected number of model comparisons for the peaks not used in the fit." );
+
+    for( size_t i = 0; i < aug_eval.peaks.size(); ++i )
+    {
+      if( aug_eval.used_by_fit[i] )
+        continue;
+
+      assert( to_add.count( aug_eval.peaks[i] ) );
+      comparisons->push_back( aug_eval.comparisons[i] );
+      details->push_back( aug_eval.details[i] );
+    }//for( size_t i = 0; i < aug_eval.peaks.size(); ++i )
+  }//if( !to_add.empty() )
+
+  results.unused_peak_comparisons = std::move( comparisons );
+  results.unused_peak_calc_details = std::move( details );
+}//void compute_unused_peak_comparisons(...)
 
 
 

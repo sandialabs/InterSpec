@@ -65,7 +65,8 @@ ShieldingSourceFitPlot::ShieldingSourceFitPlot()
   m_bottomMargin( 0 ),
   m_leftMargin( 5 ),
   m_titlePadding( -3 ),
-  m_showChi( true )
+  m_showChi( true ),
+  m_clickToToggle( false )
 {
   addStyleClass( "ShieldingSourceFitPlot" );
   setOverflow( Overflow::Hidden );
@@ -103,7 +104,8 @@ void ShieldingSourceFitPlot::defineJavaScript()
   " left: " + std::to_string(m_leftMargin) +
   " }, "
   " titleToAxisPadding: " + std::to_string(m_titlePadding) + ","
-  " showChi: " + (m_showChi ? "true" : "false");
+  " showChi: " + (m_showChi ? "true" : "false") + ","
+  " clickToToggle: " + (m_clickToToggle ? "true" : "false");
 
   if( !m_xAxisTitle.empty() )
     options += ", xAxisTitle: " + m_xAxisTitle.jsStringLiteral();
@@ -136,7 +138,7 @@ void ShieldingSourceFitPlot::defineJavaScript()
   m_displayModeChangedJS->connect( [this]( bool showChi ){ handleDisplayModeChanged( showChi ); } );
 
   m_dataPointClickedJS.reset( new JSignal<double>( this, "dataPointClicked", true ) );
-  m_dataPointClickedJS->connect( [this]( double energy ){ handleDataPointClicked( energy ); } );
+  m_dataPointClickedJS->connect( [this]( double peak_mean ){ handleDataPointClicked( peak_mean ); } );
 
   for( const string &js : m_pendingJs )
     doJavaScript( js );
@@ -188,6 +190,9 @@ std::string ShieldingSourceFitPlot::localizedStringsJson()
        << "\"ttSourcesContributing\": " << WString::tr("x2g-tt-sources-contributing").jsStringLiteral() << ","
        << "\"ttCountsAbbrev\": " << WString::tr("x2g-tt-counts-abbrev").jsStringLiteral() << ","
        << "\"ttBrAbbrev\": " << WString::tr("x2g-tt-br-abbrev").jsStringLiteral() << ","
+       << "\"ttNotUsed\": " << WString::tr("x2g-tt-not-used").jsStringLiteral() << ","
+       << "\"ttClickToUse\": " << WString::tr("x2g-tt-click-to-use").jsStringLiteral() << ","
+       << "\"ttClickToRemove\": " << WString::tr("x2g-tt-click-to-remove").jsStringLiteral() << ","
        << "\"devLabel\": " << WString::tr("x2g-dev-label").jsStringLiteral() << ","
        << "\"effCorrNote\": " << WString::tr("x2g-eff-corr-note").jsStringLiteral()
        << "}";
@@ -229,13 +234,13 @@ std::string ShieldingSourceFitPlot::jsonForData( const ShieldingSourceFitCalc::M
   //  sanitize every numeric field to a finite number before serializing.
   const auto fin = []( const double v ) -> double { return std::isfinite(v) ? v : 0.0; };
 
-  for( size_t i = 0; i < npoints; ++i )
-  {
-    const GammaInteractionCalc::PeakResultPlotInfo &comparison = (*peak_comparisons)[i];
-    const GammaInteractionCalc::PeakDetail &detail = (*peak_details)[i];
-
+  const auto add_point = [&json_obj, &fin]( const GammaInteractionCalc::PeakResultPlotInfo &comparison,
+                                            const GammaInteractionCalc::PeakDetail &detail,
+                                            const bool used ){
     nlohmann::json point;
+    point["used"] = used;
     point["energy"] = fin( comparison.energy );
+    point["peak_mean"] = fin( detail.energy );  //PeakDef::mean(); identifies the peak when clicked
     point["chi"] = fin( comparison.numSigmaOff );
     point["mult"] = fin( comparison.observedOverExpected );
     point["mult_uncert"] = fin( comparison.observedOverExpectedUncert );
@@ -250,22 +255,18 @@ std::string ShieldingSourceFitPlot::jsonForData( const ShieldingSourceFitCalc::M
     point["numBackgroundUncert"] = fin( comparison.backgroundUncert );
 
     // Add source contributions
+    double totalCountsAtSource = 0.0;
+    for( const GammaInteractionCalc::PeakDetailSrc &s : detail.m_sources )
+      totalCountsAtSource += s.countsAtSource;
+
     point["sources"] = nlohmann::json::array();
-    for( size_t j = 0; j < detail.m_sources.size(); ++j )
+    for( const GammaInteractionCalc::PeakDetailSrc &src : detail.m_sources )
     {
-      const GammaInteractionCalc::PeakDetailSrc &src = detail.m_sources[j];
-
-      // Calculate fraction that this source contributes to the peak
-      double totalCountsAtSource = 0.0;
-      for( const GammaInteractionCalc::PeakDetailSrc &s : detail.m_sources )
-        totalCountsAtSource += s.countsAtSource;
-
+      // Fraction that this source contributes to the peak
       const double fraction = (totalCountsAtSource > 0.0) ? (src.countsAtSource / totalCountsAtSource) : 0.0;
 
-      const string nuclideSymbol = src.nuclide ? src.nuclide->symbol : string("unknown");
-
       nlohmann::json source;
-      source["nuclide"] = nuclideSymbol;
+      source["nuclide"] = src.nuclide ? src.nuclide->symbol : string("unknown");
       source["fraction"] = fin( fraction );
       source["counts"] = fin( src.modelContribToPeak );
       source["br"] = fin( src.br );
@@ -274,7 +275,21 @@ std::string ShieldingSourceFitPlot::jsonForData( const ShieldingSourceFitCalc::M
     }
 
     json_obj["data_points"].push_back( point );
-  }
+  };//add_point lambda
+
+  for( size_t i = 0; i < npoints; ++i )
+    add_point( (*peak_comparisons)[i], (*peak_details)[i], true );
+
+  // Peaks of the fit nuclides that were not used in the fit; see SHIELD_SOURCE_FIT_SHOW_UNUSED_SRC_PEAKS
+  const vector<GammaInteractionCalc::PeakResultPlotInfo> * const unused_comparisons = results.unused_peak_comparisons.get();
+  const vector<GammaInteractionCalc::PeakDetail> * const unused_details = results.unused_peak_calc_details.get();
+  if( unused_comparisons && unused_details )
+  {
+    assert( unused_comparisons->size() == unused_details->size() );
+    const size_t nunused = std::min( unused_comparisons->size(), unused_details->size() );
+    for( size_t i = 0; i < nunused; ++i )
+      add_point( (*unused_comparisons)[i], (*unused_details)[i], false );
+  }//if( unused_comparisons && unused_details )
 
   // Add the fitted pull-trend curve(s), when a model was determined.  Sampled curve points
   //  (not coefficients) are sent so the JS stays agnostic to the regressor basis.  These are
@@ -312,7 +327,7 @@ std::string ShieldingSourceFitPlot::jsonForData( const ShieldingSourceFitCalc::M
 
   // The average per-peak deviation "<dev>" shown on the chart, single-sourced from the fit chi2 so
   //  it matches the C++ fit-warning value (see `average_peak_deviation`): dev = sqrt(chi2 / N), N =
-  //  number of plotted peaks.  The JS falls back to computing it from the pulls if this is absent.
+  //  number of peaks used in the fit.  The JS falls back to computing it from the pulls if this is absent.
   //
   // Only a COMPLETED fit has a chi2 to single-source from; the live-edit chart passes a stack
   //  `ModelFitResults` that never sets one, and must take the JS fallback deliberately rather than
@@ -362,6 +377,14 @@ void ShieldingSourceFitPlot::setShowChi( bool show_chi )
   else
     m_pendingJs.push_back( js );
 }
+
+
+void ShieldingSourceFitPlot::setClickToToggle( const bool enable )
+{
+  m_clickToToggle = enable;
+  if( isRendered() )
+    doJavaScript( m_jsgraph + ".setClickToToggle(" + (enable ? "true" : "false") + ");" );
+}//void setClickToToggle( const bool enable )
 
 
 void ShieldingSourceFitPlot::setXAxisTitle( const Wt::WString &title )
@@ -445,11 +468,6 @@ void ShieldingSourceFitPlot::setCssRules()
                                          " pointer-events: none;"
                                          " color: #444422;" );
 
-  // Set circle cursor
-  rulename = ".ShieldingSourceFitPlot circle - cursor";
-  if( !m_cssRules.count(rulename) )
-    m_cssRules[rulename] = style.addRule( "#" + id() + " .ShieldingSourceFitPlot circle", "cursor: pointer;" );
-
   // Set y-axis area cursor
   rulename = ".ShieldingSourceFitPlot .yaxisarea - cursor";
   if( !m_cssRules.count(rulename) )
@@ -463,10 +481,11 @@ void ShieldingSourceFitPlot::handleDisplayModeChanged( bool showChi )
 }//void handleDisplayModeChanged( bool showChi )
 
 
-void ShieldingSourceFitPlot::handleDataPointClicked( double energy )
+void ShieldingSourceFitPlot::handleDataPointClicked( double peak_mean )
 {
-  m_dataPointClicked.emit( energy );
-}//void handleDataPointClicked( double energy )
+  if( m_clickToToggle )
+    m_dataPointClicked.emit( peak_mean );
+}//void handleDataPointClicked( double peak_mean )
 
 
 ShieldingSourceFitPlot::~ShieldingSourceFitPlot()

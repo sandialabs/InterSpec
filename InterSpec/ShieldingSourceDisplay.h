@@ -577,6 +577,11 @@ public:
 
   /** Callback for when the user toggles between Chi and Mult display modes in the chart */
   void handleChi2ChartDisplayModeChanged( bool showChi );
+
+  /** Callback for when the user clicks a data point in the chart; toggles whether the peak with
+   that mean is used in the fit (see SHIELD_SOURCE_FIT_SHOW_UNUSED_SRC_PEAKS).
+   */
+  void handleChi2ChartPeakClicked( const double peak_mean );
   
   /** Kind of message shown in the dedicated inline message area (#m_fitMessage). */
   enum class FitMsgType{ None, Info, Warning, Error };

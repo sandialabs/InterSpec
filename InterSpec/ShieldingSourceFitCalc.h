@@ -42,6 +42,16 @@
 #include "InterSpec/DetectionLimitCalc.h"
 
 
+/** Whether the Act/Shield chi/mult chart also shows the peaks NOT used in the fit (only for nuclides
+ that are fit sources; drawn hollow and faint, with off-scale ones as a marker at the plot edge), and
+ lets the user click a point to toggle whether its peak is used in the fit.  The chart JS draws such
+ points whenever the data has them; this decides whether they are computed, and whether clicks toggle.
+ */
+#ifndef SHIELD_SOURCE_FIT_SHOW_UNUSED_SRC_PEAKS
+#define SHIELD_SOURCE_FIT_SHOW_UNUSED_SRC_PEAKS 1
+#endif
+
+
 //Forward declarations
 struct Material;
 
@@ -1117,6 +1127,14 @@ private:
      */
     std::vector<SupplementalPeakInfo> supplemental_peak_info;
 
+    /** For the chi/mult chart only: the model compared to the peaks NOT used in the fit whose
+     nuclide is one of the fit sources, evaluated at the same parameters as `peak_comparisons`.
+     Parallel vectors (like `peak_comparisons` and `peak_calc_details`); null when not computed.
+     \sa compute_unused_peak_comparisons, SHIELD_SOURCE_FIT_SHOW_UNUSED_SRC_PEAKS
+     */
+    std::unique_ptr<const std::vector<GammaInteractionCalc::PeakResultPlotInfo>> unused_peak_comparisons;
+    std::unique_ptr<const std::vector<GammaInteractionCalc::PeakDetail>> unused_peak_calc_details;
+
     ShieldingSourceFitOptions options;
   };//struct ModelFitResults
     
@@ -1180,6 +1198,18 @@ private:
                   const GammaInteractionCalc::ShieldingSourceChi2Fcn &chi2Fcn,
                   const ModelFitResults &results,
                   std::vector<std::string> &warnings );
+
+  /** Evaluates the model, held at `params`, for the peaks `chi2Fcn` did not use whose nuclide is one
+   of its sources (excluding sum and synthetic peaks, and peaks without a source gamma), and sets
+   `results.unused_peak_comparisons` and `results.unused_peak_calc_details` (to empty vectors if
+   there are no such peaks).  Uses the same augmented evaluation as `compute_supplemental_peak_info`.
+
+   Throws on failure, leaving `results` unchanged.
+   */
+  void compute_unused_peak_comparisons( const GammaInteractionCalc::ShieldingSourceChi2Fcn &chi2Fcn,
+                                        const std::vector<double> &params,
+                                        const std::vector<double> &errors,
+                                        ModelFitResults &results );
 
   /** The maximum time (in milliseconds) a model fit can take before the fit is
       aborted.  This generally will only ever be applicable to fits with
