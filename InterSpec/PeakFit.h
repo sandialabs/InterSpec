@@ -279,7 +279,8 @@ bool check_lowres_single_peak_fit( const std::shared_ptr<const PeakDef> peak,
                                   const std::shared_ptr<const SpecUtils::Measurement> &dataH,
                                   const bool lowstatregion,
                                   const bool automated,
-                                  std::string *reject_reason = nullptr );
+                                  std::string *reject_reason = nullptr,
+                                  double *reject_significance = nullptr );
 
 /** Starting estimates for a peak the user clicked at `x`: from the second-derivative candidate near the
  click, if there is one (`found_candidate`, if given, says so), else placeholders (`mean0` = `x`, `area0`
@@ -306,6 +307,8 @@ void get_candidate_peak_estimates_for_user_click(
 //  (ExperimentalAutomatedPeakSearch::refit_sparse_rois).
 //If no peak is found, and `reject_reason` is non-null, it is set to a short description of why (e.g.,
 //  the candidate's significance was below the required value), intended for users or an LLM.
+//If no peak is found because the candidate's significance was below the required value, and
+//  `reject_significance` is non-null, it is set to that significance (it is left unchanged otherwise).
 std::pair< PeakShrdVec, PeakShrdVec > searchForPeakFromUser( const double x,
                             double pixelPerKev,
                             const std::shared_ptr<const SpecUtils::Measurement> &data,
@@ -314,7 +317,8 @@ std::pair< PeakShrdVec, PeakShrdVec > searchForPeakFromUser( const double x,
                             const std::shared_ptr<const std::deque<std::shared_ptr<const PeakDef>>> &auto_search_peaks,
                             std::shared_ptr<const PeakFitDetPrefs> fitPrefs,
                             std::shared_ptr<const std::atomic<bool>> cancel_flag = nullptr,
-                            std::string *reject_reason = nullptr );
+                            std::string *reject_reason = nullptr,
+                            double *reject_significance = nullptr );
 
 //refitPeaksThatShareROI: intended to refit peaks fit for by
 //  searchForPeakFromUser(...), for instance when you modify the ROI range.
@@ -547,6 +551,13 @@ bool chi2_significance_test( const PeakDef &peak,
 namespace ExperimentalAutomatedPeakSearch
 {
   /** Searches a spectrum for peaks.
+
+   The candidate peaks (`secondDerivativePeakCanidatesWithROI`) are fit in rounds: each round fits, largest
+   first, the candidates far enough from each other (`causilyDisconnectedPeaks`) for their fits to be
+   independent, each with the peaks fit before the round.  On HPGe, a candidate rejected in a round with no
+   fitted peaks to give the expected width gets one more try in a later round, unless it was rejected as
+   insignificant (below 3 sigma).  `singleThreaded` only says whether a round's fits run in a thread pool or
+   one after another; the peaks found are the same.
 
    `fitPrefs` may be null.  In that case a local default preference object is
    created and its coarse detector type is inferred from `meas`; callers that

@@ -24,6 +24,7 @@
 #include "InterSpec_config.h"
 
 #include <map>
+#include <set>
 #include <mutex>
 #include <memory>
 #include <limits>
@@ -138,13 +139,18 @@ bool largerByAmplitude( const std::shared_ptr<const PeakDef> &lhs, const std::sh
 }
 
 
+/** The automated fit of the candidate peak at `x`, given the peaks fit so far (`inpeaks`): the peaks to add
+ (`answer.first`) and remove (`answer.second`), both empty if no peak is found.  `reject_significance`, if
+ given, is as for `searchForPeakFromUser(...)`.
+ */
 void do_peak_automated_searchfit( const double x,
                                   const std::shared_ptr<const Measurement> &meas,
                                   const std::shared_ptr<const DetectorPeakResponse> &drf,
                                   const PeakShrdVec &inpeaks,
                                   std::shared_ptr<const PeakFitDetPrefs> fitPrefs,
                                   std::pair< PeakShrdVec, PeakShrdVec > &answer,
-                                  const std::shared_ptr<const std::atomic<bool>> &cancel_flag )
+                                  const std::shared_ptr<const std::atomic<bool>> &cancel_flag,
+                                  double *reject_significance )
 {
   if( is_search_canceled( cancel_flag ) )
   {
@@ -158,7 +164,8 @@ void do_peak_automated_searchfit( const double x,
 #if( PRINT_DEBUG_INFO_FOR_PEAK_SEARCH_FIT_LEVEL > 0 )
     DebugLog(cout) << "Will try fitting peak clicked on at " << x << "\n";
 #endif
-    answer = searchForPeakFromUser( x, -1.0, meas, inpeaks, drf, nullptr, fitPrefs, cancel_flag );
+    answer = searchForPeakFromUser( x, -1.0, meas, inpeaks, drf, nullptr, fitPrefs, cancel_flag, nullptr,
+                                    reject_significance );
   }catch( std::exception &e )
   {
     cerr << "do_peak_searchfit(...): caught unexpected exception: '" << e.what()
@@ -388,10 +395,12 @@ std::vector<std::shared_ptr<const PeakDef> > filter_anomolous_width_peaks_highre
   
   
 
-std::vector<std::shared_ptr<const PeakDef> > search_for_peaks_multithread(
+/** `search_for_peaks(...)`, which see, with non-null `fitPrefs`. */
+static std::vector<std::shared_ptr<const PeakDef> > search_for_peaks_imp(
                                        const std::shared_ptr<const Measurement> meas,
                                        const std::shared_ptr<const DetectorPeakResponse> &drf,
                                        std::shared_ptr<const deque< std::shared_ptr<const PeakDef> > > origpeaks,
+                                       const bool singleThreaded,
                                        std::shared_ptr<const PeakFitDetPrefs> fitPrefs,
                                        const std::shared_ptr<const std::atomic<bool>> &cancel_flag )
 {
@@ -413,7 +422,7 @@ std::vector<std::shared_ptr<const PeakDef> > search_for_peaks_multithread(
 #if( PRINT_DEBUG_INFO_FOR_PEAK_SEARCH_FIT_LEVEL > 0 )
   {
     DebugLog log(cout);
-    log << "multithread Found means are { ";
+    log << "Found means are { ";
     for( size_t i = 0; i < initialcandidates.size(); ++i )
       log << (i?", ":"") << initialcandidates[i]->mean();
     log << " }\n";
@@ -462,6 +471,16 @@ std::vector<std::shared_ptr<const PeakDef> > search_for_peaks_multithread(
   const size_t max_outer_iterations = 2 * initialcandidates.size() + 16;
   size_t outer_iter = 0;
 
+  // On HPGe, a round fit before there are fitted peaks to give the expected width (the first round, for a
+  //  search without starting peaks) sizes a candidate's ROI from the candidate's own width estimate, which
+  //  is often a few times too wide, and loses some clear peaks.  So a candidate rejected in such a round
+  //  gets one more try in a later round - unless it was rejected as insignificant, which a better ROI
+  //  rarely changes (about one in three thousand such retries found a peak, on a corpus of real spectra).
+  //  The retry waits for a round that leaves a width to go by: until then it would be the same fit again.
+  const double min_retry_significance = 3.0;
+  set<PeakConstPtr> retried;
+  vector<PeakConstPtr> pending_retries;
+
   while( !candidates.empty() )
   {
     if( is_search_canceled( cancel_flag ) )
@@ -469,7 +488,7 @@ std::vector<std::shared_ptr<const PeakDef> > search_for_peaks_multithread(
 
     if( ++outer_iter > max_outer_iterations )
     {
-      cerr << "search_for_peaks_multithread: aborting after " << outer_iter
+      cerr << "search_for_peaks: aborting after " << outer_iter
            << " outer iterations (initial candidates: " << initialcandidates.size()
            << ", remaining: " << candidates.size() << ")" << endl;
 #if( PERFORM_DEVELOPER_CHECKS )
@@ -538,29 +557,46 @@ std::vector<std::shared_ptr<const PeakDef> > search_for_peaks_multithread(
       candidatesBeingFitFor.push_back( peak );
     }//for( size_t i = 0; i < candidates.size(); ++i )
     
-    SpecUtilsAsync::ThreadPool pool;
+    // (`fwhm_from_peaks` gives a resolution model, or zero; the energy only picks where to evaluate it)
+    const bool width_unknown = isHPGe
+                && !(PeakRoiPolicy::fwhm_from_peaks( meas, PeakFitUtils::CoarseResolutionType::High,
+                                                     fitpeakvec, 661.657 ) > 0.0);
 
+    // Each candidate of the round is fit with the peaks fit before the round, so the fits do not depend
+    //  on each other, or on their order.
     vector< pair< PeakShrdVec, PeakShrdVec > > results( candidatesBeingFitFor.size() );
+    vector<double> reject_significance( candidatesBeingFitFor.size(), std::numeric_limits<double>::infinity() );
 
-    for( size_t i = 0; i < candidatesBeingFitFor.size(); ++i )
+    if( singleThreaded )
     {
-      const double mean = candidatesBeingFitFor[i]->mean();
-      pair<PeakShrdVec, PeakShrdVec> &res = results[i];
+      for( size_t i = 0; i < candidatesBeingFitFor.size(); ++i )
+        do_peak_automated_searchfit( candidatesBeingFitFor[i]->mean(), meas, drf, fitpeakvec, fitPrefs,
+                                     results[i], cancel_flag, &(reject_significance[i]) );
+    }else
+    {
+      SpecUtilsAsync::ThreadPool pool;
 
-      pool.post(
-        [mean, fitPrefs, &res,
-         meas_cref = std::as_const(meas),
-         drf_cref = std::as_const(drf),
-         fitpeakvec_cref = std::as_const(fitpeakvec),
-         cancel_flag
-        ](){
-          do_peak_automated_searchfit( mean, meas_cref, drf_cref, fitpeakvec_cref, fitPrefs, res, cancel_flag );
-        }
-      );
-    }//for( size_t i = 0; i < candidatesBeingFitFor.size(); ++i )
+      for( size_t i = 0; i < candidatesBeingFitFor.size(); ++i )
+      {
+        const double mean = candidatesBeingFitFor[i]->mean();
+        pair<PeakShrdVec, PeakShrdVec> &res = results[i];
+        double * const significance = &(reject_significance[i]);
 
+        pool.post(
+          [mean, fitPrefs, &res, significance,
+           meas_cref = std::as_const(meas),
+           drf_cref = std::as_const(drf),
+           fitpeakvec_cref = std::as_const(fitpeakvec),
+           cancel_flag
+          ](){
+            do_peak_automated_searchfit( mean, meas_cref, drf_cref, fitpeakvec_cref, fitPrefs, res, cancel_flag,
+                                         significance );
+          }
+        );
+      }//for( size_t i = 0; i < candidatesBeingFitFor.size(); ++i )
 
-    pool.join();
+      pool.join();
+    }//if( singleThreaded ) / else
 
     if( is_search_canceled( cancel_flag ) )
       return fitpeakvec;
@@ -604,7 +640,29 @@ std::vector<std::shared_ptr<const PeakDef> > search_for_peaks_multithread(
       if( !std::count(candidatesBeingFitFor.begin(), candidatesBeingFitFor.end(), peak) )
         nextcandidates.push_back( peak );
     }//for( size_t i = 0; i < candidates.size(); ++i )
-  
+
+    if( width_unknown )
+    {
+      for( size_t i = 0; i < candidatesBeingFitFor.size(); ++i )
+      {
+        if( results[i].first.empty()
+           && (reject_significance[i] >= min_retry_significance)
+           && retried.insert( candidatesBeingFitFor[i] ).second )
+        {
+          pending_retries.push_back( candidatesBeingFitFor[i] );
+        }
+      }//for( size_t i = 0; i < candidatesBeingFitFor.size(); ++i )
+    }//if( width_unknown )
+
+    // (If no round ever leaves a width, the retries are dropped when the candidates run out.)
+    if( !pending_retries.empty()
+       && (PeakRoiPolicy::fwhm_from_peaks( meas, PeakFitUtils::CoarseResolutionType::High,
+                                           fitpeakvec, 661.657 ) > 0.0) )
+    {
+      nextcandidates.insert( end(nextcandidates), begin(pending_retries), end(pending_retries) );
+      pending_retries.clear();
+    }
+
     candidates.swap( nextcandidates );
   }//while( !candidates.empty() )
   
@@ -616,128 +674,7 @@ std::vector<std::shared_ptr<const PeakDef> > search_for_peaks_multithread(
     fitpeakvec = filter_anomolous_width_peaks_highres( meas, fitpeakvec, fitPrefs, cancel_flag );
 
   return fitpeakvec;
-}//search_for_peaks_multithread(...)
-  
-  
-
-vector<std::shared_ptr<const PeakDef> > search_for_peaks_singlethread(
-                        const std::shared_ptr<const Measurement> meas,
-                        const std::shared_ptr<const DetectorPeakResponse> &drf,
-                        std::shared_ptr<const deque< std::shared_ptr<const PeakDef> > > origpeaks,
-                        std::shared_ptr<const PeakFitDetPrefs> fitPrefs,
-                        const std::shared_ptr<const std::atomic<bool>> &cancel_flag )
-{
-  typedef std::shared_ptr<PeakDef> PeakPtr;
-  typedef std::shared_ptr<const PeakDef> PeakConstPtr;
-
-  assert( fitPrefs );
-  const bool isHPGe = (PeakFitUtils::effective_det_type( fitPrefs, meas, nullptr )
-                       == PeakFitUtils::CoarseResolutionType::High);
-
-  size_t lower_channel = 0, upper_channel = 0;
-  vector<PeakPtr> candidates
-   = secondDerivativePeakCanidatesWithROI( meas, fitPrefs, lower_channel, upper_channel );
-
-  const size_t initial_candidate_count = candidates.size();
-  const size_t max_outer_iterations = 2 * initial_candidate_count + 16;
-  size_t outer_iter = 0;
-  
-#if( PRINT_DEBUG_INFO_FOR_PEAK_SEARCH_FIT_LEVEL > 0 )
-  {
-    DebugLog log(cout);
-    log << "Found means are { ";
-    for( size_t i = 0; i < candidates.size(); ++i )
-      log << (i?", ":"") << candidates[i]->mean();
-    log << " }\n";
-  }
-#endif
-  
-  vector<std::shared_ptr<const PeakDef> > fitpeakvec;
-  
-  if( !!origpeaks )
-  {
-    for( const PeakConstPtr &p : *origpeaks )
-      fitpeakvec.push_back( p );
-  }//if( !!origpeaks )
-  
-  
-  while( !candidates.empty() )
-  {
-    if( is_search_canceled( cancel_flag ) )
-      return fitpeakvec;
-
-    if( ++outer_iter > max_outer_iterations )
-    {
-      cerr << "search_for_peaks_singlethread: aborting after " << outer_iter
-           << " outer iterations (initial candidates: " << initial_candidate_count
-           << ", remaining: " << candidates.size() << ")" << endl;
-#if( PERFORM_DEVELOPER_CHECKS )
-      log_developer_error( __func__, "outer-loop iteration cap exceeded" );
-#endif
-      break;
-    }
-
-    size_t largest_index = 0;
-    for( size_t i = 1; i < candidates.size(); ++i )
-    {
-      if( candidates[i]->amplitude() > candidates[largest_index]->amplitude() )
-        largest_index = i;
-    }//for( size_t i = 1; i < candidates.size(); ++i )
-
-    const PeakDef p = *candidates[largest_index];
-    candidates.erase( candidates.begin() + largest_index );
-    
-    if( !!origpeaks )
-    {
-      bool originalnear = false;
-      for( const PeakConstPtr &orig : *origpeaks )
-        originalnear |= (orig->gausPeak() && fabs((orig->mean()-p.mean())/std::min(orig->sigma(),p.sigma())) < 0.75);
-      
-      if( originalnear )
-      {
-#if( PRINT_DEBUG_INFO_FOR_PEAK_SEARCH_FIT_LEVEL > 0 )
-        DebugLog(cout) << "Not trying to click on candidate peak at " << p.mean()
-        << " keV since there was originally a peak there already\n";
-#endif
-        continue;
-      }
-    }//if( !!origpeaks )
-    
-#if( PRINT_DEBUG_INFO_FOR_PEAK_SEARCH_FIT_LEVEL > 0 )
-    DebugLog(cout) << "Will try clicking on " << p.mean() << "\n";
-#endif
-    
-    pair< PeakShrdVec, PeakShrdVec > results;
-    do_peak_automated_searchfit( p.mean(), meas, drf, fitpeakvec, fitPrefs, results, cancel_flag );
-    
-    const PeakShrdVec &toadd = results.first;
-    const PeakShrdVec &toremove = results.second;
-    
-    
-    PeakShrdVec::iterator pos;
-    for( size_t i = 0; i < toremove.size(); ++i )
-    {
-      pos = std::find( fitpeakvec.begin(), fitpeakvec.end(), toremove[i] );
-      if( pos != fitpeakvec.end() )
-        fitpeakvec.erase( pos );
-    }
-    
-    for( size_t i = 0; i < toadd.size(); ++i )
-      fitpeakvec.push_back( toadd[i] );
-    
-    std::sort( fitpeakvec.begin(), fitpeakvec.end(),
-              &PeakDef::lessThanByMeanShrdPtr );
-  }//while( !candidates.empty() )
-  
-  if( is_search_canceled( cancel_flag ) )
-    return fitpeakvec;
-
-  const auto detResolution = PeakFitUtils::coarse_resolution_from_peaks( fitpeakvec, meas );
-  if( detResolution == PeakFitUtils::CoarseResolutionType::High )
-    fitpeakvec = filter_anomolous_width_peaks_highres( meas, fitpeakvec, fitPrefs, cancel_flag );
-
-  return fitpeakvec;
-}//search_for_peaks_singlethread(...)
+}//search_for_peaks_imp(...)
 
 
 vector<shared_ptr<const PeakDef>> refit_sparse_rois( const vector<shared_ptr<const PeakDef>> &peaks,
@@ -808,8 +745,6 @@ vector<std::shared_ptr<const PeakDef> > search_for_peaks(
                               std::shared_ptr<const PeakFitDetPrefs> fitPrefs,
                               std::shared_ptr<const std::atomic<bool>> cancel_flag )
 {
-  vector<std::shared_ptr<const PeakDef> > answer;
-
   // Library/test callers do not necessarily have application- or DRF-owned
   // preferences.  The lower-level search routines require a non-null object,
   // so establish the documented fallback once at this public entry point.
@@ -823,13 +758,8 @@ vector<std::shared_ptr<const PeakDef> > search_for_peaks(
     fitPrefs = std::move(defaults);
   }
 
-  if( singleThreaded )
-    answer = search_for_peaks_singlethread( meas, drf, origpeaks, fitPrefs, cancel_flag );
-  else
-    answer = search_for_peaks_multithread( meas, drf, origpeaks, fitPrefs, cancel_flag );
-
-  return answer;
-}
+  return search_for_peaks_imp( meas, drf, origpeaks, singleThreaded, fitPrefs, cancel_flag );
+}//search_for_peaks(...)
 
 
 std::shared_ptr<const std::deque<std::shared_ptr<const PeakDef>>>
@@ -3353,7 +3283,8 @@ bool check_lowres_single_peak_fit( const std::shared_ptr<const PeakDef> peak,
                                    const std::shared_ptr<const Measurement> &dataH,
                                    const bool lowstatregion,
                                    const bool automated,
-                                   std::string *reject_reason )
+                                   std::string *reject_reason,
+                                   double *reject_significance )
 {
   const auto reject = [reject_reason]( const char *fmt, auto... args ) -> bool {
     set_peak_rejection_reason( reject_reason, fmt, args... );
@@ -3445,6 +3376,8 @@ bool check_lowres_single_peak_fit( const std::shared_ptr<const PeakDef> peak,
          << " significance to low (" << nsigma << ")" << "\n";
 #endif
     
+    if( reject_significance )
+      *reject_significance = nsigma;
     return reject( "significance of %.2g sigma is below the %.2g sigma required", nsigma, lowres_min_nsigma_peak );
   }
   
@@ -4201,7 +4134,8 @@ PeakRejectionStatus check_highres_multi_peak_fit( const vector<std::shared_ptr<c
 bool check_highres_single_peak_fit( const std::shared_ptr<const PeakDef> peak,
                                    const std::shared_ptr<const Measurement> &dataH,
                                    const bool automated,
-                                   std::string *reject_reason = nullptr )
+                                   std::string *reject_reason,
+                                   double *reject_significance )
 {
   const auto reject = [reject_reason]( const char *fmt, auto... args ) -> bool {
     set_peak_rejection_reason( reject_reason, fmt, args... );
@@ -4332,6 +4266,8 @@ bool check_highres_single_peak_fit( const std::shared_ptr<const PeakDef> peak,
            << "stat significance to low (" << nsigma << ")" << "\n";
 #endif
     
+    if( reject_significance )
+      *reject_significance = nsignif;
     return reject( "significance of %.2g sigma is below the %.2g sigma required", nsignif, min_nsigma_peak );
   }
   
@@ -4934,7 +4870,8 @@ static pair< PeakShrdVec, PeakShrdVec > search_for_peak_from_user_imp( const dou
                                                        const std::shared_ptr<const std::deque<shared_ptr<const PeakDef>>> &auto_search_peaks,
                                                        std::shared_ptr<const PeakFitDetPrefs> fitPrefs,
                                                        std::shared_ptr<const std::atomic<bool>> cancel_flag,
-                                                       std::string *reject_reason );
+                                                       std::string *reject_reason,
+                                                       double *reject_significance );
 
 
 pair< PeakShrdVec, PeakShrdVec > searchForPeakFromUser( const double x,
@@ -4945,10 +4882,12 @@ pair< PeakShrdVec, PeakShrdVec > searchForPeakFromUser( const double x,
                                                        const std::shared_ptr<const std::deque<shared_ptr<const PeakDef>>> &auto_search_peaks,
                                                        std::shared_ptr<const PeakFitDetPrefs> fitPrefs,
                                                        std::shared_ptr<const std::atomic<bool>> cancel_flag,
-                                                       std::string *reject_reason )
+                                                       std::string *reject_reason,
+                                                       double *reject_significance )
 {
   pair< PeakShrdVec, PeakShrdVec > answer = search_for_peak_from_user_imp( x, pixelPerKev, dataH, inpeaks, drf,
-                                                      auto_search_peaks, fitPrefs, cancel_flag, reject_reason );
+                                                      auto_search_peaks, fitPrefs, cancel_flag, reject_reason,
+                                                      reject_significance );
 
   // The peak is chosen by chi2 trial fits; a user's peak is then fit like any other.  Automated callers
   //  (pixelPerKev <= 0) get the decision fits: the search, which hands them on as evidence, and callers
@@ -4972,7 +4911,8 @@ static pair< PeakShrdVec, PeakShrdVec > search_for_peak_from_user_imp( const dou
                                                        const std::shared_ptr<const std::deque<shared_ptr<const PeakDef>>> &auto_search_peaks,
                                                        std::shared_ptr<const PeakFitDetPrefs> fitPrefs,
                                                        std::shared_ptr<const std::atomic<bool>> cancel_flag,
-                                                       std::string *reject_reason )
+                                                       std::string *reject_reason,
+                                                       double *reject_significance )
 {
   typedef std::shared_ptr<const PeakDef> PeakDefShrdPtr;
 
@@ -5210,9 +5150,10 @@ static pair< PeakShrdVec, PeakShrdVec > search_for_peak_from_user_imp( const dou
     
     bool passed;
     if( isHPGe )
-      passed = check_highres_single_peak_fit( p, dataH, automated, reject_reason );
+      passed = check_highres_single_peak_fit( p, dataH, automated, reject_reason, reject_significance );
     else
-      passed = check_lowres_single_peak_fit( p, dataH, lowstatregion, automated, reject_reason );
+      passed = check_lowres_single_peak_fit( p, dataH, lowstatregion, automated, reject_reason,
+                                             reject_significance );
     
     if( passed )
       return std::make_pair( initialfitpeaks, coFitPeaks );
