@@ -1696,6 +1696,19 @@ struct PeakFitForNuclideConfig
    the refinement from it.  See the note where it is applied in fit_peaks_for_nuclide_relactauto. */
   bool zero_activity_low_energy_retry = false;
 
+  /** When the first solve leaves a significant matched search peak inside its ROIs unexplained (its
+   peaks, of any source, account for under a tenth of it), re-solve from that solve's answer with each
+   requested nuclide the peak is matched to started at the activity that explains its most significant
+   such peak, and keep the re-solve if it fits better (lower reduced chi2).  A nuclide matched to those
+   peaks only through lines of negligible yield - that activity would put orders of magnitude more counts
+   at its own lines than the spectrum has - is not revived.  The basin the first solve lands in is
+   decided by the seed RelActCalcAuto estimates from the search peaks: HPGe_Planar_50% Pu239_Sh zeroed
+   Pu241 from one set of search peaks and Pu239 (z up to 96) from a set ~0.1 keV different, and the
+   planner then drops the lost nuclide's ROIs, so no later step brings it back.  Revived, both seeds reach
+   the basin with both nuclides.  Runs after zero_activity_low_energy_retry; costs one solve, only when a
+   peak is lost.  See zeroed_nuclide_revival_activities in FitPeaksForNuclides.cpp. */
+  bool zero_activity_revive = true;
+
   /** zero_activity_low_energy_retry judges a nuclide on the evidence the data show: its "principal
    anchor" - the peak the solve must still explain - is the match of its highest-yield line among all
    its significant matched search peaks, x-ray matches included, rather than among the clean matches

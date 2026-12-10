@@ -833,6 +833,173 @@ static constexpr double sm_zero_activity_split_kev = 150.0;
  anchor's observed counts (see zero_activity_low_energy_retry). */
 static constexpr double sm_zero_activity_anchor_fraction = 0.1;
 
+namespace
+{
+/** Starting activities for re-solving a first solve that gave up a requested nuclide the data show:
+ see PeakFitForNuclideConfig::zero_activity_revive.
+
+ The anchors considered for a nuclide are the `anchors` inside one of `rois`, at least `min_anchor_z`
+ significant, that the matcher credited to it.  An anchor is lost when the solve's peaks - of any source -
+ explain less than sm_zero_activity_anchor_fraction of its counts, and a nuclide with a lost anchor is
+ revived.  Any source: a peak another source explains needs nothing from this one (Pu isotopes share
+ their U L x-rays, Xe133m its Cs x-rays with Xe133), and reviving for it only cost a solve.  The
+ starting activity is what the nuclide's most significant lost anchor implies through the solve's own
+ relative efficiency (counts = activity x live time x yield x rel. eff., as
+ predicted_source_anchor_counts has it): the best-measured of the peaks it must explain, where the
+ curve is held best by the solve's other sources.  (Pu239_Sh: from its 413.7 keV peak; an estimate from
+ its highest-yield line instead, 129 keV under Pb, was 5x high, and one from the anchor implying the
+ least was 2x low, from which the re-solve went back to zeroing Pu239.)  Nuclides seeded from the same
+ anchor split its counts.  A nuclide whose starting
+ activity would put more than a hundred times the spectrum's counts (plus ten) within a FWHM of one of
+ its own lines inside the ROIs is not revived: its anchors were other sources' peaks, credited to it by
+ lines of negligible yield (Pu240, by lines of yield 1E-8, with Pu239's 203.6 keV and Am241's 722.0 keV
+ peaks, implied 2E18 - its 642 keV line then needs 1E14 counts where there are 42 - and revived at that
+ it dragged the re-solve back into the basin without Pu241).  The margin is wide because the solve's
+ curve can be far off at energies none of its fitted sources hold (it put Am241's 59.5 keV line, under
+ Pb, at 11x the data when the solve had zeroed Pu241); anything short of it is left to the re-solve's
+ fit to judge.  Element sources (fluorescence x-rays) are not revived.
+
+ @param description  Set to a summary for the ROI-plan trace: the nuclides revived, each with the lost
+        anchor its starting activity came from, then those lost but not revived, with why.
+ @returns Starting activity by source name; empty when there is nothing to revive.
+ */
+std::map<std::string,double> zeroed_nuclide_revival_activities(
+  const RelActCalcAuto::RelActAutoSolution &solution,
+  const size_t curve_index,
+  const std::vector<RelActCalcAuto::RoiRange> &rois,
+  const std::vector<RelActCalcManual::GenericPeakInfo> &anchors,
+  const std::shared_ptr<const SpecUtils::Measurement> &foreground,
+  const std::function<double(double)> &fwhm_at,
+  const double min_anchor_z,
+  std::string &description )
+{
+  std::map<std::string,double> revived;
+  std::string revived_text, refused_text;
+  description.clear();
+  const double live_time = foreground ? foreground->live_time() : 0.0;
+  if( !RelActCalcAuto::RelActAutoSolution::is_usable_status( solution.m_status )
+      || (curve_index >= solution.m_rel_activities.size()) || !(live_time > 0.0) )
+    return revived;
+
+  const auto in_roi = [&rois]( const double energy ) -> bool {
+    return std::any_of( std::begin(rois), std::end(rois), [energy]( const RelActCalcAuto::RoiRange &roi ) -> bool {
+      return (energy >= roi.lower_energy) && (energy <= roi.upper_energy);
+    } );
+  };
+
+  // The anchors the solve leaves unexplained, whoever they are credited to.
+  std::vector<std::pair<const RelActCalcManual::GenericPeakInfo *,double>> lost_anchors;  // {anchor, explained}
+  for( const RelActCalcManual::GenericPeakInfo &anchor : anchors )
+  {
+    if( !(anchor.m_counts > 0.0) || !(anchor.m_counts_uncert > 0.0) || !(anchor.m_fwhm > 0.0)
+        || ((anchor.m_counts / anchor.m_counts_uncert) < min_anchor_z) || !in_roi( anchor.m_energy ) )
+      continue;
+    double explained = 0.0;
+    for( const PeakDef &peak : solution.m_fit_peaks )
+    {
+      if( std::fabs( peak.mean() - anchor.m_energy ) < 0.5*anchor.m_fwhm )
+        explained += std::max( 0.0, peak.peakArea() );
+    }
+    if( explained < sm_zero_activity_anchor_fraction * anchor.m_counts )
+      lost_anchors.emplace_back( &anchor, explained );
+  }//for( const RelActCalcManual::GenericPeakInfo &anchor : anchors )
+
+  struct Candidate
+  {
+    const RelActCalcAuto::NuclideRelAct *act;
+    const RelActCalcManual::GenericPeakInfo *seed_anchor;
+    double activity, seed_explained;
+  };
+  std::vector<Candidate> candidates;
+  for( const RelActCalcAuto::NuclideRelAct &act : solution.m_rel_activities[curve_index] )
+  {
+    const SandiaDecay::Nuclide * const nuc = RelActCalcAuto::nuclide( act.source );
+    if( !nuc )
+      continue;
+
+    const RelActCalcManual::GenericPeakInfo *seed_anchor = nullptr;
+    double best_z = 0.0, activity = 0.0, seed_explained = 0.0;
+    for( const std::pair<const RelActCalcManual::GenericPeakInfo *,double> &lost : lost_anchors )
+    {
+      const RelActCalcManual::GenericPeakInfo &anchor = *lost.first;
+      double yield = 0.0;
+      for( const RelActCalcManual::GenericLineInfo &line : anchor.m_source_gammas )
+        yield += (line.m_isotope == nuc->symbol) ? line.m_yield : 0.0;
+      const double rel_eff = solution.relative_efficiency( anchor.m_energy, curve_index );
+      const double z = anchor.m_counts / anchor.m_counts_uncert;
+      if( !(yield > 0.0) || !std::isfinite( rel_eff ) || !(rel_eff > 0.0) || !(z > best_z) )
+        continue;
+      best_z = z;
+      seed_anchor = &anchor;
+      seed_explained = lost.second;
+      activity = anchor.m_counts / (live_time * yield * rel_eff);
+    }//for( the lost anchors )
+
+    if( !seed_anchor || !std::isfinite( activity ) || !(activity > act.rel_activity) )
+      continue;
+    candidates.push_back( Candidate{ &act, seed_anchor, activity, seed_explained } );
+  }//for( const RelActCalcAuto::NuclideRelAct &act : solution.m_rel_activities[curve_index] )
+
+  // Nuclides seeded from the same lost anchor share its counts, rather than each taking all of them
+  //  (Pu isotopes sharing a U L x-ray peak); the re-solve decides the split.
+  for( Candidate &cand : candidates )
+  {
+    const size_t num_sharing = static_cast<size_t>( std::count_if( std::begin(candidates), std::end(candidates),
+                    [&cand]( const Candidate &other ) -> bool { return other.seed_anchor == cand.seed_anchor; } ) );
+    cand.activity /= static_cast<double>( std::max( num_sharing, size_t(1) ) );
+  }
+
+  for( const Candidate &cand : candidates )
+  {
+    const RelActCalcAuto::NuclideRelAct &act = *cand.act;
+    const RelActCalcManual::GenericPeakInfo * const seed_anchor = cand.seed_anchor;
+    const double activity = cand.activity, seed_explained = cand.seed_explained;
+
+    // Its own lines must not need more counts than the spectrum has.
+    double worst_energy = 0.0, worst_predicted = 0.0, worst_gross = 0.0;
+    for( const SandiaDecay::EnergyRatePair &line : get_source_photons( act.source, 1.0, act.age ) )
+    {
+      if( !(line.numPerSecond > 0.0) || !in_roi( line.energy ) )
+        continue;
+      const double rel_eff = solution.relative_efficiency( line.energy, curve_index );
+      const double fwhm = fwhm_at( line.energy );
+      if( !std::isfinite( rel_eff ) || !(rel_eff > 0.0) || !std::isfinite( fwhm ) || !(fwhm > 0.0) )
+        continue;
+      const double predicted = activity * live_time * line.numPerSecond * rel_eff;
+      const double gross = foreground->gamma_integral( static_cast<float>( line.energy - fwhm ),
+                                                       static_cast<float>( line.energy + fwhm ) );
+      if( (predicted > (100.0*gross + 10.0)) && ((predicted - gross) > (worst_predicted - worst_gross)) )
+      {
+        worst_energy = line.energy;
+        worst_predicted = predicted;
+        worst_gross = gross;
+      }
+    }//for( the nuclide's lines )
+
+    char buffer[192];
+    if( worst_predicted > 0.0 )
+    {
+      snprintf( buffer, sizeof(buffer), "%s%s (its %.1f keV line would need %.3g counts, the data have %.0f)",
+                refused_text.empty() ? "" : ", ", act.name().c_str(), worst_energy, worst_predicted, worst_gross );
+      refused_text += buffer;
+      continue;
+    }
+
+    revived[act.name()] = activity;
+    snprintf( buffer, sizeof(buffer), "%s%s (%.1f keV: %.0f counts, %.0f explained; %.3g -> %.3g)",
+              revived_text.empty() ? "" : ", ", act.name().c_str(), seed_anchor->m_energy,
+              seed_anchor->m_counts, seed_explained, act.rel_activity, activity );
+    revived_text += buffer;
+  }//for( const Candidate &cand : candidates )
+
+  description = revived_text;
+  if( !refused_text.empty() )
+    description += (revived_text.empty() ? "" : "; ") + std::string("not reviving ") + refused_text;
+
+  return revived;
+}//zeroed_nuclide_revival_activities(...)
+}//namespace
+
 
 // R6 auto co-fit of strong unmodeled interfering lines (detail::find_strong_unmodeled_interferers).
 // A requested-source gamma this many FWHM (evaluated at the interfering line) from a strong
@@ -18287,6 +18454,120 @@ PeakFitResult fit_peaks_for_nuclide_relactauto(
       }
     }//if( config.zero_activity_low_energy_retry )
 
+    // A first solve can also give up a requested nuclide by landing in the wrong basin, with nothing
+    // in the data or the ROIs to blame: the seed RelActCalcAuto estimates from the search peaks
+    // decides which.  HPGe_Planar_50% Pu239_Sh, given search peaks ~0.1 keV apart, zeroed Pu241
+    // (losing 208, 662, 722 keV) from one seed and Pu239 (375, 413, 345 keV, z up to 96) from the
+    // other, and the planner then dropped the lost nuclide's ROIs, so nothing later could bring it
+    // back.  Re-solving from the solve's own answer with the lost nuclide's activity set to explain
+    // its best-measured anchor found the basin with both, from either seed.  See
+    // PeakFitForNuclideConfig::zero_activity_revive and zeroed_nuclide_revival_activities.
+    if( config.zero_activity_revive && (sources_rel_eff_index >= 0)
+        && RelActCalcAuto::RelActAutoSolution::is_usable_status(solution.m_status) )
+    {
+      const size_t curve_index = static_cast<size_t>( sources_rel_eff_index );
+      std::vector<RelActCalcManual::GenericPeakInfo> anchors = source_anchor_candidates;
+      anchors.insert( std::end(anchors), std::begin(evidence_anchors), std::end(evidence_anchors) );
+
+      std::string revived_names;
+      const std::map<std::string,double> revived = zeroed_nuclide_revival_activities( solution, curve_index,
+                      solution.m_options.rois, anchors, orig_foreground, global_fwhm_at,
+                      config.found_peak_min_z, revived_names );
+      if( revived.empty() && !revived_names.empty() )
+        detail::record_roi_plan_trace( "first solve lost a requested nuclide; " + revived_names );
+
+      if( !revived.empty() && (curve_index < solution.m_options.rel_eff_curves.size()) )
+      {
+        // Every other source starts where the solve left it - one it zeroed at a small fraction of the
+        //  largest activity, not from RelActCalcAuto's own estimate, which can be what led the first
+        //  solve astray (Pu240 at 1E15 relative to Pu239's 4E5).  The seed is not part of the problem.
+        double max_activity = 0.0;
+        for( const RelActCalcAuto::NuclideRelAct &act : solution.m_rel_activities[curve_index] )
+          if( std::isfinite( act.rel_activity ) )
+            max_activity = std::max( max_activity, act.rel_activity );
+        RelActCalcAuto::Options revive_opts = solution.m_options;
+        for( RelActCalcAuto::NucInputInfo &nuc : revive_opts.rel_eff_curves[curve_index].nuclides )
+        {
+          if( nuc.min_rel_act.has_value() && nuc.max_rel_act.has_value()
+              && (nuc.min_rel_act.value() == nuc.max_rel_act.value()) )
+            continue;  // a fixed activity must start at its value
+          const std::map<std::string,double>::const_iterator pos = revived.find( nuc.name() );
+          if( pos != std::end(revived) )
+          {
+            nuc.starting_rel_act = pos->second;
+            continue;
+          }
+          for( const RelActCalcAuto::NuclideRelAct &act : solution.m_rel_activities[curve_index] )
+          {
+            if( (act.source == nuc.source) && std::isfinite( act.rel_activity ) )
+              nuc.starting_rel_act = std::max( act.rel_activity, sm_zero_activity_fraction*max_activity );
+          }
+          if( nuc.starting_rel_act.has_value() && nuc.min_rel_act.has_value() )
+            nuc.starting_rel_act = std::max( nuc.starting_rel_act.value(), nuc.min_rel_act.value() );
+          if( nuc.starting_rel_act.has_value() && nuc.max_rel_act.has_value() )
+            nuc.starting_rel_act = std::min( nuc.starting_rel_act.value(), nuc.max_rel_act.value() );
+        }//for( loop over the curve's sources )
+
+        RelActCalcAuto::RelActAutoSolution revive_sol = RelActCalcAuto::solve(
+            revive_opts, orig_foreground, orig_background, drf, auto_search_peaks, det_type, cancel_calc );
+        // Kept only as a real fit that loses no peak the first solve explained: a re-solve that gives up
+        //  another source's peaks to bring this one back has only swapped basins, and the planner would
+        //  then drop those ROIs instead (an optimizer that returned the seed has not fit anything).  A
+        //  source it zeroes that explained nothing is no loss (Falcon 5000 Pu239_Sh_100g: Pu240, with no
+        //  line above the continuum, zeroed when Pu241 came back).
+        const auto explained_anchors = [&anchors, &config]( const RelActCalcAuto::RelActAutoSolution &sol ) -> std::set<size_t> {
+          std::set<size_t> indices;
+          for( size_t index = 0; index < anchors.size(); ++index )
+          {
+            const RelActCalcManual::GenericPeakInfo &anchor = anchors[index];
+            if( !(anchor.m_counts > 0.0) || !(anchor.m_counts_uncert > 0.0) || !(anchor.m_fwhm > 0.0)
+                || ((anchor.m_counts / anchor.m_counts_uncert) < config.found_peak_min_z) )
+              continue;
+            double explained = 0.0;
+            for( const PeakDef &peak : sol.m_fit_peaks )
+              if( std::fabs( peak.mean() - anchor.m_energy ) < 0.5*anchor.m_fwhm )
+                explained += std::max( 0.0, peak.peakArea() );
+            if( explained >= sm_zero_activity_anchor_fraction * anchor.m_counts )
+              indices.insert( index );
+          }
+          return indices;
+        };//explained_anchors
+
+        std::string why_not;
+        if( !RelActCalcAuto::RelActAutoSolution::is_usable_status( revive_sol.m_status ) )
+          why_not = "not usable";
+        else if( revive_sol.m_optimizer_returned_seed )
+          why_not = "optimizer returned its seed";
+        else if( !(reduced_chi2( revive_sol ) < reduced_chi2( solution )) )
+          why_not = "not better";
+        else
+        {
+          const std::set<size_t> explained_after = explained_anchors( revive_sol );
+          for( const size_t index : explained_anchors( solution ) )
+          {
+            if( explained_after.count( index ) )
+              continue;
+            char buffer[64];
+            snprintf( buffer, sizeof(buffer), "%s%.1f keV", why_not.empty() ? "it lost the peak at " : ", ",
+                      anchors[index].m_energy );
+            why_not += buffer;
+          }
+        }
+        const bool keep = why_not.empty();
+        trace_first_solve( "first solve lost " + revived_names + "; re-solved from it with the lost revived -> "
+                           + (keep ? std::string("kept") : (why_not + ", kept the original")), revive_sol );
+        if( keep )
+        {
+          // The fitter sets no starting activities of its own, so later solves built from these
+          //  options start from their own estimates again.
+          for( RelActCalcAuto::RelEffCurveInput &curve : revive_sol.m_options.rel_eff_curves )
+            for( RelActCalcAuto::NucInputInfo &nuc : curve.nuclides )
+              nuc.starting_rel_act.reset();
+          solution = std::move( revive_sol );
+        }
+      }//if( a requested nuclide to revive )
+    }//if( config.zero_activity_revive )
+
     // Check if initial solve failed
     if( !RelActCalcAuto::RelActAutoSolution::is_usable_status(solution.m_status) )
     {
@@ -22282,6 +22563,8 @@ const PeakFitForNuclideConfig &PeakFitForNuclideConfig::default_config( const Pe
   s_default_non_hpge_config.refinement_anchor_guard_confirmed_only = true;
   s_default_non_hpge_config.refinement_anchor_guard_per_found_peak = true;
   s_default_non_hpge_config.zero_activity_low_energy_retry = true;
+  // Not yet measured on the scintillator / CZT sets, which have the low-energy retry above.
+  s_default_non_hpge_config.zero_activity_revive = false;
   s_default_non_hpge_config.zero_activity_evidence_anchors = true;
   s_default_non_hpge_config.rescue_insignificant_rois = true;
   s_default_non_hpge_config.roi_significance_delivered_model = true;
@@ -22639,6 +22922,7 @@ namespace
       FPN_DOUBLE_FIELD( observable_split_valley_fraction );
       FPN_DOUBLE_FIELD( observable_split_valley_min_roi_fwhm );
       FPN_BOOL_FIELD( zero_activity_low_energy_retry );
+      FPN_BOOL_FIELD( zero_activity_revive );
       FPN_BOOL_FIELD( rescue_insignificant_rois );
       FPN_BOOL_FIELD( rescue_forward_selection );
       FPN_BOOL_FIELD( observable_inverted_step_as_linear );
