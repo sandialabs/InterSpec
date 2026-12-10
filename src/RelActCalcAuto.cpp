@@ -913,11 +913,27 @@ static bool solve_stopping_creep( const ceres::Solver::Options &options,
  trial fits within a step), which set the step and add this to their Ceres callbacks so every
  iteration of the frame's minimizations is reported.  All of a solve's Ceres minimizations run on the
  thread that called `solve(...)`, so there is no locking.
+
+ Each reporting `solve_ceres` frame also registers (see `SnapshotRegistration`) how to make an in-progress
+ snapshot of its fit, which this makes when `SolveProgress::provisional` says it should, and once more
+ when the frame's fit is final (see `snapshot_finished_fit`).
  */
 class SolveProgressReporter : public ceres::IterationCallback
 {
+public:
+  /** Makes a snapshot of the current point of a `solve_ceres` frame, including its chi2; may throw. */
+  typedef std::function<std::shared_ptr<RelActCalcAuto::ProvisionalSolution>()> SnapshotBuilder;
+
+private:
   const RelActCalcAuto::SolveProgressFcn m_fcn;
   RelActCalcAuto::SolveProgress m_progress;
+
+  SnapshotBuilder m_snapshot_builder;
+  /** When the last snapshot was started (the solve start, before the first), and how long it took. */
+  std::chrono::steady_clock::time_point m_last_snapshot_start;
+  std::chrono::steady_clock::duration m_last_snapshot_duration = std::chrono::steady_clock::duration::zero();
+  /** Whether the fit improved since the last snapshot, without a snapshot being made of it. */
+  bool m_snapshot_pending = false;
 
   void report()
   {
@@ -931,12 +947,98 @@ class SolveProgressReporter : public ceres::IterationCallback
     m_progress.chi2 = std::numeric_limits<double>::quiet_NaN();
   }
 
+  /** Whether snapshots are made of the current fit: a frame has registered a builder, and this is a
+   primary fit (not a comparison model, or the profile likelihood). */
+  bool snapshot_phase() const
+  {
+    using Phase = RelActCalcAuto::SolveProgress::Phase;
+    return m_snapshot_builder
+           && ((m_progress.phase == Phase::InitialFit) || (m_progress.phase == Phase::RoiRefinement));
+  }
+
+  /** Whether an improvement of the current step's fit should be snapshot as it happens. */
+  bool snapshot_step() const
+  {
+    using Step = RelActCalcAuto::SolveProgress::Step;
+    return snapshot_phase() && m_progress.step.has_value()
+           && ((*m_progress.step == Step::PreFit) || (*m_progress.step == Step::MainFit));
+  }
+
+  /** At most once a second, and spending at most about a tenth of the time making snapshots. */
+  bool snapshot_due() const
+  {
+    const std::chrono::steady_clock::duration min_interval
+                    = (std::max)( std::chrono::steady_clock::duration( std::chrono::seconds(1) ),
+                                  10*m_last_snapshot_duration );
+    return ((std::chrono::steady_clock::now() - m_last_snapshot_start) >= min_interval);
+  }
+
+  /** @param expected_chi2 The chi2 the frame's parameters should have (checked with developer checks
+   on), or NaN if not known.
+   */
+  void make_snapshot( const double expected_chi2 )
+  {
+    m_last_snapshot_start = std::chrono::steady_clock::now();
+    m_snapshot_pending = false;
+    try
+    {
+      const std::shared_ptr<RelActCalcAuto::ProvisionalSolution> snapshot = m_snapshot_builder();
+      if( snapshot )
+      {
+#if( PERFORM_DEVELOPER_CHECKS )
+        // The builder reads the frame's parameters, which must be the point the chi2 was reported for.
+        if( std::isfinite(expected_chi2)
+           && !(fabs(snapshot->chi2 - expected_chi2) <= 1.0E-6*(std::max)(1.0, fabs(expected_chi2))) )
+        {
+          const string msg = "In-progress snapshot has chi2=" + std::to_string(snapshot->chi2)
+                             + ", but the fit reported chi2=" + std::to_string(expected_chi2) + ".";
+          log_developer_error( __func__, msg.c_str() );
+        }
+#endif
+        snapshot->dof = m_progress.dof;
+        m_progress.provisional = snapshot;
+      }
+    }catch( std::exception & )
+    {
+      // A point the snapshot can not be made at (e.g., a non-finite peak width) just goes unshown.
+    }
+    m_last_snapshot_duration = std::chrono::steady_clock::now() - m_last_snapshot_start;
+  }//void make_snapshot( const double expected_chi2 )
+
 public:
+  /** Registers a `solve_ceres` frame's snapshot builder for the lifetime of this object. */
+  class SnapshotRegistration
+  {
+    SolveProgressReporter * const m_reporter;
+    SnapshotBuilder m_previous;
+
+  public:
+    SnapshotRegistration( SolveProgressReporter * const reporter, SnapshotBuilder builder )
+     : m_reporter( reporter )
+    {
+      if( m_reporter )
+      {
+        m_previous = std::move( m_reporter->m_snapshot_builder );
+        m_reporter->m_snapshot_builder = std::move( builder );
+      }
+    }
+
+    ~SnapshotRegistration()
+    {
+      if( m_reporter )
+        m_reporter->m_snapshot_builder = std::move( m_previous );
+    }
+
+    SnapshotRegistration( const SnapshotRegistration & ) = delete;
+    SnapshotRegistration &operator=( const SnapshotRegistration & ) = delete;
+  };//class SnapshotRegistration
+
   explicit SolveProgressReporter( const RelActCalcAuto::SolveProgressFcn &fcn )
    : m_fcn( fcn )
   {
     assert( m_fcn );
     m_progress.start_time = std::chrono::steady_clock::now();
+    m_last_snapshot_start = m_progress.start_time; //So a fit under a second never makes one
   }
 
   void set_phase( const RelActCalcAuto::SolveProgress::Phase phase,
@@ -947,6 +1049,7 @@ public:
     m_progress.phase_count = count;
     m_progress.step.reset();
     m_progress.step_index = m_progress.step_count = 0;
+    m_snapshot_pending = false;
     reset_step_tallies();
     report();
   }
@@ -967,6 +1070,24 @@ public:
     m_progress.dof = dof;
   }
 
+  /** Called by a `solve_ceres` frame when its parameters are its primary fit's answer, so the last
+   improvements - which the once-a-second limit may have left unshown - are shown through the long steps
+   that follow (alternate starts, simplification, uncertainties).
+
+   @param adopted Whether the frame just replaced its parameters with a better fit's (e.g., from an
+          alternate start), so must be snapshot even though no improvement was reported.
+   */
+  void snapshot_finished_fit( const bool adopted )
+  {
+    if( !snapshot_phase() || (!adopted && !m_snapshot_pending) )
+      return;
+
+    // No chi2 to check against: the bound polish can keep a point slightly above the lowest it reported
+    //  (see `ActiveSet::PolishSettings::min_absolute_gain`).
+    make_snapshot( std::numeric_limits<double>::quiet_NaN() );
+    report();
+  }//void snapshot_finished_fit( const bool adopted )
+
   virtual ceres::CallbackReturnType operator()( const ceres::IterationSummary &iteration )
   {
     // Iteration zero is the evaluation at the starting point, not a step.
@@ -975,9 +1096,20 @@ public:
 
     // Non-monotonic steps let the cost rise, so keep the lowest seen.
     const double chi2 = 2.0*iteration.cost;
-    if( (iteration.step_is_successful || (iteration.iteration == 0))
-       && std::isfinite(chi2) && (std::isnan(m_progress.chi2) || (chi2 < m_progress.chi2)) )
+    const bool improved = (iteration.step_is_successful || (iteration.iteration == 0))
+                          && std::isfinite(chi2) && (std::isnan(m_progress.chi2) || (chi2 < m_progress.chi2));
+    if( improved )
       m_progress.chi2 = chi2;
+
+    // A new lowest cost is also the minimizer's best point, which Ceres has already written into the
+    //  frame's parameters (`update_state_every_iteration`), so the snapshot is of that point.
+    if( improved && snapshot_step() )
+    {
+      if( snapshot_due() )
+        make_snapshot( chi2 );
+      else
+        m_snapshot_pending = true;
+    }
 
     report();
 
@@ -9782,10 +9914,22 @@ struct RelActAutoCostFcn
     {
       ceres_options.callbacks.push_back( progress );
 
+      // So the in-progress snapshots can read the best point so far from `parameters`.  This does not
+      //  change the minimization, or what is left in `parameters` when it ends: Ceres writes back its
+      //  answer, or the start point if the solve is not usable, either way.
+      ceres_options.update_state_every_iteration = true;
+
       const size_t num_residuals = cost_functor->number_residuals();
       const size_t num_fit_pars = num_pars - constant_parameters.size();
       progress->set_dof( (num_residuals > num_fit_pars) ? (num_residuals - num_fit_pars) : size_t(0) );
     }//if( progress )
+
+    // How `progress` makes its in-progress snapshots of this frame's fit (see `SolveProgress::provisional`).
+    const shared_ptr<const SpecUtils::Measurement> back_sub_foreground = background ? foreground : nullptr;
+    const SolveProgressReporter::SnapshotRegistration snapshot_registration( progress,
+      [cost_functor, &parameters, back_sub_foreground]() -> shared_ptr<RelActCalcAuto::ProvisionalSolution> {
+        return cost_functor->provisional_solution( parameters, back_sub_foreground );
+    } );
     
     
     //RelActAutoCostFcn::CeresStepSummaryCallback step_summary_callback( cost_functor.get() );
@@ -10509,6 +10653,27 @@ struct RelActAutoCostFcn
 
     bool success = RelActCalcAuto::RelActAutoSolution::is_usable_status(solution.m_status);
 
+    // Once cancelled, the cost function returns all zeros, so nothing computed from it since - e.g., a
+    //  covariance - means anything; a still-usable solution is then reported as cancelled, without uncertainties.
+    const auto mark_if_cancelled = [&cancel_calc]( RelActCalcAuto::RelActAutoSolution &sol ){
+      if( !cancel_calc || !cancel_calc->load()
+         || !RelActCalcAuto::RelActAutoSolution::is_usable_status(sol.m_status) )
+        return;
+
+      sol.m_status = RelActCalcAuto::RelActAutoSolution::Status::UserCanceled;
+      sol.m_error_message += "Calculation was cancelled.";
+      sol.m_covariance.clear();
+      sol.m_phys_units_cov.clear();
+      sol.m_final_uncertainties.clear();
+      sol.m_rel_eff_covariance.clear();
+      sol.m_rel_act_covariance.clear();
+      sol.m_fwhm_covariance.clear();
+    };
+
+    // `parameters` is now the primary fit's (polished) answer; show it through the steps below.
+    if( progress && success )
+      progress->snapshot_finished_fit( false );
+
     // A few fits converge to a bad LOCAL minimum yet report "Success" - mostly high-statistics
     //  spectra, where the physical model's self-attenuation / empirical-correction degeneracy has
     //  basins with chi2/dof in the hundreds or thousands next to the correct one (e.g., JRC 16 h
@@ -11007,6 +11172,7 @@ struct RelActAutoCostFcn
                 + selected_name + "' by freshly evaluated full objective with semantic"
                   " tie-breaking." );
           solution = std::move( adopted );
+          mark_if_cancelled( solution );  //it may have been ranked on zeroed objectives
           restore_caller_source_order( solution, caller_options );
           return solution;
         }//if( an externally-solved candidate won )
@@ -11023,6 +11189,9 @@ struct RelActAutoCostFcn
           solution.m_error_message.clear();
           success = true;
         }
+
+        if( progress && results[selected].usable )
+          progress->snapshot_finished_fit( true );
         // Say plainly when the breadth was restricted, otherwise "polished 1 named candidates" reads
         // as though a search ran and found nothing better, when in fact no alternate was eligible.
         solution.m_warnings.push_back( "Deterministic candidate search was triggered by " + reasons
@@ -11367,6 +11536,14 @@ struct RelActAutoCostFcn
 
     if( progress )
       progress->set_step( RelActCalcAuto::SolveProgress::Step::Uncertainties );
+
+    // A cancel after the fit converged (e.g., during auto-simplify, which then keeps the converged fit)
+    //  leaves `success` set; skip the covariance it would compute from the now-zeroed cost function.
+    if( success && cancel_calc && cancel_calc->load() )
+    {
+      success = false;
+      mark_if_cancelled( solution );
+    }
 
 #ifndef NDEBUG
     {
@@ -13481,6 +13658,9 @@ struct RelActAutoCostFcn
       }
     }
 
+    // A cancel during the uncertainty computation, or after it, zeroed evaluations it used.
+    mark_if_cancelled( solution );
+
     restore_caller_source_order( solution, caller_options );
 
     // Hand this frame's converged problem to the solution so a post-fit profile scan can run its
@@ -15543,16 +15723,26 @@ struct RelActAutoCostFcn
   template<typename T>
   T mass_enrichment_fraction( const RelActCalcAuto::SrcVariant &src, const size_t rel_eff_index, const std::vector<T> &x ) const
   {
+    assert( m_solution_finished || m_profile_reporting_mode );
+    if( !m_solution_finished && !m_profile_reporting_mode )
+      throw std::logic_error( "mass_enrichment_fraction: should only be called after minimiztion has been completed." );
+
+    return mass_enrichment_fraction_imp( src, rel_eff_index, x );
+  }//T mass_enrichment_fraction(...)
+
+
+  /** `mass_enrichment_fraction(...)` without its check that the minimization has finished; only for the
+   in-progress snapshots (see `provisional_solution(...)`), which are not results.
+   */
+  template<typename T>
+  T mass_enrichment_fraction_imp( const RelActCalcAuto::SrcVariant &src, const size_t rel_eff_index, const std::vector<T> &x ) const
+  {
     assert( x.size() == number_parameters() );
     assert( m_nuclides.size() == m_options.rel_eff_curves.size() );
     assert( (rel_eff_index < m_nuclides.size()) && (rel_eff_index < m_options.rel_eff_curves.size()) );
     if( rel_eff_index >= m_nuclides.size() )
       throw std::logic_error( "mass_enrichment_fraction: invalid relative efficiency curve index." );
-    
-    assert( m_solution_finished || m_profile_reporting_mode );
-    if( !m_solution_finished && !m_profile_reporting_mode )
-      throw std::logic_error( "mass_enrichment_fraction: should only be called after minimiztion has been completed." );
-    
+
     assert( !RelActCalcAuto::is_null(src) );
     if( RelActCalcAuto::is_null(src) )
       throw runtime_error( "mass_enrichment_fraction: invalid source." );
@@ -15706,9 +15896,9 @@ struct RelActAutoCostFcn
     
     if( nuc_rel_mass < T(0.0) )
       return T(0.0);
-    
+
     return nuc_rel_mass / sum_rel_mass;
-  }//T mass_enrichment_fraction(...)
+  }//T mass_enrichment_fraction_imp(...)
 
 
 
@@ -16274,6 +16464,26 @@ struct RelActAutoCostFcn
 
     return make_phys_eqn_input_no_other_curve_shielding( rel_eff_curve_cpy, m_drf, coefs, 0, corr_fcn );
   }//make_phys_eqn_input(...)
+
+
+  /** The JavaScript rel. eff. function of a curve, at the parameters `x`; used for the final solution
+   (`RelActAutoSolution::rel_eff_eqn_js_function`) and the in-progress snapshots alike.
+   */
+  std::string rel_eff_eqn_js_function( const size_t rel_eff_index, const std::vector<double> &x ) const
+  {
+    if( rel_eff_index >= m_options.rel_eff_curves.size() )
+      throw std::logic_error( "rel_eff_eqn_js_function: invalid rel eff index" );
+
+    const RelActCalc::RelEffEqnForm form = m_options.rel_eff_curves[rel_eff_index].rel_eff_eqn_type;
+    if( form != RelActCalc::RelEffEqnForm::FramPhysicalModel )
+      return RelActCalc::rel_eff_eqn_js_function( form, pars_for_rel_eff_curve( rel_eff_index, x ) );
+
+    const PhysModelRelEqnDef<double> input = make_phys_eqn_input( rel_eff_index, x );
+
+    return RelActCalc::physical_model_rel_eff_eqn_js_function( input.self_atten,
+                            input.external_attens, input.det.get(), input.hoerl_b, input.hoerl_c,
+                            m_corr_lower_energy, m_corr_upper_energy, m_corr_pivot_energy, input.corr_fcn );
+  }//std::string rel_eff_eqn_js_function(...)
 
 
   /** The effective correction form for a curve: when the correction is shared
@@ -19758,9 +19968,94 @@ struct RelActAutoCostFcn
     }//for( size_t i = 0; i < computed_peaks.peaks.size(); ++i )
     
     std::sort( begin(answer.peaks), end(answer.peaks), &PeakDef::lessThanByMean );
-    
+
     return answer;
   }//PeaksForEnergyRange peaks_for_energy_range( const double lower_energy, const double upper_energy ) const
+
+
+  /** An in-progress snapshot of the fit at the parameters `x`, made the same way as the final solution's
+   quantities; see `RelActCalcAuto::ProvisionalSolution`.  Does not set its `dof`.
+
+   @param foreground If non-null (it should be when the fit is to background-subtracted data), the peaks are
+          also given with their continua re-fit to this spectrum.
+
+   Throws if the peaks can not be made at `x`.
+   */
+  std::shared_ptr<RelActCalcAuto::ProvisionalSolution> provisional_solution( const std::vector<double> &x,
+                                            const std::shared_ptr<const SpecUtils::Measurement> &foreground ) const
+  {
+    const std::shared_ptr<RelActCalcAuto::ProvisionalSolution> snapshot
+                                                  = std::make_shared<RelActCalcAuto::ProvisionalSolution>();
+
+    // A snapshot is not part of the fit, so leave the fit's tallies (reported in the solution) as they were.
+    //  Snapshots are made between Ceres iterations, so nothing else is evaluating meanwhile.
+    const size_t ncalls = m_ncalls.load();
+    const size_t ncontinuations = m_exp_continuation_evaluations.load();
+    const DoWorkOnDestruct restore_tallies( [this, ncalls, ncontinuations](){
+      m_ncalls = ncalls;
+      m_exp_continuation_evaluations = ncontinuations;
+    } );
+
+    // Evaluated at `x` rather than taken from the fit's report, so the snapshot is self-consistent.
+    snapshot->chi2 = (*this)( x );
+
+    std::vector<PeakDef> &fit_peaks = snapshot->fit_peaks;
+    for( const RoiRangeChannels &range : m_energy_ranges )
+    {
+      const PeaksForEnergyRange roi_peaks = peaks_for_energy_range( range, x, {}, nullptr );
+      fit_peaks.insert( end(fit_peaks), begin(roi_peaks.peaks), end(roi_peaks.peaks) );
+    }
+    std::sort( begin(fit_peaks), end(fit_peaks), &PeakDef::lessThanByMean );
+
+    if( foreground )
+      snapshot->fit_peaks_without_back_sub = RelActCalc::refit_roi_continuums( fit_peaks, foreground );
+
+    const size_t num_curves = m_options.rel_eff_curves.size();
+    assert( m_nuclides.size() == num_curves );
+    snapshot->curves.resize( num_curves );
+
+    for( size_t rel_eff_index = 0; rel_eff_index < num_curves; ++rel_eff_index )
+    {
+      const RelActCalcAuto::RelEffCurveInput &curve_input = m_options.rel_eff_curves[rel_eff_index];
+      RelActCalcAuto::ProvisionalSolution::Curve &curve = snapshot->curves[rel_eff_index];
+      curve.name = curve_input.name;
+      curve.form = curve_input.rel_eff_eqn_type;
+
+      for( const NucInputGamma &nuc_input : m_nuclides[rel_eff_index] )
+      {
+        RelActCalcAuto::NuclideRelAct rel_act;
+        rel_act.source = nuc_input.source;
+        rel_act.age = age( nuc_input, rel_eff_index, x );
+        rel_act.age_was_fit = nuc_input.fit_age;
+        rel_act.rel_activity = relative_activity( nuc_input.source, rel_eff_index, x );
+        curve.rel_activities.push_back( rel_act );
+
+        const SandiaDecay::Nuclide * const nuc = RelActCalcAuto::nuclide( nuc_input.source );
+        if( nuc && ((nuc->atomicNumber == 92) || (nuc->atomicNumber == 94)) )
+        {
+          try
+          {
+            const double mass_frac = mass_enrichment_fraction_imp( nuc_input.source, rel_eff_index, x );
+            if( std::isfinite( mass_frac ) ) //0/0 when the element's activities are all zero
+              curve.mass_fractions.emplace_back( nuc, mass_frac );
+          }catch( std::exception & )
+          {
+            // e.g., the Pu-242 correlation can not be applied at this point; leave this nuclide out
+          }
+        }//if( a U or Pu nuclide )
+      }//for( const NucInputGamma &nuc_input : m_nuclides[rel_eff_index] )
+
+      try
+      {
+        curve.rel_eff_js_fcn = rel_eff_eqn_js_function( rel_eff_index, x );
+      }catch( std::exception & )
+      {
+        // e.g., a physical model's areal density is negative at this point; leave the function empty
+      }
+    }//for( size_t rel_eff_index = 0; rel_eff_index < num_curves; ++rel_eff_index )
+
+    return snapshot;
+  }//provisional_solution(...)
 
 
   /** Computes the residuals at `x`.
@@ -20256,6 +20551,8 @@ struct ProfileConditionalHost
     // solver options copies that raw pointer, which is dangling the moment the frame returns - so
     // drop every inherited callback and own a fresh one.
     m_solver_options.callbacks.clear();
+    // The frame only sets this for its progress snapshots, which a host does not make.
+    m_solver_options.update_state_every_iteration = false;
     if( m_cancel_calc )
     {
       m_terminate_callback.reset(
@@ -29452,6 +29749,10 @@ void RelActAutoSolution::compute_bound_limit_messages()
   }
   m_bound_limit_messages.clear();
 
+  // Only a usable fit has limits worth describing; e.g., a cancelled one may carry a garbage covariance.
+  if( !is_usable_status( m_status ) )
+    return;
+
   const size_t num_pars = m_final_parameters.size();
   if( !m_cost_functor || !num_pars || (m_param_at_bound.size() != num_pars)
       || (m_cost_functor->number_parameters() != num_pars) )
@@ -32685,13 +32986,7 @@ string RelActAutoSolution::rel_eff_eqn_js_function( const size_t rel_eff_index )
   if( !m_cost_functor )
     throw std::logic_error( "rel_eff_eqn_js_function: invalid cost functor pointer" );
 
-  const RelActCalcAutoImp::RelActAutoCostFcn::PhysModelRelEqnDef input
-                                    = m_cost_functor->make_phys_eqn_input( rel_eff_index, m_final_parameters );
-
-  return RelActCalc::physical_model_rel_eff_eqn_js_function( input.self_atten,
-                            input.external_attens, input.det.get(), input.hoerl_b, input.hoerl_c,
-                            m_cost_functor->m_corr_lower_energy, m_cost_functor->m_corr_upper_energy,
-                            m_cost_functor->m_corr_pivot_energy, input.corr_fcn );
+  return m_cost_functor->rel_eff_eqn_js_function( rel_eff_index, m_final_parameters );
 }//string rel_eff_eqn_js_function() const
   
   
@@ -35441,7 +35736,8 @@ static RelActAutoSolution solve_given_options( const Options &input_options,
         // incumbent replaces a real fit with the mapped seed - measured as a U235 185.7 keV line at
         // z=50 whose ROI came back with a chi2 WORSE than no peaks at all, and was then filtered out.
         // Re-solve cold before giving up on the new ROI layout; keep the incumbent if that stalls too.
-        if( updated_sol.m_optimizer_returned_seed )
+        //  (Not once cancelled: the cancelled solution is handled below.)
+        if( updated_sol.m_optimizer_returned_seed && !(cancel_calc && cancel_calc->load()) )
         {
           RelActAutoSolution cold_sol = RelActCalcAutoImp::RelActAutoCostFcn::solve_ceres(
               updated_options, foreground, background, current_sol.m_drf,

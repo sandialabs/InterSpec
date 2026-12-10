@@ -35,13 +35,21 @@ public:
     std::string js_rel_eff_uncert_eqn;
     Wt::WString re_curve_name;
     Wt::WString re_curve_eqn_txt;
+    /** If `first < second`, energies the chart shows when zoomed all the way out, in addition to those of
+     `obs_eff_data`; for curves without data points (e.g., while a fit is in progress).
+     */
+    std::pair<double,double> energy_extent{ 0.0, 0.0 };
   };//struct ReCurveInfo
-  
+
   /** Set data from an "auto" relative efficiency fit. */
   void setData( const ReCurveInfo &info );
-  
-  /** Set data from multiple "auto" relative efficiency fits. */
-  void setData( const std::vector<ReCurveInfo> &infoSets );
+
+  /** Set data from multiple "auto" relative efficiency fits.
+
+   @param keep_zoom If true, and the user has zoomed the chart, their zoom is kept; otherwise the chart is
+          zoomed all the way out.  For frequent updates, such as while a fit is in progress.
+   */
+  void setData( const std::vector<ReCurveInfo> &infoSets, const bool keep_zoom = false );
   
   /** Set data from an "manual" relative efficiency fit. */
   void setData( const std::vector<RelActCalcManual::GenericPeakInfo> &peaks,
@@ -113,6 +121,8 @@ private:
     std::string relEffEqn;
     Wt::WString chi2_title_str;
     std::string relEffEqnUncert;
+    /** See `ReCurveInfo::energy_extent`. */
+    std::pair<double,double> energyExtent{ 0.0, 0.0 };
   };
   
   /** Generate JSON for multiple datasets */
@@ -121,8 +131,8 @@ private:
   /** Generate JSON for a single dataset */
   static std::string jsonForDataset(const RelEffChartDataset &dataset, bool isFirstDataset);
   
-  /** Send JavaScript to set the datasets data */
-  void sendDataToJavaScript(const std::string &jsonData);
+  /** Send JavaScript to set the datasets data; see `setData(...)` for `keep_zoom`. */
+  void sendDataToJavaScript( const std::string &jsonData, const bool keep_zoom = false );
   
   /** Private implementation for multiple datasets */
   void setData(const std::vector<RelEffChartDataset> &datasets);

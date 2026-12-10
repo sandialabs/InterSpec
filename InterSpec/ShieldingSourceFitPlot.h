@@ -36,6 +36,11 @@ public:
   /** Set whether to show Chi or Mult mode. */
   void setShowChi( bool show_chi );
 
+  /** Set whether clicking a data point emits `dataPointClicked()` (and the tooltip says so);
+   off by default.
+   */
+  void setClickToToggle( const bool enable );
+
   /** Generate JSON string from ModelFitResults for passing to JavaScript or static HTML. */
   static std::string jsonForData( const ShieldingSourceFitCalc::ModelFitResults &results );
 
@@ -57,8 +62,8 @@ public:
    */
   Wt::Signal<bool> &displayModeChanged();
 
-  /** Signal emitted when user clicks on a data point.
-      Argument is the energy of the clicked point.
+  /** Signal emitted when user clicks on a data point, if enabled by `setClickToToggle(true)`.
+      Argument is the mean (`PeakDef::mean()`) of the clicked point's peak.
    */
   Wt::Signal<double> &dataPointClicked();
 
@@ -81,7 +86,7 @@ protected:
   void handleDisplayModeChanged( bool showChi );
 
   /** Callback for when a data point is clicked in JavaScript */
-  void handleDataPointClicked( double energy );
+  void handleDataPointClicked( double peak_mean );
 
 private:
   /** The javascript variable name used to refer to the ShieldingSourceFitPlot object.
@@ -107,6 +112,9 @@ private:
 
   /** Whether to show Chi mode (true) or Mult mode (false). */
   bool m_showChi;
+
+  /** Whether clicking a data point emits `m_dataPointClicked`. */
+  bool m_clickToToggle;
 
   std::map<std::string,Wt::WCssTextRule *> m_cssRules;
 

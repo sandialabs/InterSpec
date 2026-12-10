@@ -1529,3 +1529,58 @@ a.SsdFooterIcon
   margin-left: auto;
   flex: 0 0 auto;
 }
+
+/* While a fit runs, the best values so far are written into the fields (see
+   ShieldingSourceDisplay::showProvisionalFitValues); show them as in-progress, not as an answer. */
+.ShieldingSourceDisplay.SsdProvisional .NucField,
+.ShieldingSourceDisplay .SsdProvisionalVal,
+.ShieldingSourceDisplay .SsdProvisionalVal input
+{
+  font-style: italic;
+  color: var(--interspec-warning-color);
+  border-color: var(--interspec-warning-border-color);
+  background: var(--interspec-warning-background);
+}
+/* phone: the activity chips in the bottom bar */
+.ShieldingSourceDisplay.SsdProvisional .SsdActChip
+{
+  border-color: var(--interspec-warning-border-color);
+  background: var(--interspec-warning-background);
+}
+.ShieldingSourceDisplay.SsdProvisional .SsdActVal
+{
+  font-style: italic;
+  color: var(--interspec-warning-color);
+}
+.ShieldingSourceDisplay.SsdProvisional .SsdFitProgress
+{
+  align-self: flex-end;
+  padding: 1px 8px;
+  border-radius: 10px;
+  border: 1px solid var(--interspec-warning-border-color);
+  background: var(--interspec-warning-background);
+  color: var(--interspec-warning-color);
+  font-size: 11px;
+}
+.ShieldingSourceDisplay.SsdProvisional .ShieldingSourceFitPlot
+{
+  position: relative;
+}
+.ShieldingSourceDisplay.SsdProvisional .ShieldingSourceFitPlot::after
+{
+  content: attr(data-prov-txt);
+  position: absolute;
+  top: 6px;
+  left: 50%;
+  transform: translateX(-50%);  /* centered, clear of the chart's top-right <dev> label */
+  white-space: nowrap;
+  padding: 1px 8px;
+  border-radius: 10px;
+  border: 1px solid var(--interspec-warning-border-color);
+  background: var(--interspec-warning-background);
+  color: var(--interspec-warning-color);
+  font-size: 11px;
+  font-style: italic;
+  pointer-events: none;
+  animation: ssdFitPulse 2s ease-in-out infinite;
+}

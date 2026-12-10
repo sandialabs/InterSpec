@@ -219,6 +219,17 @@ DistributedSrcCalcT<Jet1> make_nested_vol_calc( GeometryType g, const std::array
   return calc;
 }
 
+/** Builds a source shell (index 0) inside a non-source shielding shell (index 1), with the shield's
+ `swept` cumulative outer dimension carrying the lane-0 derivative seed. */
+DistributedSrcCalcT<Jet1> make_shielded_vol_calc( GeometryType g, const std::array<double,3> &src_dims,
+                                                  const std::array<double,3> &shield_dims, int swept,
+                                                  double distance )
+{
+  DistributedSrcCalcT<Jet1> calc = make_nested_vol_calc( g, src_dims, shield_dims, swept, distance );
+  calc.m_materialIndex = 0;   // source is the INNER shell
+  return calc;
+}
+
 /** Closed-form single-shell (origin) volume, as a Jet (carries the seeded dim derivative).
  Used only by the variant 0/1 reference normalization. */
 [[maybe_unused]] Jet1 single_shell_vol_jet( GeometryType g, const std::array<Jet1,3> &o )
@@ -789,3 +800,79 @@ BOOST_AUTO_TEST_CASE( OneDimZeroThicknessProbe )
     BOOST_CHECK_MESSAGE( ok, c.name << ": non-finite contribution (one thickness 0, volume non-zero)" );
   }
 }//OneDimZeroThicknessProbe
+
+
+// A shielding shell outside the source with one thickness exactly 0: a fitted thickness on its lower
+//  bound.  Rays then start on that shell's exit face, so the chord through it is 0, and its
+//  derivative must be the finite one-sided d(chord)/d(thickness) - it was 0/0 = NaN for the
+//  cylinder, whose chord was sqrt(|exit - start|^2).  Checked against a forward difference.
+BOOST_AUTO_TEST_CASE( OuterShieldZeroThicknessProbe )
+{
+  const double dist = 100.0*cm, act = 3.7e10, h = 1.0e-2*cm;
+
+  struct SC { string name; GeometryType geom; std::array<double,3> src; int swept; };
+  // (An end-on shield's radial thickness is not probed: no ray toward the on-axis detector leaves
+  //  the source through its side.)
+  const vector<SC> cases = {
+    { "cylEnd-shield-length",  GeometryType::CylinderEndOn,  {1.0*cm, 1.0*cm, 0},      1 },
+    { "cylSide-shield-radius", GeometryType::CylinderSideOn, {1.0*cm, 1.0*cm, 0},      0 },
+    { "rect-shield-depth",     GeometryType::Rectangular,    {1.0*cm, 1.0*cm, 1.0*cm}, 2 },
+  };
+
+  // Shield 1 cm thick in every other dimension, `t` thick in the swept one.
+  const auto contribution = [=]( const SC &c, const double t ) -> Jet1 {
+    std::array<double,3> shield = c.src;
+    for( double &d : shield )
+      d = (d > 0.0) ? (d + 1.0*cm) : d;
+    shield[c.swept] = c.src[c.swept] + t;
+
+    DistributedSrcCalcT<Jet1> calc = make_shielded_vol_calc( c.geom, c.src, shield, c.swept, dist );
+    calc.m_srcVolumetricActivity = Jet1( act );
+    calc.m_normalizeByVolume = true;
+    self_shielding_integration_imp( calc, 1.0e-6, 500000 );
+    return calc.integral * calc.m_srcVolumetricActivity;
+  };
+
+  for( const SC &c : cases )
+  {
+    const Jet1 at_zero = contribution( c, 0.0 );
+    const Jet1 at_h = contribution( c, h );
+    const double fd = (at_h.a - at_zero.a) / h;
+
+    BOOST_TEST_MESSAGE( "  outer-shield-zero: " << c.name << ": contrib=" << at_zero.a
+                        << " d/dt=" << at_zero.v[0] << " forward-diff=" << fd );
+    BOOST_CHECK_MESSAGE( std::isfinite(at_zero.a) && std::isfinite(at_zero.v[0]),
+                         c.name << ": non-finite contribution at zero shield thickness" );
+    BOOST_CHECK_MESSAGE( fd < 0.0, c.name << ": a thicker shield should lower the contribution" );
+    BOOST_CHECK_MESSAGE( std::fabs(at_zero.v[0] - fd) <= 0.05*std::fabs(fd),
+                         c.name << ": d/dt " << at_zero.v[0] << " vs forward difference " << fd );
+  }//for( cases )
+
+  // The same zero-thickness shield, with the source's face on the detector face (its along-ray
+  //  dimension at the fit's distance cap): rays reach the detector as they leave the source, so the
+  //  shield's chord starts at its target.
+  const vector<SC> at_face = {
+    { "cylEnd-at-detector-face", GeometryType::CylinderEndOn, {1.0*cm, dist, 0},      1 },
+    { "cylSide-at-detector-face", GeometryType::CylinderSideOn, {dist, 1.0*cm, 0},     0 },
+    { "rect-at-detector-face",   GeometryType::Rectangular,   {1.0*cm, 1.0*cm, dist}, 2 },
+    { "sphere-at-detector-face", GeometryType::Spherical,     {dist, 0, 0},           0 },
+  };
+  for( const SC &c : at_face )
+  {
+    const Jet1 contrib = contribution( c, 0.0 );
+
+    // Continuous with the source's face just short of the detector: a finite but spurious shield
+    //  chord from the target (as this once gave) would show here, where a finiteness check would not.
+    SC short_of_face = c;
+    short_of_face.src[c.swept] *= (1.0 - 1.0E-9);
+    const double contrib_short = contribution( short_of_face, 0.0 ).a;
+    const double rel_diff = std::fabs(contrib.a - contrib_short) / std::fabs(contrib_short);
+
+    BOOST_TEST_MESSAGE( "  outer-shield-zero: " << c.name << ": contrib=" << contrib.a
+                        << " d/dt=" << contrib.v[0] << " rel-diff to just short of face=" << rel_diff );
+    BOOST_CHECK_MESSAGE( std::isfinite(contrib.a) && std::isfinite(contrib.v[0]),
+                         c.name << ": non-finite contribution" );
+    BOOST_CHECK_MESSAGE( rel_diff < 1.0E-6, c.name << ": contribution " << contrib.a
+                         << " vs " << contrib_short << " just short of the detector face" );
+  }
+}//OuterShieldZeroThicknessProbe

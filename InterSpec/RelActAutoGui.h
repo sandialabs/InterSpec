@@ -125,9 +125,20 @@ public:
   void handleCalcException( std::shared_ptr<std::string> message,
                            std::shared_ptr<std::atomic_bool> cancel_flag );
 
-  /** Shows the latest progress of the running calculation in `m_status_indicator`; called by
-   `m_progress_timer`. */
+  /** Shows the latest progress of the running calculation in `m_status_indicator`, and any new in-progress
+   snapshot of its fit; called by `m_progress_timer`. */
   void updateCalcProgressText();
+
+  /** Shows an in-progress snapshot of the fit on the Spec. and Rel. Eff. tabs, and its enrichment in
+   `m_fit_chi2_msg`, marked as provisional (see `setProvisionalShown`).  Nothing shown is an input, and
+   `m_solution` is untouched, so the calculation finishing (or failing) replaces all of it.
+
+   @param fit_is_back_sub Whether the calculation is of background-subtracted data.
+   */
+  void showProvisionalSolution( const RelActCalcAuto::ProvisionalSolution &prov, const bool fit_is_back_sub );
+
+  /** Adds or removes the CSS class that marks the Spec. and Rel. Eff. tabs as showing a fit in progress. */
+  void setProvisionalShown( const bool shown );
   
   
   void handleDisplayedSpectrumChange( SpecUtils::SpectrumType );

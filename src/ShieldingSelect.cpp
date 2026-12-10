@@ -977,7 +977,12 @@ public:
   {
     return m_currentTotalActivity;
   }
-  
+
+  Wt::WLineEdit *activityInput()
+  {
+    return m_activityInput;
+  }
+
   double displayActivity() const
   {
     return m_currentDisplayActivity;
@@ -2111,6 +2116,13 @@ void ShieldingSelect::setTraceSourceTotalActivity( const SandiaDecay::Nuclide *n
   
   w->setTraceSourceTotalActivity( activity, uncertainty, emit_change );
 }//void setTraceSourceTotalActivity( nuclide, activity );
+
+
+Wt::WLineEdit *ShieldingSelect::traceSourceActivityEdit( const SandiaDecay::Nuclide *nuc )
+{
+  TraceSrcDisplay * const w = traceSourceWidgetForNuclide( nuc );
+  return w ? w->activityInput() : nullptr;
+}//traceSourceActivityEdit(...)
 
 
 double ShieldingSelect::traceSourceDisplayActivity( const SandiaDecay::Nuclide *nuc ) const

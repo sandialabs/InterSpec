@@ -375,10 +375,21 @@ RelEffPlot.prototype.updateZoomBox = function( start, current ) {
 };//RelEffPlot.prototype.updateZoomBox
 
 
+/* Whether the ranges `a` and `b` are the same, to within round-off. */
+RelEffPlot.sameRange = function( a, b ) {
+  const tol = 1.0E-9 * Math.max( Math.abs(b[1] - b[0]), Number.MIN_VALUE );
+  return (Math.abs(a[0] - b[0]) <= tol) && (Math.abs(a[1] - b[1]) <= tol);
+};
+
+
 /* Sets the energy range, re-fitting the y-axis to what is visible within it. */
 RelEffPlot.prototype.setXAxisRange = function(minEnergy, maxEnergy) {
   this.xScale.domain([minEnergy, maxEnergy]);
   this.yScale.domain( this.autoYDomain( this.xScale.domain() ) );
+
+  // Remembered so in-progress data updates can keep a zoom (see `setRelEffData`)
+  this.xZoomed = !RelEffPlot.sameRange( this.xScale.domain(), this.fullXDomain() );
+  this.yZoomed = false;
 
   this.chartArea.selectAll('.xAxis').call(this.xAxis);
   this.chartArea.selectAll('.yAxis').call(this.yAxis);
@@ -389,6 +400,7 @@ RelEffPlot.prototype.setXAxisRange = function(minEnergy, maxEnergy) {
 
 RelEffPlot.prototype.setYAxisRange = function( minY, maxY ) {
   this.yScale.domain( [minY, maxY] );
+  this.yZoomed = !RelEffPlot.sameRange( this.yScale.domain(), this.autoYDomain( this.xScale.domain() ) );
   this.chartArea.selectAll('.yAxis').call(this.yAxis);
 
   this.relayoutOrRedraw();
@@ -430,6 +442,12 @@ RelEffPlot.prototype.fullXDomain = function() {
     if (dataset.data_vals && dataset.data_vals.length > 0) {
       min_x = Math.min(min_x, d3.min(dataset.data_vals, function(d) { return d.energy; }));
       max_x = Math.max(max_x, d3.max(dataset.data_vals, function(d) { return d.energy; }));
+    }
+
+    const extent = dataset.x_extent;
+    if( Array.isArray(extent) && (extent.length === 2) && (extent[0] < extent[1]) ){
+      min_x = Math.min( min_x, extent[0] );
+      max_x = Math.max( max_x, extent[1] );
     }
   });
 
@@ -681,14 +699,17 @@ RelEffPlot.prototype.setYAxisTitle = function( title, dontCallResize ){
    - fit_eqn: A function that takes a number as an argument (the x-value in the plot) and returns a y-value.
    - chi2_txt: A string that gets displayed on the chart.
    - fit_uncert_fcn: A function that gives the uncertainty on the solid line.
- 
+   - x_extent: Optional [min, max] energies to show when zoomed all the way out, beyond the data points'.
+ @param keepZoom If true, the axis ranges the user zoomed to are kept (an axis they have not zoomed is
+   re-fit to the new data); otherwise the chart is zoomed all the way out.
+
  */
-RelEffPlot.prototype.setRelEffData = function (datasets) {
+RelEffPlot.prototype.setRelEffData = function (datasets, keepZoom) {
   // If not an array of dataset objects, convert to array format for backward compatibility
-  if (!Array.isArray(datasets) || datasets.length === 0 || 
+  if (!Array.isArray(datasets) || datasets.length === 0 ||
       (datasets.length > 0 && (!datasets[0].hasOwnProperty('data_vals') && !datasets[0].hasOwnProperty('fit_eqn')))) {
     // Handle backward compatibility - convert single dataset to array of datasets
-    if (arguments.length >= 2) {
+    if ((arguments.length >= 2) && (typeof keepZoom !== 'boolean')) {
       const data_vals = arguments[0];
       const fit_eqn = arguments[1];
       const chi2_txt = arguments[2];
@@ -699,6 +720,10 @@ RelEffPlot.prototype.setRelEffData = function (datasets) {
       datasets = [];
     }
   }
+
+  // The axes the user has zoomed (see `setXAxisRange` / `setYAxisRange`)
+  const xZoomed = (keepZoom === true) && !!this.xZoomed;
+  const yZoomed = (keepZoom === true) && !!this.yZoomed;
 
   // Store the datasets
   this.datasets = datasets;
@@ -711,7 +736,15 @@ RelEffPlot.prototype.setRelEffData = function (datasets) {
   // For backward compatibility
   this.chi2Txt = this.chi2TxtArray.length > 0 ? this.chi2TxtArray[0] : null;
 
-  this.layoutAndDraw( false );
+  if( xZoomed || yZoomed ){
+    // An axis the user has not zoomed follows the new data
+    if( !xZoomed )
+      this.xScale.domain( this.fullXDomain() );
+    if( !yZoomed )
+      this.yScale.domain( this.autoYDomain( this.xScale.domain() ) );
+  }
+
+  this.layoutAndDraw( xZoomed || yZoomed );
 };//RelEffPlot.prototype.setRelEffData
 
 
@@ -814,6 +847,7 @@ RelEffPlot.prototype.layoutAndDraw = function( keepZoom ) {
   if( !keepZoom ){
     this.xScale.domain( this.fullXDomain() );
     this.yScale.domain( this.autoYDomain( this.xScale.domain() ) );
+    this.xZoomed = this.yZoomed = false;
   }
 
   this.chartArea.selectAll('.xAxis')
