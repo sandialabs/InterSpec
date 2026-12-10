@@ -1487,7 +1487,9 @@ const PeakContinuum *peak_continuum_ptr( const std::shared_ptr<T> &p ) { return 
  by continuum lower energy for deterministic iteration order.
 
  This avoids the non-determinism caused by `std::map<std::shared_ptr<PeakContinuum>, ...>`
- whose iteration order depends on pointer values (randomized by ASLR).
+ whose iteration order depends on pointer values (which differ run to run: ASLR, and macOS malloc
+ handing out per-CPU-core regions).  Groups whose continua have the same energy range (e.g., both
+ undefined) keep the order their first peaks have in `peaks`, so the result depends only on `peaks`.
 
  @tparam PeakT Any type for which `peak_continuum_ptr()` is defined:
          PeakDef, PeakDef*, shared_ptr<PeakDef>, shared_ptr<const PeakDef>.
@@ -1499,20 +1501,25 @@ template<typename PeakT>
 std::vector<std::pair<const PeakContinuum *, std::vector<PeakT>>>
 group_peaks_by_roi( const std::vector<PeakT> &peaks )
 {
-  std::map<const PeakContinuum *, std::vector<PeakT>> groups;
+  std::vector<std::pair<const PeakContinuum *, std::vector<PeakT>>> result;
+  std::map<const PeakContinuum *, size_t> group_index;  //only looked up, never iterated
   for( const PeakT &p : peaks )
   {
     const PeakContinuum * const cont = peak_continuum_ptr( p );
-    if( cont )
-      groups[cont].push_back( p );
-  }
+    if( !cont )
+      continue;
+    const auto pos = group_index.find( cont );
+    if( pos != group_index.end() )
+    {
+      result[pos->second].second.push_back( p );
+    }else
+    {
+      group_index[cont] = result.size();
+      result.emplace_back( cont, std::vector<PeakT>{ p } );
+    }
+  }//for( const PeakT &p : peaks )
 
-  std::vector<std::pair<const PeakContinuum *, std::vector<PeakT>>> result;
-  result.reserve( groups.size() );
-  for( auto &entry : groups )
-    result.emplace_back( entry.first, std::move( entry.second ) );
-
-  std::sort( result.begin(), result.end(),
+  std::stable_sort( result.begin(), result.end(),
     []( const std::pair<const PeakContinuum *, std::vector<PeakT>> &a,
         const std::pair<const PeakContinuum *, std::vector<PeakT>> &b ) -> bool {
       if( a.first->lowerEnergy() != b.first->lowerEnergy() )

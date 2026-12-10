@@ -1572,7 +1572,11 @@ double chi2_for_region( const PeakShrdVec &peaks,
   
   double chi2 = 0.0;
   
-  typedef map< std::shared_ptr<const PeakContinuum>, PeakShrdVec > ContToPeakMap_t;
+  // The ROIs, in order of their lowest peak (ties in the order of `peaks`).  Not a map keyed by the
+  //  continuum's address: the ROIs' chi2s are summed in this order, and addresses differ run to run
+  //  (macOS malloc hands out per-CPU-core regions), so the sum - and decisions that compare it - could
+  //  differ in its last bits from run to run.
+  typedef vector<pair<std::shared_ptr<const PeakContinuum>, PeakShrdVec>> ContToPeakMap_t;
   ContToPeakMap_t contToPeakMap;
   
   for( size_t peakn = 0; peakn < peaks.size(); ++peakn )
@@ -1581,8 +1585,24 @@ double chi2_for_region( const PeakShrdVec &peaks,
     std::shared_ptr<const PeakContinuum> continuum = peak->continuum();
     if( continuum->type() == PeakContinuum::External )
       continuum.reset();
-    contToPeakMap[continuum].push_back( peak );
+    const auto pos = std::find_if( begin(contToPeakMap), end(contToPeakMap),
+                          [&continuum]( const ContToPeakMap_t::value_type &vt ){ return vt.first == continuum; } );
+    if( pos != end(contToPeakMap) )
+      pos->second.push_back( peak );
+    else
+      contToPeakMap.emplace_back( continuum, PeakShrdVec{ peak } );
   }//for( size_t peak = 0; peak < m_npeaks; ++peak )
+
+  const auto lowest_mean = []( const PeakShrdVec &roi_peaks ) -> double {
+    double lowest = std::numeric_limits<double>::infinity();
+    for( const std::shared_ptr<const PeakDef> &p : roi_peaks )
+      lowest = std::min( lowest, p->mean() );
+    return lowest;
+  };
+  std::stable_sort( begin(contToPeakMap), end(contToPeakMap),
+    [&lowest_mean]( const ContToPeakMap_t::value_type &lhs, const ContToPeakMap_t::value_type &rhs ) -> bool {
+      return lowest_mean( lhs.second ) < lowest_mean( rhs.second );
+  } );
   
   for( const ContToPeakMap_t::value_type &vt : contToPeakMap )
   {
