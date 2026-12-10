@@ -1990,7 +1990,11 @@ double chi2_for_region( const PeakShrdVec &peaks,
   
   double chi2 = 0.0;
   
-  typedef map< std::shared_ptr<const PeakContinuum>, PeakShrdVec > ContToPeakMap_t;
+  // The ROIs, in order of their lowest peak (ties in the order of `peaks`).  Not a map keyed by the
+  //  continuum's address: the ROIs' chi2s are summed in this order, and addresses differ run to run
+  //  (macOS malloc hands out per-CPU-core regions), so the sum - and decisions that compare it - could
+  //  differ in its last bits from run to run.
+  typedef vector<pair<std::shared_ptr<const PeakContinuum>, PeakShrdVec>> ContToPeakMap_t;
   ContToPeakMap_t contToPeakMap;
   
   for( size_t peakn = 0; peakn < peaks.size(); ++peakn )
@@ -1999,8 +2003,24 @@ double chi2_for_region( const PeakShrdVec &peaks,
     std::shared_ptr<const PeakContinuum> continuum = peak->continuum();
     if( continuum->type() == PeakContinuum::External )
       continuum.reset();
-    contToPeakMap[continuum].push_back( peak );
+    const auto pos = std::find_if( begin(contToPeakMap), end(contToPeakMap),
+                          [&continuum]( const ContToPeakMap_t::value_type &vt ){ return vt.first == continuum; } );
+    if( pos != end(contToPeakMap) )
+      pos->second.push_back( peak );
+    else
+      contToPeakMap.emplace_back( continuum, PeakShrdVec{ peak } );
   }//for( size_t peak = 0; peak < m_npeaks; ++peak )
+
+  const auto lowest_mean = []( const PeakShrdVec &roi_peaks ) -> double {
+    double lowest = std::numeric_limits<double>::infinity();
+    for( const std::shared_ptr<const PeakDef> &p : roi_peaks )
+      lowest = std::min( lowest, p->mean() );
+    return lowest;
+  };
+  std::stable_sort( begin(contToPeakMap), end(contToPeakMap),
+    [&lowest_mean]( const ContToPeakMap_t::value_type &lhs, const ContToPeakMap_t::value_type &rhs ) -> bool {
+      return lowest_mean( lhs.second ) < lowest_mean( rhs.second );
+  } );
   
   for( const ContToPeakMap_t::value_type &vt : contToPeakMap )
   {
@@ -4672,6 +4692,20 @@ static bool choose_user_click_roi( PeakRoiPolicy &policy,
     roi.upper = std::max( roi.upper, p->upperX() );
   }//for( const std::shared_ptr<const PeakDef> &p : inpeaks )
 
+  // The ROIs in order of energy, which every loop below that can depend on order goes through.  The map
+  //  is keyed by the continuum's address, which differs run to run (macOS malloc hands out per-CPU-core
+  //  regions), so iterating it made ties - e.g., a peak exactly midway between two ROIs, when choosing the
+  //  nearest - go to whichever ROI happened to be allocated lower in memory: the search, and everything
+  //  fit from it, then differed from run to run.
+  vector<std::reference_wrapper<const RoiMap::value_type>> roi_order( begin(rois), end(rois) );
+  std::sort( begin(roi_order), end(roi_order), []( const RoiMap::value_type &a, const RoiMap::value_type &b ) -> bool {
+    if( a.second.lower != b.second.lower )
+      return a.second.lower < b.second.lower;
+    if( a.second.upper != b.second.upper )
+      return a.second.upper < b.second.upper;
+    return a.second.peaks.front()->mean() < b.second.peaks.front()->mean();
+  } );
+
   // How far the new peak is from a ROI (zero inside it).
   const auto distance_to = [&rois, mean0]( const ContShrdPtr &cont ) -> double {
     const ClickRoi &roi = rois.at( cont );
@@ -4702,20 +4736,20 @@ static bool choose_user_click_roi( PeakRoiPolicy &policy,
   if( allow_join )
   {
     // A click inside a ROI always joins it.
-    for( const RoiMap::value_type &roi : rois )
+    for( const RoiMap::value_type &roi : roi_order )
     {
       if( ((x >= roi.second.lower) && (x <= roi.second.upper))
          || ((mean0 >= roi.second.lower) && (mean0 <= roi.second.upper)) )
       {
         joined.push_back( roi.first );
       }
-    }//for( const RoiMap::value_type &roi : rois )
+    }//for( const RoiMap::value_type &roi : roi_order )
 
     // Otherwise the nearest ROI on either side joins if it would share a continuum with the peak.
     if( joined.empty() )
     {
       ContShrdPtr below, above;
-      for( const RoiMap::value_type &roi : rois )
+      for( const RoiMap::value_type &roi : roi_order )
       {
         if( (roi.second.upper < mean0) && (!below || (roi.second.upper > rois.at(below).upper)) )
           below = roi.first;
@@ -4761,11 +4795,11 @@ static bool choose_user_click_roi( PeakRoiPolicy &policy,
   }//if( allow_join )
 
   // The edges of the ROIs that are not joined, nearest the lines on either side.
-  const auto neighbour_limits = [&rois, &joined]( const double lines_lo, const double lines_hi,
+  const auto neighbour_limits = [&roi_order, &joined]( const double lines_lo, const double lines_hi,
                                                   double &lower_limit, double &upper_limit ){
     lower_limit = -std::numeric_limits<double>::infinity();
     upper_limit = std::numeric_limits<double>::infinity();
-    for( const RoiMap::value_type &roi : rois )
+    for( const RoiMap::value_type &roi : roi_order )
     {
       if( std::find( begin(joined), end(joined), roi.first ) != end(joined) )
         continue;
@@ -4802,7 +4836,7 @@ static bool choose_user_click_roi( PeakRoiPolicy &policy,
 
     // A neighbouring ROI leaves the peak no room of its own: it joins the nearest one.
     ContShrdPtr nearest;
-    for( const RoiMap::value_type &roi : rois )
+    for( const RoiMap::value_type &roi : roi_order )
     {
       if( !nearest || (distance_to( roi.first ) < distance_to( nearest )) )
         nearest = roi.first;
@@ -4864,7 +4898,7 @@ static bool choose_user_click_roi( PeakRoiPolicy &policy,
   //  already overlapped it.
   assert( (mean0 >= roiLower) && (mean0 <= roiUpper) );
 #if( PERFORM_DEVELOPER_CHECKS )
-  for( const RoiMap::value_type &roi : rois )
+  for( const RoiMap::value_type &roi : roi_order )
   {
     if( std::find( begin(joined), end(joined), roi.first ) != end(joined) )
       continue;
@@ -4884,7 +4918,7 @@ static bool choose_user_click_roi( PeakRoiPolicy &policy,
                                       + std::to_string(roiUpper) + "] overlaps the ROI ["
                                       + std::to_string(other_lo) + ", "
                                       + std::to_string(other_hi) + "] it did not join").c_str() );
-  }//for( const RoiMap::value_type &roi : rois )
+  }//for( const RoiMap::value_type &roi : roi_order )
 #endif
 
   return true;

@@ -708,9 +708,14 @@ struct PeakFitDiffCostFunction
       const size_t first_roi_index = rois.size();
       add_spectrum_rois( data, spectrum_index, cont_to_peaks, objective, rois );
 
-      // Sort this spectrum's ROIs by lower energy
+      // Sort this spectrum's ROIs by lower energy (`cont_to_peaks` is in order of address, which differs from
+      //  run to run, so ties must be broken by something else)
       std::sort( rois.begin() + first_roi_index, rois.end(), []( const RoiInfo &a, const RoiInfo &b ){
-        return a.lower_energy < b.lower_energy;
+        if( a.lower_energy != b.lower_energy )
+          return a.lower_energy < b.lower_energy;
+        if( a.upper_energy != b.upper_energy )
+          return a.upper_energy < b.upper_energy;
+        return (!a.peaks.empty() && !b.peaks.empty()) && (a.peaks.front()->mean() < b.peaks.front()->mean());
       } );
     }//for( loop over spectra )
 
@@ -6316,6 +6321,10 @@ static vector<PeakDef> polish_rois_at_joint_skew( const vector<PeakDef> &joint_p
 
   if( !any_improved )
     answer.clear();
+
+  // `rois` is keyed by the continuum's address, which differs from run to run; return the peaks in an
+  //  order that does not.
+  std::stable_sort( begin(answer), end(answer), &PeakDef::lessThanByMean );
 
   return answer;
 }//polish_rois_at_joint_skew(...)

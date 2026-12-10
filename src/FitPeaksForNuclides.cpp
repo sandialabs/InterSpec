@@ -10208,12 +10208,17 @@ std::vector<PeakDef> compute_observable_peaks(
           if( p.continuum() && (p.mean() >= cut_roi.lower) && (p.mean() <= cut_roi.upper) )
             part_continua.insert( p.continuum() );
         }
-        std::map<std::shared_ptr<const PeakContinuum>, std::vector<std::shared_ptr<const PeakDef>>> part_peaks;
+        // The parts in order of energy: their deviances are summed, so an order by address (which differs
+        //  from run to run) could change the sum's last bits.
+        std::vector<std::shared_ptr<const PeakDef>> part_peak_list;
         for( const PeakDef &p : refit )
         {
           if( part_continua.count( p.continuum() ) )
-            part_peaks[p.continuum()].push_back( std::make_shared<PeakDef>( p ) );
+            part_peak_list.push_back( std::make_shared<PeakDef>( p ) );
         }
+        std::vector<std::pair<std::shared_ptr<const PeakContinuum>, std::vector<std::shared_ptr<const PeakDef>>>> part_peaks;
+        for( const auto &group : group_peaks_by_roi( part_peak_list ) )
+          part_peaks.emplace_back( group.second.front()->continuum(), group.second );
         std::vector<std::shared_ptr<const PeakDef>> whole_ptrs;
         for( const PeakDef &p : cut_roi.whole_peaks )
           whole_ptrs.push_back( std::make_shared<PeakDef>( p ) );
@@ -17015,14 +17020,7 @@ PeakFitResult fit_peaks_for_nuclide_relactauto(
       // is re-created using the existing user peak continuum bounds (not auto-search estimates).
       // Note: In the future, we may also trim existing ROIs so they don't overlap the new peaks,
       // but for now we only trim the new ROIs.
-      std::map<const PeakContinuum *, std::vector<std::shared_ptr<const PeakDef>>> roi_groups;
-      for( const std::shared_ptr<const PeakDef> &peak : user_peaks )
-      {
-        if( peak )
-          roi_groups[peak->continuum().get()].push_back( peak );
-      }
-
-      for( const std::pair<const PeakContinuum *const, std::vector<std::shared_ptr<const PeakDef>>> &roi_group : roi_groups )
+      for( const auto &roi_group : group_peaks_by_roi( user_peaks ) )
       {
         const std::vector<std::shared_ptr<const PeakDef>> &peaks = roi_group.second;
         assert( !peaks.empty() );
@@ -17529,16 +17527,9 @@ PeakFitResult fit_peaks_for_nuclide_relactauto(
     
     // Treat a shared user continuum atomically.  A policy boundary may touch only one peak in a
     // mixed ROI; enrolling that peak alone would resize the continuum out from under its sibling.
-    std::map<const PeakContinuum *, std::vector<std::shared_ptr<const PeakDef>>> roi_groups;
-    for( const std::shared_ptr<const PeakDef> &peak : user_peaks )
-    {
-      assert( peak );
-      if( peak )
-        roi_groups[peak->continuum().get()].push_back( peak );
-    }
-
-    for( const std::pair<const PeakContinuum *const,
-             std::vector<std::shared_ptr<const PeakDef>>> &roi_group : roi_groups )
+    assert( std::all_of( std::begin(user_peaks), std::end(user_peaks),
+                         []( const std::shared_ptr<const PeakDef> &peak ){ return !!peak; } ) );
+    for( const auto &roi_group : group_peaks_by_roi( user_peaks ) )
     {
       const std::vector<std::shared_ptr<const PeakDef>> &peaks = roi_group.second;
       assert( !peaks.empty() );
