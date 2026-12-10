@@ -11475,7 +11475,15 @@ struct RelActAutoCostFcn
 
       row_major_covariance.resize( num_pars * num_pars, 0.0 );
       const vector<const double *> const_par_blocks( 1, pars );
-      return covariance.GetCovarianceMatrix( const_par_blocks, row_major_covariance.data() );
+      if( !covariance.GetCovarianceMatrix( const_par_blocks, row_major_covariance.data() ) )
+        return false;
+
+      // When no free parameter moves the model at all (e.g., none of the sources has a line in any ROI), the
+      //  Jacobian has no non-zero singular value, the DENSE_SVD cutoff test (sigma_i/sigma_max, i.e. 0/0)
+      //  never truncates, and Ceres "succeeds" with inf*0 = NaN in every element - including the zero rows
+      //  of the constant parameters.  That is no covariance at all, so report it as one that failed.
+      return std::all_of( begin(row_major_covariance), end(row_major_covariance),
+                          []( const double v ){ return std::isfinite(v); } );
     };//compute_ceres_covariance lambda
 
     // ---------------------------------------------------------------------------------------------
@@ -33055,7 +33063,35 @@ std::vector<std::vector<RelActCalcAuto::RelActAutoSolution::ObsEff>>
   const vector<pair<double,double>> clustered_ranges = cost_functor->cluster_photopeaks( cluster_num_sigma, parameters );
   
   vector<double> range_scales( clustered_ranges.size(), 1.0 );
-  
+
+  // Each `roi` is in the spectrum's original energy calibration (`cost_functor->m_energy_cal`), but the peaks of
+  //  `solution.m_fit_peaks_for_each_curve` (and `solution.m_spectrum`) have been moved into the fit-adjusted
+  //  calibration by `EnergyCal::translatePeaksForCalibrationChange(...)`, which takes each ROI edge to its
+  //  channel in the original calibration, and that channel's energy in the new one.  Mapping the edges of `roi`
+  //  the same way puts them on (to float rounding) its continuum's edges.  Comparing the unmapped edges instead
+  //  matches a neighboring ROI whenever the calibration correction is a sizable fraction of the ROI widths
+  //  (e.g., -3.2 keV at 890 keV with 5.5 keV wide HPGe ROIs) - and that ROI's continuum can be of another type
+  //  than `roi.continuum_type`, whose coefficients are fit below.
+  const shared_ptr<const SpecUtils::EnergyCalibration> &orig_cal = cost_functor->m_energy_cal;
+  const shared_ptr<const SpecUtils::EnergyCalibration> sol_cal
+                             = solution.m_spectrum ? solution.m_spectrum->energy_calibration() : nullptr;
+  const auto energy_in_solution_cal = [&orig_cal,&sol_cal]( const double energy ) -> double {
+    if( !orig_cal || !sol_cal || (orig_cal == sol_cal) || !orig_cal->valid() || !sol_cal->valid() )
+      return energy;
+    // The same float round trip as translatePeaksForCalibrationChange(...)
+    const float channel = static_cast<float>( orig_cal->channel_for_energy( static_cast<float>(energy) ) );
+    return static_cast<float>( sol_cal->energy_for_channel( channel ) );
+  };//energy_in_solution_cal lambda
+
+#if( ROI_CHANNELS_DEFINED_BY_INITIAL_ENERGY_CAL )
+  // A ROI's continuum spans exactly the ROI, so its mapped edges agree to float rounding (~1E-4 keV), while
+  //  any other ROI's edges are about a ROI width away.
+  const double max_roi_match_dist = 0.1;
+#else
+  // The continuum edges also carry the fit's energy adjustment of the ROI edges, so only roughly match.
+  const double max_roi_match_dist = 10.0;
+#endif
+
   for( const RelActCalcAutoImp::RoiRangeChannels &roi : cost_functor->m_energy_ranges )
   {
     switch( roi.continuum_type )
@@ -33072,12 +33108,9 @@ std::vector<std::vector<RelActCalcAuto::RelActAutoSolution::ObsEff>>
         break;
     }//switch( roi.continuum_type )
     
-    // Blah blah blah
-    // The peak means of `solution.m_fit_peaks_for_each_curve` have been corrected back to "true" energy; however, the
-    //  peak ROI edges have have been corrected back to the energy range used for the ROI, which is not the same
-    //  as `roi` is used, so we actually have to un-apply the correction to get back to near true energy to match `roi`
-    double lower_energy = roi.lower_energy;
-    double upper_energy = roi.upper_energy;
+    // The edges of `roi` in the calibration of the solution's peaks (see `energy_in_solution_cal` above).
+    const double lower_energy = energy_in_solution_cal( roi.lower_energy );
+    const double upper_energy = energy_in_solution_cal( roi.upper_energy );
     
     shared_ptr<const PeakContinuum> continuum;
     
@@ -33105,10 +33138,15 @@ std::vector<std::vector<RelActCalcAuto::RelActAutoSolution::ObsEff>>
       }//for( size_t peak_index = 0; peak_index < peaks.size(); ++peak_index )
     }//for( size_t rel_eff_index = 0; rel_eff_index < solution.m_fit_peaks_for_each_curve.size(); ++rel_eff_index )
     
-    //assert( nearest_dist < 1.1 );
-    if( !continuum || (nearest_dist > 10.0) )
+    if( !continuum || (nearest_dist > max_roi_match_dist) )
       continue;
-    
+
+    // The peaks of this ROI were made with its continuum type (see `peaks_for_energy_range_imp(...)`); the
+    //  coefficients fit below are for `roi.continuum_type`, and are put into a copy of `continuum`.
+    assert( continuum->type() == roi.continuum_type );
+    if( continuum->type() != roi.continuum_type )
+      continue;
+
     const double ref_energy = continuum->referenceEnergy();
 
     // We will use the skew paramaters of the largest amplitude peak in the ROI
