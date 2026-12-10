@@ -660,13 +660,17 @@ void crystal_ball_integral( const T peak_mean,
       //  absolute `diff` escape hatch for the near-cancelling alpha=0.5 / n->1.05 tail corner, and
       //  for channels far enough out in the tail that the relative measure is meaningless - e.g. a
       //  6.6 sigma channel of a 17400 count peak integrates to 3.4e-7, where the two routes differ
-      //  by 1.3e-12 (4 ppm relative), which is just double-precision noise, not a real mismatch.
-      if( !((frac_diff < 1.0E-6) || (diff < 1.0E-10)) )
+      //  by 1.3e-12 (4 ppm relative), which is just double-precision noise, not a real mismatch.  A
+      //  channel's value is the difference of two indefinite integrals of about the peak's amplitude, so
+      //  that noise grows with the amplitude: a 6.5 sigma channel of a ~1E7 count peak (real HPGe data)
+      //  integrates to 8.4e-4, where the two routes differ by 1.1e-9 (1.3 ppm).
+      const double max_abs_diff = std::max( 1.0E-9, 1.0E-13 * fabs(peak_amplitude) );
+      if( !((frac_diff < 1.0E-6) || (diff < max_abs_diff)) )
         cerr << "crystal_ball_integral assert fail: peak_mean=" << peak_mean << " peak_sigma=" << peak_sigma
              << " alpha=" << alpha << " power_law=" << power_law
              << " lower_energy=" << lower_energy << " upper_energy=" << upper_energy
              << " val=" << val << " simple_answer=" << simple_answer << " diff=" << diff << " frac_diff=" << frac_diff << endl;
-      assert( (frac_diff < 1.0E-6) || (diff < 1.0E-10) );
+      assert( (frac_diff < 1.0E-6) || (diff < max_abs_diff) );
     }
 #endif //PERFORM_DEVELOPER_CHECKS
     
@@ -1226,13 +1230,14 @@ void double_sided_crystal_ball_integral( const T peak_mean,
 
           const double diff = fabs(val - alt_val);
           const double frac_diff = diff / std::max(val, alt_val);
-          if( !((frac_diff < 1.0E-6) || (diff < 1.0E-9)) )
+          const double max_abs_diff = std::max( 1.0E-9, 1.0E-13 * fabs(peak_amplitude) );  //see crystal_ball_integral
+          if( !((frac_diff < 1.0E-6) || (diff < max_abs_diff)) )
             cerr << "double_sided_crystal_ball_integral assert fail: peak_mean=" << peak_mean << " peak_sigma=" << peak_sigma
                  << " lower_alpha=" << lower_alpha << " lower_power_law=" << lower_power_law
                  << " upper_alpha=" << upper_alpha << " upper_power_law=" << upper_power_law
                  << " lower_energy=" << lower_energy << " upper_energy=" << upper_energy
                  << " val=" << val << " alt_val=" << alt_val << " diff=" << diff << " frac_diff=" << frac_diff << endl;
-          assert( (frac_diff < 1.0E-6) || (diff < 1.0E-9) );
+          assert( (frac_diff < 1.0E-6) || (diff < max_abs_diff) );
         }//if constexpr ( std::is_same_v<T, double> )
 #endif
 
@@ -1316,13 +1321,14 @@ void double_sided_crystal_ball_integral( const T peak_mean,
 
           const double diff = fabs(val - alt_val);
           const double frac_diff = diff / std::max(val, alt_val);
-          if( !((frac_diff < 1.0E-6) || (diff < 1.0E-9)) )
+          const double max_abs_diff = std::max( 1.0E-9, 1.0E-13 * fabs(peak_amplitude) );  //see crystal_ball_integral
+          if( !((frac_diff < 1.0E-6) || (diff < max_abs_diff)) )
             cerr << "double_sided_crystal_ball_integral assert fail: peak_mean=" << peak_mean << " peak_sigma=" << peak_sigma
                  << " lower_alpha=" << lower_alpha << " lower_power_law=" << lower_power_law
                  << " upper_alpha=" << upper_alpha << " upper_power_law=" << upper_power_law
                  << " lower_energy=" << lower_energy << " upper_energy=" << upper_energy
                  << " val=" << val << " alt_val=" << alt_val << " diff=" << diff << " frac_diff=" << frac_diff << endl;
-          assert( (frac_diff < 1.0E-6) || (diff < 1.0E-9) );
+          assert( (frac_diff < 1.0E-6) || (diff < max_abs_diff) );
         }//if constexpr ( std::is_same_v<T, double> )
 #endif
 
@@ -1371,13 +1377,14 @@ void double_sided_crystal_ball_integral( const T peak_mean,
 
           const double diff = fabs(val - alt_val);
           const double frac_diff = diff / std::max(val, alt_val);
-          if( !((frac_diff < 1.0E-6) || (diff < 1.0E-9)) )
+          const double max_abs_diff = std::max( 1.0E-9, 1.0E-13 * fabs(peak_amplitude) );  //see crystal_ball_integral
+          if( !((frac_diff < 1.0E-6) || (diff < max_abs_diff)) )
             cerr << "double_sided_crystal_ball_integral assert fail: peak_mean=" << peak_mean << " peak_sigma=" << peak_sigma
                  << " lower_alpha=" << lower_alpha << " lower_power_law=" << lower_power_law
                  << " upper_alpha=" << upper_alpha << " upper_power_law=" << upper_power_law
                  << " lower_energy=" << lower_energy << " upper_energy=" << right_tail_start
                  << " val=" << val << " alt_val=" << alt_val << " diff=" << diff << " frac_diff=" << frac_diff << endl;
-          assert( (frac_diff < 1.0E-6) || (diff < 1.0E-9) );
+          assert( (frac_diff < 1.0E-6) || (diff < max_abs_diff) );
         }//if constexpr ( std::is_same_v<T, double> )
 #endif
 
@@ -1405,13 +1412,14 @@ void double_sided_crystal_ball_integral( const T peak_mean,
 
           const double diff = fabs(val - alt_val);
           const double frac_diff = diff / std::max(val, alt_val);
-          if( !((frac_diff < 1.0E-6) || (diff < 1.0E-9)) )
+          const double max_abs_diff = std::max( 1.0E-9, 1.0E-13 * fabs(peak_amplitude) );  //see crystal_ball_integral
+          if( !((frac_diff < 1.0E-6) || (diff < max_abs_diff)) )
             cerr << "double_sided_crystal_ball_integral assert fail: peak_mean=" << peak_mean << " peak_sigma=" << peak_sigma
                  << " lower_alpha=" << lower_alpha << " lower_power_law=" << lower_power_law
                  << " upper_alpha=" << upper_alpha << " upper_power_law=" << upper_power_law
                  << " lower_energy=" << lower_energy << " upper_energy=" << upper_energy
                  << " val=" << val << " alt_val=" << alt_val << " diff=" << diff << " frac_diff=" << frac_diff << endl;
-          assert( (frac_diff < 1.0E-6) || (diff < 1.0E-9) );
+          assert( (frac_diff < 1.0E-6) || (diff < max_abs_diff) );
         }//if constexpr ( std::is_same_v<T, double> )
 #endif
 

@@ -6027,8 +6027,17 @@ static CeresFitResult run_ceres_fit( PeakFitDiffCostFunction &cost_functor, cons
         bool accepted = false;
         for( double frac = 1.0; frac > 0.06; frac *= 0.5 )
         {
+          // Kept inside the bounds: rounding can put a point between two in-bound points (or even
+          //  the full step itself, at frac = 1) an ulp past a bound it sits on.
           for( size_t i = 0; i < num_fit_pars; ++i )
-            parameters[i] = start_parameters[i] + frac*(full_step[i] - start_parameters[i]);
+          {
+            double value = start_parameters[i] + frac*(full_step[i] - start_parameters[i]);
+            if( prob_setup.m_lower_bounds[i].has_value() )
+              value = std::max( value, *prob_setup.m_lower_bounds[i] );
+            if( prob_setup.m_upper_bounds[i].has_value() )
+              value = std::min( value, *prob_setup.m_upper_bounds[i] );
+            parameters[i] = value;
+          }
 
           vector<vector<double>> trial_models = cost_functor.roi_models( pars );
           const double deviance = cost_functor.irls_merit( trial_models, reweight );

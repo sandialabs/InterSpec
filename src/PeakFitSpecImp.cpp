@@ -704,7 +704,8 @@ vector<PeakDef> find_candidate_peaks( const shared_ptr<const SpecUtils::Measurem
         assert( (rougher_second_deriv[lower_pos_index] >= 0)   || (lower_pos_index <= (nFluxuate+1)) );
         assert( (rougher_second_deriv[lower_pos_index+1] <= 0) || (lower_pos_index <= (nFluxuate+1)) );
         assert( (rougher_second_deriv[upper_pos_index] >= 0)   || ((upper_pos_index + nFluxuate + 1) >= end_channel) );
-        assert( (rougher_second_deriv[upper_pos_index-1] <= 0) || (upper_pos_index <= (nFluxuate+1)) );
+        // (Like the one above, excused when the walk up ran into the end of the data.)
+        assert( (rougher_second_deriv[upper_pos_index-1] <= 0) || ((upper_pos_index + nFluxuate + 1) >= end_channel) );
 
         const float lower_crossing = lower_pos_index
           + (-rougher_second_deriv[lower_pos_index+1] / (rougher_second_deriv[lower_pos_index] - rougher_second_deriv[lower_pos_index+1]));
