@@ -895,7 +895,7 @@ std::map<std::string,double> zeroed_nuclide_revival_activities(
         || ((anchor.m_counts / anchor.m_counts_uncert) < min_anchor_z) || !in_roi( anchor.m_energy ) )
       continue;
     double explained = 0.0;
-    for( const PeakDef &peak : solution.m_fit_peaks )
+    for( const PeakDef &peak : solution.m_fit_peaks_in_spectrums_cal )  //the anchors' calibration
     {
       if( std::fabs( peak.mean() - anchor.m_energy ) < 0.5*anchor.m_fwhm )
         explained += std::max( 0.0, peak.peakArea() );
@@ -18317,7 +18317,7 @@ PeakFitResult fit_peaks_for_nuclide_relactauto(
         if( !principal || !(principal->m_fwhm > 0.0) )
           return false;
         double explained = 0.0;
-        for( const PeakDef &peak : sol.m_fit_peaks )
+        for( const PeakDef &peak : sol.m_fit_peaks_in_spectrums_cal )  //the anchors' calibration
         {
           if( (peak.parentNuclide() == nuc) && (std::fabs( peak.mean() - principal->m_energy ) < 0.5*principal->m_fwhm) )
             explained += std::max( 0.0, peak.peakArea() );
@@ -18524,7 +18524,7 @@ PeakFitResult fit_peaks_for_nuclide_relactauto(
                 || ((anchor.m_counts / anchor.m_counts_uncert) < config.found_peak_min_z) )
               continue;
             double explained = 0.0;
-            for( const PeakDef &peak : sol.m_fit_peaks )
+            for( const PeakDef &peak : sol.m_fit_peaks_in_spectrums_cal )  //the anchors' calibration
               if( std::fabs( peak.mean() - anchor.m_energy ) < 0.5*anchor.m_fwhm )
                 explained += std::max( 0.0, peak.peakArea() );
             if( explained >= sm_zero_activity_anchor_fraction * anchor.m_counts )
