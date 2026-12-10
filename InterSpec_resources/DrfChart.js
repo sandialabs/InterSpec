@@ -1326,8 +1326,10 @@ DrfChart.prototype.setReferenceData = function(detectorData, label) {
       mainNode.parentNode.insertBefore(refNode, mainNode);
   }
 
+  // The reference curve joins the efficiency axis range, so the points must be redrawn on it too
   this.updateEfficiencyLine();
   this.updateFwhmLine();
+  this.updateDataPoints();
 };
 
 // A legend entry for the dashed reference curve, when it is drawn and has a label: at the top right
