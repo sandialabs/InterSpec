@@ -699,6 +699,7 @@ void PeakFitDetPrefsGui::userChangedValue()
   // Update the source label
   m_sourceLabel->setText( WString::tr( "pfdpg-source-label" )
                          + WString::tr( "pfdpg-src-user" ));
+  m_sourceLabel->setToolTip( WString() );
 
   // Let other tools (e.g., Isotopics by nuclides, when it uses these prefs) know
   m_notifyingOwnChange = true;
@@ -820,6 +821,7 @@ void PeakFitDetPrefsGui::updateFromSpecMeas()
 #endif
     updateSkewParamRows();
     m_sourceLabel->setText( "");
+    m_sourceLabel->setToolTip( WString() );
     m_programmaticUpdate = false;
     return;
   }
@@ -839,6 +841,7 @@ void PeakFitDetPrefsGui::updateFromSpecMeas()
     updateSkewParamRows();
     m_sourceLabel->setText( WString::tr( "pfdpg-source-label" )
                            + WString::tr( "pfdpg-src-default" ));
+    m_sourceLabel->setToolTip( WString() );
     m_programmaticUpdate = false;
     return;
   }
@@ -898,6 +901,8 @@ void PeakFitDetPrefsGui::updateFromSpecMeas()
     case PeakFitDetPrefs::LoadingSource::FromSpectralData:        srcTxt = WString::tr( "pfdpg-src-spectral");  break;
   }//switch
   m_sourceLabel->setText( WString::tr( "pfdpg-source-label" ) + srcTxt);
+  m_sourceLabel->setToolTip( (prefs->m_source == PeakFitDetPrefs::LoadingSource::FromSpectralData)
+                             ? WString::tr( "pfdpg-src-spectral-tt" ) : WString() );
 
   m_programmaticUpdate = false;
 }//void updateFromSpecMeas()

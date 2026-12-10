@@ -44,6 +44,7 @@
   <message id="pfdpg-src-drf">From DRF</message>
   <message id="pfdpg-src-det-type">From det. type</message>
   <message id="pfdpg-src-spectral">From spectrum</message>
+  <message id="pfdpg-src-spectral-tt">Found from this spectrum's peaks when it was loaded: the detector type from their widths, and, for HPGe and CZT detectors, the peak skew (tail) - used only when the skew clearly improved the fits of the spectrum's strong, isolated peaks.  Skew detection can be turned off in Help → Options → "Detect skew on load".</message>
 
   <!-- Fit skew params link -->
   <message id="pfdpg-fit-skew-link">fit skew pars</message>

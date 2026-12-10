@@ -116,6 +116,7 @@
 #include "InterSpec/WidgetUtils.h"
 #include "InterSpec/PeakFitUtils.h"
 #include "InterSpec/PeakFitDetPrefs.h"
+#include "InterSpec/PeakSkewDetect.h"
 #include "InterSpec/DataBaseUtils.h"
 #include "InterSpec/EnergyCalTool.h"
 #include "InterSpec/InterSpecUser.h"
@@ -431,6 +432,20 @@ static const string LlmAssistantTabTitleKey(   "app-tab-llm-assistant" );
     default_prefs->m_source = PeakFitDetPrefs::LoadingSource::Default;
     return default_prefs;
   }//default_peak_fit_prefs(...)
+
+
+  /** If the user lets the peak skew be detected from the spectrum on load (the "AutoDetectPeakSkew"
+   preference, set in Help -> Options). */
+  bool auto_detect_peak_skew( InterSpec *viewer )
+  {
+    try
+    {
+      return viewer && UserPreferences::preferenceValue<bool>( "AutoDetectPeakSkew", viewer );
+    }catch( std::exception & )
+    {
+      return true;
+    }
+  }//auto_detect_peak_skew(...)
 
 
 #if( ALLOW_USE_LEGACY_ROI_CONTINUUM_RULES )
@@ -9530,6 +9545,13 @@ void InterSpec::addAboutMenu( Wt::WWidget *parent )
     HelpSystem::attachToolTipOn( item, WString::tr("app-mi-tt-help-def-drfs"),
                                 true );
   }//end add "LoadDefaultDrf"
+
+  {//begin add "AutoDetectPeakSkew"
+    WCheckBox *checkbox = new WCheckBox( WString::tr("app-mi-help-pref-auto-skew") );
+    UserPreferences::associateWidget( "AutoDetectPeakSkew", checkbox, this );
+    item = subPopup->addWidget( checkbox );
+    HelpSystem::attachToolTipOn( item, WString::tr("app-mi-tt-help-pref-auto-skew"), true );
+  }//end add "AutoDetectPeakSkew"
   
   InterSpecApp *app = dynamic_cast<InterSpecApp *>(wApp);
   if( app && app->isTablet() )
@@ -13479,19 +13501,12 @@ void InterSpec::determinePeakFitDetPrefs( shared_ptr<SpecMeas> meas,
   // 4. Default for SpecUtils::DetectorType + keyword matching, and 6. the application default: both
   //  in `default_peak_fit_prefs`, below (so if step 5 is enabled, split that function around it).
 
-  // 5. Guess from spectral data (stub - currently returns nullptr). NOTE: the peak-fit entry
-  //  points (e.g. fit_peak_from_double_click) do a lazy synchronous classification when
-  //  m_det_type == Unknown at fit time, which avoids running the candidate-peak scan on every
-  //  spectrum load and keeps the async hint-peak search free to refine via fitted-peak FWHM.
-  // {
-  //   auto display = meas->sum_measurements( {}, meas->detector_names() );
-  //   auto prefs = PeakFitDetPrefs::guessFromSpectralData( display );
-  //   if( prefs )
-  //   {
-  //     meas->setPeakFitDetPrefs( prefs );
-  //     return;
-  //   }
-  // }
+  // 5. From the spectral data: done after the load, not here - the background hint-peak search
+  //  (`searchForHintPeaks`) classifies the detector type from the widths of the peaks it fits, and,
+  //  for HPGe and CZT with no skew set, detects the peak skew from them (`PeakSkewDetect`); the
+  //  result is applied in `setHintPeaks`, with `LoadingSource::FromSpectralData`.  (The peak-fit
+  //  entry points, e.g. fit_peak_from_double_click, also classify the detector type synchronously if
+  //  it is still Unknown when a peak is fit.)
 
   // 4. and 6.
 #if( ALLOW_USE_LEGACY_ROI_CONTINUUM_RULES )
@@ -15141,16 +15156,53 @@ void InterSpec::searchForHintPeaks( const std::shared_ptr<SpecMeas> &data,
                                     && (!fitPrefs
                                     || (fitPrefs->m_det_type == PeakFitUtils::CoarseResolutionType::Unknown)));
 
+  // The prefs the peak skew may be detected for: the displayed foreground's, if they leave the skew
+  //  to be found, or hold one detected from other samples (then detected again from these).  A
+  //  detector type not known yet is classified from the peaks found, so is let through here.
+  const shared_ptr<const PeakFitDetPrefs> displayed_prefs = fitPrefs ? fitPrefs : data->peakFitDetPrefs();
+  const PeakFitUtils::CoarseResolutionType known_type = displayed_prefs ? displayed_prefs->m_det_type
+                                                         : PeakFitUtils::CoarseResolutionType::Unknown;
+  shared_ptr<const PeakFitDetPrefs> skew_detect_prefs;
+  if( (data == m_dataMeasurement) && (samples == m_displayedSamples) && displayed_prefs
+     && auto_detect_peak_skew( this )
+     && PeakSkewDetect::is_eligible( displayed_prefs.get(),
+                                     (known_type == PeakFitUtils::CoarseResolutionType::Unknown)
+                                       ? PeakFitUtils::CoarseResolutionType::High : known_type ) )
+  {
+    skew_detect_prefs = displayed_prefs;
+  }
+
+  // A detection looks at peaks fit without skew; so for a skew detected before, search without it.
+  shared_ptr<const PeakFitDetPrefs> search_prefs = fitPrefs;
+  if( skew_detect_prefs && PeakSkewDetect::is_redetection( skew_detect_prefs.get() ) )
+  {
+    const shared_ptr<PeakFitDetPrefs> no_skew = make_shared<PeakFitDetPrefs>( *skew_detect_prefs );
+    no_skew->m_peak_skew_type = PeakDef::SkewType::NoSkew;
+    for( size_t i = 0; i < 6; ++i )
+    {
+      no_skew->m_lower_energy_skew[i].reset();
+      no_skew->m_upper_energy_skew[i].reset();
+    }
+    search_prefs = no_skew;
+  }//if( a skew detected before is to be detected again )
+
   // Launch (or coalesce onto) the single shared automated search for these sample numbers.  The
   //  search runs on its own dedicated thread, caches the result, and is honored by the SpecMeas
   //  cancel token, so we never launch a duplicate here.
   const std::shared_future<std::shared_ptr<const std::deque<std::shared_ptr<const PeakDef>>>> fut
     = PeakSearchGuiUtils::get_or_launch_automated_search_peaks( data, samples, spectrum_meas, drf,
-                                                               fitPrefs, origPeaks );
+                                                               search_prefs, origPeaks );
 
   Wt::WServer *server = Wt::WServer::instance();
   if( !server )  //this should always be true
     return;
+
+  // Background peak recovery waits for the detection (see setHintPeaks, which clears this)
+  if( skew_detect_prefs )
+  {
+    m_skewDetectPendingFor = data;
+    m_skewDetectPendingSamples = samples;
+  }
 
   const string sessionId = wApp->sessionId();
   const weak_ptr<SpecMeas> weak_spectrum = data;
@@ -15167,15 +15219,78 @@ void InterSpec::searchForHintPeaks( const std::shared_ptr<SpecMeas> &data,
 
   const WidgetUtils::WidgetHandle viewerHandle( this );
 
-  std::thread( [viewerHandle, fut, sessionId, weak_spectrum, samples, origPeaks, updateDetTypeGuess, search_cal](){
-    const std::shared_ptr<const std::deque<std::shared_ptr<const PeakDef>>> found = fut.get();
+  const shared_ptr<const std::atomic<bool>> cancel_flag = data->peak_search_cancel_flag();
+
+  std::thread( [viewerHandle, fut, sessionId, weak_spectrum, samples, origPeaks, updateDetTypeGuess, search_cal,
+                skew_detect_prefs, search_prefs, spectrum_meas, cancel_flag](){
+    typedef std::deque<std::shared_ptr<const PeakDef>> PeakDeque;
+    const std::shared_ptr<const PeakDeque> found = fut.get();
+
+    // Detect the peak skew from the peaks found, and refit them with it held - here, off the GUI
+    //  thread.  It is applied by setHintPeaks(...), if still appropriate.
+    shared_ptr<const PeakFitDetPrefs> detected_prefs;
+    shared_ptr<const PeakDeque> skewed_peaks;
+    if( skew_detect_prefs && found && !found->empty() )
+    {
+      try
+      {
+        const vector<shared_ptr<const PeakDef>> peaks( begin(*found), end(*found) );
+        PeakFitUtils::CoarseResolutionType det_type = skew_detect_prefs->m_det_type;
+        if( det_type == PeakFitUtils::CoarseResolutionType::Unknown )
+          det_type = PeakFitUtils::coarse_resolution_from_peaks( peaks, spectrum_meas );
+
+        // A re-detection that joined a search another caller launched with the skew held cannot
+        //  detect from its peaks; the skew is kept, as when nothing is detected.
+        const bool found_skewed = std::any_of( begin(peaks), end(peaks), []( const shared_ptr<const PeakDef> &p ){
+          return p && (p->skewType() != PeakDef::SkewType::NoSkew);
+        } );
+
+        if( found_skewed && PeakSkewDetect::is_redetection( skew_detect_prefs.get() ) )
+        {
+          detected_prefs = skew_detect_prefs;
+          skewed_peaks = found;
+        }else if( PeakSkewDetect::is_eligible( skew_detect_prefs.get(), det_type ) )
+        {
+          const shared_ptr<PeakFitDetPrefs> base_prefs
+                    = make_shared<PeakFitDetPrefs>( search_prefs ? *search_prefs : *skew_detect_prefs );
+          base_prefs->m_det_type = det_type;
+          const PeakSkewDetect::SkewDetectResult result
+                = PeakSkewDetect::detect_skew( spectrum_meas, peaks, det_type, base_prefs,
+                                               PeakSkewDetect::SkewDetectOptions(), cancel_flag );
+#if( PERFORM_DEVELOPER_CHECKS )
+          cout << "Peak skew detection: " << result.summary << " (" << result.cpu_seconds << " s CPU)" << endl;
+#endif
+          // The skew found, else one detected before from other samples, which is kept
+          const shared_ptr<const PeakFitDetPrefs> use_prefs
+                    = result.prefs ? result.prefs
+                                   : (PeakSkewDetect::is_redetection( skew_detect_prefs.get() ) ? skew_detect_prefs : nullptr);
+          if( use_prefs && !(cancel_flag && cancel_flag->load()) )
+          {
+            const vector<shared_ptr<const PeakDef>> refit
+                    = PeakSkewDetect::refit_with_skew( spectrum_meas, peaks, *use_prefs, det_type, 0.0, cancel_flag );
+            if( !refit.empty() && !(cancel_flag && cancel_flag->load()) )
+            {
+              detected_prefs = use_prefs;
+              skewed_peaks = make_shared<const PeakDeque>( begin(refit), end(refit) );
+            }
+          }//if( a skew was detected, or is kept )
+        }//if( eligible )
+      }catch( std::exception &e )
+      {
+        cerr << "searchForHintPeaks: peak skew detection failed: " << e.what() << endl;
+        detected_prefs.reset();
+        skewed_peaks.reset();
+      }//try / catch
+    }//if( the peak skew may be detected )
 
     Wt::WServer *server = Wt::WServer::instance();
     if( server )
-      server->post( sessionId, [viewerHandle, weak_spectrum, samples, origPeaks, found, updateDetTypeGuess, search_cal](){
+      server->post( sessionId, [viewerHandle, weak_spectrum, samples, origPeaks, found, updateDetTypeGuess,
+                                search_cal, detected_prefs, skewed_peaks](){
         InterSpec * const viewer = viewerHandle.resolve_as<InterSpec>();
         if( viewer )
-          viewer->setHintPeaks( weak_spectrum, samples, origPeaks, found, updateDetTypeGuess, search_cal );
+          viewer->setHintPeaks( weak_spectrum, samples, origPeaks, found, updateDetTypeGuess, search_cal,
+                                detected_prefs, skewed_peaks );
       } );
   } ).detach();
 }//void searchForHintPeaks(...)
@@ -15315,7 +15430,9 @@ void InterSpec::setHintPeaks( std::weak_ptr<SpecMeas> weak_spectrum,
                   shared_ptr<const deque< std::shared_ptr<const PeakDef>>> existing,
                   shared_ptr<const deque<std::shared_ptr<const PeakDef>>> resultpeaks,
                   const bool potentuallyUpdateDetTypeGuess,
-                  shared_ptr<const SpecUtils::EnergyCalibration> searchCal )
+                  shared_ptr<const SpecUtils::EnergyCalibration> searchCal,
+                  shared_ptr<const PeakFitDetPrefs> detectedPrefs,
+                  shared_ptr<const deque<shared_ptr<const PeakDef>>> skewedPeaks )
 {
 #if( PERFORM_DEVELOPER_CHECKS )
   if( !wApp )
@@ -15323,6 +15440,67 @@ void InterSpec::setHintPeaks( std::weak_ptr<SpecMeas> weak_spectrum,
 #endif
 
   std::shared_ptr<SpecMeas> spectrum = weak_spectrum.lock();
+
+  // The skew detection for these peaks (if any) is over.
+  if( (m_skewDetectPendingFor.lock() == spectrum) && (m_skewDetectPendingSamples == samplenums) )
+  {
+    m_skewDetectPendingFor.reset();
+    m_skewDetectPendingSamples.clear();
+  }
+
+  // We run in a WServer::post continuation, outside a user-event cycle, so a prefs change must be
+  //  pushed to the client explicitly, or the Peak Fit Opts panel shows it only after the next click.
+  bool prefsChanged = false;
+
+  // A skew detected from the spectrum is used if the spectrum is still the displayed foreground, and
+  //  its prefs still leave the skew to be found, and the user still wants it (the user or a DRF may
+  //  have changed them meanwhile).  No undo step: like the detector-type guess below, it is not a
+  //  user action.
+  if( spectrum && resultpeaks && detectedPrefs && skewedPeaks
+     && (spectrum == m_dataMeasurement) && (m_displayedSamples == samplenums)
+     && auto_detect_peak_skew( this ) )
+  {
+    const shared_ptr<const PeakFitDetPrefs> current = spectrum->peakFitDetPrefs();
+    if( PeakSkewDetect::is_eligible( current.get(), detectedPrefs->m_det_type ) )
+    {
+      // A skew detected before from other samples, and kept, leaves the prefs as they are
+      const shared_ptr<PeakFitDetPrefs> merged = PeakSkewDetect::with_detected_skew( current.get(), *detectedPrefs );
+      if( !current || (*merged != *current) )
+      {
+        spectrum->setPeakFitDetPrefs( merged );
+        m_peakFitDetPrefsChanged.emit();
+        prefsChanged = true;
+      }
+      resultpeaks = skewedPeaks;
+    }
+  }//if( a skew was detected )
+
+  // A re-detection searched without the skew the prefs hold; if its result was not applied (other
+  //  samples displayed meanwhile, the prefs changed, ...), its no-skew peaks must not stay cached
+  //  for prefs that have a skew: the skew-refit peaks are used if the prefs' skew is the one they
+  //  were refit with, else the cache entry is cleared, so the next display of these samples searches
+  //  (and detects) again.
+  if( spectrum && resultpeaks && (resultpeaks != skewedPeaks) )
+  {
+    const shared_ptr<const PeakFitDetPrefs> current = spectrum->peakFitDetPrefs();
+    const bool found_no_skew = std::none_of( begin(*resultpeaks), end(*resultpeaks), []( const shared_ptr<const PeakDef> &p ){
+      return p && (p->skewType() != PeakDef::SkewType::NoSkew);
+    } );
+
+    if( !resultpeaks->empty() && found_no_skew && PeakSkewDetect::is_redetection( current.get() ) )
+    {
+      if( skewedPeaks && detectedPrefs
+         && (*PeakSkewDetect::with_detected_skew( current.get(), *detectedPrefs ) == *current) )
+      {
+        resultpeaks = skewedPeaks;
+      }else
+      {
+        spectrum->setAutomatedSearchPeaks( samplenums, nullptr );
+        startBackgroundPeakRecoveryIfReady();
+        return;
+      }
+    }//if( no-skew peaks for prefs with a detected skew )
+  }//if( the result was not the skew-refit peaks )
 
   if( !spectrum || !resultpeaks )
   {
@@ -15435,6 +15613,7 @@ void InterSpec::setHintPeaks( std::weak_ptr<SpecMeas> weak_spectrum,
           prefs->m_source = PeakFitDetPrefs::LoadingSource::FromSpectralData;
         m_dataMeasurement->setPeakFitDetPrefs( prefs );
         m_peakFitDetPrefsChanged.emit();
+        prefsChanged = true;
 
         // TODO: we should launch a re-fit of the hint peak search...
       }
@@ -15451,6 +15630,9 @@ void InterSpec::setHintPeaks( std::weak_ptr<SpecMeas> weak_spectrum,
   // Now that this spectrum has automated-search peaks, run background-peak recovery if both a
   //  foreground and background are loaded (guarded to run once per pairing).
   startBackgroundPeakRecoveryIfReady();
+
+  if( prefsChanged && wApp )
+    wApp->triggerUpdate();
 }//void setHintPeaks(...)
 
 
@@ -15481,6 +15663,11 @@ void InterSpec::startBackgroundPeakRecoveryIfReady()
 
   // Guard: run recovery at most once per foreground/background pairing.
   if( bg_meas->hasRecoveredBackgroundForForeground(fg_samples, bg_samples) )
+    return;
+
+  // The foreground's hint peaks may yet be replaced by those fit with a detected skew; setHintPeaks
+  //  calls back here when they arrive.
+  if( (m_skewDetectPendingFor.lock() == fg_meas) && (m_skewDetectPendingSamples == fg_samples) )
     return;
 
   if( !Wt::WServer::instance() )

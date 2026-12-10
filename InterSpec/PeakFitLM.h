@@ -544,6 +544,17 @@ MultiSpectrumFitResults fit_peaks_in_spectra_LM( const std::vector<SpectrumPeaks
                                const std::shared_ptr<const std::atomic<bool>> &cancel_flag = nullptr ) noexcept;
 
 
+/** The statistic a fit of the ROI of `roi_peaks` (peaks sharing one continuum) minimizes, over the ROI's
+ channels: the Poisson deviance if `by_likelihood`, otherwise the modified-Neyman chi2 of
+ `chi2_for_region(...)`.  For comparing fits of one ROI (same continuum range) with different peak
+ shapes: unlike the stamped `PeakDef::Chi2DOF`, it does not depend on how many parameters were fit.
+ Returns 0 for no peaks.
+ */
+double roi_fit_statistic( const std::vector<std::shared_ptr<const PeakDef>> &roi_peaks,
+                          const std::shared_ptr<const SpecUtils::Measurement> &data,
+                          const bool by_likelihood );
+
+
 /** Whether the default fit refits the ROI of `peaks` (peaks sharing one continuum, as fit) by Poisson
  likelihood: its peak region is sparse (see `sm_sparse_data_likelihood_threshold` in PeakFitLM.cpp), and
  the spectrum has no negative channel.  Goodness-of-fit comparisons of such a fit should use the Poisson

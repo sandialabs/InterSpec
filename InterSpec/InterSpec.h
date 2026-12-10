@@ -1597,7 +1597,12 @@ public:
   
   //searchForHintPeaks(): launches (or coalesces onto) the shared automated peak search via
   //  PeakSearchGuiUtils::get_or_launch_automated_search_peaks(...) and calls setHintPeaks(...)
-  //  on this session's event loop when done.
+  //  on this session's event loop when done.  For the displayed foreground of an HPGe or CZT
+  //  detector whose peak-fit prefs leave the skew to be found (`PeakSkewDetect::is_eligible`), the
+  //  peak skew is first detected from the found peaks, off the GUI thread; a skew found is passed on
+  //  with the peaks refit with it held.  A skew detected earlier (from other samples) is detected
+  //  again: the search then runs without it, and if no skew is found the earlier one is kept, and
+  //  passed on with the peaks refit with it held.
   void searchForHintPeaks( const std::shared_ptr<SpecMeas> &data,
                            const std::set<int> &samples,
                           const std::shared_ptr<const SpecUtils::Measurement> &spectrum,
@@ -1612,12 +1617,18 @@ public:
   //  the displayed calibration has changed since (e.g. the user applied a gain match while the
   //  search was in flight), the found peaks are translated into the current calibration rather
   //  than being cached at stale energies.  May be null, in which case no translation is done.
+  //  `detectedPrefs` (with `skewedPeaks`, the search's peaks refit with its skew held) is a skew
+  //  detected from the spectrum; it becomes the spectrum's prefs, and `skewedPeaks` the hint peaks,
+  //  only if the spectrum is still the displayed foreground, and its prefs are still eligible (the
+  //  user or a DRF may have set them since).
   void setHintPeaks( std::weak_ptr<SpecMeas> spectrum,
                      std::set<int> samplenums,
                      std::shared_ptr<const std::deque< std::shared_ptr<const PeakDef> > > existingPeaks,
                      std::shared_ptr<const std::deque<std::shared_ptr<const PeakDef> > > resultpeaks,
                      const bool potentuallyUpdateDetTypeGuess,
-                     std::shared_ptr<const SpecUtils::EnergyCalibration> searchCal );
+                     std::shared_ptr<const SpecUtils::EnergyCalibration> searchCal,
+                     std::shared_ptr<const PeakFitDetPrefs> detectedPrefs = nullptr,
+                     std::shared_ptr<const std::deque<std::shared_ptr<const PeakDef> > > skewedPeaks = nullptr );
 
   //startBackgroundPeakRecoveryIfReady(): if both a foreground and background are loaded and both
   //  have automated-search peaks available, launches (once per pairing, on a worker thread)
@@ -2375,6 +2386,13 @@ protected:
    the displayed samples or scale change.
    */
   std::weak_ptr<SpecMeas> m_lastGainMatchChecked;
+
+  /** The foreground (and its samples) whose peak skew is being detected after its hint-peak search
+   (see `searchForHintPeaks`); background-peak recovery waits for it, so that it uses the hint peaks
+   the detection leaves.  Cleared when they arrive in `setHintPeaks`.
+   */
+  std::weak_ptr<SpecMeas> m_skewDetectPendingFor;
+  std::set<int> m_skewDetectPendingSamples;
   
   Wt::Signal<std::shared_ptr<const ExternalRidResults>> m_externalRidResultsRecieved;
   

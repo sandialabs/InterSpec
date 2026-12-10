@@ -4167,6 +4167,21 @@ static double roi_fit_statistic( const vector<shared_ptr<const PeakDef>> &peaks,
 }//roi_fit_statistic(...)
 
 
+double roi_fit_statistic( const std::vector<std::shared_ptr<const PeakDef>> &roi_peaks,
+                          const std::shared_ptr<const SpecUtils::Measurement> &data,
+                          const bool by_likelihood )
+{
+  if( roi_peaks.empty() || !roi_peaks.front() || !roi_peaks.front()->continuum() || !data )
+    return 0.0;
+
+  const shared_ptr<const PeakContinuum> &cont = roi_peaks.front()->continuum();
+  const int lower_channel = static_cast<int>( data->find_gamma_channel( cont->lowerEnergy() ) );
+  const int upper_channel = static_cast<int>( data->find_gamma_channel( cont->upperEnergy() ) );
+
+  return roi_fit_statistic( roi_peaks, data, lower_channel, upper_channel, by_likelihood );
+}//roi_fit_statistic(...)
+
+
 bool is_sparse_roi( const std::vector<std::shared_ptr<const PeakDef>> &peaks,
                     const std::shared_ptr<const SpecUtils::Measurement> &data )
 {
