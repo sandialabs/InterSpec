@@ -957,6 +957,43 @@ BOOST_AUTO_TEST_CASE( LaterSplitUserIsMerged )
 }//LaterSplitUserIsMerged
 
 
+// A per-device user whose name is also the base of other per-device users ("carol_tablet", the tablet login of
+//  "carol", alongside "carol_tablet_phone", the phone login of "carol_tablet") is merged into "carol" only - not
+//  also into "carol_tablet", which would merge and rename it twice, leaving no "carol" to log in as.
+BOOST_AUTO_TEST_CASE( PerDeviceUserIsMergedOnce )
+{
+  TempDb db( "v15_split_users.sqlite" );
+  DataBaseVersionUpgrade::checkAndUpgradeVersion( db.path );
+
+  const auto add_user = [&db]( const string &name, const int device, const string &current_access ){
+    execute( db.path, "INSERT INTO InterSpecUser (userName, deviceType, accessCount, spectraFilesOpened,"
+                      " firstAccessUTC, previousAccessUTC, currentAccessStartUTC, totalTimeInApp)"
+                      " VALUES ('" + name + "', " + std::to_string( device ) + ", 1, 0, '2025-01-01T00:00:00',"
+                      " '2025-06-01T00:00:00', '" + current_access + "', 100)" );
+    return user_ids( dump_db( db.path ) ).at( name );
+  };
+
+  // The tablet user is the most recently used, so it is the one kept (and renamed) for "carol"
+  const string carol = add_user( "carol", int(InterSpecDeviceType::Desktop), "2026-01-01T00:00:00" );
+  const string carol_tablet = add_user( "carol_tablet", int(InterSpecDeviceType::Tablet), "2027-01-01T00:00:00" );
+  const string tablet_phone = add_user( "carol_tablet_phone", int(InterSpecDeviceType::Phone), "2026-06-01T00:00:00" );
+
+  DataBaseVersionUpgrade::checkAndUpgradeVersion( db.path );
+  const Dump after = dump_db( db.path );
+  const map<string,string> ids = user_ids( after );
+
+  BOOST_REQUIRE( ids.count( "carol" ) );
+  BOOST_CHECK_EQUAL( ids.at( "carol" ), carol_tablet );
+  BOOST_CHECK( !after.at( "InterSpecUser" ).has( carol ) );
+
+  BOOST_REQUIRE( ids.count( "carol_tablet" ) );
+  BOOST_CHECK_EQUAL( ids.at( "carol_tablet" ), tablet_phone );
+  BOOST_CHECK( !ids.count( "carol_tablet_phone" ) );
+
+  check_integrity( after );
+}//PerDeviceUserIsMergedOnce
+
+
 // A merge that fails part way leaves that persons users exactly as they were (and logins keep working);
 //  the next start-up merges them.
 BOOST_AUTO_TEST_CASE( FailedMergeChangesNothing )

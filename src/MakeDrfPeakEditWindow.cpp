@@ -44,6 +44,7 @@
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/PeakModel.h"
 #include "InterSpec/WidgetUtils.h"
+#include "InterSpec/UndoRedoManager.h"
 #include "InterSpec/UserPreferences.h"
 #include "InterSpec/PeakSearchGuiUtils.h"
 #include "InterSpec/D3SpectrumDisplayDiv.h"
@@ -143,6 +144,19 @@ MakeDrfPeakEditWindow::MakeDrfPeakEditWindow( InterSpec *viewer,
   m_cancelBtn->setToolTip( WString::tr("md-pe-cancel-tt") );
   m_cancelBtn->disable();
   m_cancelBtn->clicked().connect( this, &MakeDrfPeakEditWindow::cancelEdits );
+
+  // An undo/redo (Ctrl-Z works with this dialog showing) may change the peaks: the main PeakModel
+  //  follows along itself, but our own model (when the spectrum is displayed as the background or
+  //  secondary) must re-read them.  (Make Detector Response updates its peak rows itself.)
+  UndoRedoManager * const undoRedo = UndoRedoManager::instance();
+  if( undoRedo )
+  {
+    undoRedo->undoOrRedoExecuted().connect( this, [this](){
+      if( m_peakModel != m_viewer->peakModel() )
+        m_peakModel->setPeakFromSpecMeas( m_meas, m_samples, SpecUtils::SpectrumType::Foreground );
+      m_cancelBtn->setEnabled( currentPeaks() != m_originalPeaks );
+    } );
+  }//if( undoRedo )
 
   WPushButton *acceptButton = addFooterButton( WString::tr("Accept"), WidgetUtils::ButtonRole::Affirm );
   acceptButton->clicked().connect( this, &AuxWindow::hide );

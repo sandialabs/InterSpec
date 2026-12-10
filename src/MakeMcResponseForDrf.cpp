@@ -51,7 +51,6 @@
 #include <Wt/WComboBox.h>
 #include <Wt/WLineEdit.h>
 #include <Wt/WGroupBox.h>
-#include <Wt/WFileUpload.h>
 #include <Wt/WPushButton.h>
 #include <Wt/WApplication.h>
 #include <Wt/WProgressBar.h>
@@ -81,6 +80,7 @@
 #include "InterSpec/DetectorPeakResponse.h"
 #include "InterSpec/MakeMcResponseForDrf.h"
 #include "InterSpec/DetectorGeometryInput.h"
+#include "InterSpec/FileDragUploadResource.h"
 
 using namespace Wt;
 using namespace std;
@@ -342,7 +342,6 @@ MakeMcResponseForDrf::MakeMcResponseForDrf( InterSpec *viewer,
     m_generate( nullptr ),
     m_hideGenerateButton( false ),
     m_autoBuildTransfer( true ),
-    m_alwaysOfferImport( false ),
     m_anchorHidden( false ),
     m_gridResponse{},
     m_gridNote( nullptr ),
@@ -353,7 +352,9 @@ MakeMcResponseForDrf::MakeMcResponseForDrf( InterSpec *viewer,
     m_formBaselineState(),
     m_gridGeomRow( nullptr ),
     m_revertGeomBtn( nullptr ),
-    m_importGeomRow( nullptr ),
+    m_importGeomBtn( nullptr ),
+    m_importGeomDialog(),
+    m_importGeomUpload( nullptr ),
     m_gridTotalInfo( nullptr ),
     m_gridTotalRow( nullptr ),
     m_cancelBtn( nullptr ),
@@ -432,16 +433,12 @@ MakeMcResponseForDrf::MakeMcResponseForDrf( InterSpec *viewer,
     m_gridGeomRow->hide();
   }//if( m_gridResponse )
 
-  // A detector with no recorded shape can borrow one from another detector file.
-  {
-    m_importGeomRow = geomBox->addNew<WContainerWidget>();
-    m_importGeomRow->addStyleClass( "McImportGeomRow" );
-    WPushButton *importBtn = m_importGeomRow->addNew<WPushButton>( WString::tr("mmr-import-geom-btn") );
-    importBtn->addStyleClass( "LinkBtn" );
-    importBtn->setToolTip( WString::tr("mmr-tt-import-geom") );
-    importBtn->clicked().connect( this, &MakeMcResponseForDrf::showImportGeometryDialog );
-    m_importGeomRow->hide();   //see updateImportGeometryLink
-  }
+  // The geometry can be taken from another detector file - e.g., for a detector with no recorded
+  //  shape, or to replace a guessed or mistyped one.
+  m_importGeomBtn = m_geometry->footerActions()->addNew<WPushButton>( WString::tr("mmr-import-geom-btn") );
+  m_importGeomBtn->addStyleClass( "LinkBtn McImportGeomBtn" );
+  m_importGeomBtn->setToolTip( WString::tr("mmr-tt-import-geom") );
+  m_importGeomBtn->clicked().connect( this, &MakeMcResponseForDrf::showImportGeometryDialog );
 
   //Characterization options - a label/input table, so the inputs line up with each other and with
   //  the geometry form above (see `DgiTable` in DetectorGeometryInput).
@@ -971,17 +968,9 @@ void MakeMcResponseForDrf::updateMethodRows()
 
 void MakeMcResponseForDrf::updateImportGeometryLink()
 {
-  if( m_importGeomRow && m_geometry )
-    m_importGeomRow->setHidden( (m_geometry->generationReady() && !m_alwaysOfferImport)
-                                || (selectedMethod() == Method::ImportedGrid) );
+  if( m_importGeomBtn )
+    m_importGeomBtn->setHidden( selectedMethod() == Method::ImportedGrid );
 }//updateImportGeometryLink()
-
-
-void MakeMcResponseForDrf::setImportGeometryAlwaysOffered( const bool always )
-{
-  m_alwaysOfferImport = always;
-  updateImportGeometryLink();
-}//setImportGeometryAlwaysOffered(...)
 
 
 void MakeMcResponseForDrf::setAutoBuildTransfer( const bool build )
@@ -1005,27 +994,57 @@ Wt::Signal<> &MakeMcResponseForDrf::geometryImported()
 
 void MakeMcResponseForDrf::showImportGeometryDialog()
 {
-  SimpleDialog *dialog = SimpleDialog::make<SimpleDialog>( WString::tr("mmr-import-geom-title"),
-                                                           WString::tr("mmr-import-geom-body") );
-  WFileUpload *upload = dialog->contents()->addNew<WFileUpload>();
-  upload->setInline( false );
-  upload->addStyleClass( "McImportGeomUpload" );
+  wApp->require( "InterSpec_resources/BatchGuiWidget.js" );
+
+  SimpleDialog *dialog = SimpleDialog::make<SimpleDialog>( WString::tr("mmr-import-geom-title") );
+  dialog->addStyleClass( "McImportGeomDialog" );
+
+  // The dialog body is the drop area (and click to browse).  Registered with setupOnDragEnterDom,
+  //  so while it shows, the app does not take a drop as a spectrum file (see InterSpec.js).
+  const bool isMobile = m_interspec && m_interspec->isMobile();
+  WContainerWidget *drop = dialog->contents()->addNew<WContainerWidget>();
+  drop->addStyleClass( "McImportGeomDrop" );
+  WText *dropTxt = drop->addNew<WText>( WString::tr( isMobile ? "mmr-import-geom-drop-mobile"
+                                                              : "mmr-import-geom-drop" ) );
+  dropTxt->addStyleClass( "McImportGeomDropTitle" );
+  dropTxt->setInline( false );
+  WText *formatsTxt = drop->addNew<WText>( WString::tr("mmr-import-geom-body") );
+  formatsTxt->addStyleClass( "McImportGeomDropSub" );
+  formatsTxt->setInline( false );
+
+  if( !m_importGeomUpload )
+  {
+    m_importGeomUpload = addChild( std::make_unique<FileDragUploadResource>() );
+    m_importGeomUpload->fileDrop().connect( this, &MakeMcResponseForDrf::handleImportGeometryUpload );
+  }
+
+  drop->doJavaScript( "BatchInputDropUploadSetup(" + drop->jsRef() + ", '" + m_importGeomUpload->url() + "');" );
+  drop->doJavaScript( "setupOnDragEnterDom(['" + drop->id() + "']);" );
+  const string unregister_js = "if(window.removeOnDragEnterDom)removeOnDragEnterDom(['" + drop->id() + "']);";
+  dialog->finished().connect( [unregister_js](){ wApp->doJavaScript( unregister_js ); } );
+
   dialog->addButton( WString::tr("Cancel"), WidgetUtils::ButtonRole::Dismiss );
 
-  upload->changed().connect( upload, &WFileUpload::upload );
-  upload->uploaded().connect( this, [this, dialog, upload](){
-    // Read before closing: the spooled file goes with the upload widget.
-    importGeometryFromUpload( upload->spoolFileName(), upload->clientFileName().toUTF8() );
-    dialog->accept();
-  } );
-  upload->fileTooLarge().connect( this, [dialog]( ::int64_t ){
-    dialog->accept();
-    passMessage( WString::tr("mmr-import-geom-too-large"), WarningWidget::WarningMsgHigh );
-  } );
+  m_importGeomDialog = dialog;
 }//showImportGeometryDialog()
 
 
-void MakeMcResponseForDrf::importGeometryFromUpload( const std::string &spool_file,
+void MakeMcResponseForDrf::handleImportGeometryUpload( const std::string &display_name,
+                                                       const std::string &spool_file )
+{
+  // A file without a geometry leaves the dialog up for another try.  Several files dropped at once
+  //  upload one after another; the first with a geometry is used, and the rest ignored.
+  if( m_importGeomDialog && importGeometryFromUpload( spool_file, display_name ) )
+  {
+    m_importGeomDialog->accept();   //deletes itself later in the event loop
+    m_importGeomDialog = nullptr;
+  }
+
+  m_importGeomUpload->clearSpooledFiles();  //read (or ignored) already
+}//handleImportGeometryUpload(...)
+
+
+bool MakeMcResponseForDrf::importGeometryFromUpload( const std::string &spool_file,
                                                      const std::string &display_name )
 {
   shared_ptr<const ceelo::GeometryDescriptor> geom;
@@ -1039,7 +1058,7 @@ void MakeMcResponseForDrf::importGeometryFromUpload( const std::string &spool_fi
   {
     passMessage( WString::tr("mmr-import-geom-error").arg( Wt::Utils::htmlEncode(display_name) )
                    .arg( Wt::Utils::htmlEncode( string(e.what()) ) ), WarningWidget::WarningMsgHigh );
-    return;
+    return false;
   }//try / catch
 
   if( !geom )
@@ -1050,7 +1069,7 @@ void MakeMcResponseForDrf::importGeometryFromUpload( const std::string &spool_fi
       msg = WString::tr("mmr-import-geom-none-why").arg( Wt::Utils::htmlEncode(display_name) )
                                                     .arg( Wt::Utils::htmlEncode(parse_notes.front()) );
     passMessage( msg, WarningWidget::WarningMsgHigh );
-    return;
+    return false;
   }//if( !geom )
 
   string note = "Geometry imported from " + display_name;
@@ -1062,6 +1081,7 @@ void MakeMcResponseForDrf::importGeometryFromUpload( const std::string &spool_fi
   //  this as one undo step.
   setGeometryFromDescriptor( *geom, { note } );
   m_geometryImported.emit();
+  return true;
 }//importGeometryFromUpload(...)
 
 
@@ -1120,7 +1140,6 @@ void MakeMcResponseForDrf::handleGeometryChanged()
   }
 
   m_generate->setEnabled( m_geometry->generationReady() );
-  updateImportGeometryLink();
   updateAnchorInfo();
   updateGroundingInfo();
   updateEstimate();

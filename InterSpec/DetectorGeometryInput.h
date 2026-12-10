@@ -134,6 +134,10 @@ public:
   /** The crystal diameter (PhysicalUnits) currently entered, or 0 if blank/invalid or a box. */
   double enteredDiameter() const;
 
+  /** Where an owner puts its links for the form (e.g. "Import geometry from file..."): at the
+   right of the first import note, or on a line of their own when there are none. */
+  Wt::WContainerWidget *footerActions();
+
   /** Compact presentation: the fillet, bore and dead-layer rows start hidden behind a
    "More geometry..." link, so a user who only knows the basics is not faced with them. */
   void setCompact( const bool compact );
@@ -267,6 +271,9 @@ protected:
 
   /** Import notes rendered beneath the form; empty/hidden when there are none. */
   Wt::WText *m_importNotes;
+
+  /** Beside #m_importNotes; see #footerActions. */
+  Wt::WContainerWidget *m_footerActions;
 
   /** The live side-elevation drawing of the geometry, beside the controls (below them when the
    form is narrow; hidden on phones).  Follows every edit - see #updateFromForm. */

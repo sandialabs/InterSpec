@@ -50,10 +50,13 @@
 #include "SpecUtils/Filesystem.h"
 #include "SpecUtils/StringAlgo.h"
 
+#include "io/DetectorResponse.h"
+
 #include "InterSpec/DrfChart.h"
 #include "InterSpec/DrfAppearance.h"
 #include "InterSpec/DrfLibraryWidgets.h"
 #include "InterSpec/DetectorPeakResponse.h"
+#include "InterSpec/DetectorGeometryDiagram.h"
 
 using namespace std;
 using namespace Wt;
@@ -403,6 +406,17 @@ std::string iconHtml( const Summary *summary, const double height_px, const doub
   return "<span class=\"DrfIcon DrfIconGeneric\"></span>";
 }//iconHtml(...)
 }//namespace DrfLibraryText
+
+
+namespace DrfSeg
+{
+  Wt::WPushButton *addButton( Wt::WContainerWidget *seg, const Wt::WString &label )
+  {
+    WPushButton * const btn = seg->addNew<WPushButton>( label );
+    btn->setAttributeValue( "data-label", label );
+    return btn;
+  }
+}//namespace DrfSeg
 
 
 // ---------------------------------------------------------------------------------------------
@@ -764,7 +778,7 @@ DrfPreviewPanel::DrfPreviewPanel( const Context context )
     m_details(),
     m_drf(),
     m_reference(),
-    m_chartShowsFwhm( false ),
+    m_chartView( ChartView::Efficiency ),
     m_content( nullptr ),
     m_empty( nullptr ),
     m_emptyTitle( nullptr ),
@@ -780,6 +794,8 @@ DrfPreviewPanel::DrfPreviewPanel( const Context context )
     m_lineageEnd( nullptr ),
     m_effBtn( nullptr ),
     m_fwhmBtn( nullptr ),
+    m_geomBtn( nullptr ),
+    m_plotArea( nullptr ),
     m_chartHolder( nullptr ),
     m_chart( nullptr ),
     m_chartMsg( nullptr ),
@@ -788,6 +804,9 @@ DrfPreviewPanel::DrfPreviewPanel( const Context context )
     m_legendDashed( nullptr ),
     m_legendSolidTxt( nullptr ),
     m_legendDashedTxt( nullptr ),
+    m_geomHolder( nullptr ),
+    m_geomDiagram( nullptr ),
+    m_drawnGeometry(),
     m_caps( nullptr ),
     m_where( nullptr ),
     m_actions( nullptr ),
@@ -847,17 +866,22 @@ DrfPreviewPanel::DrfPreviewPanel( const Context context )
   m_warning->setInline( false );
   m_warning->hide();
 
-  // Efficiency / FWHM segmented control
+  // Efficiency / FWHM / Geometry segmented control
   WContainerWidget *seg = m_content->addNew<WContainerWidget>();
   seg->addStyleClass( "DrfSeg" );
   seg->setAttributeValue( "role", "group" );
   seg->setAttributeValue( "aria-label", WString::tr("dsl-chart-shows") );
-  m_effBtn = seg->addNew<WPushButton>( WString::tr("dsl-chart-eff") );
-  m_fwhmBtn = seg->addNew<WPushButton>( WString::tr("dsl-chart-fwhm") );
-  m_effBtn->clicked().connect( [this](){ setChartShowsFwhm( false ); } );
-  m_fwhmBtn->clicked().connect( [this](){ setChartShowsFwhm( true ); } );
+  m_effBtn = DrfSeg::addButton( seg, WString::tr("dsl-chart-eff") );
+  m_fwhmBtn = DrfSeg::addButton( seg, WString::tr("dsl-chart-fwhm") );
+  m_geomBtn = DrfSeg::addButton( seg, WString::tr("dsl-chart-geom") );
+  m_effBtn->clicked().connect( [this](){ setChartView( ChartView::Efficiency ); } );
+  m_fwhmBtn->clicked().connect( [this](){ setChartView( ChartView::Fwhm ); } );
+  m_geomBtn->clicked().connect( [this](){ setChartView( ChartView::Geometry ); } );
 
-  m_chartHolder = m_content->addNew<WContainerWidget>();
+  m_plotArea = m_content->addNew<WContainerWidget>();
+  m_plotArea->addStyleClass( "DrfPvPlot" );
+
+  m_chartHolder = m_plotArea->addNew<WContainerWidget>();
   m_chartHolder->addStyleClass( "DrfPvChart" );
   m_chart = m_chartHolder->addNew<DrfChart>();
   m_chart->setShowFwhm( false );
@@ -865,7 +889,7 @@ DrfPreviewPanel::DrfPreviewPanel( const Context context )
   m_chartMsg->addStyleClass( "DrfPvChartMsg" );
   m_chartMsg->hide();
 
-  m_legend = m_content->addNew<WContainerWidget>();
+  m_legend = m_plotArea->addNew<WContainerWidget>();
   m_legend->addStyleClass( "DrfPvLegend" );
   WContainerWidget * const legend = m_legend;
   m_legendSolid = legend->addNew<WContainerWidget>();
@@ -874,6 +898,15 @@ DrfPreviewPanel::DrfPreviewPanel( const Context context )
   m_legendDashed = legend->addNew<WContainerWidget>();
   m_legendDashed->addNew<WContainerWidget>()->addStyleClass( "DrfPvSwatch Dashed" );
   m_legendDashedTxt = m_legendDashed->addNew<WText>( "", TextFormat::Plain );
+
+  // Laid over the chart and legend (which stay in place, just not visible), so switching to the
+  //  drawing changes nothing else on the panel.  Its own element, because the drawing sizes itself
+  //  from its parent's room.
+  m_geomHolder = m_plotArea->addNew<WContainerWidget>();
+  m_geomHolder->addStyleClass( "DrfPvGeom" );
+  m_geomDiagram = m_geomHolder->addNew<DetectorGeometryDiagram>();
+  m_geomDiagram->setFitOrientation( true );
+  m_geomHolder->hide();
 
   WContainerWidget *caps = m_content->addNew<WContainerWidget>();
   caps->addStyleClass( "DrfPvCaps" );
@@ -924,7 +957,7 @@ DrfPreviewPanel::DrfPreviewPanel( const Context context )
   m_useNoneBtn->clicked().connect( [this](){ m_useNoneRequested.emit(); } );
   m_useNoneBtn->hide();
 
-  setChartShowsFwhm( false );
+  updateView();
   showNothing();
 }//DrfPreviewPanel constructor
 
@@ -1115,16 +1148,68 @@ Wt::Signal<> &DrfPreviewPanel::useNoneRequested()
 }
 
 
-void DrfPreviewPanel::setChartShowsFwhm( const bool fwhm )
+void DrfPreviewPanel::setChartView( const ChartView view )
 {
-  m_chartShowsFwhm = fwhm;
-  set_pressed( m_effBtn, !fwhm );
-  set_pressed( m_fwhmBtn, fwhm );
-  m_chart->setShowFwhm( fwhm );
-  m_chart->setShowEfficiency( !fwhm );
-  m_legend->toggleStyleClass( "Fwhm", fwhm );  //the swatches take the FWHM curve's colour
+  m_chartView = view;
+  updateView();
   updateLegendAndMessage();
-}//setChartShowsFwhm(...)
+}//setChartView(...)
+
+
+DrfPreviewPanel::ChartView DrfPreviewPanel::shownView() const
+{
+  if( (m_chartView == ChartView::Geometry) && !drawableGeometry() )
+    return ChartView::Efficiency;
+  return m_chartView;
+}//shownView()
+
+
+std::shared_ptr<const ceelo::GeometryDescriptor> DrfPreviewPanel::drawableGeometry() const
+{
+  // Not a Flat Disk detector's switched-off geometry; and for an imported efficiency grid, the
+  //  user's (possibly edited) geometry - both as the Modify dialog's geometry form has it.
+  if( !m_drf || !m_drf->geometry() )
+    return nullptr;
+
+  const shared_ptr<const ceelo::GeometryDescriptor> geom = m_drf->monteCarloGeometry();
+  return (geom && geom->problems().empty()) ? geom : nullptr;
+}//drawableGeometry()
+
+
+void DrfPreviewPanel::updateView()
+{
+  const shared_ptr<const ceelo::GeometryDescriptor> geom = drawableGeometry();
+  const ChartView view = shownView();
+  const bool fwhm = (view == ChartView::Fwhm);
+  const bool geometry = (view == ChartView::Geometry);
+
+  m_geomBtn->setHidden( !geom );
+  set_pressed( m_effBtn, (view == ChartView::Efficiency) );
+  set_pressed( m_fwhmBtn, fwhm );
+  set_pressed( m_geomBtn, geometry );
+
+  if( !geometry )
+  {
+    m_chart->setShowFwhm( fwhm );
+    m_chart->setShowEfficiency( !fwhm );
+    m_legend->toggleStyleClass( "Fwhm", fwhm );  //the swatches take the FWHM curve's colour
+  }
+
+  // The chart and legend keep their room while covered, so the panel does not change height.
+  m_plotArea->toggleStyleClass( "Geometry", geometry );
+  m_geomHolder->setHidden( !geometry );
+
+  // Only sent while shown, and only for a geometry not already drawn.  Not held while hidden: it
+  //  can alias a whole CeeLo response, which should go with the detector that has it.
+  if( !geometry )
+  {
+    m_drawnGeometry.reset();
+  }else if( geom != m_drawnGeometry )
+  {
+    m_drawnGeometry = geom;
+    m_geomDiagram->setGeometry( *geom );
+  }
+}//updateView()
 
 
 void DrfPreviewPanel::updateChart()
@@ -1140,6 +1225,7 @@ void DrfPreviewPanel::updateChart()
   m_qrBtn->setDisabled( !have_drf || !m_drf->isValid() );
   m_customizeBtn->setDisabled( !have_drf );
 
+  updateView();
   updateLegendAndMessage();
 }//updateChart()
 
@@ -1155,10 +1241,11 @@ void DrfPreviewPanel::updateLegendAndMessage()
   if( show_reference )
     m_legendDashedTxt->setText( WString::tr("dsl-legend-dashed").arg( m_reference->name() ) );
 
+  const ChartView view = shownView();
   WString msg;
-  if( !m_chartShowsFwhm && !m_summary->hasEfficiency )
+  if( (view == ChartView::Efficiency) && !m_summary->hasEfficiency )
     msg = WString::tr( "dsl-chart-no-eff" );
-  else if( m_chartShowsFwhm && !m_summary->hasFwhm )
+  else if( (view == ChartView::Fwhm) && !m_summary->hasFwhm )
     msg = WString::tr( "dsl-chart-no-fwhm" );
 
   m_chartMsg->setText( msg );

@@ -206,6 +206,7 @@ DetectorGeometryDiagram::DetectorGeometryDiagram()
   : WContainerWidget(),
     m_geometryJson(),
     m_stale( false ),
+    m_fitOrientation( false ),
     m_jsDefined( false )
 {
   addStyleClass( "DetectorGeometryDiagram" );
@@ -239,13 +240,15 @@ void DetectorGeometryDiagram::defineJavaScript()
   // minPx: the thinnest a layer may draw, so a 10-um window is still a visible line.
   // minRoomPx / minRoomHeightPx: below this much room in the row it shares, the drawing hides
   //   itself rather than being squeezed, pushed underneath, or drawn as a sliver.
+  // fitOrientation: see setFitOrientation.
   //
   // Guarded: `jsRef()` is a getElementById, which is null while this widget is only a stub on a tab
   //  that has not been shown.  Wt re-applies JavaScript members when the real element replaces the
   //  stub, so the object gets built then instead.
   setJavaScriptMember( "xs", "(function(){const e=" + jsRef()
                              + ";return e ? new DetectorGeometryDiagram(e,"
-                               " {minPx: 2, minRoomPx: 80, minRoomHeightPx: 120}) : null;})()" );
+                               " {minPx: 2, minRoomPx: 80, minRoomHeightPx: 120, fitOrientation: "
+                             + string( m_fitOrientation ? "true" : "false" ) + "}) : null;})()" );
 
   setJavaScriptMember( "resizeObserver",
     "new ResizeObserver(entries => {"
@@ -287,6 +290,15 @@ void DetectorGeometryDiagram::setGeometry( const ceelo::GeometryDescriptor &gd )
   doXsJs( "setData(" + m_geometryJson + ")" );
   setStale( false );
 }//setGeometry(...)
+
+
+void DetectorGeometryDiagram::setFitOrientation( const bool fit )
+{
+  if( fit == m_fitOrientation )
+    return;
+  m_fitOrientation = fit;
+  doXsJs( string("setFitOrientation(") + (fit ? "true" : "false") + ")" );
+}//setFitOrientation(...)
 
 
 void DetectorGeometryDiagram::setStale( const bool stale )

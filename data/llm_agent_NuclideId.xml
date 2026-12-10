@@ -67,6 +67,8 @@ If you have identified multiple sources that you will want to add peaks for, it 
 
 **Reporting a class rather than a specific nuclide:** When several nuclides fit the elevated peaks equally well and cannot be distinguished at this resolution, report the *class* as the primary finding - e.g. "positron (β+) emitter", "pure-beta / bremsstrahlung emitter", "Plutonium", or "Uranium" - and list the specific candidates as possibilities, rather than either forcing one definitive nuclide or withholding an identification entirely.
 
+**Committing to the most likely source:** When the evidence favors one candidate but cannot strictly exclude others, report that candidate as the identification ("most likely X"), with a confidence level and the less likely alternatives as caveats. Do not answer "possible", "compatible with", or "not confirmed" in place of an identification. Weigh how common each candidate is in the measurement's context, not only whether its energy matches: for a medical patient, a lone ~140 keV peak is most likely Tc-99m (>80% of nuclear-medicine scans), even though Ce-141 (145.4 keV) and Re-186 (137.2 keV) are also medical nuclides. A centroid a few keV from the reference line on a scintillator (NaI, LaBr3, CZT) is usual calibration drift, not evidence for a different nuclide; check the calibration with other peaks before preferring a candidate on centroid alone. Reserve "cannot be determined" for when the tool results genuinely do not favor any candidate.
+
 Relevant detector specific information:
 - The Ortec Detective line of detectors have gold contact, so you may see Au fluorescent x-rays around 68 and possible 78 keV - please consider this for these detectors, instead 
 - Some HPGe detectors may have Tungsten collimators, resulting in an x-ray around 59 keV, and possible 67 keV.
@@ -487,6 +489,7 @@ Once all sources are verified to make sense together and wont be improved, trans
             <Tool>get_peaks</Tool>
           </SuggestedTools>
           <PromptGuidance>Summarize all findings:
+* Start with a direct answer to the question you were asked: Yes/No for "is X present" or "can you confirm X", the chosen option for a multiple-choice or "which one" question, otherwise the most likely source. Then give the confidence and caveats.
 * List all identified sources (ultimate parents) with confidence levels.
 * List any peaks that remain unidentified and explain why they could not be resolved (do not add them to analysis state with "Unknown" source).
 * Note any non-peak signatures detected: neutron excess, neutron reaction indicators, alpha-Be features, HPGe ski-slope, beta continuum elevation, Doppler-broadened features, etc.

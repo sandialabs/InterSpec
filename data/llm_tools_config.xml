@@ -3524,7 +3524,7 @@ Output notes:
   </Tool>
 
   <Tool name="drf_save">
-    <Description>Save the detector efficiency function (DRF) of the DRF workspace, from its current fit (made again first, with the last fit's options, if something changed since). Writes any of: n42_path, an N42 file that is the complete record of the characterization - every calibration spectrum with its peaks, each source as it was given (as standard N42 RadItemInformation and RadItemState elements), the backgrounds, and the DRF - which drf_workspace_load, and InterSpec's Make Detector Response tool, open to carry on or check the work; drf_xml_path, the DRF as InterSpec's XML, which load_detector_efficiency_function and the Detector Response Select tool read; csv_path, a CSV summary of the fit and its data points. An existing file is not replaced unless overwrite is true. add_to_library keeps the DRF with the user's stored ones, and make_active makes it the session's DRF. Give the DRF a name that identifies the detector, and a description that says how it was made (sources, distances, who or what supplied the geometry). A part that cannot be made writes nothing; one that fails to write is reported, and those already written stay.</Description>
+    <Description>Save the detector efficiency function (DRF) of the DRF workspace, from its current fit (made again first, with the last fit's options, if something changed since). Writes any of: n42_path, an N42 file that is the complete record of the characterization - every calibration spectrum with its peaks, each source as it was given (as standard N42 RadItemInformation and RadItemState elements), the backgrounds, and the DRF - which drf_workspace_load, and InterSpec's Make Detector Response tool, open to carry on or check the work; drf_xml_path, the DRF as InterSpec's XML, which load_detector_efficiency_function and the Detector Response Select tool read; csv_path, a CSV summary of the fit and its data points. Each file must have its kind's extension (.n42 or .xml for n42_path, .xml for drf_xml_path, .csv for csv_path). An existing file is not replaced unless overwrite is true, and then only if it is a file of the same kind that InterSpec wrote. add_to_library keeps the DRF with the user's stored ones, and make_active makes it the session's DRF. Give the DRF a name that identifies the detector, and a description that says how it was made (sources, distances, who or what supplied the geometry). A part that cannot be made writes nothing; one that fails to write is reported, and those already written stay.</Description>
     <ParametersSchema>{
       "type": "object",
       "properties": {
@@ -3550,7 +3550,7 @@ Output notes:
         },
         "overwrite": {
           "type": "boolean",
-          "description": "Optional: true to replace files that already exist. Default false."
+          "description": "Optional: true to replace files that already exist - only ones of the same kind that InterSpec wrote are replaced. Default false."
         },
         "add_to_library": {
           "type": "boolean",

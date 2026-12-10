@@ -124,7 +124,7 @@ function BatchInputDropUploadSetup( target, uploadURL, multiple )
         window._IS.BatchUploadTimer = coverTimer;
       };
 
-      function errfcn(){
+      function errfcn( xhr ){
         removeUploading();
         alert( "Error uploading file:" + "\n\t" + xhr.statusText + "\n\tResponse code " + xhr.status + "\n\t" + xhr.responseText );
       }
@@ -228,11 +228,11 @@ function BatchInputDropUploadSetup( target, uploadURL, multiple )
           }//if( have full path on Electron or macOS build )
         }//if( file.name && (file.name.length > 3) )
 
-        xhr.onerror = errfcn;
+        xhr.onerror = function(){ errfcn( xhr ); };
         xhr.onload = function(){
           //console.log( 'xhr.readyState=' + xhr.readyState + ', xhr.status=' + xhr.status );
           if( (xhr.readyState === 4) && (xhr.status !== 200) )
-            errfcn();
+            errfcn( xhr );
 
           if( xhr.readyState === 4 )
             uploadNextFile();

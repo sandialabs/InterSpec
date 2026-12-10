@@ -1135,10 +1135,11 @@ namespace
 
 bool DetectorPeakResponse::hasContentNewerThanV1014() const
 {
-  // Exactly what the v1.0.14 hash did not cover (#legacyHashValue).
+  // Exactly what the v1.0.14 hash did not cover (#legacyHashValue), and v1.0.14 could not store.
+  //  (#m_resolutionUncerts is not here: v1.0.14 stored and imported them, without hashing them, so
+  //  detectors with them must keep their v1.0.14 hash.)
   const std::shared_ptr<const DetectorEfficiencyUncert> eff_uncert = m_efficiency->uncertainty();
-  return (!m_resolutionUncerts.empty() && (m_resolutionUncerts.size() == m_resolutionCoeffs.size()))
-         || (eff_uncert && !eff_uncert->isEmpty())
+  return (eff_uncert && !eff_uncert->isEmpty())
          || m_totalEfficiency
          || (m_measuredPoints && !m_measuredPoints->empty())
          || m_ceeloResponse

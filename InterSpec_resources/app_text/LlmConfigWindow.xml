@@ -73,6 +73,7 @@
   <message id="lcw-fetch-none">No models returned by the endpoint.</message>
   <message id="lcw-fetch-http-error">Fetch failed (HTTP {1}). Enter models manually below.</message>
   <message id="lcw-fetch-network-error">Could not reach the endpoint (network/CORS). Enter models manually below.</message>
+  <message id="lcw-fetch-native-error">Could not reach the endpoint: {1}. Enter models manually below.</message>
   <message id="lcw-fetch-parse-error">Could not parse the model list returned by the endpoint.</message>
   <message id="lcw-fetch-need-endpoint">Set an API endpoint first.</message>
 

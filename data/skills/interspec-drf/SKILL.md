@@ -175,8 +175,9 @@ points - doublets, x-rays, weak lines - before trusting the DRF there.
 Give the DRF a `name` that identifies the detector and a `description` of how it was made. Write
 the `n42_path` (the complete record: spectra, peaks, sources as given, the DRF - it reloads with
 `drf_workspace_load`, and opens in InterSpec's Make Detector Response tool), and as wanted the
-`drf_xml_path` (what `load_detector_efficiency_function` reads) and `csv_path`. Files are not
-overwritten unless `overwrite: true`. `make_active` uses the DRF in this session;
+`drf_xml_path` (what `load_detector_efficiency_function` reads) and `csv_path`. Each must have
+its kind's extension (`.n42`/`.xml`, `.xml`, `.csv`). Files are not overwritten unless
+`overwrite: true`, and then only files of the same kind that InterSpec wrote. `make_active` uses the DRF in this session;
 `add_to_library` keeps it with the user's stored ones - do either only if asked.
 
 After `drf_workspace_load`, `drf_fit` keeps the file's fit options (the load result's

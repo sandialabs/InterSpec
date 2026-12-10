@@ -43,6 +43,14 @@
 
 class InterSpec;
 
+#if( USE_NATIVE_HTTP_CLIENT )
+namespace NativeHttp
+{
+  class Call;
+}
+
+#endif
+
 namespace Wt
 {
   class WText;
@@ -156,10 +164,15 @@ private:
   LlmConfig::LlmApi::HttpBackend resolvedTransport( size_t providerIndex ) const;
 #endif
 
-  // "Fetch models" browser-fetch + JSignal round-trip
+  // "Fetch models": a browser fetch + JSignal round-trip, or for a "CORS fix" provider, a native
+  //  request; both end in handleFetchModelsResult().
   void installFetchJs();
   void requestFetchModels( size_t providerIndex );
   void onFetchModelsResult( std::string payload );
+  /** Shared handling of a models-listing response; `errorMsg`, if non-empty, replaces the generic
+   network-error message for a failed request. */
+  void handleFetchModelsResult( int reqId, bool ok, int status, const std::string &body,
+                                const Wt::WString &errorMsg );
   /** Derive the provider's models-listing URL (".../models") from its chat endpoint. */
   static std::string deriveModelsUrl( const std::string &chatEndpoint );
 
@@ -237,6 +250,12 @@ private:
   std::unique_ptr< Wt::JSignal<std::string> > m_fetchModelsResult;
   bool m_fetchJsInstalled;
   int m_nextFetchReqId;
+
+#if( USE_NATIVE_HTTP_CLIENT )
+  /** In-flight native "Fetch models" requests, by request id; destroying one (e.g., with this
+   window) cancels it without a callback. */
+  std::map<int,std::unique_ptr<NativeHttp::Call>> m_nativeFetchCalls;
+#endif
 };//class LlmConfigWindow
 
 #endif // USE_LLM_INTERFACE
