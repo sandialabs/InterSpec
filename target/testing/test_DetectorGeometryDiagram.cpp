@@ -355,6 +355,34 @@ BOOST_AUTO_TEST_CASE( box_crystal )
 }//box_crystal
 
 
+/** A box with a dead layer: the side thickness comes off all four side faces, the front off the face. */
+BOOST_AUTO_TEST_CASE( box_crystal_dead_layer )
+{
+  ceelo::GeometryDescriptor gd = czt_box();
+  gd.dead_layer = ceelo::DeadLayerConfig{ 0.1, 0.05, 0.0 };
+  BOOST_REQUIRE( gd.problems().empty() );
+
+  const Model model = DetectorGeometryDiagram::buildModel( gd );
+  const Region *crystal = find_region( model, "crystal" );
+  const Region *dead = find_region( model, "dead" );
+  BOOST_REQUIRE( crystal && dead );
+
+  for( const Region &r : model.regions )
+    check_profile( r );
+
+  const double v_solid = 4.0*0.5*0.75*1.0;
+  const double v_active = 4.0*(0.5 - 0.05)*(0.75 - 0.05)*(1.0 - 0.1);
+  BOOST_CHECK_CLOSE( crystal->volume_cm3, v_active, 1e-9 );
+  BOOST_CHECK_CLOSE( dead->volume_cm3, v_solid - v_active, 1e-9 );
+
+  // The active section is inset by the dead layer; the dead shell reaches the crystal's outside.
+  BOOST_CHECK_CLOSE( crystal->profile.front().z, 0.1, 1e-9 );
+  BOOST_CHECK_CLOSE( crystal->profile.back().rmax, 0.45, 1e-9 );
+  BOOST_CHECK_CLOSE( dead->profile.front().z, 0.0, 1e-9 );
+  BOOST_CHECK_CLOSE( dead->profile.back().rmax, 0.5, 1e-9 );
+}//box_crystal_dead_layer
+
+
 /** A flat-bottomed bore and a back dead layer - the branches the coax fixture does not reach, and
  where the share of the bore that falls inside the active crystal is not simply its depth.
  */

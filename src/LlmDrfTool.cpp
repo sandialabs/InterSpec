@@ -1745,7 +1745,7 @@ nlohmann::json set_detector_geometry( const nlohmann::json &params, InterSpec *i
         state.boreRounded = false;
       }
       if( box )
-        state.bulletRadius = state.deadFront = state.deadSide = "";
+        state.bulletRadius = "";
     }//if( the shape was changed )
 
     const string crystal = string_param( params, "crystal_material" );
@@ -1792,7 +1792,7 @@ nlohmann::json set_detector_geometry( const nlohmann::json &params, InterSpec *i
       take( params, "width", "width", state.dim1 );
       take( params, "height", "height", state.dim2 );
       take( params, "length", "length", state.dim3 );
-      for( const char * const key : { "diameter", "front_edge_radius", "bore", "dead_layer" } )
+      for( const char * const key : { "diameter", "front_edge_radius", "bore" } )
       {
         if( has( params, key ) )
           throw runtime_error( "'" + string(key) + "' does not apply to a box-shaped crystal." );
@@ -1808,7 +1808,7 @@ nlohmann::json set_detector_geometry( const nlohmann::json &params, InterSpec *i
       }
       take( params, "front_edge_radius", "front_edge_radius", state.bulletRadius );
 
-      // Of the bore, dead layer, and collimator, what is given replaces that part of what the seed
+      // Of the bore and collimator (and the dead layer, below), what is given replaces that part of what the seed
       //  has; an empty object says there is none.
       if( const json * const bore = find( params, "bore" ) )
       {
@@ -1835,25 +1835,26 @@ nlohmann::json set_detector_geometry( const nlohmann::json &params, InterSpec *i
           }
         }//if( no bore ) / else
       }//if( bore )
-
-      if( const json * const dead = find( params, "dead_layer" ) )
-      {
-        if( !dead->is_object() )
-          throw runtime_error( "'dead_layer' must be an object with 'front' and/or 'side'." );
-        check_fields( *dead, { "front", "side" }, "dead_layer" );
-
-        if( dead->empty() )
-        {
-          state.deadFront = state.deadSide = "";
-          given.insert( "dead_layer.front" );
-          given.insert( "dead_layer.side" );
-        }else
-        {
-          take( *dead, "front", "dead_layer.front", state.deadFront );
-          take( *dead, "side", "dead_layer.side", state.deadSide );
-        }
-      }//if( dead_layer )
     }//if( box ) / else
+
+    // The dead layer applies to every shape (for a box, 'side' is on all four side faces).
+    if( const json * const dead = find( params, "dead_layer" ) )
+    {
+      if( !dead->is_object() )
+        throw runtime_error( "'dead_layer' must be an object with 'front' and/or 'side'." );
+      check_fields( *dead, { "front", "side" }, "dead_layer" );
+
+      if( dead->empty() )
+      {
+        state.deadFront = state.deadSide = "";
+        given.insert( "dead_layer.front" );
+        given.insert( "dead_layer.side" );
+      }else
+      {
+        take( *dead, "front", "dead_layer.front", state.deadFront );
+        take( *dead, "side", "dead_layer.side", state.deadSide );
+      }
+    }//if( dead_layer )
 
     if( const json * const layers = find( params, "layers" ) )
     {
@@ -1977,11 +1978,11 @@ nlohmann::json set_detector_geometry( const nlohmann::json &params, InterSpec *i
         if( has_bore )
           add_field( "bore.rounded_tip", state.boreRounded ? "true" : "false", origin_of( "bore.rounded_tip", true ) );
       }
-      add_field( "dead_layer.front", state.deadFront.empty() ? "none" : state.deadFront,
-                 origin_of( "dead_layer.front", !state.deadFront.empty() ) );
-      add_field( "dead_layer.side", state.deadSide.empty() ? "none" : state.deadSide,
-                 origin_of( "dead_layer.side", !state.deadSide.empty() ) );
     }//if( box ) / else
+    add_field( "dead_layer.front", state.deadFront.empty() ? "none" : state.deadFront,
+               origin_of( "dead_layer.front", !state.deadFront.empty() ) );
+    add_field( "dead_layer.side", state.deadSide.empty() ? "none" : state.deadSide,
+               origin_of( "dead_layer.side", !state.deadSide.empty() ) );
 
     if( state.layers.empty() )
     {

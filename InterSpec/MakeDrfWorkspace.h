@@ -185,6 +185,14 @@ public:
 
     std::vector<SourceSpec> sources;
 
+    /** Sources a characterization file records for the spectrum, but that its fit did not use:
+     none of their peaks were used, while other sources' were (Make Detector Response hides such a
+     source - e.g. the default one it made for an impurity peaks were assigned to - and only fits
+     with the sources of used peaks).  Not part of any fit here either - their lines would add to
+     the other sources' peaks - but written back with the entry (see #calFileInput), as Make
+     Detector Response does.  A source of #sources, set later, replaces the one of its nuclide. */
+    std::vector<MakeDrfCalc::CalFileSource> heldSources;
+
     /** How the peaks were fit (the detector type, and peak shape preferences); recorded on the DRF. */
     std::shared_ptr<const PeakFitDetPrefs> peakFitPrefs;
 

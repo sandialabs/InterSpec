@@ -60,7 +60,8 @@ struct DetectorGeometryState
   std::string dim1, dim2, dim3;
 
   /** Front edge fillet radius, bore diameter and depth, and front and side dead layer thicknesses;
-   each blank for none.  None apply to a rectangular crystal, and the bore only to a coaxial one. */
+   each blank for none.  The fillet and bore do not apply to a rectangular crystal, and the bore only
+   to a coaxial one; the dead layer applies to every shape (for a box, side is on all four side faces). */
   std::string bulletRadius, boreDiam, boreDepth, deadFront, deadSide;
   bool boreRounded = false;
 

@@ -247,7 +247,7 @@ protected:
   Wt::WTableRow *m_boreRow;   //shown only for coaxial
   Wt::WLabel *m_deadLabel;
   Wt::WLineEdit *m_deadFront, *m_deadSide;
-  Wt::WTableRow *m_deadRow;   //hidden for boxes
+  Wt::WTableRow *m_deadRow;   //every shape (behind "More geometry" when compact)
 
   Wt::WTable *m_layersTable;
   std::vector<LayerRow> m_layers;

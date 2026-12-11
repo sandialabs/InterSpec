@@ -378,10 +378,9 @@ BOOST_AUTO_TEST_CASE( box )
 {
   DetectorGeometryState state = box_state();
 
-  // Nothing of a cylinder applies to a box, whatever was left in those inputs
+  // The fillet and bore do not apply to a box, whatever was left in those inputs
   state.bulletRadius = "not a distance";
   state.boreDiam = "1 cm";
-  state.deadFront = "junk";
 
   const ceelo::GeometryDescriptor gd = DetectorGeometryCalc::toDescriptor( state );
   BOOST_CHECK( gd.problems().empty() );
@@ -398,6 +397,26 @@ BOOST_AUTO_TEST_CASE( box )
   BOOST_CHECK( !gd.dead_layer );
   BOOST_CHECK_EQUAL( gd.bullet_radius_cm, 0.0 );
   BOOST_CHECK( gd.layers.empty() );
+
+  // But a dead layer does: the side thickness is on all four side faces
+  state.deadFront = "0.5 mm";
+  state.deadSide = "1 mm";
+  const ceelo::GeometryDescriptor dead_gd = DetectorGeometryCalc::toDescriptor( state );
+  BOOST_CHECK( dead_gd.problems().empty() );
+  BOOST_REQUIRE( dead_gd.dead_layer );
+  BOOST_CHECK_CLOSE( dead_gd.dead_layer->front, 0.05, 1.0E-9 );
+  BOOST_CHECK_CLOSE( dead_gd.dead_layer->side, 0.1, 1.0E-9 );
+
+  // And round-trips back into the form
+  const DetectorGeometryState back = DetectorGeometryCalc::fromDescriptor( dead_gd );
+  BOOST_CHECK( !back.deadFront.empty() && !back.deadSide.empty() );
+  BOOST_CHECK( DetectorGeometryCalc::toDescriptor( back ).dead_layer );
+
+  // A side layer using up the narrower half-width (1 cm) points at the side input, not the front
+  state.deadSide = "1 cm";
+  const StateError e = error_of( state );
+  BOOST_CHECK( e.field == Field::DeadSide );
+  BOOST_CHECK_EQUAL( e.msgId, "dgi-err-dead-thick" );
 }//BOOST_AUTO_TEST_CASE( box )
 
 

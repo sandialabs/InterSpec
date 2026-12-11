@@ -687,6 +687,14 @@ bool MakeDrfWorkspace::setSources( const int id, std::vector<SourceSpec> sources
     if( e.id == id )
     {
       e.sources = std::move( sources );
+
+      // A source now given for a nuclide replaces the one the file recorded, but the fit did not use
+      std::vector<MakeDrfCalc::CalFileSource> &held = e.heldSources;
+      held.erase( std::remove_if( begin(held), end(held), [&e]( const MakeDrfCalc::CalFileSource &h ){
+          return std::any_of( begin(e.sources), end(e.sources),
+                              [&h]( const SourceSpec &s ){ return s.nuclide == h.spec.nuclide; } );
+        } ), end(held) );
+
       m_fit.reset();
       return true;
     }
@@ -1707,6 +1715,16 @@ MakeDrfCalc::CalFileInput MakeDrfWorkspace::calFileInput( std::shared_ptr<Detect
       sample.sources.push_back( std::move(source) );
     }//for( loop over the entry's sources )
 
+    // The sources the file recorded but the fit did not use, as they were (no remark: other
+    //  programs would take one as a source of the spectrum)
+    for( const MakeDrfCalc::CalFileSource &held : entry.heldSources )
+    {
+      const bool replaced = std::any_of( begin(entry.sources), end(entry.sources),
+                    [&held]( const SourceSpec &s ){ return s.nuclide == held.spec.nuclide; } );
+      if( !replaced )
+        sample.sources.push_back( held );
+    }
+
     input.samples.push_back( std::move(sample) );
   }//for( loop over entries )
 
@@ -1852,15 +1870,34 @@ std::vector<std::string> MakeDrfWorkspace::loadCalFile( const MakeDrfCalc::CalFi
     entry.detectorType = contents.detectorType;
     entry.peakFitPrefs = contents.drf ? contents.drf->peakFitDetPrefs() : nullptr;
 
+    // Make Detector Response fits with only the sources of used peaks: one none of whose peaks are
+    //  used, in a spectrum where another source's are, it hides and leaves out (yet saves).  Fitting
+    //  with it here would add its lines to the other sources' peaks, so it is held, not loaded.
+    const auto has_used_peak = [&sample]( const MakeDrfCalc::CalFileSource &source ) -> bool {
+      return std::any_of( begin(sample.peaks), end(sample.peaks), [&source]( const shared_ptr<const PeakDef> &p ){
+        return p && isSourcePeak( *p, source.spec.nuclide );
+      } );
+    };
+    const bool any_used = std::any_of( begin(sample.sources), end(sample.sources), has_used_peak );
+
     // The peaks the curve was not fit to were written as not for the efficiency; those of a source
     //  are candidates again here, with the fit options saying to leave them out.
     vector<pair<const SandiaDecay::Nuclide *,double>> not_fit;
     for( const MakeDrfCalc::CalFileSource &source : sample.sources )
     {
+      if( any_used && source.spec.nuclide && !has_used_peak( source ) )
+      {
+        entry.heldSources.push_back( source );
+        warnings.push_back( "Sample " + std::to_string(sample.sampleNumber) + ": none of the peaks of its "
+                            + source.spec.nuclide->symbol + " source are used, so - as in Make Detector"
+                            " Response - that source is not part of the fit (it is kept in the file)." );
+        continue;
+      }
+
       entry.sources.push_back( source.spec );
       for( const double energy : source.peaksNotFitTo )
         not_fit.emplace_back( source.spec.nuclide, energy );
-    }
+    }//for( loop over the sample's sources )
 
     for( const shared_ptr<const PeakDef> &peak : sample.peaks )
     {
