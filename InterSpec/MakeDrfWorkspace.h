@@ -190,7 +190,9 @@ public:
      source - e.g. the default one it made for an impurity peaks were assigned to - and only fits
      with the sources of used peaks).  Not part of any fit here either - their lines would add to
      the other sources' peaks - but written back with the entry (see #calFileInput), as Make
-     Detector Response does.  A source of #sources, set later, replaces the one of its nuclide. */
+     Detector Response does.  A source of #sources, set later, replaces the one of its nuclide.
+     (One that can not be used as recorded is loaded instead, to be corrected, unless its lines would
+     leave out a peak the fit used - then it is held too, with the reason in the load's warning.) */
     std::vector<MakeDrfCalc::CalFileSource> heldSources;
 
     /** How the peaks were fit (the detector type, and peak shape preferences); recorded on the DRF. */

@@ -1872,13 +1872,42 @@ std::vector<std::string> MakeDrfWorkspace::loadCalFile( const MakeDrfCalc::CalFi
 
     // Make Detector Response fits with only the sources of used peaks: one none of whose peaks are
     //  used, in a spectrum where another source's are, it hides and leaves out (yet saves).  Fitting
-    //  with it here would add its lines to the other sources' peaks, so it is held, not loaded.
+    //  with it here would add its lines to the other sources' peaks, so it is held, not loaded.  One
+    //  that can not be used as recorded (e.g. dated after the measurement) adds no lines, but leaves
+    //  out the peaks it would add to (MakeDrfCalc::samplePoints).  So it is loaded, to be corrected -
+    //  as this workspace saved it - unless that would leave out a used peak, changing the fit.
     const auto has_used_peak = [&sample]( const MakeDrfCalc::CalFileSource &source ) -> bool {
       return std::any_of( begin(sample.peaks), end(sample.peaks), [&source]( const shared_ptr<const PeakDef> &p ){
         return p && isSourcePeak( *p, source.spec.nuclide );
       } );
     };
     const bool any_used = std::any_of( begin(sample.sources), end(sample.sources), has_used_peak );
+
+    // Whether `nuc` has a line at a used peak of another nuclide, as MakeDrfCalc::samplePoints judges it
+    const auto at_used_peak = [&sample]( const SandiaDecay::Nuclide * const nuc ) -> bool {
+      SandiaDecay::NuclideMixture mix;
+      mix.addAgedNuclideByActivity( nuc, 1.0, PeakDef::defaultDecayTime( nuc, nullptr ) );
+      const vector<SandiaDecay::EnergyRatePair> lines
+                      = mix.photons( 0.0, SandiaDecay::NuclideMixture::HowToOrder::OrderByEnergy );
+      double max_rate = 0.0;
+      for( const SandiaDecay::EnergyRatePair &line : lines )
+        max_rate = std::max( max_rate, line.numPerSecond );
+
+      for( const shared_ptr<const PeakDef> &p : sample.peaks )
+      {
+        if( !p || !p->useForDrfIntrinsicEffFit() || (p->parentNuclide() == nuc) )
+          continue;
+
+        const double energy = MakeDrfCalc::peakGammaEnergy( *p );
+        const double width = MakeDrfCalc::sm_photopeakClusterSigma * (p->gausPeak() ? p->sigma() : 0.25*p->roiWidth());
+        for( const SandiaDecay::EnergyRatePair &line : lines )
+        {
+          if( (fabs( line.energy - energy ) < width) && (line.numPerSecond > 1.0E-3*max_rate) )
+            return true;
+        }
+      }//for( loop over peaks )
+      return false;
+    };//at_used_peak
 
     // The peaks the curve was not fit to were written as not for the efficiency; those of a source
     //  are candidates again here, with the fit options saying to leave them out.
@@ -1887,12 +1916,18 @@ std::vector<std::string> MakeDrfWorkspace::loadCalFile( const MakeDrfCalc::CalFi
     {
       if( any_used && source.spec.nuclide && !has_used_peak( source ) )
       {
-        entry.heldSources.push_back( source );
-        warnings.push_back( "Sample " + std::to_string(sample.sampleNumber) + ": none of the peaks of its "
-                            + source.spec.nuclide->symbol + " source are used, so - as in Make Detector"
-                            " Response - that source is not part of the fit (it is kept in the file)." );
-        continue;
-      }
+        string error;
+        sourceAtMeasurement( source.spec, entry.startTime, &error );
+        if( error.empty() || at_used_peak( source.spec.nuclide ) )
+        {
+          entry.heldSources.push_back( source );
+          warnings.push_back( "Sample " + std::to_string(sample.sampleNumber) + ": none of the peaks of its "
+                              + source.spec.nuclide->symbol + " source are used, so - as in Make Detector"
+                              " Response - that source is not part of the fit (it is kept in the file)."
+                              + (error.empty() ? string() : (" It also can not be used as recorded: " + error)) );
+          continue;
+        }
+      }//if( no peak of the source is used )
 
       entry.sources.push_back( source.spec );
       for( const double energy : source.peaksNotFitTo )
