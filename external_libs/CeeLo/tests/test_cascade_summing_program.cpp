@@ -61,12 +61,14 @@ const Case kCases[] = {
     {"Co57", 0.5}, {"Cs134", 1.0}, {"Y88", 0.3}, {"Eu154", 1.0}
 };
 
-std::shared_ptr<const AnalyticCascadeModel> make_model(const Case& c) {
+std::shared_ptr<const AnalyticCascadeModel> make_model(
+        const Case& c, const double max_branch_feed = cascade_adapter::CascadeOptions().max_branch_feed) {
     const SandiaDecay::Nuclide* const nuc = db().nuclide(c.nuclide);
     BOOST_REQUIRE(nuc);
     cascade_adapter::CascadeOptions opts;
     opts.age_seconds = c.age_years * kYear;
     opts.prompt_equilibrium = false;
+    opts.max_branch_feed = max_branch_feed;
     return std::make_shared<const AnalyticCascadeModel>(cascade_adapter::build_cascades(nuc, opts));
 }
 
@@ -435,6 +437,59 @@ BOOST_AUTO_TEST_CASE(xray_summing_out_matches_engine_rejected_branch) {
 }
 
 
+// A rejected branch sums a gamma only with the gammas the pairwise links connect it to: its own link, or
+// the partner's link to it inverted by Bayes (SandiaDecay lists only the gammas that follow).  A gamma
+// neither lists is an alternative de-excitation, not a coincidence: Te-125's 463 and 636 keV lines, summed
+// at their marginals as if independent, over-corrected Sb-125 by 12% at contact.  Engine and program alike.
+BOOST_AUTO_TEST_CASE(rejected_branch_sums_only_linked_gammas) {
+    struct Fixed final : EfficiencyProvider {
+        double fep(double) const override { return 0.05; }
+        double total(double e) const override { return (e < 200.0) ? 0.1 : ((e < 500.0) ? 0.2 : 0.3); }
+    };
+    DecayCascade dc;  // level scheme left invalid
+    dc.branch_weight = 1.0;
+    dc.daughter_Z = 52;
+    dc.members = {{172.7, CascadeParticleType::Gamma, 0.2},   // feeds the 463 keV line's level
+                  {463.4, CascadeParticleType::Gamma, 0.6},
+                  {636.0, CascadeParticleType::Gamma, 0.4}};  // from a level fed directly: linked to neither
+    CoincidenceLink link;
+    link.partner = 1;
+    link.prob = 0.5;
+    dc.members[0].coincident.push_back(link);
+
+    BOOST_CHECK_CLOSE(cascade_linked_partner_prob(dc, 0, 1), 0.5, 1e-12);
+    BOOST_CHECK_CLOSE(cascade_linked_partner_prob(dc, 1, 0), 0.5 * 0.2 / 0.6, 1e-12);
+    BOOST_CHECK_EQUAL(cascade_linked_partner_prob(dc, 1, 2), 0.0);
+    BOOST_CHECK_EQUAL(cascade_linked_partner_prob(dc, 2, 0), 0.0);
+
+    const auto model = std::make_shared<const AnalyticCascadeModel>(std::vector<DecayCascade>{dc});
+    BOOST_REQUIRE(!model->branches()[0].dag.valid);
+    const std::vector<double> energies = {172.7, 463.4, 636.0};
+    const std::vector<double> expected = {1.0 - 0.5 * 0.2, 1.0 - (0.5 * 0.2 / 0.6) * 0.1, 1.0};
+    std::vector<PeakWindow> windows;
+    std::vector<SummingOutProgram::Line> lines;
+    for (const double e : energies) {
+        windows.push_back({e, 1.0e-4});
+        lines.push_back({e, 1.0e-4});
+    }
+    const Fixed prov;
+    const std::vector<AnalyticPeakResult> ref = compute_cascade_analytic(*model, windows, prov);
+    const SummingOutProgram program(model, lines);
+    SummingOutProgram::Workspace<double> ws;
+    std::vector<double> tot(program.energies().size()), out(lines.size());
+    for (std::size_t k = 0; k < tot.size(); ++k) tot[k] = prov.total(program.energies()[k]);
+    program.evaluate(tot.data(), out.data(), ws);
+    for (std::size_t i = 0; i < energies.size(); ++i) {
+        BOOST_TEST_CONTEXT(energies[i] << " keV") {
+            BOOST_REQUIRE(ref[i].found);
+            BOOST_CHECK(!ref[i].summing_model_complete);
+            BOOST_CHECK_CLOSE(ref[i].c_out, expected[i], 1e-9);
+            BOOST_CHECK_CLOSE(out[i], expected[i], 1e-9);
+        }
+    }
+}
+
+
 BOOST_AUTO_TEST_CASE(first_order_coefficients_are_the_derivative) {
     const std::shared_ptr<const AnalyticCascadeModel> model = make_model({"Co60", 1.0});
     // Each Co-60 line's partner is the other one, emitted in (nearly) every decay that emits it: a coefficient of
@@ -609,8 +664,13 @@ BOOST_AUTO_TEST_CASE(pair_survival_matches_engine) {
     opts.report_pure_sums = true;
     opts.enumerate_triples = false;
 
-    for (const Case& c : kCases) {
-        const std::shared_ptr<const AnalyticCascadeModel> model = make_model(c);
+    for (const Case& c : kCases)
+      for (const double max_feed : {kLevelSchemeFeedTolerance, cascade_adapter::CascadeOptions().max_branch_feed})
+      BOOST_TEST_CONTEXT(c.nuclide << ", max_branch_feed " << max_feed) {
+        // Above the routine-tolerance feed ceiling some chains keep schemes (Pa-231 -> Ac-227 in U-235's,
+        // Pu-239 -> U-235) whose conversion x-ray pairs fall in every window, leaving no window of only
+        // transition pairs to compare - for U-235 none of its 2.5 million candidates; hence the early outs below.
+        const std::shared_ptr<const AnalyticCascadeModel> model = make_model(c, max_feed);
         const double lo = 60.0, hi = 3000.0, half_window = 0.4;
         const std::vector<CoincidenceSumPair> pairs = coincidence_sum_pairs(*model, lo, hi);
 
@@ -620,21 +680,35 @@ BOOST_AUTO_TEST_CASE(pair_survival_matches_engine) {
         std::sort(order.begin(), order.end(),
                   [&](std::size_t a, std::size_t b) { return rate0(pairs[a]) > rate0(pairs[b]); });
 
+        // The pairs by their sum, so each candidate window finds its pairs by bisection: a chain has millions
+        // of pairs, and scanning them all for each of the thousands of candidates took most of an hour.
+        std::vector<std::size_t> by_sum(pairs.size());
+        for (std::size_t i = 0; i < by_sum.size(); ++i) by_sum[i] = i;
+        auto pair_sum = [&](std::size_t i) { return pairs[i].energy_a + pairs[i].energy_b; };
+        std::sort(by_sum.begin(), by_sum.end(), [&](std::size_t a, std::size_t b) { return pair_sum(a) < pair_sum(b); });
+        std::vector<double> sums(by_sum.size());
+        for (std::size_t k = 0; k < sums.size(); ++k) sums[k] = pair_sum(by_sum[k]);
+
         // Windows at the strongest pairs' sums, kept when every pair in them is transition x transition.
         std::vector<PeakWindow> windows;
         std::vector<std::vector<std::size_t>> window_pairs;
         std::vector<SummingOutProgram::Pair> requests;
         std::vector<int> request_of(pairs.size(), -1);
+        std::size_t nscanned = 0;
         for (const std::size_t i : order) {
-            if (windows.size() >= 40) break;
+            if (windows.size() >= 40 || ++nscanned > 200000) break;
             const double sum = pairs[i].energy_a + pairs[i].energy_b;
             if (sum - half_window < lo || sum + half_window > hi) continue;
             std::vector<std::size_t> in_window;
             bool all_transitions = true;
-            for (std::size_t j = 0; j < pairs.size(); ++j) {
+            const std::size_t first = static_cast<std::size_t>(
+                std::lower_bound(sums.begin(), sums.end(), sum - half_window - 1.0e-9) - sums.begin());
+            for (std::size_t k = first; (k < sums.size()) && (sums[k] <= sum + half_window + 1.0e-9); ++k) {
+                const std::size_t j = by_sum[k];
                 if (std::abs(pairs[j].energy_a + pairs[j].energy_b - sum) > half_window) continue;
+                all_transitions = (pairs[j].transition_a >= 0) && (pairs[j].transition_b >= 0);
+                if (!all_transitions) break;  // not a window to compare
                 in_window.push_back(j);
-                all_transitions = all_transitions && (pairs[j].transition_a >= 0) && (pairs[j].transition_b >= 0);
             }
             if (!all_transitions) continue;
             for (const std::size_t j : in_window) {
@@ -649,7 +723,7 @@ BOOST_AUTO_TEST_CASE(pair_survival_matches_engine) {
             window_pairs.push_back(std::move(in_window));
         }
         if (windows.empty()) {
-            BOOST_TEST_MESSAGE(c.nuclide << ": no window of only transition pairs");
+            BOOST_TEST_MESSAGE(c.nuclide << " (max_branch_feed " << max_feed << "): no window of only transition pairs");
             continue;
         }
 
@@ -678,7 +752,7 @@ BOOST_AUTO_TEST_CASE(pair_survival_matches_engine) {
             BOOST_CHECK_MESSAGE(rel < 1.0e-10, c.nuclide << " sum " << windows[w].energy_keV << " keV: program "
                                 << expected << " engine " << ref[w].pure_sum_rate);
         }
-        BOOST_TEST_MESSAGE(c.nuclide << ": " << nchecked << " windows, lowest pair survival " << lowest
-                           << ", worst relative difference " << worst);
-    }
+        BOOST_TEST_MESSAGE(c.nuclide << " (max_branch_feed " << max_feed << "): " << nchecked
+                           << " windows, lowest pair survival " << lowest << ", worst relative difference " << worst);
+      }
 }

@@ -860,11 +860,14 @@ SummingModel::SummingModel( const std::vector<SourceInput> &sources,
     source.line_found.assign( num_lines, 0 );
     source.line_complete.assign( num_lines, 1 );
     source.line_emission.assign( num_lines, 0.0 );
+    source.line_rescaled_feed.assign( num_lines, 0.0 );
     for( size_t line = 0; line < num_lines; ++line )
     {
       source.line_emission[line] = per_current_decay * source.program->line_emission( line );
       source.line_found[line] = (source.line_emission[line] > 0.0);
       source.line_complete[line] = source.program->line_complete( line );
+      source.line_rescaled_feed[line] = ceelo::cascade_line_rescaled_feed( pend.model->cascades(),
+                                                                          input.line_energies[line], ns_line_match_kev );
     }
   }//for( loop over sources )
 

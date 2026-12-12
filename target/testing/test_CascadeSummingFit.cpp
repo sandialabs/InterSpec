@@ -2974,3 +2974,110 @@ BOOST_AUTO_TEST_CASE( UncorrectedPeaksAreReported )
   }
   BOOST_REQUIRE_MESSAGE( num_missing > 0, "U238 95.86 keV now has a cascade line - pick another example" );
 }//BOOST_AUTO_TEST_CASE( UncorrectedPeaksAreReported )
+
+
+/** Cascade summing from decay data whose level scheme does not balance is flagged once the summing is
+ large enough to matter (a 1% correction on some peak of the nuclide).  Ho-166m's Er-166 levels emit 6.2%
+ more than they are fed, within CeeLo's accepted-feed ceiling, so its scheme is used rescaled; Yb-169's
+ Tm-169 levels are 30% off, past the ceiling, so its lines sum only through the pairwise coincidences.  (Sb-125,
+ at 5.4%, is the measured case, but its main lines sum by under 1% even at contact.)  If a data fix balances
+ either example, pick another: an accepted raw feed sum in (1.05, 1.20], and one above. */
+BOOST_AUTO_TEST_CASE( UnbalancedDecayDataIsReported )
+{
+  set_data_dir();
+  using Fcn = GammaInteractionCalc::ShieldingSourceChi2Fcn;
+  const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
+
+  // The fit's warnings for a point source of `nuclide` at `distance`, with a peak on each gamma of `energies`
+  const auto fit_warnings = [db]( const string &nuclide, const vector<double> &energies, const double distance ){
+    const SandiaDecay::Nuclide * const nuc = db->nuclide( nuclide );
+    BOOST_REQUIRE( nuc );
+
+    std::deque<std::shared_ptr<const PeakDef>> peaks;
+    for( const double energy : energies )
+    {
+      const SandiaDecay::Transition *transition = nullptr;
+      int particle_index = -1;
+      for( const SandiaDecay::Nuclide *member : nuc->descendants() )
+        for( const SandiaDecay::Transition *trans : member->decaysToChildren )
+          for( size_t i = 0; !transition && (i < trans->products.size()); ++i )
+            if( (trans->products[i].type == SandiaDecay::GammaParticle)
+                && (fabs( trans->products[i].energy - energy ) < 0.02) )
+            {
+              transition = trans;
+              particle_index = static_cast<int>( i );
+            }
+      BOOST_REQUIRE_MESSAGE( transition, "no " << nuclide << " gamma at " << energy << " keV" );
+
+      auto peak = make_shared<PeakDef>();
+      peak->setMean( energy );
+      peak->setSigma( 0.6 );
+      peak->setPeakArea( 1.0E4 );
+      peak->setPeakAreaUncert( 100.0 );
+      peak->setNuclearTransition( nuc, transition, particle_index, PeakDef::SourceGammaType::NormalGamma );
+      peak->useForShieldingSourceFit( true );
+      peaks.push_back( peak );
+    }//for( const double energy : energies )
+
+    ShieldingSourceFitCalc::SourceFitDef src;
+    src.nuclide = nuc;
+    src.activity = 1.0*PhysicalUnits::microCi;
+    src.fitActivity = true;
+    src.age = PeakDef::defaultDecayTime( nuc );
+    src.fitAge = false;
+    src.ageDefiningNuc = nullptr;
+    src.sourceType = ShieldingSourceFitCalc::ModelSourceType::Point;
+
+    Fcn::ShieldSourceInput input;
+    input.config.distance = distance;
+    input.config.geometry = GammaInteractionCalc::GeometryType::Spherical;
+    input.config.sources = { src };
+    input.config.options.attenuate_for_air = false;
+    input.config.options.correct_for_cascade_summing = true;
+    auto foreground = make_shared<SpecUtils::Measurement>();
+    foreground->set_gamma_counts( make_shared<vector<float>>( 16, 1.0f ), 600.0f, 600.0f );
+    input.foreground = foreground;
+    input.foreground_peaks = peaks;
+    input.detector = fit_drf();
+    input.supplemental_options.compute = false;
+
+    pair<shared_ptr<Fcn>, ShieldingSourceFitCalc::FitParameters> fcn_pars = Fcn::create( input );
+    auto progress = make_shared<ShieldingSourceFitCalc::ModelFitProgress>();
+    auto results = make_shared<ShieldingSourceFitCalc::ModelFitResults>();
+    bool finished_called = false;
+    ShieldingSourceFitCalc::fit_model( "", fcn_pars.first,
+                                       make_shared<ShieldingSourceFitCalc::FitParameters>( fcn_pars.second ),
+                                       progress, [](){}, results, [&finished_called](){ finished_called = true; } );
+    BOOST_REQUIRE( finished_called );
+    BOOST_REQUIRE( results->successful == ShieldingSourceFitCalc::ModelFitResults::FitStatus::Final );
+    for( const string &warning : results->warnings )
+      BOOST_TEST_MESSAGE( "  " << nuclide << " at " << distance/PhysicalUnits::cm << " cm: " << warning );
+    return results->warnings;
+  };
+
+  const auto count = []( const vector<string> &warnings, const string &text, const string &nuclide ){
+    size_t n = 0;
+    for( const string &warning : warnings )
+      n += ((warning.find( text ) != string::npos) && (warning.find( "for " + nuclide + " " ) != string::npos));
+    return n;
+  };
+  const string rescaled = "uses a decay level scheme whose levels emit";
+  const string pairwise = "could not use a decay level scheme";
+
+  const vector<double> ho166m_lines{ 184.41, 711.68, 810.28 };
+  const vector<double> yb169_lines{ 177.21, 197.96, 307.74 };
+
+  const vector<string> ho166m_near = fit_warnings( "Ho166m", ho166m_lines, 1.0*PhysicalUnits::cm );
+  BOOST_CHECK_EQUAL( count( ho166m_near, rescaled, "Ho166m" ), 1 );
+  BOOST_CHECK_EQUAL( count( ho166m_near, pairwise, "Ho166m" ), 0 );
+
+  const vector<string> yb169_near = fit_warnings( "Yb169", yb169_lines, 1.0*PhysicalUnits::cm );
+  BOOST_CHECK_EQUAL( count( yb169_near, pairwise, "Yb169" ), 1 );
+  BOOST_CHECK_EQUAL( count( yb169_near, rescaled, "Yb169" ), 0 );
+
+  // Far away the summing is too small for the caveat to matter
+  const vector<string> ho166m_far = fit_warnings( "Ho166m", ho166m_lines, 500.0*PhysicalUnits::cm );
+  BOOST_CHECK_EQUAL( count( ho166m_far, rescaled, "Ho166m" ), 0 );
+  const vector<string> yb169_far = fit_warnings( "Yb169", yb169_lines, 500.0*PhysicalUnits::cm );
+  BOOST_CHECK_EQUAL( count( yb169_far, pairwise, "Yb169" ), 0 );
+}//BOOST_AUTO_TEST_CASE( UnbalancedDecayDataIsReported )

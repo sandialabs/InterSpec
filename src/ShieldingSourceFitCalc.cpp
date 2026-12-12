@@ -23,6 +23,7 @@
 
 #include "InterSpec_config.h"
 
+#include <set>
 #include <memory>
 #include <random>
 #include <optional>
@@ -3222,6 +3223,106 @@ static void check_for_fit_warnings( ShieldingSourceFitCalc::ModelFitResults &res
         + string(uncorrected.size() > 1 ? "s at " : " at ") + list + ": the decay cascades used for"
         " summing have no such line, so the expected counts there are not corrected for summing." );
     }
+  }//if( cascade summing correction )
+
+  // Cascade summing from decay data that could not be used as is.  A decay whose levels emit more than
+  //  they are fed by more than the usual few percent (an intensity or conversion coefficient is off) has
+  //  its level scheme kept, rescaled to balance, up to ceelo::cascade_adapter::CascadeOptions::max_branch_feed.
+  //  Past that, or when the decay data can not be assembled into a consistent level scheme at all, CeeLo
+  //  uses only the pairwise coincidences tabulated with the decay data, which miss crossover summing-in.
+  //  Either is less certain than usual - worth saying, per line, once a nuclide's summing reaches 1% on
+  //  some peak.
+  if( chi2Fcn.cascadeCalc() && chi2Fcn.options().correct_for_cascade_summing && results.peak_calc_details )
+  {
+    const GammaInteractionCalc::CascadeSummingCalc &calc = *chi2Fcn.cascadeCalc();
+    const vector<ceelo::PeakWindow> &windows = calc.peakWindows();
+
+    // Each nuclide's peaks (giving at least 1% of a peak's expected counts), and its largest correction
+    map<const SandiaDecay::Nuclide *,pair<set<double>,double>> nuc_peaks;
+    for( const GammaInteractionCalc::PeakDetail &detail : *results.peak_calc_details )
+    {
+      if( detail.isSumPeak || !(detail.expectedCounts > 0.0) )
+        continue;
+
+      map<const SandiaDecay::Nuclide *,double> nuc_counts;
+      for( const GammaInteractionCalc::PeakDetailSrc &src : detail.m_sources )
+      {
+        if( src.nuclide )
+          nuc_counts[src.nuclide] += src.modelContribToPeak;
+      }
+
+      for( const pair<const SandiaDecay::Nuclide * const,double> &nc : nuc_counts )
+      {
+        if( nc.second < 0.01*detail.expectedCounts )
+          continue;
+        pair<set<double>,double> &np = nuc_peaks[nc.first];
+        np.first.insert( detail.decayParticleEnergy );
+        np.second = std::max( np.second, fabs( 1.0 - detail.cascadeNetMult ) );
+      }
+    }//for( each peak )
+
+    // "the peak at 1 keV", or "the peaks at 1, 2 keV"
+    const auto peak_list = []( const vector<string> &energies ) -> string {
+      string answer = (energies.size() == 1) ? "the peak at " : "the peaks at ";
+      for( size_t i = 0; i < energies.size(); ++i )
+        answer += (i ? ", " : "") + energies[i];
+      return answer + " keV";
+    };
+
+    for( const pair<const SandiaDecay::Nuclide * const,pair<set<double>,double>> &np : nuc_peaks )
+    {
+      const SandiaDecay::Nuclide * const nuc = np.first;
+      if( np.second.second < 0.01 )
+        continue;
+
+      shared_ptr<const vector<ceelo::DecayCascade>> cascades;
+      try
+      {
+        cascades = calc.cascades( nuc, chi2Fcn.age( nuc, params ) );
+      }catch( std::exception & )
+      {
+        //the fit would have thrown first
+      }
+      if( !cascades )
+        continue;
+
+      const set<double> &peak_energies = np.second.first;
+      vector<string> pairwise, rescaled;
+      double max_feed = 0.0;
+      for( const ceelo::PeakWindow &window : windows )
+      {
+        const set<double>::const_iterator pos = peak_energies.lower_bound( window.energy_keV - 0.01 );
+        if( (pos == end(peak_energies)) || (fabs( *pos - window.energy_keV ) >= 0.01) )
+          continue;
+
+        const string energy = SpecUtils::printCompact( window.energy_keV, 5 );
+        const double feed = ceelo::cascade_line_rescaled_feed( *cascades, window.energy_keV, window.tolerance_keV );
+        if( ceelo::cascade_line_pairwise_share( *cascades, window.energy_keV, window.tolerance_keV ) >= 0.01 )
+        {
+          pairwise.push_back( energy );
+        }else if( feed > 0.0 )
+        {
+          rescaled.push_back( energy );
+          max_feed = std::max( max_feed, feed );
+        }
+      }//for( each window )
+
+      if( !rescaled.empty() )
+      {
+        char pct[32] = { '\0' };
+        snprintf( pct, sizeof(pct), "%.1f", 100.0*(max_feed - 1.0) );
+        results.warnings.push_back( "Cascade summing for " + nuc->symbol + " (" + peak_list( rescaled )
+          + ") uses a decay level scheme whose levels emit " + string(pct) + "% more than they are fed,"
+          " so an intensity or conversion coefficient in the decay data is off; the scheme was rescaled to"
+          " balance, and the correction is less certain than usual." );
+      }
+
+      if( !pairwise.empty() )
+        results.warnings.push_back( "Cascade summing for " + nuc->symbol + " (" + peak_list( pairwise )
+          + ") could not use a decay level scheme, since its decay data could not be assembled into a"
+          " consistent one, so it uses only the pairwise gamma coincidences listed with the decay data; this"
+          " misses crossover summing-in and can misjudge summing-out close to the detector." );
+    }//for( each nuclide )
   }//if( cascade summing correction )
 
   // x-ray peaks: their tabulated intensities can be misleading, so caution the user.  Kept last so

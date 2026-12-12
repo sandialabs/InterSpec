@@ -94,6 +94,18 @@ struct CascadeOptions {
     /// W(theta) instead of isotropic partner directions. When the data is
     /// un-enriched (a2=a4=0) this has no effect. Set false to force isotropic.
     bool angular_correlations = true;
+    /// Largest raw level-scheme feeding sum (BranchFeedingAudit::raw_total_feed) for which a branch
+    /// keeps its level scheme, common-scaled to 1; larger sums fall back to the pairwise-link model.
+    /// Sums above kLevelSchemeFeedTolerance (1.05) mean an intensity or conversion coefficient is off
+    /// by more than the usual evaluation mismatch - e.g. Sb-125 -> Te-125 at 1.054, from its 35.5 keV
+    /// level emitting 6% more than it is fed - yet the rescaled scheme still describes the
+    /// coincidences far better than pairwise links do (Sb-125 at contact: within 1.5% of the
+    /// certificate, against 12% over).  Such schemes record their raw sum in
+    /// LevelScheme::raw_feed_sum for the host to warn about.  The 1.20 default sits in the widest gap
+    /// of the database's main-branch sums (1.186 -> 1.295, Yb-169); no scheme up to there sums out
+    /// less than its pairwise links imply (an over-scaled or miswired level would), and each adds the
+    /// crossover summing-in the fallback lacks.  Set 1.05 to reject them, as before.
+    double max_branch_feed = 1.20;
     /// Drop members whose per-branch intensity is below this.
     double min_intensity = 0.0;
     /// Drop branches whose (relative) selection weight is below this.
@@ -119,12 +131,13 @@ struct CascadeOptions {
 /// own: many valid schemes have more than one, including validated examples
 /// (Am-241, Eu-152, and Co-57), because a cascade legitimately
 /// terminates at a metastable level as well as the ground state. Read it
-/// alongside raw_total_feed. Accepted values in (1, 1.05] are common-scaled to
-/// total_feed == 1; larger values reject the scheme.
+/// alongside raw_total_feed. Accepted values in (1, CascadeOptions::max_branch_feed] are
+/// common-scaled to total_feed == 1 (above kLevelSchemeFeedTolerance = 1.05 the scheme records its
+/// raw sum, for a warning); larger values reject the scheme.
 struct BranchFeedingAudit {
     std::string parent, child;
     double branch_weight = 0.0;
-    double raw_total_feed = 0.0; ///< feed sum before the accepted <=5% repair
+    double raw_total_feed = 0.0; ///< feed sum before the common-scale repair
     double feeding_scale = 1.0;  ///< common transition/feed scale (<= 1)
     double total_feed = 0.0;   ///< selected sum after feeding_scale
     double total_sink = 0.0;   ///< selected sink sum after feeding_scale
@@ -152,7 +165,7 @@ struct BranchFeedingAudit {
     bool partial_scheme_rejected = false; ///< partial graph failed replay/residual bound
     int n_invalid_topology_edges = 0; ///< non-descending candidate edges; any rejects
     bool scheme_valid = false;     ///< a usable level scheme was produced
-    bool rejected = false;         ///< raw flux feed sum >1.05; distinct from partial rejection
+    bool rejected = false;         ///< raw feed sum > max_branch_feed; distinct from partial rejection
 };
 
 /// Build the correlated DecayCascade list for a nuclide (and its in-grown

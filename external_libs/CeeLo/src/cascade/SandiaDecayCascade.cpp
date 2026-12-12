@@ -87,12 +87,13 @@ constexpr double kInternalPairThresholdKeV = 2.0 * kAnnih511keV;
 constexpr double kE0AlphaSentinel = 1.0e4;
 constexpr double kE0MinEnergyKeV = 100.0;
 
-/// Largest level-scheme feeding sum accepted for a branch. The physical bound is
+/// Feeding sum within the routine evaluation mismatch. The physical bound is
 /// exactly 1 (a decay enters its daughter's level scheme at most once); the
 /// margin absorbs the few-percent inconsistency present even in well-matched
 /// schemes (Ba-133 1.020, Am-241 1.010) where ENSDF gamma intensities and GEANT4
-/// conversion coefficients come from different evaluations.
-constexpr double kMaxBranchFeed = 1.05;
+/// conversion coefficients come from different evaluations.  Level schemes are
+/// accepted up to CascadeOptions::max_branch_feed.
+constexpr double kMaxBranchFeed = kLevelSchemeFeedTolerance;
 
 /// GEANT4 PhotonEvaporation multipolarity code for an electric monopole.
 constexpr int kMultipoleE0 = 1;
@@ -1094,9 +1095,11 @@ std::vector<DecayCascade> build_cascades(
                         if (net < -1e-12) { ++n_sinks; total_sink += -net; }
                     }
                     const double raw_total_feed = total_feed;
+                    const double max_feed = std::max(1.0, opts.max_branch_feed);
                     ba.raw_total_feed = raw_total_feed;
+                    ls.raw_feed_sum = raw_total_feed;
                     if (raw_total_feed > 1.0
-                        && raw_total_feed <= kMaxBranchFeed) {
+                        && raw_total_feed <= max_feed) {
                         // The graph is accepted, so do not leave it with an
                         // impossible absolute flux. Preserve every relative
                         // transition/feeding ratio with one common scale.
@@ -1151,7 +1154,7 @@ std::vector<DecayCascade> build_cascades(
                     // true branching we have no way to recover). Fall back to the
                     // independent-vacancy model rather than return a graph that
                     // looks usable and is not.
-                    if (raw_total_feed > kMaxBranchFeed)
+                    if (raw_total_feed > max_feed)
                         ba.rejected = true;
                     if (materially_partial) {
                         ba.partial_exact_feed_compatible =

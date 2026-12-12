@@ -302,7 +302,8 @@ enum class CascadeMethod {
     /// (visit/reach DP, `cascade_level_pmate`) when available, so mutually-
     /// EXCLUSIVE transitions (alternative de-excitations of a shared level) are
     /// correctly not summed; only when no level scheme is present does it fall
-    /// back to the pairwise/marginal `cascade_partner_prob`.
+    /// back to the pairwise links (`cascade_linked_partner_prob`: gamma pairs
+    /// neither member links are not summed).
     ///
     /// Captures: (1) summing-OUT by the peak's coincident gammas and by the
     /// coincident daughter K/L vacancy x-rays (EC feed + internal conversion,
