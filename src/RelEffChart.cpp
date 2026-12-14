@@ -26,6 +26,7 @@
 
 #include <set>
 #include <map>
+#include <cmath>
 #include <memory>
 #include <vector>
 
@@ -206,10 +207,10 @@ void RelEffChart::render( Wt::WFlags<Wt::RenderFlag> flags )
 }
 
 
-void RelEffChart::setData(const std::vector<RelEffChart::ReCurveInfo> &infoSets)
+void RelEffChart::setData( const std::vector<RelEffChart::ReCurveInfo> &infoSets, const bool keep_zoom )
 {
-  std::string jsonData = jsonForData(infoSets);
-  sendDataToJavaScript(jsonData);
+  const std::string jsonData = jsonForData(infoSets);
+  sendDataToJavaScript( jsonData, keep_zoom );
 }
 
 // For backward compatibility
@@ -343,6 +344,7 @@ std::string RelEffChart::jsonForData(const std::vector<ReCurveInfo> &infoSets)
 
     dataset.peaks = peaks;
     dataset.relActsColors = relActsColors;
+    dataset.energyExtent = info.energy_extent;
     
     datasets.push_back(dataset);
   }
@@ -522,6 +524,14 @@ std::string RelEffChart::jsonForDataset(const RelEffChartDataset &dataset, bool 
   // Add fit_uncert_fcn to the dataset
   datasetJson << ", \"fit_uncert_fcn\": " << (dataset.relEffEqnUncert.empty() ? "null" : dataset.relEffEqnUncert);
 
+  // Energies to show in addition to the data points' (see `ReCurveInfo::energy_extent`)
+  const pair<double,double> &extent = dataset.energyExtent;
+  if( std::isfinite(extent.first) && std::isfinite(extent.second) && (extent.first < extent.second) )
+  {
+    snprintf( buffer, sizeof(buffer), ", \"x_extent\": [%1.8G, %1.8G]", extent.first, extent.second );
+    datasetJson << buffer;
+  }
+
   // The points intentionally left off the chart, and why; the chart shows these behind an info icon, so the
   //  user can check that what was omitted is believable, rather than the points just silently disappearing.
   if( dataset.omittedPoints.empty() )
@@ -549,9 +559,9 @@ std::string RelEffChart::jsonForDataset(const RelEffChartDataset &dataset, bool 
   return datasetJson.str();
 }
 
-void RelEffChart::sendDataToJavaScript(const std::string &jsonData)
+void RelEffChart::sendDataToJavaScript( const std::string &jsonData, const bool keep_zoom )
 {
-  const string js = m_jsgraph + ".setRelEffData(" + jsonData + ");";
+  const string js = m_jsgraph + ".setRelEffData(" + jsonData + (keep_zoom ? ", true" : "") + ");";
   
   if(isRendered())
     doJavaScript(js);

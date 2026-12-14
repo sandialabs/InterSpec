@@ -347,24 +347,30 @@ enum class CylExitDir
   AwayFromDetector
 };
 
-/** Starting from a 'source_point' within the volume of the cylinder, and heading towards the 'detector_point' (think center
- of the detector face), returns the total attenuation coefficient along the path, including recursing into any sub-tubes, as well as
- sets the point where the ray leaves the cylinder.
+/** For the ray from `source` toward `detector` (think center of the detector face), returns the distance from the source to where
+ the ray crosses the surface of the cylinder in the direction `direction`, and sets that point.
  
  Note: the cylinder is always oriented along the z-axis, and centered at {0,0,0}.
  
  @param[in] radius The outer radius of the cylinder
  @param[in] half_length The half-length of the cylinder
- @param[in] source The {x, y, z} source location; must be within cylinder volume, and transformed so that {0,0,0} is center of cylinder.
+ @param[in] source The {x, y, z} source location - inside, on, or outside the cylinder - transformed so that {0,0,0} is center of cylinder.
  @param[in] detector The {x, y, z} point on the detector face we care about (so center of detector, unless you are integrating over
  the detector face), in the coordinate system where cylinder is centered at {0,0,0}.
- @param[out] exit_point The final exit point from the cylinder, where the path will no longer go through the volume.
- @returns The distance from source location to exit point.  Returns 0.0 if line does not intersect cylinder.  Note that this is not the
- distance in the cylinder, but the total distance from source to exit point, so if source is outside volume, may be larger than cylinder
- dimensions.  Note that if source is on radius of cylinder, the value returned will be 0.0., for all values of CylExitDir.
+ @param[out] exit_point Where the ray crosses the surface: for #TowardDetector where it leaves the cylinder, for #AwayFromDetector
+ where it enters it (source outside) or leaves it behind the source (source inside).  The source itself if the segment misses.  Can
+ be the same array as `source`.
+ @returns The distance from source location to exit point.  Returns 0.0 if the segment from source to detector does not pass through
+ the cylinder: the line misses it, or the cylinder is behind the source or past the detector.  Note that this is not the distance in the
+ cylinder, but the total distance from source to exit point, so if source is outside volume, may be larger than cylinder dimensions: from
+ a source outside, #TowardDetector gives the distance to where the ray leaves the cylinder and #AwayFromDetector to where it enters, so
+ the path inside is their difference.  A source on the surface whose ray leaves the cylinder at once gets 0.0 for all values of
+ CylExitDir (to within rounding, for #TowardDetector); one whose ray goes in gets 0.0, to within rounding, for #AwayFromDetector.
+ With the detector inside the cylinder, the #TowardDetector crossing is past it.
  \code{.cpp}
  double exit_point[3];
- const double distance_in_m = cylinder_line_intersection( 0.5*m, 100*cm, {0,0.1*m,20*cm}, {0,0,10*m}, exit_point );
+ const double distance_in_m = cylinder_line_intersection( 0.5*m, 100*cm, {0,0.1*m,20*cm}, {0,0,10*m},
+                                                          CylExitDir::TowardDetector, exit_point );
  const double trans_fraction = exp( -trans_coef ); //trans_fraction will be between 0 and 1.
  \endcode
  
@@ -1143,16 +1149,25 @@ public:
                           std::function<void(size_t ncalls, double elapsed_time, double chi2, std::vector<double> pars)> updater );
     
     void fitting_starting();
+
+    /** Records an evaluation, and calls the updater if at least `updateFreqMs` has passed since it was
+     last called (so after every evaluation, if evaluations take longer than that).  The updater is
+     called without the lock held, from whichever thread made the evaluation.
+     */
     void completed_eval( const double chi2, const std::vector<double> &pars );
-    
+
+    /** Stops the best chi2 and parameters from changing; called once the parameter search is done, so
+     the evaluations made for uncertainties (e.g., with perturbed observed counts) are never taken as
+     the best.
+     */
+    void freeze_best();
+
     size_t numFunctionCallsSoFar();
     double bestChi2SoFar();
     std::vector<double> bestParametersSoFar();
     
   private:
-    /** A mutex that protects all member variables.
-     Lock is taken in #fitting_starting and #completed_eval functions, and while m_gui_updater is being called.
-     */
+    /** A mutex that protects all member variables. */
     std::mutex m_mutex;
     
     /** The function called periodically to update the best chi2 found. */
@@ -1168,6 +1183,7 @@ public:
     
     double m_bestChi2;
     std::vector<double> m_bestParameters;
+    bool m_bestFrozen;
   };//struct GuiProgressUpdateInfo
   
   /** Call this function to have the Chi2 call the specified callback with the

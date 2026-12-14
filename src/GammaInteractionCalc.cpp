@@ -7177,7 +7177,8 @@ ShieldingSourceChi2Fcn::GuiProgressUpdateInfo::GuiProgressUpdateInfo( const size
   m_fitStartTime( 0.0 ),
   m_currentTime( 0.0 ),
   m_lastGuiUpdateTime( 0.0 ),
-  m_bestChi2( std::numeric_limits<double>::infinity() )
+  m_bestChi2( std::numeric_limits<double>::infinity() ),
+  m_bestFrozen( false )
 {
 }
 
@@ -7189,6 +7190,7 @@ void ShieldingSourceChi2Fcn::GuiProgressUpdateInfo::fitting_starting()
   m_bestChi2 = std::numeric_limits<double>::max();
   m_num_fcn_calls = 0;
   m_bestParameters.clear();
+  m_bestFrozen = false;
   m_lastGuiUpdateTime = SpecUtils::get_wall_time();
   m_fitStartTime = m_lastGuiUpdateTime;
   m_currentTime = m_lastGuiUpdateTime;
@@ -7197,24 +7199,42 @@ void ShieldingSourceChi2Fcn::GuiProgressUpdateInfo::fitting_starting()
 
 void ShieldingSourceChi2Fcn::GuiProgressUpdateInfo::completed_eval( const double chi2, const std::vector<double> &pars )
 {
-  std::lock_guard<std::mutex> scoped_lock( m_mutex );
-  
-  m_num_fcn_calls += 1;
-  const double prevBestChi2 = m_bestChi2;
-  if( chi2 < prevBestChi2 )
-  {
-    m_bestChi2 = chi2;
-    m_bestParameters = pars;
-  }
-  
-  m_currentTime = SpecUtils::get_wall_time();
-  const double elapsed_time = m_currentTime - m_fitStartTime;
-  if( elapsed_time > 0.001*m_update_frequency_ms )
-  {
+  size_t num_calls = 0;
+  double elapsed_time = 0.0, best_chi2 = 0.0;
+  std::vector<double> best_pars;
+
+  {// Begin lock on m_mutex
+    std::lock_guard<std::mutex> scoped_lock( m_mutex );
+
+    m_num_fcn_calls += 1;
+    if( !m_bestFrozen && (chi2 < m_bestChi2) )
+    {
+      m_bestChi2 = chi2;
+      m_bestParameters = pars;
+    }
+
+    m_currentTime = SpecUtils::get_wall_time();
+    if( (m_currentTime - m_lastGuiUpdateTime) <= 0.001*m_update_frequency_ms )
+      return;
+
     m_lastGuiUpdateTime = m_currentTime;
-    m_gui_updater( m_num_fcn_calls, elapsed_time, m_bestChi2, m_bestParameters );
-  }
+    num_calls = m_num_fcn_calls;
+    elapsed_time = m_currentTime - m_fitStartTime;
+    best_chi2 = m_bestChi2;
+    best_pars = m_bestParameters;
+  }// End lock on m_mutex
+
+  // Called without the lock, as the updater may evaluate the model (see `fit_model(...)`), and other
+  //  threads (e.g., the atomic-number scan) report evaluations through this same object.
+  m_gui_updater( num_calls, elapsed_time, best_chi2, std::move(best_pars) );
 }//completed_eval(...)
+
+
+void ShieldingSourceChi2Fcn::GuiProgressUpdateInfo::freeze_best()
+{
+  std::lock_guard<std::mutex> scoped_lock( m_mutex );
+  m_bestFrozen = true;
+}//void freeze_best()
 
 
 size_t ShieldingSourceChi2Fcn::GuiProgressUpdateInfo::numFunctionCallsSoFar()

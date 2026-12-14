@@ -25,9 +25,12 @@
 #include <map>
 #include <cmath>
 #include <ctime>
+#include <mutex>
+#include <atomic>
 #include <chrono>
 #include <random>
 #include <string>
+#include <thread>
 #include <iostream>
 
 #include <Wt/Utils.h>
@@ -1222,6 +1225,172 @@ BOOST_AUTO_TEST_CASE( FitGenericShieldingANBaseline )
                && (results->fit_src_info[0].activityUncertainty.value() > 0.0) );
   BOOST_CHECK( results->final_shieldings[0].m_dimensionUncerts[1] > 0.0 );
 }//BOOST_AUTO_TEST_CASE( FitGenericShieldingANBaseline )
+
+
+/** `GuiProgressUpdateInfo` calls its updater at most once per period (not after every evaluation, as it
+ once did after the first period), and `freeze_best()` stops evaluations becoming the best.
+ */
+BOOST_AUTO_TEST_CASE( FitProgressThrottleAndFreeze )
+{
+  std::atomic<size_t> num_updates( 0 );
+  auto updater = [&num_updates]( size_t, double, double, std::vector<double> ){ num_updates += 1; };
+  GammaInteractionCalc::ShieldingSourceChi2Fcn::GuiProgressUpdateInfo info( 100, updater );
+  info.fitting_starting();
+
+  size_t num_evals = 0;
+  const auto start = std::chrono::steady_clock::now();
+  while( (std::chrono::steady_clock::now() - start) < std::chrono::milliseconds(550) )
+  {
+    info.completed_eval( 1000.0 - num_evals, { static_cast<double>(num_evals) } );
+    num_evals += 1;
+    std::this_thread::sleep_for( std::chrono::milliseconds(1) );
+  }
+
+  BOOST_CHECK_EQUAL( info.numFunctionCallsSoFar(), num_evals );
+  BOOST_CHECK_MESSAGE( (num_updates >= 1) && (num_updates <= 6),
+                       "Expected about 5 updates in 550 ms at a 100 ms period, got " << num_updates
+                       << " (for " << num_evals << " evaluations)" );
+
+  info.freeze_best();
+  const double frozen_chi2 = info.bestChi2SoFar();
+  info.completed_eval( -1.0, { -1.0 } );
+  BOOST_CHECK_EQUAL( info.bestChi2SoFar(), frozen_chi2 );
+  BOOST_CHECK( info.bestParametersSoFar() != std::vector<double>{ -1.0 } );
+}//BOOST_AUTO_TEST_CASE( FitProgressThrottleAndFreeze )
+
+
+/** The best-so-far results `fit_model` makes while fitting (`ModelFitProgress::provisional`) describe
+ the model, and making them does not change the fit's answer.  Uses the generic-material atomic
+ number scan, whose solves run concurrently on a thread pool.
+ */
+BOOST_AUTO_TEST_CASE( FitProvisionalResults )
+{
+  set_data_dir();
+
+  const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
+  BOOST_REQUIRE_MESSAGE( db, "Error initing SandiaDecayDataBase" );
+  const SandiaDecay::Nuclide * const ba133 = db->nuclide( "Ba133" );
+  BOOST_REQUIRE( ba133 );
+
+  const double distance = 100*PhysicalUnits::cm;
+  const float live_time = 600*PhysicalUnits::second;
+
+  auto detector = make_shared<DetectorPeakResponse>();
+  detector->fromExpOfLogPowerSeries( {0.0f, 0.0f}, {}, distance,
+                                    5*PhysicalUnits::cm, PhysicalUnits::keV,
+                                    0, 3000*PhysicalUnits::keV,
+                                    DetectorPeakResponse::EffGeometryType::FarFieldAbsolute );
+
+  auto foreground = make_shared<SpecUtils::Measurement>();
+  foreground->set_gamma_counts( make_shared<vector<float>>( 16, 1.0f ), live_time, live_time );
+
+  deque<shared_ptr<const PeakDef>> truth_peaks;
+  for( const double energy : { 80.9979, 276.3989, 302.8508, 356.0129, 383.8485 } )
+    truth_peaks.push_back( make_test_peak( ba133, energy, 1.0, 1.0E4 ) );
+
+  ShieldingSourceFitCalc::ShieldingInfo shield;
+  shield.m_geometry = GammaInteractionCalc::GeometryType::NumGeometryType;
+  shield.m_isGenericMaterial = true;
+  shield.m_forFitting = true;
+  shield.m_material = nullptr;
+  shield.m_dimensions[0] = 26.0;
+  shield.m_dimensions[1] = 10.0*PhysicalUnits::g/PhysicalUnits::cm2;
+  shield.m_dimensions[2] = 0.0;
+  for( size_t i = 0; i < 3; ++i )
+    shield.m_fitDimensions[i] = false;
+
+  ShieldingSourceFitCalc::SourceFitDef src;
+  src.nuclide = ba133;
+  src.activity = 10.0*PhysicalUnits::microCi;
+  src.fitActivity = false;
+  src.age = 5.0*PhysicalUnits::year;
+  src.fitAge = false;
+  src.ageDefiningNuc = nullptr;
+  src.sourceType = ShieldingSourceFitCalc::ModelSourceType::Point;
+
+  GammaInteractionCalc::ShieldingSourceChi2Fcn::ShieldSourceInput chi_input;
+  chi_input.config.distance = distance;
+  chi_input.config.geometry = GammaInteractionCalc::GeometryType::Spherical;
+  chi_input.config.shieldings = { shield };
+  chi_input.config.sources = { src };
+  chi_input.config.options.attenuate_for_air = false;
+  chi_input.detector = detector;
+  chi_input.foreground = foreground;
+  chi_input.background = nullptr;
+  chi_input.foreground_peaks = truth_peaks;
+  chi_input.background_peaks = nullptr;
+  chi_input.foreground_peaks = peaks_with_model_expected_areas( chi_input );
+
+  // Start away from the truth, fitting the atomic number, areal density, and activity.
+  shield.m_dimensions[0] = 40.0;
+  shield.m_dimensions[1] = 2.0*PhysicalUnits::g/PhysicalUnits::cm2;
+  shield.m_fitDimensions[0] = shield.m_fitDimensions[1] = true;
+  src.activity = 1.0*PhysicalUnits::microCi;
+  src.fitActivity = true;
+  chi_input.config.shieldings = { shield };
+  chi_input.config.sources = { src };
+
+  const auto do_fit = [&chi_input]( const bool want_provisional,
+                                    vector<shared_ptr<const ShieldingSourceFitCalc::ModelFitResults>> &provisionals )
+                                                  -> shared_ptr<ShieldingSourceFitCalc::ModelFitResults> {
+    const auto fcn_pars = GammaInteractionCalc::ShieldingSourceChi2Fcn::create( chi_input );
+    const auto inputPrams = make_shared<ShieldingSourceFitCalc::FitParameters>( fcn_pars.second );
+    auto progress = make_shared<ShieldingSourceFitCalc::ModelFitProgress>();
+    progress->want_provisional = want_provisional;
+    progress->update_period_ms = 0;  //every evaluation, so the no-provisional run would see one
+
+    // Read and recorded under one lock, so `provisionals` is in publication order.
+    std::mutex provisionals_mutex;
+    auto progress_fcn = [progress, &provisionals, &provisionals_mutex](){
+      std::lock_guard<std::mutex> lock( provisionals_mutex );
+      shared_ptr<const ShieldingSourceFitCalc::ModelFitResults> prov;
+      {
+        std::lock_guard<std::mutex> progress_lock( progress->m_mutex );
+        prov = progress->provisional;
+      }
+      if( prov && (provisionals.empty() || (provisionals.back() != prov)) )
+        provisionals.push_back( prov );
+    };
+
+    auto results = make_shared<ShieldingSourceFitCalc::ModelFitResults>();
+    ShieldingSourceFitCalc::fit_model( "", fcn_pars.first, inputPrams, progress, progress_fcn,
+                                       results, [](){} );
+    return results;
+  };//do_fit lambda
+
+  vector<shared_ptr<const ShieldingSourceFitCalc::ModelFitResults>> provisionals, no_provisionals;
+  const shared_ptr<ShieldingSourceFitCalc::ModelFitResults> with_prov = do_fit( true, provisionals );
+  const shared_ptr<ShieldingSourceFitCalc::ModelFitResults> without_prov = do_fit( false, no_provisionals );
+
+  typedef ShieldingSourceFitCalc::ModelFitResults::FitStatus FitStatus;
+  BOOST_REQUIRE( with_prov->successful == FitStatus::Final );
+  BOOST_REQUIRE( without_prov->successful == FitStatus::Final );
+  BOOST_CHECK( no_provisionals.empty() );
+  BOOST_CHECK( !provisionals.empty() );
+
+  for( const shared_ptr<const ShieldingSourceFitCalc::ModelFitResults> &prov : provisionals )
+  {
+    BOOST_CHECK( prov->successful == FitStatus::InterMediate );
+    BOOST_REQUIRE_EQUAL( prov->fit_src_info.size(), size_t(1) );
+    BOOST_REQUIRE_EQUAL( prov->final_shieldings.size(), size_t(1) );
+    BOOST_CHECK( prov->fit_src_info[0].nuclide == ba133 );
+    BOOST_CHECK( std::isfinite(prov->fit_src_info[0].activity) && (prov->fit_src_info[0].activity > 0.0) );
+    BOOST_CHECK( !prov->fit_src_info[0].activityUncertainty.has_value() );
+    BOOST_CHECK( prov->final_shieldings[0].m_isGenericMaterial );
+    BOOST_REQUIRE( prov->peak_comparisons && prov->peak_calc_details );
+    BOOST_CHECK_EQUAL( prov->peak_comparisons->size(), truth_peaks.size() );
+  }//for( loop over provisional results )
+
+  // Each is the best so far, and a stale one never replaces a newer one.
+  for( size_t i = 1; i < provisionals.size(); ++i )
+    BOOST_CHECK_LE( provisionals[i]->chi2, provisionals[i-1]->chi2 );
+
+  // Making the provisional results must not change the answer.
+  BOOST_CHECK_EQUAL( with_prov->chi2, without_prov->chi2 );
+  BOOST_REQUIRE_EQUAL( with_prov->paramValues.size(), without_prov->paramValues.size() );
+  for( size_t i = 0; i < with_prov->paramValues.size(); ++i )
+    BOOST_CHECK_EQUAL( with_prov->paramValues[i], without_prov->paramValues[i] );
+}//BOOST_AUTO_TEST_CASE( FitProvisionalResults )
 
 
 /** A non-source shielding whose thickness STARTS at exactly 0, fit to data that requires a real
@@ -2766,6 +2935,103 @@ BOOST_AUTO_TEST_CASE( ExpectedPeakCountsImpParity )
     }//for( material cases )
   }// End Cases I-J
 }//BOOST_AUTO_TEST_CASE( ExpectedPeakCountsImpParity )
+
+
+/** `compute_unused_peak_comparisons` (the chi/mult chart's points for peaks not used in the fit):
+ only the not-used peaks of fit nuclides get a comparison, it agrees with the supplemental peak
+ info's ratio, and the not-used peak (with a wrong area) does not pull the used peaks off the model. */
+BOOST_AUTO_TEST_CASE( UnusedPeakComparisons )
+{
+  set_data_dir();
+
+  const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
+  BOOST_REQUIRE( db );
+
+  const double distance = 100*PhysicalUnits::cm;
+  auto detector = make_shared<DetectorPeakResponse>();
+  detector->fromExpOfLogPowerSeries( {0.0f, 0.0f}, {}, distance, 5*PhysicalUnits::cm, PhysicalUnits::keV,
+                                     0, 3000*PhysicalUnits::keV,
+                                     DetectorPeakResponse::EffGeometryType::FarFieldAbsolute );
+
+  GammaInteractionCalc::ShieldingSourceChi2Fcn::ShieldSourceInput chi_input
+    = make_ba133_point_input( detector, distance, 0.0, ShieldingSourceFitCalc::VolumetricEffMethod::FlatDisk );
+
+  // Areas the model gives at its starting activity, so the fit is exact for the used peaks.  Then
+  //  the 356 keV peak is not used, with 1.5 times its model area, and a Cs137 peak (not a fit
+  //  nuclide) is added, also not used.
+  const double unused_energy = 356.0129, unused_mult = 1.5;
+  deque<shared_ptr<const PeakDef>> peaks;
+  for( const shared_ptr<const PeakDef> &p : peaks_with_model_expected_areas( chi_input ) )
+  {
+    if( fabs(p->mean() - unused_energy) > 0.01 )
+    {
+      peaks.push_back( p );
+      continue;
+    }
+
+    auto unused = make_shared<PeakDef>( *p );
+    unused->setPeakArea( unused_mult * p->peakArea() );
+    unused->setPeakAreaUncert( sqrt(unused->peakArea()) );
+    unused->useForShieldingSourceFit( false );
+    peaks.push_back( unused );
+  }//for( loop over model-area peaks )
+
+  auto cs137_peak = make_test_peak( db->nuclide("Cs137"), 661.657, 1.0, 1.0E4 );
+  cs137_peak->useForShieldingSourceFit( false );
+  peaks.push_back( cs137_peak );
+  chi_input.foreground_peaks = peaks;
+
+  pair<shared_ptr<GammaInteractionCalc::ShieldingSourceChi2Fcn>, ShieldingSourceFitCalc::FitParameters> fcn_pars
+    = GammaInteractionCalc::ShieldingSourceChi2Fcn::create( chi_input );
+  const shared_ptr<ShieldingSourceFitCalc::FitParameters> inputPrams
+    = make_shared<ShieldingSourceFitCalc::FitParameters>( fcn_pars.second );
+
+  auto progress = make_shared<ShieldingSourceFitCalc::ModelFitProgress>();
+  auto results = make_shared<ShieldingSourceFitCalc::ModelFitResults>();
+  ShieldingSourceFitCalc::fit_model( "", fcn_pars.first, inputPrams, progress, [](){}, results, [](){} );
+
+  BOOST_REQUIRE( results->successful == ShieldingSourceFitCalc::ModelFitResults::FitStatus::Final );
+  BOOST_REQUIRE( results->peak_comparisons );
+  BOOST_REQUIRE_EQUAL( results->peak_comparisons->size(), size_t(4) );
+  for( const GammaInteractionCalc::PeakResultPlotInfo &pc : *results->peak_comparisons )
+    BOOST_CHECK_MESSAGE( fabs(pc.observedOverExpected - 1.0) < 1.0E-3,
+                         "Used peak at " << pc.energy << " keV has obs/exp " << pc.observedOverExpected );
+
+  // Evaluated directly, so this does not depend on SHIELD_SOURCE_FIT_SHOW_UNUSED_SRC_PEAKS
+  ShieldingSourceFitCalc::ModelFitResults unused;
+  ShieldingSourceFitCalc::compute_unused_peak_comparisons( *fcn_pars.first, results->paramValues,
+                                                           results->paramErrors, unused );
+  BOOST_REQUIRE( unused.unused_peak_comparisons && unused.unused_peak_calc_details );
+  BOOST_REQUIRE_EQUAL( unused.unused_peak_comparisons->size(), size_t(1) );
+  BOOST_REQUIRE_EQUAL( unused.unused_peak_calc_details->size(), size_t(1) );
+
+  const GammaInteractionCalc::PeakResultPlotInfo &comparison = unused.unused_peak_comparisons->front();
+  const GammaInteractionCalc::PeakDetail &detail = unused.unused_peak_calc_details->front();
+  BOOST_CHECK_SMALL( comparison.energy - unused_energy, 0.01 );
+  BOOST_CHECK_SMALL( detail.energy - unused_energy, 0.01 );   //the peak mean, which the chart click uses
+  BOOST_CHECK_MESSAGE( fabs(comparison.observedOverExpected - unused_mult) < 1.0E-3*unused_mult,
+                       "Unused peak obs/exp " << comparison.observedOverExpected << " vs " << unused_mult );
+
+  // Same number the supplemental peak info gives
+  bool found_supplemental = false;
+  for( const ShieldingSourceFitCalc::SupplementalPeakInfo &info : results->supplemental_peak_info )
+  {
+    if( !info.peak || (fabs(info.peak->mean() - unused_energy) > 0.01) )
+      continue;
+    found_supplemental = true;
+    BOOST_CHECK( !info.used_for_fit && info.model_evaluated );
+    BOOST_CHECK_CLOSE( info.ratio_to_fit, comparison.observedOverExpected, 1.0E-6 );
+  }
+  BOOST_CHECK( found_supplemental );
+
+#if( SHIELD_SOURCE_FIT_SHOW_UNUSED_SRC_PEAKS )
+  // fit_model fills the same thing in
+  BOOST_REQUIRE( results->unused_peak_comparisons && results->unused_peak_calc_details );
+  BOOST_REQUIRE_EQUAL( results->unused_peak_comparisons->size(), size_t(1) );
+  BOOST_CHECK_CLOSE( results->unused_peak_comparisons->front().observedOverExpected,
+                     comparison.observedOverExpected, 1.0E-6 );
+#endif
+}//BOOST_AUTO_TEST_CASE( UnusedPeakComparisons )
 
 
 /** A DRF that states no efficiency uncertainty of its own - as every GADRAS detector, a curve transferred
@@ -4927,6 +5193,120 @@ BOOST_AUTO_TEST_CASE( SelfAttenUraniumFarStartStuck )
                        << fitted_U_radius/PhysicalUnits::cm << " cm, true "
                        << true_U_radius/PhysicalUnits::cm << " cm" );
 }//BOOST_AUTO_TEST_CASE( SelfAttenUraniumFarStartStuck )
+
+
+/** A fitted dimension at its distance cap puts the outermost shielding's face on the detector face, so
+ the air gap is exactly zero.  The autodiff derivative of that gap used to be 0/0, which made every
+ Jacobian entry NaN - so Ceres rejected each step to the cap, logging an "Error in evaluating the
+ ResidualBlock" warning for each.  Checks, for each geometry with such a cap, that the Jacobian at the
+ cap is finite and matches the one just inside the cap (to the dropped one-sided air-gap term).
+ */
+BOOST_AUTO_TEST_CASE( JacobianFiniteWithShieldingAtDetector )
+{
+  using GammaInteractionCalc::GeometryType;
+  typedef ceres::Jet<double,4> JetT;
+
+  set_data_dir();
+  BOOST_REQUIRE_NO_THROW( MaterialDB::initialize() );
+
+  const string n42 = SpecUtils::append_path( g_test_file_dir, "uranium_40pct_selfatten_HPGe_15cm.n42" );
+  SpecMeas specfile;
+  BOOST_REQUIRE( specfile.load_N42_file( n42 ) );
+
+  shared_ptr<const deque<shared_ptr<const PeakDef>>> peaks;
+  set<int> fg_samples;
+  for( const set<int> &samples : specfile.sampleNumsWithPeaks() )
+  {
+    shared_ptr<const deque<shared_ptr<const PeakDef>>> p = specfile.peaks( samples );
+    if( p && !p->empty() ){ peaks = p; fg_samples = samples; break; }
+  }
+  BOOST_REQUIRE( peaks && !peaks->empty() );
+
+  const vector<string> &dn = specfile.detector_names();
+  shared_ptr<const SpecUtils::Measurement> fg = specfile.measurement( *fg_samples.begin(),
+                                                                      dn.empty() ? string() : dn[0] );
+  if( !fg )
+    fg = specfile.measurements()[0];
+
+  // A U source (dimensions fit) inside 1 cm of Fe, 15 cm from the detector, with air attenuation on.
+  GammaInteractionCalc::ShieldSourceConfig base_config;
+  BOOST_REQUIRE_NO_THROW( base_config.deSerialize( specfile.shieldingSourceModel()->first_node() ) );
+  BOOST_REQUIRE( base_config.options.attenuate_for_air );
+
+  for( const GeometryType geom : { GeometryType::CylinderEndOn, GeometryType::CylinderSideOn, GeometryType::Rectangular } )
+  {
+    const bool is_rect = (geom == GeometryType::Rectangular);
+    GammaInteractionCalc::ShieldSourceConfig config = base_config;
+    config.geometry = geom;
+    for( ShieldingSourceFitCalc::ShieldingInfo &sh : config.shieldings )
+    {
+      const bool is_u = SpecUtils::icontains( sh.m_material->name, "uranium" );
+      sh.m_geometry = geom;
+      sh.m_dimensions[0] = sh.m_dimensions[1] = 1.0*PhysicalUnits::cm;
+      sh.m_dimensions[2] = is_rect ? 1.0*PhysicalUnits::cm : 0.0;
+      sh.m_fitDimensions[0] = sh.m_fitDimensions[1] = is_u;
+      sh.m_fitDimensions[2] = is_u && is_rect;
+    }
+
+    GammaInteractionCalc::ShieldingSourceChi2Fcn::ShieldSourceInput ci;
+    ci.config = config;
+    ci.detector = specfile.detector();
+    ci.foreground = fg;
+    ci.background = nullptr;
+    ci.foreground_peaks.assign( peaks->begin(), peaks->end() );
+    ci.background_peaks = nullptr;
+
+    const auto fcn_pars = GammaInteractionCalc::ShieldingSourceChi2Fcn::create( ci );
+    const vector<ShieldingSourceFitCalc::FitParameter> &pars = fcn_pars.second.parameters();
+
+    // The fitted U dimension along the detector direction is capped so the Fe stays short of the detector.
+    vector<size_t> var;
+    size_t capped = pars.size();
+    for( size_t i = 0; i < pars.size(); ++i )
+    {
+      if( pars[i].is_const )
+        continue;
+      var.push_back( i );
+      if( pars[i].has_upper && (pars[i].upper < 1.0*PhysicalUnits::m) && (pars[i].upper > 1.0) )
+        capped = i;
+    }
+    BOOST_REQUIRE( var.size() <= 4 );
+    BOOST_REQUIRE_MESSAGE( capped < pars.size(), GammaInteractionCalc::to_str(geom) << ": no distance-capped dimension" );
+
+    const auto expected_counts = [&]( const double capped_value ) -> vector<JetT> {
+      vector<JetT> full( pars.size() );
+      for( size_t i = 0; i < pars.size(); ++i )
+        full[i] = JetT( pars[i].value );
+      for( size_t k = 0; k < var.size(); ++k )
+        full[var[k]] = JetT( (var[k] == capped) ? capped_value : pars[var[k]].value, static_cast<int>(k) );
+
+      GammaInteractionCalc::ShieldingSourceChi2Fcn::NucMixtureCache cache;
+      return fcn_pars.first->expected_peak_counts_imp( full, cache );
+    };
+
+    const double cap = pars[capped].upper;
+    const vector<JetT> at_cap = expected_counts( cap );
+    const vector<JetT> inside = expected_counts( cap*(1.0 - 1.0E-9) );
+    BOOST_REQUIRE( !at_cap.empty() && (at_cap.size() == inside.size()) );
+
+    for( size_t i = 0; i < at_cap.size(); ++i )
+    {
+      double max_deriv = 0.0;
+      for( size_t k = 0; k < var.size(); ++k )
+        max_deriv = (std::max)( max_deriv, std::fabs(inside[i].v[k]) );
+
+      BOOST_CHECK_CLOSE_FRACTION( at_cap[i].a, inside[i].a, 1.0E-6 );
+      for( size_t k = 0; k < var.size(); ++k )
+      {
+        BOOST_CHECK_MESSAGE( std::isfinite( at_cap[i].v[k] ),
+                             GammaInteractionCalc::to_str(geom) << ": non-finite derivative at the cap, peak " << i );
+        BOOST_CHECK_MESSAGE( std::fabs(at_cap[i].v[k] - inside[i].v[k]) <= 1.0E-3*max_deriv,
+                             GammaInteractionCalc::to_str(geom) << ": peak " << i << " d/d" << pars[var[k]].name
+                             << " at the cap " << at_cap[i].v[k] << " vs inside " << inside[i].v[k] );
+      }
+    }//for( loop over peaks )
+  }//for( loop over geometries )
+}//BOOST_AUTO_TEST_CASE( JacobianFiniteWithShieldingAtDetector )
 
 
 BOOST_AUTO_TEST_CASE( FitAnalystShieldingSourcecases )

@@ -365,6 +365,7 @@
   <message id="ssd-must-enter-name">You must enter a name</message>
   <message id="ssd-err-saving-to-db">Error saving to the database</message>
   <message id="ssd-Best">Best</message>
+  <message id="ssd-fit-in-progress">Fit in progress - best so far</message>
   <message id="ssd-fit-failed">Fit to model failed</message>
   <message id="ssd-using-fit-anyway">Using fit solution anyway.</message>
   <message id="ssd-err-fit-not-performed">
@@ -434,6 +435,9 @@
   <message id="x2g-tt-sources-contributing">Sources contributing:</message>
   <message id="x2g-tt-counts-abbrev">cnts</message>
   <message id="x2g-tt-br-abbrev">br</message>
+  <message id="x2g-tt-not-used">Not used in the fit</message>
+  <message id="x2g-tt-click-to-use">Click to use this peak in the fit</message>
+  <message id="x2g-tt-click-to-remove">Click to not use this peak in the fit</message>
   <message id="x2g-dev-label"><![CDATA[<dev>]]></message>
   <!-- {1} is the coherent efficiency-driven offset magnitude (in sigma).  Shown on the Chi chart only
        when "Use in fit" (Likelihood) folds a correlated detector-efficiency band into the fit, where

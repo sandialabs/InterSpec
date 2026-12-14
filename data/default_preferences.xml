@@ -39,6 +39,7 @@
  <pref name="AskPropagatePeaks" type="Boolean">false</pref>
  <pref name="AutoAcceptFitSourcesPeaks" type="Boolean">false</pref>
  <pref name="LegacyRoiRules" type="Boolean">false</pref>
+ <pref name="AutoDetectPeakSkew" type="Boolean">true</pref>
  <pref name="DisplayBecquerel" type="Boolean">false</pref>
  <pref name="LoadDefaultDrf" type="Boolean">true</pref>
  <pref name="ExternalRidWarn" type="Boolean">true</pref>

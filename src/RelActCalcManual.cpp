@@ -5877,12 +5877,35 @@ RelEffSolution solve_relative_efficiency( const RelEffInput &input_orig )
   //  here; `peaks_only_chi2` (2x Ceres' cost at the solution on this path, to rounding) is used
   //  so this and the profile scan's chi2 values are produced by the identical expression.
   solution.m_chi2_fit_weights = peaks_only_chi2( parameters );
-#if( !USE_RESIDUAL_TO_BREAK_DEGENERACY )
-  //  Only equal to Ceres' cost when every residual is a peak; the degeneracy-breaking channel
-  //  would be part of Ceres' cost but not of `peaks_only_chi2`.  Note: compare against
-  //  `cost_at_solution`, not `summary.final_cost`, which can describe a rejected trial step.
-  assert( fabs(solution.m_chi2_fit_weights - 2.0*CeresUtils::cost_at_solution( summary ))
-          <= 1.0E-6*(std::max)(1.0, fabs(solution.m_chi2_fit_weights)) );
+#if( !USE_RESIDUAL_TO_BREAK_DEGENERACY && !defined(NDEBUG) )
+  // Check that `m_chi2_fit_weights` is the objective Ceres minimized, at the parameters it returned:
+  //  1) Every residual Ceres minimizes is a peak (e.g., a profile penalty channel is disarmed): the
+  //     full residual vector and `peaks_only_chi2`, both from the `double` evaluation, agree exactly.
+  //  2) `parameters` is the best accepted iterate (`CeresUtils::cost_at_solution`, not
+  //     `summary.final_cost`, which can describe a rejected trial step): Ceres takes each accepted
+  //     iterate's cost from its Jacobian evaluation - the `ceres::Jet` instantiation of the functor -
+  //     so compare with that same evaluation here, which `Problem::Evaluate` gives when asked for the
+  //     gradient.  The `double` and `ceres::Jet` instantiations compute the same chi2 with different
+  //     rounding (e.g., Eigen's SVD in the LLS fit of the curve is vectorized for `double`, scalar for
+  //     Jets), and an ill-conditioned LLS fit amplifies that: on a near-degenerate input (a peak
+  //     attributed to a line of yield 1E-9) they differed by 1E-6 relative, and by 10x on a fit
+  //     where chi2 ~ 1E-6 - so the two must not be compared with each other at a tight tolerance.
+  {
+    vector<double> all_residuals( cost_functor->number_residuals(), 0.0 );
+    cost_functor->eval( parameters, all_residuals.data() );
+    double all_chi2 = 0.0;
+    for( const double r : all_residuals )
+      all_chi2 += r*r;
+    assert( fabs(all_chi2 - solution.m_chi2_fit_weights) <= 1.0E-12*(std::max)(1.0, all_chi2) );
+
+    double jet_cost = 0.0;
+    vector<double> gradient;
+    if( problem.Evaluate( ceres::Problem::EvaluateOptions(), &jet_cost, nullptr, &gradient, nullptr ) )
+    {
+      const double ceres_cost = CeresUtils::cost_at_solution( summary );
+      assert( fabs(jet_cost - ceres_cost) <= 1.0E-9*(std::max)(1.0E-300, fabs(ceres_cost)) );
+    }
+  }
 #endif
 
   // Count the effective number of fitted parameters once, from the same bookkeeping the solver

@@ -30,6 +30,7 @@
 #include <random>
 #include <string>
 #include <vector>
+#include <iomanip>
 #include <utility>
 #include <iostream>
 #include <algorithm>
@@ -560,7 +561,7 @@ BOOST_AUTO_TEST_CASE( CylinderLineIntersection )
   detector_xyz[0] = 269.23999999999995; detector_xyz[1] = 0; detector_xyz[2] = 0;
   
   dist = cylinder_line_intersection( radius, half_length, source_xyz, detector_xyz, CylExitDir::TowardDetector, exit_point );
-  BOOST_CHECK_EQUAL( dist, 0.0 );
+  BOOST_CHECK_SMALL( dist, 1.0E-12 );  //source on the radius: 0 to within rounding
   
   dist = cylinder_line_intersection( radius, half_length, source_xyz, detector_xyz, CylExitDir::AwayFromDetector, exit_point );
   BOOST_CHECK_EQUAL( dist, 0.0 );
@@ -831,6 +832,382 @@ BOOST_AUTO_TEST_CASE( CylinderThinOuterShellPathLength )
     }//for( loop over radius )
   }//for( loop over theta )
 }//BOOST_AUTO_TEST_CASE( CylinderThinOuterShellPathLength )
+
+
+BOOST_AUTO_TEST_CASE( CylinderOutsideSourceSegment )
+{
+  // `eval_cylinder` takes the path through each shell inside the source shell as
+  //  dist(TowardDetector) - dist(AwayFromDetector), from a source point OUTSIDE that shell.  So for an
+  //  outside source both must be right, and both 0 when the segment to the detector misses.  That was
+  //  decided from the angles of the source and detector positions about the axis, which misses
+  //  segments that cut across a corner - like this one: a source just beside the cylinder, and an
+  //  end-on detector off the axis toward it.
+  {
+    const double radius = 10.0, half_length = 10.0;
+    const double source[3] = { 10.5, 0.0, 0.0 };
+    const double detector[3] = { 3.0, 0.0, 50.0 };
+
+    // In through the side at x = 10 (t = 1/15), out through the top at x = 9 (t = 1/5).
+    const double ray_len = sqrt( 7.5*7.5 + 50.0*50.0 );
+
+    double exit_pt[3], enter_pt[3];
+    const double to_exit = cylinder_line_intersection( radius, half_length, source, detector,
+                                                       CylExitDir::TowardDetector, exit_pt );
+    const double to_enter = cylinder_line_intersection( radius, half_length, source, detector,
+                                                        CylExitDir::AwayFromDetector, enter_pt );
+
+    BOOST_CHECK_SMALL( to_exit - ray_len/5.0, 1.0E-12*ray_len );
+    BOOST_CHECK_SMALL( exit_pt[0] - 9.0, 1.0E-12*radius );
+    BOOST_CHECK_SMALL( exit_pt[1], 1.0E-12*radius );
+    BOOST_CHECK_SMALL( exit_pt[2] - half_length, 1.0E-12*half_length );
+
+    BOOST_CHECK_SMALL( to_enter - ray_len/15.0, 1.0E-12*ray_len );
+    BOOST_CHECK_SMALL( enter_pt[0] - radius, 1.0E-12*radius );
+    BOOST_CHECK_SMALL( enter_pt[1], 1.0E-12*radius );
+    BOOST_CHECK_SMALL( enter_pt[2] - 50.0/15.0, 1.0E-12*half_length );
+
+    const double marched = GeomRef::march_cyl_chord( radius, half_length, source, detector, 1000000 );
+    BOOST_TEST_MESSAGE( "CylinderOutsideSourceSegment: corner-cutting chord " << (to_exit - to_enter)
+                        << " (brute force " << marched << ")" );
+    BOOST_CHECK_SMALL( (to_exit - to_enter) - marched, 1.0E-3 );
+  }
+
+  // Random sources outside the cylinder, and detectors around it - end-on (on and off the axis),
+  //  side-on, close by in any direction, and far away - so the segments cross edges and corners,
+  //  miss, or stop short.  Against the slab-interval segment reference, and the chord against brute
+  //  force.
+  std::mt19937 rng( 20261209 );
+  std::uniform_real_distribution<double> uniform( 0.0, 1.0 );
+
+  const double cyl_dims[][2] = { {2.0, 0.15}, {6.35, 106.68}, {10.0, 10.0}, {0.5, 3.0} };
+
+  size_t num_checked = 0, num_hits = 0, num_bad = 0, num_marched = 0;
+
+  for( const auto &dims : cyl_dims )
+  {
+    const double radius = dims[0], half_length = dims[1];
+    const double scale = (std::max)( radius, half_length );
+
+    // A point 2% or more (of the cylinder's size) outside it, within `extent` times its size.
+    const auto outside_point = [&]( const double extent, double pt[3] ){
+      do
+      {
+        pt[0] = extent*radius*(2.0*uniform(rng) - 1.0);
+        pt[1] = extent*radius*(2.0*uniform(rng) - 1.0);
+        pt[2] = extent*half_length*(2.0*uniform(rng) - 1.0);
+      }while( (sqrt(pt[0]*pt[0] + pt[1]*pt[1]) < 1.02*radius) && (fabs(pt[2]) < 1.02*half_length) );
+    };
+
+    for( size_t iter = 0; iter < 4000; ++iter )
+    {
+      double source[3], detector[3];
+      outside_point( 3.0, source );
+
+      switch( iter % 4 )
+      {
+        case 0:  //end-on, off the axis by up to twice the radius
+          detector[0] = 2.0*radius*(2.0*uniform(rng) - 1.0);
+          detector[1] = 2.0*radius*(2.0*uniform(rng) - 1.0);
+          detector[2] = half_length*(1.1 + 5.0*uniform(rng));
+          break;
+
+        case 1:  //side-on
+          detector[0] = radius*(1.1 + 5.0*uniform(rng));
+          detector[1] = 0.0;
+          detector[2] = half_length*(2.0*uniform(rng) - 1.0);
+          break;
+
+        case 2:  //close by, anywhere
+          outside_point( 4.0, detector );
+          break;
+
+        default: //far away, in any direction
+        {
+          const double det_dist = scale*(5.0 + 25.0*uniform(rng));
+          const double det_theta = 2.0 * PhysicalUnits::pi * uniform(rng);
+          const double det_phi = PhysicalUnits::pi * uniform(rng);
+          detector[0] = det_dist * sin(det_phi) * cos(det_theta);
+          detector[1] = det_dist * sin(det_phi) * sin(det_theta);
+          detector[2] = det_dist * cos(det_phi);
+          break;
+        }
+      }//switch( iter % 4 )
+
+      double ref_exit_pt[3], ref_enter_pt[3];
+      const double ref_exit = GeomRef::reference_cyl_segment( radius, half_length, source, detector,
+                                                              true, 0.0, ref_exit_pt );
+      const double ref_enter = GeomRef::reference_cyl_segment( radius, half_length, source, detector,
+                                                               false, 0.0, ref_enter_pt );
+
+      // Skip segments that only graze the cylinder, where rounding can turn a hit into a miss.
+      if( (ref_exit > 0.0) && ((ref_exit - ref_enter) < 1.0E-6*scale) )
+        continue;
+
+      ++num_checked;
+      num_hits += (ref_exit > 0.0);
+
+      double exit_pt[3], enter_pt[3];
+      const double to_exit = cylinder_line_intersection( radius, half_length, source, detector,
+                                                         CylExitDir::TowardDetector, exit_pt );
+      const double to_enter = cylinder_line_intersection( radius, half_length, source, detector,
+                                                          CylExitDir::AwayFromDetector, enter_pt );
+
+      const double tol = 1.0E-9*(std::max)( scale, ref_exit );
+      bool ok = (fabs(to_exit - ref_exit) <= tol) && (fabs(to_enter - ref_enter) <= tol);
+      for( int i = 0; i < 3; ++i )
+        ok = ok && (fabs(exit_pt[i] - ref_exit_pt[i]) <= tol) && (fabs(enter_pt[i] - ref_enter_pt[i]) <= tol);
+
+      if( !ok )
+      {
+        ++num_bad;
+        if( num_bad <= 5 )
+          BOOST_ERROR( "R=" << radius << ", L/2=" << half_length << ", src={" << source[0] << ","
+                       << source[1] << "," << source[2] << "}, det={" << detector[0] << ","
+                       << detector[1] << "," << detector[2] << "}: toward " << to_exit << " (ref "
+                       << ref_exit << "), away " << to_enter << " (ref " << ref_enter << ")" );
+      }
+
+      // The chord, by brute force, for a sample of them.
+      if( (iter % 16) == 0 )
+      {
+        const size_t num_steps = 20000;
+        const double ray_len = sqrt( (detector[0] - source[0])*(detector[0] - source[0])
+                                     + (detector[1] - source[1])*(detector[1] - source[1])
+                                     + (detector[2] - source[2])*(detector[2] - source[2]) );
+        const double marched = GeomRef::march_cyl_chord( radius, half_length, source, detector, num_steps );
+        BOOST_CHECK_SMALL( (to_exit - to_enter) - marched, 3.0*ray_len/num_steps );
+        ++num_marched;
+      }
+    }//for( iter )
+  }//for( cylinder dimensions )
+
+  BOOST_TEST_MESSAGE( "CylinderOutsideSourceSegment: " << num_checked << " segments (" << num_hits
+                      << " cross the cylinder), " << num_bad << " wrong; " << num_marched
+                      << " chords checked by brute force" );
+  BOOST_CHECK_EQUAL( num_bad, 0 );
+}//BOOST_AUTO_TEST_CASE( CylinderOutsideSourceSegment )
+
+
+BOOST_AUTO_TEST_CASE( CylinderAxisParallelRay )
+{
+  // A ray parallel to the axis has its own branch.  For an outside source with the cylinder behind
+  //  it, AwayFromDetector gave the distance back to the far end cap, not the 0 of a segment that
+  //  misses; and a cylinder past the detector was not a miss in either direction.
+  const double radius = 5.0, half_length = 10.0;
+
+  struct Case
+  {
+    double src[3], det[3];
+    double toward, toward_z, away, away_z;
+    const char *what;
+  };
+
+  const Case cases[] = {
+    { {0,0,12},  {0,0,50},   0.0, 12.0,   0.0, 12.0,   "outside, above the top, moving up" },
+    { {1,2,-12}, {1,2,-50},  0.0, -12.0,  0.0, -12.0,  "outside, below the bottom, moving down" },
+    { {0,0,-12}, {0,0,50},   22.0, 10.0,  2.0, -10.0,  "outside, below the bottom, moving up through" },
+    { {1,2,12},  {1,2,-50},  22.0, -10.0, 2.0, 10.0,   "outside, above the top, moving down through" },
+    { {1,2,3},   {1,2,50},   7.0, 10.0,   13.0, -10.0, "inside, moving up" },
+    { {1,2,3},   {1,2,-50},  13.0, -10.0, 7.0, 10.0,   "inside, moving down" },
+    { {6,0,0},   {6,0,50},   0.0, 0.0,    0.0, 0.0,    "beside the cylinder" },
+    { {0,0,-50}, {0,0,-20},  0.0, -50.0,  0.0, -50.0,  "the cylinder past the detector" }
+  };
+
+  for( const Case &c : cases )
+  {
+    for( const bool toward : { true, false } )
+    {
+      double pt[3];
+      const double dist = cylinder_line_intersection( radius, half_length, c.src, c.det,
+                            toward ? CylExitDir::TowardDetector : CylExitDir::AwayFromDetector, pt );
+
+      const double expected = toward ? c.toward : c.away;
+      const double expected_z = toward ? c.toward_z : c.away_z;
+      BOOST_CHECK_MESSAGE( (fabs(dist - expected) < 1.0E-12) && (fabs(pt[2] - expected_z) < 1.0E-12)
+                           && (pt[0] == c.src[0]) && (pt[1] == c.src[1]),
+                           c.what << ", " << (toward ? "toward" : "away from") << " the detector: "
+                           << dist << " to z=" << pt[2] << ", expected " << expected << " to z="
+                           << expected_z );
+    }//for( direction )
+  }//for( cases )
+}//BOOST_AUTO_TEST_CASE( CylinderAxisParallelRay )
+
+
+BOOST_AUTO_TEST_CASE( CylinderSurfaceSourceRays )
+{
+  // A source on the surface lands, by rounding, either side of it.  When its ray leaves the cylinder
+  //  straight away, both directions must give 0: the inner-shell walk in `eval_cylinder` takes
+  //  dist(TowardDetector) - dist(AwayFromDetector) as the path inside, and a source rounding inside
+  //  gave the full chord behind it for AwayFromDetector - a negative path.  When the ray goes in
+  //  instead, AwayFromDetector is 0 and TowardDetector the chord.  Values and Jet derivatives must be
+  //  finite either way, and the derivatives the right one-sided ones.
+  typedef ceres::Jet<double,2> Jet2;
+
+  std::mt19937 rng( 20261210 );
+  std::uniform_real_distribution<double> uniform( 0.0, 1.0 );
+
+  const double cyl_dims[][2] = { {2.0, 0.15}, {6.35, 106.68}, {10.0, 10.0}, {0.5, 3.0} };
+
+  size_t num_out = 0, num_in = 0, num_bad_out = 0, num_bad_in = 0, num_bad_jet = 0;
+  size_t num_bad_side = 0, num_negative_path = 0;
+  double worst_away_out = 0.0;
+
+  for( const auto &dims : cyl_dims )
+  {
+    const double radius = dims[0], half_length = dims[1];
+    const double scale = (std::max)( radius, half_length );
+    const double tol = 1.0E-9*scale;
+
+    for( size_t iter = 0; iter < 20000; ++iter )
+    {
+      // A point on the side, or on an end cap, and the outward normal there.
+      double src[3], normal[3];
+      const double theta = 2.0 * PhysicalUnits::pi * uniform(rng);
+      const bool on_side = ((iter % 3) != 0);
+      if( on_side )
+      {
+        src[0] = radius*cos(theta);
+        src[1] = radius*sin(theta);
+        src[2] = 0.99*half_length*(2.0*uniform(rng) - 1.0);
+        normal[0] = cos(theta);
+        normal[1] = sin(theta);
+        normal[2] = 0.0;
+      }else
+      {
+        const double r = 0.99*radius*sqrt( uniform(rng) );
+        const double sign = (uniform(rng) < 0.5) ? -1.0 : 1.0;
+        src[0] = r*cos(theta);
+        src[1] = r*sin(theta);
+        src[2] = sign*half_length;
+        normal[0] = normal[1] = 0.0;
+        normal[2] = sign;
+      }
+
+      // A direction at least ~12 degrees off the surface, outward on even iterations.
+      double dir[3], dot;
+      do
+      {
+        const double phi = 2.0 * PhysicalUnits::pi * uniform(rng);
+        const double cos_theta = 2.0*uniform(rng) - 1.0;
+        const double sin_theta = sqrt( 1.0 - cos_theta*cos_theta );
+        dir[0] = sin_theta*cos(phi);
+        dir[1] = sin_theta*sin(phi);
+        dir[2] = cos_theta;
+        dot = dir[0]*normal[0] + dir[1]*normal[1] + dir[2]*normal[2];
+      }while( fabs(dot) < 0.2 );
+
+      const bool outward = ((iter % 2) == 0);
+      if( outward != (dot > 0.0) )
+      {
+        dir[0] = -dir[0];
+        dir[1] = -dir[1];
+        dir[2] = -dir[2];
+      }
+
+      const double det_dist = scale*(2.0 + 18.0*uniform(rng));
+      const double det[3] = { src[0] + det_dist*dir[0], src[1] + det_dist*dir[1], src[2] + det_dist*dir[2] };
+
+      double exit_pt[3], enter_pt[3];
+      const double to_exit = cylinder_line_intersection( radius, half_length, src, det,
+                                                         CylExitDir::TowardDetector, exit_pt );
+      const double to_enter = cylinder_line_intersection( radius, half_length, src, det,
+                                                          CylExitDir::AwayFromDetector, enter_pt );
+
+      if( outward )
+      {
+        ++num_out;
+        worst_away_out = (std::max)( worst_away_out, fabs(to_enter) );
+        // What the inner-shell walk would make of it: it skips a shell only for to_exit <= 0.
+        num_negative_path += ((to_exit > 0.0) && ((to_exit - to_enter) < -tol));
+
+        if( (fabs(to_exit) > tol) || (fabs(to_enter) > tol) )
+        {
+          ++num_bad_out;
+          num_bad_side += on_side;
+          if( num_bad_out <= 5 )
+            BOOST_ERROR( "Outward ray from the surface, R=" << radius << ", L/2=" << half_length
+                         << std::setprecision(17) << ", src={" << src[0] << "," << src[1] << ","
+                         << src[2] << "}, det={" << det[0] << "," << det[1] << "," << det[2]
+                         << "}: toward " << to_exit << ", away " << to_enter << " (both should be 0)" );
+        }
+      }else
+      {
+        ++num_in;
+        double ref_pt[3];
+        const double ref_chord = GeomRef::reference_cyl_segment( radius, half_length, src, det,
+                                                                 true, tol, ref_pt );
+        if( (fabs(to_enter) > tol) || (fabs(to_exit - ref_chord) > tol) )
+        {
+          ++num_bad_in;
+          if( num_bad_in <= 5 )
+            BOOST_ERROR( "Inward ray from the surface, R=" << radius << ", L/2=" << half_length
+                         << std::setprecision(17) << ", src={" << src[0] << "," << src[1] << ","
+                         << src[2] << "}: toward " << to_exit << " (ref " << ref_chord << "), away "
+                         << to_enter << " (should be 0)" );
+        }
+      }//if( outward ) / else
+
+      // Finite values and derivatives, with respect to the radius and half-length.  With respect to
+      //  the dimension whose surface the source is on, the derivative must be the one-sided one: of
+      //  the exit distance as that surface moves out past the source (outward rays), and of the
+      //  inner-shell walk's path inside, toward minus away, as it moves in from it (inward rays).
+      if( (iter % 8) < 2 )   //an outward ray, and an inward one
+      {
+        const Jet2 j_rad( radius, 0 ), j_half( half_length, 1 );
+        const Jet2 j_src[3] = { Jet2(src[0]), Jet2(src[1]), Jet2(src[2]) };
+        const Jet2 j_det[3] = { Jet2(det[0]), Jet2(det[1]), Jet2(det[2]) };
+        Jet2 j_pt[3];
+        const Jet2 j_toward = cylinder_line_intersection_imp<Jet2>( j_rad, j_half, j_src, j_det,
+                                                          CylExitDir::TowardDetector, j_pt );
+        const Jet2 j_away = cylinder_line_intersection_imp<Jet2>( j_rad, j_half, j_src, j_det,
+                                                          CylExitDir::AwayFromDetector, j_pt );
+        bool finite = true;
+        for( const Jet2 &j : { j_toward, j_away } )
+          finite = finite && std::isfinite(j.a) && std::isfinite(j.v[0]) && std::isfinite(j.v[1]);
+
+        // The toward distance (outward), or toward minus away (inward), with the source's surface
+        //  moved out by `delta`.
+        const auto path_with = [&]( const double delta ) -> double {
+          const double r = radius + (on_side ? delta : 0.0);
+          const double h = half_length + (on_side ? 0.0 : delta);
+          double pt[3];
+          const double toward = cylinder_line_intersection( r, h, src, det, CylExitDir::TowardDetector, pt );
+          if( outward )
+            return toward;
+          return toward - cylinder_line_intersection( r, h, src, det, CylExitDir::AwayFromDetector, pt );
+        };
+
+        const int lane = on_side ? 0 : 1;
+        const double step = 1.0E-7 * (on_side ? radius : half_length);
+        const double numeric = outward ? ((path_with( 2.0*step ) - path_with( step )) / step)
+                                       : ((path_with( -step ) - path_with( -2.0*step )) / step);
+        const double analytic = outward ? j_toward.v[lane] : (j_toward.v[lane] - j_away.v[lane]);
+
+        if( !finite || (fabs(analytic - numeric) > 1.0E-4*(std::max)( 1.0, fabs(numeric) )) )
+        {
+          ++num_bad_jet;
+          if( num_bad_jet <= 5 )
+            BOOST_ERROR( (outward ? "Outward" : "Inward") << " ray from the "
+                         << (on_side ? "side" : "end cap") << ", R=" << radius << ", L/2="
+                         << half_length << std::setprecision(17) << ", src={" << src[0] << ","
+                         << src[1] << "," << src[2] << "}: Jet derivative " << analytic
+                         << ", one-sided numeric " << numeric );
+        }
+      }//if( check the Jet )
+    }//for( iter )
+  }//for( cylinder dimensions )
+
+  BOOST_TEST_MESSAGE( "CylinderSurfaceSourceRays: " << num_bad_out << " of " << num_out
+                      << " outward rays wrong (" << num_bad_side << " from the side, the rest from"
+                      " an end cap; largest AwayFromDetector " << worst_away_out << "; "
+                      << num_negative_path << " a negative path for the inner-shell walk), "
+                      << num_bad_in << " of " << num_in << " inward rays wrong, " << num_bad_jet
+                      << " Jets non-finite or with the wrong derivative" );
+  BOOST_CHECK_EQUAL( num_bad_out, 0 );
+  BOOST_CHECK_EQUAL( num_negative_path, 0 );
+  BOOST_CHECK_EQUAL( num_bad_in, 0 );
+  BOOST_CHECK_EQUAL( num_bad_jet, 0 );
+}//BOOST_AUTO_TEST_CASE( CylinderSurfaceSourceRays )
 
 
 BOOST_AUTO_TEST_CASE( RectangularIntersections )
@@ -1392,6 +1769,100 @@ BOOST_AUTO_TEST_CASE( CylinderEndOnMultiShellTransport )
     }//for( loop over shell thickness )
   }//for( loop over energy )
 }//BOOST_AUTO_TEST_CASE( CylinderEndOnMultiShellTransport )
+
+
+BOOST_AUTO_TEST_CASE( CylinderEndOnHollowCoreRayPath )
+{
+  // `eval_cylinder` walks the shells inside the source shell from source points outside them.  Off
+  //  the axis, from beside an inner core, rays to the detector can cross the core's corner, which the
+  //  old position-angle "miss" test skipped.  The flat-disk path (no detector response) aims its ray
+  //  at the detector point itself, where that test went wrong; the per-ray response kernel aims far
+  //  along each ray, where it did not.  Evaluated at a source point, the integrand with an iron core
+  //  over that with a core of the shell's own material is exp(-(mu_core - mu_shell)*chord): the
+  //  detector factor and every other path cancel, leaving the core chord, from the reference.
+  const double cm = PhysicalUnits::cm;
+  const double core_rad = 2.0*cm, core_half_len = 3.0*cm;
+  const double outer_rad = 4.0*cm, outer_half_len = 4.0*cm;
+  const double det_dist = 6.0*cm;
+  const double mu_shell = 0.2/cm, mu_core = 2.0/cm;
+
+  size_t num_checked = 0, num_cross_core = 0, num_bad = 0;
+
+  for( const double offset : { 0.0, 0.5*cm, 1.5*cm } )
+  {
+    const auto make_calc = [&]( const double core_coef ){
+      DistributedSrcCalcT<double> calc;
+      calc.m_geometry = GeometryType::CylinderEndOn;
+      calc.m_materialIndex = 1;
+      calc.m_attenuateForAir = false;
+      calc.m_airTransLenCoef = 0.0;
+      calc.m_isInSituExponential = false;
+      calc.m_inSituRelaxationLength = 0.0;
+      calc.m_detector = detector_geom_from_config<double>( GeometryType::CylinderEndOn, det_dist,
+                                                           2.0*cm, 0.0, offset );
+      calc.m_energy = 100.0*PhysicalUnits::keV;
+      calc.m_nuclide = nullptr;
+      calc.m_srcVolumetricActivity = 1.0;
+
+      DistributedSrcCalcT<double>::ShellInfo core, shell;
+      core.dims = { core_rad, core_half_len, 0.0 };
+      core.trans_len_coef = core_coef;
+      core.type = ShellType::Material;
+      shell.dims = { outer_rad, outer_half_len, 0.0 };
+      shell.trans_len_coef = mu_shell;
+      shell.type = ShellType::Material;
+      calc.m_shells = { core, shell };
+      calc.finalize_shell_coefficients();   //what the integration entry points do before evaluating
+      return calc;
+    };//make_calc lambda
+
+    const DistributedSrcCalcT<double> with_core = make_calc( mu_core );
+    const DistributedSrcCalcT<double> without_core = make_calc( mu_shell );
+    const double det_pos[3] = { with_core.m_detector.position[0], with_core.m_detector.position[1],
+                                with_core.m_detector.position[2] };
+
+    // Source points on a grid over the shell, skipping the core (where there is no source)
+    for( int ir = 0; ir < 10; ++ir )
+    {
+      for( int itheta = 0; itheta < 24; ++itheta )
+      {
+        for( int iz = 0; iz < 20; ++iz )
+        {
+          const double xx[3] = { (ir + 0.5)/10.0, (itheta + 0.5)/24.0, (iz + 0.5)/20.0 };
+          const double r = xx[0]*outer_rad;
+          const double theta = 2.0*PhysicalUnits::pi*xx[1];
+          const double z = 2.0*outer_half_len*(xx[2] - 0.5);
+          if( (r < core_rad) && (fabs(z) < core_half_len) )
+            continue;
+
+          const double src[3] = { r*cos(theta), r*sin(theta), z };
+          double pt[3];
+          const double chord = GeomRef::reference_cyl_segment( core_rad, core_half_len, src, det_pos, true, 0.0, pt )
+                               - GeomRef::reference_cyl_segment( core_rad, core_half_len, src, det_pos, false, 0.0, pt );
+
+          const double ratio = with_core.eval_cylinder( xx, 3 ) / without_core.eval_cylinder( xx, 3 );
+          const double expected = exp( -(mu_core - mu_shell)*chord );
+
+          ++num_checked;
+          num_cross_core += (chord > 0.0);
+          if( fabs(ratio/expected - 1.0) > 1.0E-9 )
+          {
+            ++num_bad;
+            if( num_bad <= 5 )
+              BOOST_ERROR( "Offset " << offset/cm << " cm, source {" << src[0]/cm << "," << src[1]/cm
+                           << "," << src[2]/cm << "} cm: core transmission " << ratio << ", expected "
+                           << expected << " (a " << chord/cm << " cm chord)" );
+          }
+        }//for( iz )
+      }//for( itheta )
+    }//for( ir )
+  }//for( offset )
+
+  BOOST_TEST_MESSAGE( "CylinderEndOnHollowCoreRayPath: " << num_checked << " source points, "
+                      << num_cross_core << " with rays through the core, " << num_bad << " wrong" );
+  BOOST_CHECK_GT( num_cross_core, 0 );
+  BOOST_CHECK_EQUAL( num_bad, 0 );
+}//BOOST_AUTO_TEST_CASE( CylinderEndOnHollowCoreRayPath )
 
 
 /** The detector face centre's closest approach to an assembly (the cascade-summing gates' estimate),

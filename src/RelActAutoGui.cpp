@@ -474,6 +474,43 @@ namespace
       return WString::tr("raag-calc-elapsed").arg( desc ).arg( seconds );
     return WString::tr("raag-calc-elapsed-min").arg( desc ).arg( seconds / 60 ).arg( seconds % 60 );
   }//calc_progress_text(...)
+
+
+  /** The nuclides (not elements or reactions) of a rel. eff. curve. */
+  set<const SandiaDecay::Nuclide *> curve_nuclides( const vector<RelActCalcAuto::NuclideRelAct> &rel_acts )
+  {
+    set<const SandiaDecay::Nuclide *> nuclides;
+    for( const RelActCalcAuto::NuclideRelAct &rel_act : rel_acts )
+    {
+      const SandiaDecay::Nuclide * const nuc = RelActCalcAuto::nuclide( rel_act.source );
+      if( nuc )
+        nuclides.insert( nuc );
+    }
+    return nuclides;
+  }//curve_nuclides(...)
+
+
+  /** The isotope whose mass fraction is reported as the "enrichment" of a curve with `nuclides`: U235 when
+   it has U235 and U238 (and no Pu239), Pu239 when it has Pu239 and Pu240 (and no U235); otherwise null.
+   */
+  const SandiaDecay::Nuclide *enrichment_isotope( const set<const SandiaDecay::Nuclide *> &nuclides )
+  {
+    const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
+    assert( db );
+    const SandiaDecay::Nuclide * const u235 = db->nuclide( "U235" );
+    const SandiaDecay::Nuclide * const u238 = db->nuclide( "U238" );
+    const SandiaDecay::Nuclide * const pu239 = db->nuclide( "Pu239" );
+    const SandiaDecay::Nuclide * const pu240 = db->nuclide( "Pu240" );
+    assert( u235 && u238 && pu239 && pu240 );
+
+    if( nuclides.count(u235) && nuclides.count(u238) && !nuclides.count(pu239) )
+      return u235;
+
+    if( nuclides.count(pu239) && nuclides.count(pu240) && !nuclides.count(u235) )
+      return pu239;
+
+    return nullptr;
+  }//enrichment_isotope(...)
 }//namespace
 
 
@@ -481,9 +518,16 @@ namespace
  from just writes into its own instance, which nothing reads. */
 struct RelActAutoGui::CalcProgress
 {
+  explicit CalcProgress( const bool back_sub ) : m_back_sub( back_sub ) {}
+
   std::mutex m_mutex;
   std::optional<RelActCalcAuto::SolveProgress> m_latest;
   const std::chrono::steady_clock::time_point m_start = std::chrono::steady_clock::now();
+  /** Whether the calculation is of background-subtracted data. */
+  const bool m_back_sub;
+
+  /** The in-progress snapshot last shown; only used on the GUI thread. */
+  std::shared_ptr<const RelActCalcAuto::ProvisionalSolution> m_shown_provisional;
 };//struct RelActAutoGui::CalcProgress
 
 
@@ -784,6 +828,10 @@ RelActAutoGui::RelActAutoGui( InterSpec *viewer )
     WMenuItem *item = m_upper_menu->addItem( WString::tr("raag-rel-eff"), std::move(rel_eff_owner) );
     item->clicked().connect( this, [this,item](){ m_upper_menu->select( item ); } );
   }
+
+  // The text of the badge both charts show while a fit in progress is shown (see `setProvisionalShown`).
+  m_spectrum->setAttributeValue( "data-provisional-txt", WString::tr("raag-fit-in-progress") );
+  m_rel_eff_chart->setAttributeValue( "data-provisional-txt", WString::tr("raag-fit-in-progress") );
 
   {
     auto txt_results_owner = std::make_unique<RelActTxtResults>();
@@ -3299,6 +3347,11 @@ void RelActAutoGui::deSerialize( const RelActCalcAuto::RelActAutoGuiState &state
   m_solution.reset();
   m_peak_model->setPeaks( vector<PeakDef>{} );
 
+  // A cancelled fit's in-progress curve would look like a result once no longer marked in progress.
+  if( hasStyleClass( "RelActAutoProvisional" ) )
+    m_rel_eff_chart->setData( RelEffChart::ReCurveInfo{} );
+  setProvisionalShown( false );
+
   m_solution_updated.emit( m_solution );
   m_calc_failed.emit();
 
@@ -4616,6 +4669,7 @@ void RelActAutoGui::setOptionsForNoSolution()
   //  m_spectrum->setChartTitle( WString() );
   m_fit_chi2_msg->setText( "" );
   m_fit_chi2_msg->hide();
+  setProvisionalShown( false );
 
   for( WWidget *w : m_energy_ranges->children() )
   {
@@ -6901,7 +6955,7 @@ void RelActAutoGui::startUpdatingCalculation()
 
   // The solve reports progress many times a second, from its own thread, so it just records the
   //  latest, and `m_progress_timer` shows it once a second.
-  const shared_ptr<CalcProgress> calc_progress = make_shared<CalcProgress>();
+  const shared_ptr<CalcProgress> calc_progress = make_shared<CalcProgress>( !!background );
   m_calc_progress = calc_progress;
   const RelActCalcAuto::SolveProgressFcn progress_fcn
                                = [calc_progress]( const RelActCalcAuto::SolveProgress &progress ){
@@ -7126,6 +7180,7 @@ void RelActAutoGui::updateFromCalc( std::shared_ptr<RelActCalcAuto::RelActAutoSo
     m_cached_all_peaks = answer->m_spectrum_peaks;
   
   m_solution = answer;
+  setProvisionalShown( false );
   
   m_txt_results->updateResults( *answer );
   
@@ -7165,40 +7220,16 @@ void RelActAutoGui::updateFromCalc( std::shared_ptr<RelActCalcAuto::RelActAutoSo
   set<const SandiaDecay::Nuclide *> unique_enrich_isos;
   vector<const SandiaDecay::Nuclide *> enrich_iso;
   vector<set<const SandiaDecay::Nuclide *>> curve_isotopes;
-  const SandiaDecay::SandiaDecayDataBase *db = DecayDataBaseServer::database();
-  assert( db );
-  const SandiaDecay::Nuclide * const u235 = db->nuclide( "U235" );
-  const SandiaDecay::Nuclide * const u238 = db->nuclide( "U238" );
-  const SandiaDecay::Nuclide * const pu239 = db->nuclide( "Pu239" );
-  const SandiaDecay::Nuclide * const pu240 = db->nuclide( "Pu240" );
-  assert( u235 && u238 && pu239 && pu240 );
 
   for( size_t rel_eff_index = 0; rel_eff_index < answer->m_rel_activities.size(); ++rel_eff_index )
   {
-    set<const SandiaDecay::Nuclide *> isotopes;
-    for( const auto &relact : answer->m_rel_activities[rel_eff_index] )
-    {
-      const SandiaDecay::Nuclide * const nuc = RelActCalcAuto::nuclide(relact.source);
-      if( nuc )
-        isotopes.insert( nuc );
-    }
+    const set<const SandiaDecay::Nuclide *> isotopes = curve_nuclides( answer->m_rel_activities[rel_eff_index] );
+    const SandiaDecay::Nuclide * const iso = enrichment_isotope( isotopes );
 
-    const bool u_enrich = (isotopes.count(u235) && isotopes.count(u238) && !isotopes.count(pu239));
-    const bool pu_enrich = (isotopes.count(pu239) && isotopes.count(pu240) && !isotopes.count(u235));
-
-    num_curves_with_enrich += (u_enrich || pu_enrich);
-    if( u_enrich )
-    {
-      enrich_iso.push_back( u235 );
-      unique_enrich_isos.insert( u235 );
-    }else if( pu_enrich )
-    {
-      enrich_iso.push_back( pu239 );
-      unique_enrich_isos.insert( pu239 );
-    }else
-    {
-      enrich_iso.push_back( nullptr );
-    }
+    num_curves_with_enrich += (iso != nullptr);
+    enrich_iso.push_back( iso );
+    if( iso )
+      unique_enrich_isos.insert( iso );
 
     curve_isotopes.push_back( isotopes );
   }//for( loop over enrich )
@@ -7879,4 +7910,97 @@ void RelActAutoGui::updateCalcProgressText()
 
   const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - calc_progress->m_start;
   m_status_indicator->setText( calc_progress_text( latest, elapsed.count() ) );
+
+  const shared_ptr<const RelActCalcAuto::ProvisionalSolution> prov = latest ? latest->provisional : nullptr;
+  if( prov && (prov != calc_progress->m_shown_provisional) )
+  {
+    calc_progress->m_shown_provisional = prov;
+    showProvisionalSolution( *prov, calc_progress->m_back_sub );
+  }
 }//void updateCalcProgressText()
+
+
+void RelActAutoGui::showProvisionalSolution( const RelActCalcAuto::ProvisionalSolution &prov,
+                                             const bool fit_is_back_sub )
+{
+  // Showing where a fit is heading is not a user edit.
+  UndoRedoManager::BlockUndoRedoInserts undo_blocker;
+
+  // The chart shows what the last finished fit was to (see `updateFromCalc`).  If that was background-subtracted
+  //  data but this fit is not, show the foreground now, as the result will.
+  if( m_back_sub_foreground && !fit_is_back_sub )
+  {
+    m_back_sub_foreground = nullptr;
+    m_spectrum->setData( m_foreground, true );
+    m_spectrum->setBackground( m_showing_background ? m_background : nullptr );
+    m_spectrum->setDisplayScaleFactor( m_background_sf, SpecUtils::SpectrumType::Background );
+  }
+
+  // Peaks fit to background-subtracted data, shown on the foreground, get their continua re-fit to it.
+  const bool use_refit_continua = fit_is_back_sub && !m_back_sub_foreground
+                                  && !prov.fit_peaks_without_back_sub.empty();
+  m_peak_model->setPeaks( use_refit_continua ? prov.fit_peaks_without_back_sub : prov.fit_peaks );
+
+  // The Rel. Eff. tab gets just the curves: its data points need the free-peak fit that is only done on a
+  //  finished solution.  Not until it has been rendered though, or the updates would pile up waiting for it.
+  if( m_rel_eff_chart->isRendered()
+     && (prov.curves.size() == static_cast<size_t>( m_rel_eff_opts_menu->count() )) )
+  {
+    // Show the energies the fit covers, as there are no data points to set the chart's energy range.
+    pair<double,double> energy_extent{ std::numeric_limits<double>::max(), -std::numeric_limits<double>::max() };
+    for( const PeakDef &peak : prov.fit_peaks )
+    {
+      energy_extent.first = (std::min)( energy_extent.first, peak.lowerX() );
+      energy_extent.second = (std::max)( energy_extent.second, peak.upperX() );
+    }
+
+    vector<RelEffChart::ReCurveInfo> info_sets;
+    for( const RelActCalcAuto::ProvisionalSolution::Curve &curve : prov.curves )
+    {
+      RelEffChart::ReCurveInfo info;
+      info.rel_acts = curve.rel_activities;
+      info.js_rel_eff_eqn = curve.rel_eff_js_fcn;
+      info.re_curve_name = WString::fromUTF8( curve.name );
+      info.energy_extent = energy_extent;
+      info_sets.push_back( std::move(info) );
+    }
+
+    m_rel_eff_chart->setData( info_sets, true );
+  }//if( Rel. Eff. chart can be updated )
+
+  // The enrichment of each curve that has one (by the same rule as `updateFromCalc`), without uncertainty.
+  string enrich_txt;
+  for( const RelActCalcAuto::ProvisionalSolution::Curve &curve : prov.curves )
+  {
+    const SandiaDecay::Nuclide * const iso = enrichment_isotope( curve_nuclides( curve.rel_activities ) );
+    if( !iso )
+      continue;
+
+    for( const pair<const SandiaDecay::Nuclide *,double> &mass_frac : curve.mass_fractions )
+    {
+      if( mass_frac.first == iso )
+        enrich_txt += (enrich_txt.empty() ? "" : ", ") + iso->symbol + " ≈ "
+                      + SpecUtils::printCompact( 100.0*mass_frac.second, 3 ) + "%";
+    }
+  }//for( const RelActCalcAuto::ProvisionalSolution::Curve &curve : prov.curves )
+
+  if( enrich_txt.empty() )
+  {
+    m_fit_chi2_msg->setText( "" );
+    m_fit_chi2_msg->hide();
+  }else
+  {
+    m_fit_chi2_msg->setText( WString::tr("raag-provisional-enrich").arg( enrich_txt ) );
+    m_fit_chi2_msg->setToolTip( WString::tr("raag-tt-provisional-enrich") );
+    m_fit_chi2_msg->show();
+  }
+
+  setProvisionalShown( true );
+}//void showProvisionalSolution(...)
+
+
+void RelActAutoGui::setProvisionalShown( const bool shown )
+{
+  if( hasStyleClass( "RelActAutoProvisional" ) != shown )
+    toggleStyleClass( "RelActAutoProvisional", shown );
+}//void setProvisionalShown( const bool shown )

@@ -708,9 +708,14 @@ struct PeakFitDiffCostFunction
       const size_t first_roi_index = rois.size();
       add_spectrum_rois( data, spectrum_index, cont_to_peaks, objective, rois );
 
-      // Sort this spectrum's ROIs by lower energy
+      // Sort this spectrum's ROIs by lower energy (`cont_to_peaks` is in order of address, which differs from
+      //  run to run, so ties must be broken by something else)
       std::sort( rois.begin() + first_roi_index, rois.end(), []( const RoiInfo &a, const RoiInfo &b ){
-        return a.lower_energy < b.lower_energy;
+        if( a.lower_energy != b.lower_energy )
+          return a.lower_energy < b.lower_energy;
+        if( a.upper_energy != b.upper_energy )
+          return a.upper_energy < b.upper_energy;
+        return (!a.peaks.empty() && !b.peaks.empty()) && (a.peaks.front()->mean() < b.peaks.front()->mean());
       } );
     }//for( loop over spectra )
 
@@ -4162,6 +4167,21 @@ static double roi_fit_statistic( const vector<shared_ptr<const PeakDef>> &peaks,
 }//roi_fit_statistic(...)
 
 
+double roi_fit_statistic( const std::vector<std::shared_ptr<const PeakDef>> &roi_peaks,
+                          const std::shared_ptr<const SpecUtils::Measurement> &data,
+                          const bool by_likelihood )
+{
+  if( roi_peaks.empty() || !roi_peaks.front() || !roi_peaks.front()->continuum() || !data )
+    return 0.0;
+
+  const shared_ptr<const PeakContinuum> &cont = roi_peaks.front()->continuum();
+  const int lower_channel = static_cast<int>( data->find_gamma_channel( cont->lowerEnergy() ) );
+  const int upper_channel = static_cast<int>( data->find_gamma_channel( cont->upperEnergy() ) );
+
+  return roi_fit_statistic( roi_peaks, data, lower_channel, upper_channel, by_likelihood );
+}//roi_fit_statistic(...)
+
+
 bool is_sparse_roi( const std::vector<std::shared_ptr<const PeakDef>> &peaks,
                     const std::shared_ptr<const SpecUtils::Measurement> &data )
 {
@@ -6022,8 +6042,17 @@ static CeresFitResult run_ceres_fit( PeakFitDiffCostFunction &cost_functor, cons
         bool accepted = false;
         for( double frac = 1.0; frac > 0.06; frac *= 0.5 )
         {
+          // Kept inside the bounds: rounding can put a point between two in-bound points (or even
+          //  the full step itself, at frac = 1) an ulp past a bound it sits on.
           for( size_t i = 0; i < num_fit_pars; ++i )
-            parameters[i] = start_parameters[i] + frac*(full_step[i] - start_parameters[i]);
+          {
+            double value = start_parameters[i] + frac*(full_step[i] - start_parameters[i]);
+            if( prob_setup.m_lower_bounds[i].has_value() )
+              value = std::max( value, *prob_setup.m_lower_bounds[i] );
+            if( prob_setup.m_upper_bounds[i].has_value() )
+              value = std::min( value, *prob_setup.m_upper_bounds[i] );
+            parameters[i] = value;
+          }
 
           vector<vector<double>> trial_models = cost_functor.roi_models( pars );
           const double deviance = cost_functor.irls_merit( trial_models, reweight );
@@ -6316,6 +6345,10 @@ static vector<PeakDef> polish_rois_at_joint_skew( const vector<PeakDef> &joint_p
 
   if( !any_improved )
     answer.clear();
+
+  // `rois` is keyed by the continuum's address, which differs from run to run; return the peaks in an
+  //  order that does not.
+  std::stable_sort( begin(answer), end(answer), &PeakDef::lessThanByMean );
 
   return answer;
 }//polish_rois_at_joint_skew(...)

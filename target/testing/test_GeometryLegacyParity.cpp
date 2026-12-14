@@ -34,25 +34,31 @@
    3. GammaInteractionCalc - the production functions, which are now thin `_imp<double>` wrappers.
 
  The suite proves two things:
-   (a) The migration changed nothing outside three documented divergences.  Cases 1-3 sweep legacy
+   (a) The migration changed nothing outside four documented divergences.  Cases 1-3 sweep legacy
        against production and require agreement.
-   (b) None of those three divergences is a regression.  Two of them (Cases 4 and 5, both in
-       rectangle_exit_location) are outright bug FIXES: those cases check production against GeomRef
-       and *also* assert that the legacy copy still exhibits the bug, so if someone ever "fixes" the
-       frozen oracle they fail loudly and its "known wrong" contract stays honest.  The third (the
-       sphere, Cases 6 and 7) turned out to be neither better nor worse - just a different
+   (b) None of those four divergences is a regression.  Three of them (Cases 4 and 5, both in
+       rectangle_exit_location, and Case 11, in cylinder_line_intersection) are outright bug FIXES:
+       those cases check production against GeomRef and *also* assert that the legacy copy still
+       exhibits the bug, so if someone ever "fixes" the frozen oracle they fail loudly and its "known
+       wrong" contract stays honest.  The fourth (the sphere, Cases 6 and 7) turned out to be neither better nor worse - just a different
        formulation, agreeing with truth to ~1e-13 of the sphere radius either way.  See the long
        note on Case 7; it corrects the premise this migration was planned under.
 
  Case 8 covers the point-source chord unification (the hand-rolled detector position and per-layer
  `switch` in ShieldingSourceChi2Fcn::energy_chi_contributions being replaced by
  detector_geom_from_config + center_ray_exit_distance).
+ Case 1 allows a few ulp (of the coordinates) on the cylinder distance, which is now formed from the
+ ray parameter (see its note).
 
  Case 9 instantiates the templates at `ceres::Jet` and requires the scalar lane to reproduce the
  double answer - the whole premise of collapsing the two copies is that both types run the same
  code, and nothing else here exercises that.  Case 10 covers the two caller contracts no sweep
  reaches: passing the same array as source and exit point, and exit_point_of_sphere_z's
  input-validation exits.
+
+ Case 11's divergence is which segments from a source outside (or on) a cylinder miss it.  Legacy
+ decided that from where the source and detector are, not from the ray between them; Case 1 only uses
+ far-off detectors, where the two agree.
 
  There is deliberately no golden-value file here: every number is either an agreement between two
  independent implementations or an assertion about a geometric invariant, so nothing needs
@@ -112,11 +118,12 @@ struct Mismatch
 {
   int count = 0;
 
-  /** Compare two scalars, reporting at most sm_max_reported failures with the caller's context. */
+  /** Compare two scalars, reporting at most sm_max_reported failures with the caller's context.
+   The tolerance is `rel_tol` times the largest of `min_scale`, |lhs| and |rhs|. */
   void check( const double lhs, const double rhs, const double rel_tol,
-              const std::string &context )
+              const std::string &context, const double min_scale = 1.0 )
   {
-    const double scale = std::max( 1.0, std::max( std::fabs(lhs), std::fabs(rhs) ) );
+    const double scale = (std::max)( min_scale, (std::max)( std::fabs(lhs), std::fabs(rhs) ) );
     if( std::fabs(lhs - rhs) <= rel_tol*scale )
       return;
 
@@ -152,8 +159,10 @@ std::string vec_str( const double v[3] )
 
 
 // ------------------------------------------------------------------------------------------------
-//  Case 1 - the cylinder intersector.  Legacy and templated bodies are line-for-line identical
-//  (after commits c1f9983e and 4c85390a), so any disagreement is a transcription slip.
+//  Case 1 - the cylinder intersector.  Legacy and templated bodies agree (after commits c1f9983e and
+//  4c85390a) except for how the returned distance is formed, and for which segments from a source
+//  outside the cylinder miss it - which Case 11 covers, and the far-off detectors here never reach -
+//  so any other disagreement is a transcription slip.
 // ------------------------------------------------------------------------------------------------
 BOOST_AUTO_TEST_CASE( CylinderLegacyParityBitwise )
 {
@@ -228,7 +237,17 @@ BOOST_AUTO_TEST_CASE( CylinderLegacyParityBitwise )
         ctx << "cyl R=" << radius << " L=" << half_len << " src=" << vec_str(source)
             << " det=" << vec_str(detector)
             << " dir=" << ((dir == CylExitDir::TowardDetector) ? "toward" : "away");
-        mm.check_ray( legacy_d, legacy_pt, prod_d, prod_pt, sm_bitwise_tol, ctx.str() );
+        // The one divergence here: the distance is now |t|*|detector - source|, not |exit - source|
+        //  (a finite derivative for a source on the exit surface - see cylinder_line_intersection_imp).
+        //  The legacy form loses a few ulp *of the coordinates* to cancellation, so the distances agree
+        //  on that scale (<= 3.4 ulp seen), not the distance's.  The exit point is computed as before.
+        const double coord_scale = (std::max)( { std::fabs(source[0]), std::fabs(source[1]),
+                                                 std::fabs(source[2]), std::fabs(prod_pt[0]),
+                                                 std::fabs(prod_pt[1]), std::fabs(prod_pt[2]) } );
+        mm.check( legacy_d, prod_d, 8.0*DBL_EPSILON, ctx.str() + " dist", (std::max)( 1.0, coord_scale ) );
+        mm.check( legacy_pt[0], prod_pt[0], sm_bitwise_tol, ctx.str() + " x" );
+        mm.check( legacy_pt[1], prod_pt[1], sm_bitwise_tol, ctx.str() + " y" );
+        mm.check( legacy_pt[2], prod_pt[2], sm_bitwise_tol, ctx.str() + " z" );
         ++num_checked;
 
         // Independently: the production answer must also match the slab-interval reference, for
@@ -1135,3 +1154,131 @@ BOOST_AUTO_TEST_CASE( AliasingAndValidationContracts )
     BOOST_CHECK_EQUAL( distance( a, a ), 0.0 );
   }
 }//BOOST_AUTO_TEST_CASE( AliasingAndValidationContracts )
+
+
+// ------------------------------------------------------------------------------------------------
+//  Case 11 - KNOWN DIVERGENCE #3: the cylinder segment from a source outside, or on the surface.
+//  eval_cylinder's inner-shell walk takes the path through each shell inside the source shell as
+//  dist(TowardDetector) - dist(AwayFromDetector) from a source point outside that shell.  Legacy got
+//  that wrong three ways: it judged a miss from the angles of the source and detector positions about
+//  the axis (missing segments that cut a corner); a ray parallel to the axis, away from the detector,
+//  ignored a cylinder behind the source; and from a surface point rounding inside, on a ray leaving
+//  at once, it gave the chord behind the source - a negative path.  Production is checked against the
+//  reference, and each legacy bug is pinned so the frozen oracle cannot be silently "fixed".
+// ------------------------------------------------------------------------------------------------
+BOOST_AUTO_TEST_CASE( CylinderSegmentNewIsCorrect )
+{
+  // --- 1: a segment cutting the corner, from beside the cylinder to an end-on detector off the axis ---
+  {
+    const double radius = 10.0, half_len = 10.0;
+    const double src[3] = { 10.5, 0.0, 0.0 }, det[3] = { 3.0, 0.0, 50.0 };
+    double legacy_pt[3], prod_pt[3], ref_pt[3];
+    for( const bool toward : { true, false } )
+    {
+      const CylExitDir dir = toward ? CylExitDir::TowardDetector : CylExitDir::AwayFromDetector;
+      const double legacy_d = LegacyGeom::cylinder_line_intersection( radius, half_len, src, det, dir, legacy_pt );
+      const double prod_d = cylinder_line_intersection( radius, half_len, src, det, dir, prod_pt );
+      const double ref_d = GeomRef::reference_cyl_segment( radius, half_len, src, det, toward, 0.0, ref_pt );
+      BOOST_CHECK_GT( ref_d, 1.0 );
+      BOOST_CHECK_CLOSE( prod_d, ref_d, 1.0E-10 );
+      BOOST_CHECK_MESSAGE( legacy_d == 0.0, "LegacyGeometryRef.h has been modified: the frozen"
+                           " cylinder_line_intersection should still miss this corner (got " << legacy_d << ")" );
+    }
+  }
+
+  // --- 2: parallel to the axis, the cylinder behind the source ---
+  {
+    const double src[3] = { 0.0, 0.0, 12.0 }, det[3] = { 0.0, 0.0, 50.0 };
+    double legacy_pt[3], prod_pt[3];
+    const double legacy_d = LegacyGeom::cylinder_line_intersection( 5.0, 10.0, src, det,
+                                                     CylExitDir::AwayFromDetector, legacy_pt );
+    const double prod_d = cylinder_line_intersection( 5.0, 10.0, src, det, CylExitDir::AwayFromDetector, prod_pt );
+    BOOST_CHECK_EQUAL( prod_d, 0.0 );
+    BOOST_CHECK_MESSAGE( legacy_d == 22.0, "LegacyGeometryRef.h has been modified: the frozen"
+                         " cylinder_line_intersection should still reach back to the far end cap (got "
+                         << legacy_d << ")" );
+  }
+
+  // --- 3: rays leaving the curved surface at once, from points inside it by less than the contact
+  //     tolerance (as a surface point that rounds inside is).  Rational directions, so this does not
+  //     hang on how libm rounds sin and cos. ---
+  {
+    const double radius = 6.35, half_len = 106.68;
+    const double out_dirs[][3] = { {1.0, 0.0, 0.0}, {1.0, 0.5, 0.2}, {1.0, -0.7, 0.3},
+                                   {0.4, 1.0, -0.5}, {0.3, -1.0, 0.0} };
+    int num_cases = 0, legacy_negative = 0, prod_wrong = 0;
+    for( const double z_frac : { -0.9, 0.0, 0.3, 0.9 } )
+    {
+      for( const auto &dir : out_dirs )
+      {
+        const double src[3] = { radius - 1.0E-12, 0.0, z_frac*half_len };
+        const double det[3] = { src[0] + 300.0*dir[0], src[1] + 300.0*dir[1], src[2] + 300.0*dir[2] };
+
+        double pt[3];
+        const double legacy_toward = LegacyGeom::cylinder_line_intersection( radius, half_len, src, det,
+                                                               CylExitDir::TowardDetector, pt );
+        const double legacy_away = LegacyGeom::cylinder_line_intersection( radius, half_len, src, det,
+                                                               CylExitDir::AwayFromDetector, pt );
+        const double prod_toward = cylinder_line_intersection( radius, half_len, src, det, CylExitDir::TowardDetector, pt );
+        const double prod_away = cylinder_line_intersection( radius, half_len, src, det, CylExitDir::AwayFromDetector, pt );
+
+        // What the inner-shell walk makes of it: it skips the shell only for dist(TowardDetector) <= 0.
+        ++num_cases;
+        legacy_negative += ((legacy_toward > 0.0) && ((legacy_toward - legacy_away) < -1.0E-9));
+        prod_wrong += ((std::fabs(prod_toward) > 1.0E-9) || (std::fabs(prod_away) > 1.0E-9));
+      }//for( directions )
+    }//for( z )
+
+    BOOST_TEST_MESSAGE( "CylinderSegmentNewIsCorrect: legacy gave " << legacy_negative << " of "
+                        << num_cases << " surface points a negative path" );
+    BOOST_CHECK_EQUAL( prod_wrong, 0 );
+    BOOST_CHECK_MESSAGE( legacy_negative > 0, "LegacyGeometryRef.h has been modified: the frozen"
+                         " cylinder_line_intersection should still give these surface points a negative path" );
+  }
+
+  // --- A sweep of outside sources with nearby detectors: production against the reference ---
+  {
+    std::mt19937 rng( 20261211 );
+    std::uniform_real_distribution<double> uniform( 0.0, 1.0 );
+
+    const double radius = 2.0, half_len = 3.0;
+    Mismatch mm;
+    int num_checked = 0, num_legacy_differs = 0;
+
+    for( int iter = 0; iter < 4000; ++iter )
+    {
+      double src[3], det[3];
+      for( double *pt : { src, det } )
+      {
+        do
+        {
+          pt[0] = 3.0*radius*(2.0*uniform(rng) - 1.0);
+          pt[1] = 3.0*radius*(2.0*uniform(rng) - 1.0);
+          pt[2] = 3.0*half_len*(2.0*uniform(rng) - 1.0);
+        }while( (std::hypot(pt[0], pt[1]) < 1.02*radius) && (std::fabs(pt[2]) < 1.02*half_len) );
+      }
+
+      for( const bool toward : { true, false } )
+      {
+        const CylExitDir dir = toward ? CylExitDir::TowardDetector : CylExitDir::AwayFromDetector;
+        double legacy_pt[3], prod_pt[3], ref_pt[3];
+        const double legacy_d = LegacyGeom::cylinder_line_intersection( radius, half_len, src, det, dir, legacy_pt );
+        const double prod_d = cylinder_line_intersection( radius, half_len, src, det, dir, prod_pt );
+        const double ref_d = GeomRef::reference_cyl_segment( radius, half_len, src, det, toward, 0.0, ref_pt );
+
+        std::ostringstream ctx;
+        ctx << "cyl-segment src=" << vec_str(src) << " det=" << vec_str(det)
+            << " dir=" << (toward ? "toward" : "away");
+        mm.check( prod_d, ref_d, 1.0E-9, ctx.str() + " production vs reference", half_len );
+        num_legacy_differs += (std::fabs(legacy_d - ref_d) > 1.0E-9*half_len);
+        ++num_checked;
+      }
+    }//for( iter )
+
+    BOOST_TEST_MESSAGE( "CylinderSegmentNewIsCorrect: " << num_checked << " outside-source segments,"
+                        " legacy wrong for " << num_legacy_differs );
+    BOOST_CHECK_EQUAL( mm.count, 0 );
+    BOOST_CHECK_MESSAGE( num_legacy_differs > 0, "LegacyGeometryRef.h has been modified: the frozen"
+                         " cylinder_line_intersection should still misjudge some outside-source segments" );
+  }
+}//BOOST_AUTO_TEST_CASE( CylinderSegmentNewIsCorrect )

@@ -437,6 +437,13 @@ add_test( NAME TRelActCalcAuto_LineAnchoredFit
   WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
 )
 
+add_executable( test_RelActCalcAuto_Provisional test_RelActCalcAuto_Provisional.cpp )
+target_link_libraries( test_RelActCalcAuto_Provisional PRIVATE InterSpecLib )
+add_test( NAME TRelActCalcAuto_Provisional
+  COMMAND $<TARGET_FILE:test_RelActCalcAuto_Provisional> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
+
 add_executable( test_RelActCalcAuto_Conditioning test_RelActCalcAuto_Conditioning.cpp )
 target_link_libraries( test_RelActCalcAuto_Conditioning PRIVATE InterSpecLib )
 add_test( NAME TRelActCalcAuto_Conditioning
@@ -1283,6 +1290,13 @@ add_executable( test_PeakFitDetPrefs test_PeakFitDetPrefs.cpp )
 target_link_libraries( test_PeakFitDetPrefs PRIVATE InterSpecLib )
 add_test( NAME TPeakFitDetPrefs
   COMMAND $<TARGET_FILE:test_PeakFitDetPrefs> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
+
+add_executable( test_PeakSkewDetect test_PeakSkewDetect.cpp )
+target_link_libraries( test_PeakSkewDetect PRIVATE InterSpecLib )
+add_test( NAME TPeakSkewDetect
+  COMMAND $<TARGET_FILE:test_PeakSkewDetect> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
   WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
 )
 

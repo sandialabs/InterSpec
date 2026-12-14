@@ -391,6 +391,7 @@
   <message id="app-mi-help-pref-auto-accept-fit-sources"> Accept Fit Source result</message>
   <message id="app-mi-help-pref-disp-bq"> Display in Becquerel</message>
   <message id="app-mi-help-pref-def-drfs"> Use default DRFs</message>
+  <message id="app-mi-help-pref-auto-skew"> Detect skew on load</message>
   <message id="app-mi-help-pref-desktop"> Desktop Interface</message>
   <message id="app-mi-help-pref-auto-dark"> Auto apply "Dark" theme</message>
   <message id="app-mi-help-pref-theme">Color Themes...</message>
@@ -425,6 +426,10 @@
     associated a detector response function with the model of
     detector the spectrum is from, whether a default DRF should try
     to be found and loaded automatically.
+  </message>
+  <message id="app-mi-tt-help-pref-auto-skew">When an HPGe or CZT spectrum is opened and nothing else sets
+    its peak skew (you, its detector response, or the file), find the skew from the spectrum's own strong
+    peaks, and use it if it clearly improves their fits.  Applies to spectra opened after the change.
   </message>
   <message id="app-mi-tt-help-desktop">Selects to use either a more mobile or desktop style
     application interface.  The primary difference is use of a

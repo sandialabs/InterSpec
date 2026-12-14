@@ -34,6 +34,8 @@
    - reference_cyl_exit      : slab-interval intersection (the t-interval inside the infinite
                                cylinder, intersected with the |z| <= half_length slab), vs
                                production's "solve the quadratic, then fall back to an end cap".
+                               reference_cyl_segment extends it to sources outside the cylinder,
+                               and march_cyl_chord checks both by brute force.
    - reference_rect_exit     : Kay/Kajiya slab traversal (t_enter = max lo_i, t_exit = min hi_i), vs
                                production's "pick the face on the ray's side, take the min t".
    - reference_sphere_exit   : the *stable* quadratic root, `g = (S-r)*(S+r)` and `t = g/(h+k)`, vs
@@ -58,25 +60,15 @@
 namespace GeomRef
 {
 
-/** An independent reference implementation of #cylinder_line_intersection, done in long double.
+/** The t-interval [t_lo, t_hi] of the line P(t) = source + t*(detector - source) inside the
+ cylinder: the infinite-cylinder interval intersected with the |z| <= half_length slab.  Shared by
+ #reference_cyl_exit and #reference_cyl_segment.
 
- The cylinder is centered at the origin and oriented along z.  Parameterizing the ray as
- P(t) = source + t*(detector - source), t increases monotonically toward the detector, so the
- t-interval inside the volume is the intersection of the infinite-cylinder interval with the
- |z| <= half_length slab interval; "toward detector" is that interval's high end, and "away from
- detector" its low end.
-
- Only valid for a source strictly inside the cylinder - which is the case the volumetric-source
- integrands exercise, and the one where the answer is unambiguous.
-
- @returns Whether the ray intersects the cylinder at all.
-
- (Moved here from test_GammaInteractionCalc.cpp so the parity suite can share it.)
+ @returns Whether the (infinite) line intersects the cylinder at all.
  */
-inline bool reference_cyl_exit( const double radius, const double half_length,
-                                const double source[3], const double detector[3],
-                                const bool toward_detector,
-                                double exit_point[3], double &dist )
+inline bool reference_cyl_interval( const double radius, const double half_length,
+                                    const double source[3], const double detector[3],
+                                    long double &t_lo, long double &t_hi )
 {
   typedef long double ld;
 
@@ -118,13 +110,43 @@ inline bool reference_cyl_exit( const double radius, const double half_length,
     return false;  //perpendicular to z, and past an end cap
   }
 
-  const ld t_lo = (std::max)( t_cyl_lo, t_slab_lo );
-  const ld t_hi = (std::min)( t_cyl_hi, t_slab_hi );
+  t_lo = (std::max)( t_cyl_lo, t_slab_lo );
+  t_hi = (std::min)( t_cyl_hi, t_slab_hi );
 
-  if( t_lo > t_hi )
+  return (t_lo <= t_hi);
+}//reference_cyl_interval(...)
+
+
+/** An independent reference implementation of #cylinder_line_intersection, done in long double.
+
+ The cylinder is centered at the origin and oriented along z.  Parameterizing the ray as
+ P(t) = source + t*(detector - source), t increases monotonically toward the detector, so the
+ t-interval inside the volume is the intersection of the infinite-cylinder interval with the
+ |z| <= half_length slab interval; "toward detector" is that interval's high end, and "away from
+ detector" its low end.
+
+ Only valid for a source strictly inside the cylinder - which is the case the volumetric-source
+ integrands exercise, and the one where the answer is unambiguous.
+
+ @returns Whether the ray intersects the cylinder at all.
+
+ (Moved here from test_GammaInteractionCalc.cpp so the parity suite can share it.)
+ */
+inline bool reference_cyl_exit( const double radius, const double half_length,
+                                const double source[3], const double detector[3],
+                                const bool toward_detector,
+                                double exit_point[3], double &dist )
+{
+  typedef long double ld;
+
+  ld t_lo, t_hi;
+  if( !reference_cyl_interval( radius, half_length, source, detector, t_lo, t_hi ) )
     return false;
 
   const ld t = toward_detector ? t_hi : t_lo;
+
+  const ld sx = source[0], sy = source[1], sz = source[2];
+  const ld dx = ld(detector[0]) - sx, dy = ld(detector[1]) - sy, dz = ld(detector[2]) - sz;
 
   exit_point[0] = static_cast<double>( sx + t*dx );
   exit_point[1] = static_cast<double>( sy + t*dy );
@@ -133,6 +155,78 @@ inline bool reference_cyl_exit( const double radius, const double half_length,
 
   return true;
 }//reference_cyl_exit(...)
+
+
+/** What #cylinder_line_intersection should return for a source anywhere - inside, outside, or on
+ the surface - given that only the *segment* from the source to the detector counts.  Same
+ slab-interval algebra as #reference_cyl_exit.
+
+ With [t_lo, t_hi] the line's t-interval inside the cylinder (#reference_cyl_interval):
+  - The segment misses the cylinder if the line does, if the ray leaves it at or behind the source
+    (t_hi*|d| <= `leave_tol`), or if it only enters past the detector (t_lo >= 1).  Both directions
+    then return 0, with `exit_point` the source.
+  - Otherwise TowardDetector returns |t_hi|*|d| and AwayFromDetector |t_lo|*|d|.  For a source inside
+    those are the exits ahead of and behind it; for one outside, where the ray leaves and enters.
+
+ `leave_tol` (a length) is for a source on the surface, whose t_hi rounds to either side of 0: up to
+ it, the ray is taken to leave at once, so both directions give 0 whatever the rounding (production's
+ TowardDetector keeps the tiny signed distance instead, so compare with a tolerance).
+ */
+inline double reference_cyl_segment( const double radius, const double half_length,
+                                     const double source[3], const double detector[3],
+                                     const bool toward_detector, const double leave_tol,
+                                     double exit_point[3] )
+{
+  typedef long double ld;
+
+  exit_point[0] = source[0];
+  exit_point[1] = source[1];
+  exit_point[2] = source[2];
+
+  const ld sx = source[0], sy = source[1], sz = source[2];
+  const ld dx = ld(detector[0]) - sx, dy = ld(detector[1]) - sy, dz = ld(detector[2]) - sz;
+  const ld len = sqrtl( dx*dx + dy*dy + dz*dz );
+
+  ld t_lo, t_hi;
+  if( !reference_cyl_interval( radius, half_length, source, detector, t_lo, t_hi )
+      || ((t_hi*len) <= ld(leave_tol))
+      || (t_lo >= 1.0L) )
+  {
+    return 0.0;
+  }
+
+  const ld t = toward_detector ? t_hi : t_lo;
+
+  exit_point[0] = static_cast<double>( sx + t*dx );
+  exit_point[1] = static_cast<double>( sy + t*dy );
+  exit_point[2] = static_cast<double>( sz + t*dz );
+
+  return static_cast<double>( fabsl(t) * len );
+}//reference_cyl_segment(...)
+
+
+/** Length of the segment from `source` to `detector` that is inside the cylinder, by brute force:
+ march `num_steps` equal steps and count the step midpoints inside.  Shares no algebra with any
+ intersector; the error is at most about one step's length at each crossing.
+ */
+inline double march_cyl_chord( const double radius, const double half_length,
+                               const double source[3], const double detector[3],
+                               const size_t num_steps )
+{
+  const double d[3] = { detector[0] - source[0], detector[1] - source[1], detector[2] - source[2] };
+  const double len = std::sqrt( d[0]*d[0] + d[1]*d[1] + d[2]*d[2] );
+
+  size_t num_inside = 0;
+  for( size_t i = 0; i < num_steps; ++i )
+  {
+    const double t = (i + 0.5) / num_steps;
+    const double x = source[0] + t*d[0], y = source[1] + t*d[1], z = source[2] + t*d[2];
+    if( ((x*x + y*y) <= radius*radius) && (std::fabs(z) <= half_length) )
+      ++num_inside;
+  }
+
+  return len * static_cast<double>(num_inside) / static_cast<double>(num_steps);
+}//march_cyl_chord(...)
 
 
 /** An independent reference implementation of #exit_point_of_sphere_z / #sphere_exit_distance_scaled.

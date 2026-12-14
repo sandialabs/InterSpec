@@ -132,7 +132,8 @@ struct PeakFitDetPrefs
     /** Derived from a hard-coded mapping of SpecUtils::DetectorType. */
     DefaultForDetectorType,
 
-    /** Guessed from spectral data features (future). */
+    /** Found from the spectrum: the detector type from the widths of its peaks, and (HPGe, CZT) the
+     peak skew, detected on load (see `PeakSkewDetect`, `InterSpec::searchForHintPeaks`). */
     FromSpectralData
   };//enum class LoadingSource
 
@@ -225,8 +226,8 @@ struct PeakFitDetPrefs
                             const std::string &manufacturer,
                             const std::string &model );
 
-  /** Stub for future: guess PeakFitDetPrefs from spectral data features.
-   Currently returns nullptr.
+  /** Stub, returns nullptr: prefs are found from the spectrum once the peak search has fit its peaks,
+   not from the raw data - see `PeakSkewDetect` and `InterSpec::searchForHintPeaks`.
    */
   static std::shared_ptr<const PeakFitDetPrefs>
     guessFromSpectralData( const std::shared_ptr<const SpecUtils::Measurement> &meas );

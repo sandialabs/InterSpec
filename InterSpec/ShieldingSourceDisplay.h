@@ -474,6 +474,25 @@ public:
       that updates the GUI with the fit results.
    */
   void updateGuiWithModelFitResults( std::shared_ptr<ShieldingSourceFitCalc::ModelFitResults> results );
+
+  /** Writes the best-so-far values of the running fit (sources, fit dimensions, trace activities, and
+   the chi chart) into the GUI, styled as in-progress.  Remembers what they replaced (see
+   #m_provisional), so #restorePreFitValues can put it back.
+   */
+  void showProvisionalFitValues( const std::shared_ptr<const ShieldingSourceFitCalc::ModelFitResults> &prov );
+
+  /** Puts back the values #showProvisionalFitValues replaced - each only if it still shows the value
+   written, so user edits survive - and removes the in-progress styling.  Called before any fit
+   result is applied, and before a new fit reads the GUI, so in-progress values never become fit
+   inputs or undo states.  No-op if none are shown.
+   */
+  void restorePreFitValues();
+
+  /** The user clicked, typed or focused in the tool (not the chi chart) while in-progress values were
+   shown: puts the original values back, and shows no more for this fit, so the edit and its undo
+   step see real values.  The fit keeps running, and its results are applied as usual.
+   */
+  void stopProvisionalDisplay();
   
   //initialSizeHint(...) gives the initial hint about the size so which widgets
   //  should be shown can be decided on.  Furthermore, calling this function
@@ -558,6 +577,11 @@ public:
 
   /** Callback for when the user toggles between Chi and Mult display modes in the chart */
   void handleChi2ChartDisplayModeChanged( bool showChi );
+
+  /** Callback for when the user clicks a data point in the chart; toggles whether the peak with
+   that mean is used in the fit (see SHIELD_SOURCE_FIT_SHOW_UNUSED_SRC_PEAKS).
+   */
+  void handleChi2ChartPeakClicked( const double peak_mean );
   
   /** Kind of message shown in the dedicated inline message area (#m_fitMessage). */
   enum class FitMsgType{ None, Info, Warning, Error };
@@ -1229,6 +1253,20 @@ protected:
   bool m_autoFitArmed;
   /** Whether the in-flight fit was auto-triggered (used to suppress its undo/redo step). */
   bool m_lastFitWasAuto;
+
+  /** The in-progress values written into the GUI, and what they replaced; null if none shown. */
+  struct ProvisionalFitDisplay;
+  std::unique_ptr<ProvisionalFitDisplay> m_provisional;
+
+  /** Set when the user changes the model while a fit runs; that fit then shows no more in-progress
+   values, and for a live fit its results are not applied, as a relaunch is already pending. */
+  bool m_modelChangedDuringFit;
+
+  /** Set by #stopProvisionalDisplay; reset when a fit starts. */
+  bool m_provisionalStopped;
+
+  /** Emitted from the client at the first user interaction while in-progress values are shown. */
+  std::unique_ptr<Wt::JSignal<>> m_provisionalInteractionJS;
 
   std::mutex m_currentFitFcnMutex;  //protects the shared_ptr only, not the object it points to
   std::shared_ptr<GammaInteractionCalc::ShieldingSourceChi2Fcn> m_currentFitFcn;
