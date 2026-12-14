@@ -41,6 +41,7 @@
   <message id="pe-btn-cont-to-linear">Estimate linear continuum</message>
   <message id="pe-tt-btn-cont-to-linear">Uses the channels on right and left of ROI to estimate a straight-line continuum.</message>
   <message id="pe-failed-refit-insig">Failed to refit peak (became insignificant), so not doing anything</message>
+  <message id="pe-skew-applied-to-roi">The peaks of a ROI share one skew, so this change was also made to {1} other peak(s) in the ROI.</message>
 
   <message id="pe-est-lin-cont-no-data">Please load a foreground spectrum before estimating continuum.</message>
   <message id="pe-failed-est-lin-cont">Failed to estimate continuum from edges of ROI: {1}</message>

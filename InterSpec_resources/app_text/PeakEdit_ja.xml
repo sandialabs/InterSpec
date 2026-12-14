@@ -40,6 +40,7 @@
   <message id="pe-btn-cont-to-linear">線形連続成分推定</message>
   <message id="pe-tt-btn-cont-to-linear">ROIの左右のチャンネルを使用して直線連続成分を推定します。</message>
   <message id="pe-failed-refit-insig">ピークの再フィットに失敗（有意でなくなった）したため、何もしません</message>
+  <message id="pe-skew-applied-to-roi">ROI内のピークは一つの歪みを共有するため、この変更はROI内の他の{1}個のピークにも適用されました。</message>
 
   <message id="pe-est-lin-cont-no-data">連続成分を推定する前にフォアグラウンドスペクトルを読み込んでください。</message>
   <message id="pe-failed-est-lin-cont">ROI端からの連続成分推定に失敗: {1}</message>
