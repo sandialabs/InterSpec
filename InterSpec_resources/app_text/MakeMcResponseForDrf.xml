@@ -313,7 +313,7 @@
   <message id="dgi-err-bore-fillet">The bore ends inside the rounded front edge, where the crystal is narrower than the bore - reduce the bore diameter, the bore depth, or the fillet radius.</message>
   <message id="dgi-err-bore-dead">The bore is wider than the active crystal - reduce the bore diameter or the side dead layer.</message>
   <message id="dgi-err-dims">Please give the crystal dimensions.</message>
-  <message id="dgi-err-dead-thick">The dead layer is as thick as the crystal - reduce it.</message>
+  <message id="dgi-err-dead-thick">The dead layer leaves no active crystal (the side layer must be less than half the diameter, or half the smaller of width and height) - reduce it.</message>
   <message id="dgi-err-bullet-shape">A front edge fillet only applies to cylindrical crystals.</message>
   <message id="dgi-err-bullet-invalid">The front edge fillet radius is not a valid distance.</message>
   <message id="dgi-err-bullet-wide">The front edge fillet radius must be less than the crystal radius.</message>

@@ -487,6 +487,17 @@ BOOST_AUTO_TEST_CASE( detector_geometry )
   // Another shape: what does not apply to it goes, and its own dimensions are needed
   result = session.call( "drf_set_detector_geometry", { {"seed_from", { {"source", "workspace"} }}, {"shape", "box"} } );
   BOOST_CHECK( !result.at( "applied" ).get<bool>() );
+
+  // A box takes a dead layer too
+  result = session.call( "drf_set_detector_geometry", { {"seed_from", { {"source", "workspace"} }}, {"shape", "box"},
+                                                        {"width", "20 mm"}, {"height", "20 mm"}, {"length", "10 mm"},
+                                                        {"dead_layer", { {"front", "0.5 mm"}, {"side", "1 mm"} }} } );
+  BOOST_REQUIRE_MESSAGE( result.at( "applied" ).get<bool>(), result.dump() );
+  BOOST_CHECK_CLOSE( length_of( result, "dead_layer.front" ), 0.5*PhysicalUnits::mm, 1.0E-4 );
+  BOOST_CHECK_CLOSE( length_of( result, "dead_layer.side" ), 1.0*PhysicalUnits::mm, 1.0E-4 );
+  BOOST_REQUIRE( ws->geometry().descriptor && ws->geometry().descriptor->dead_layer );
+  BOOST_CHECK_CLOSE( ws->geometry().descriptor->dead_layer->side, 0.1, 1.0E-6 );
+
   result = session.call( "drf_set_detector_geometry", coax );
   BOOST_REQUIRE( result.at( "applied" ).get<bool>() );
 

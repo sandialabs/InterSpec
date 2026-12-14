@@ -334,6 +334,11 @@ namespace RelActCalcCascade
        */
       std::vector<char> line_found, line_complete;
 
+      /** For each line from a decay whose level scheme was kept although its levels emit more than they are
+       fed by over 5% (rescaled to balance: ceelo::cascade_line_rescaled_feed), that feeding sum; else 0.
+       */
+      std::vector<double> line_rescaled_feed;
+
       /** Emission probability of each line per (current) decay of the nuclide, from the cascade model. */
       std::vector<double> line_emission;
 

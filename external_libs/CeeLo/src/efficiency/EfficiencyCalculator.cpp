@@ -3665,15 +3665,19 @@ EfficiencyCalculator::CascadePeakTally EfficiencyCalculator::cascade_peak_thread
 
     // Conditional emission probability of each partner, given the primary fired.
     // Prefer the level-scheme visit/reach DP (exact joints; p=0 for transitions
-    // mutually exclusive with the primary); fall back to the pairwise/marginal
-    // construction only when there is no usable daughter level scheme.
+    // mutually exclusive with the primary); fall back to the pairwise links
+    // only when there is no usable daughter level scheme.  There, as in the
+    // analytic engine, a gamma pair neither member links is not coincident
+    // (cascade_linked_partner_prob); an annihilation member keeps its marginal.
     const bool has_scheme = dc.level_scheme.valid;
     std::vector<double> pmate = cascade_level_pmate(dc, primary_index);
     if (pmate.empty()) {
         pmate.assign(dc.members.size(), 0.0);
         for (std::size_t m = 0; m < dc.members.size(); ++m)
             if (m != primary_index)
-                pmate[m] = cascade_partner_prob(dc, primary_index, m);
+                pmate[m] = (dc.members[m].type == CascadeParticleType::Annih511)
+                    ? cascade_partner_prob(dc, primary_index, m)
+                    : cascade_linked_partner_prob(dc, primary_index, m);
     }
     const LevelDag primary_dag(dc.level_scheme);
     const int primary_transition = primary_dag.valid
@@ -3865,6 +3869,9 @@ EfficiencyCalculator::CascadePeakTally EfficiencyCalculator::cascade_peak_thread
             for (const VacancyGroup& vg : dc.vacancy_groups) {
                 if (vg.kind == VacancyGroupKind::InternalConversion) {
                     if (vg.gamma_member == static_cast<int>(primary_index)) continue;
+                    // the conversion of a gamma exclusive with the primary (pmate 0) is too
+                    if (cascade_transitions_exclusive(dc, static_cast<int>(primary_index), vg.gamma_member))
+                        continue;
                     if (vg.gamma_member >= 0 &&
                         vg.gamma_member < static_cast<int>(primary_partner_fired.size()) &&
                         primary_partner_fired[vg.gamma_member])
@@ -3915,10 +3922,13 @@ EfficiencyCalculator::CascadePeakTally EfficiencyCalculator::cascade_peak_thread
             for (const KVacancySource& kv : dc.k_vacancies) {
                 // An IC vacancy fires only when its gamma did NOT emit; an EC
                 // vacancy (gamma_member < 0) is unconditional. Condition on the
-                // primary being emitted (its own IC vacancy cannot fire).
+                // primary being emitted (its own IC vacancy cannot fire, nor that
+                // of a gamma exclusive with it).
                 double p = kv.prob;
                 if (kv.gamma_member >= 0) {
                     if (kv.gamma_member == static_cast<int>(primary_index)) continue;
+                    if (cascade_transitions_exclusive(dc, static_cast<int>(primary_index), kv.gamma_member))
+                        continue;
                     p *= 1.0 - pmate[kv.gamma_member];
                 }
                 if (p > 0.0 && uniform(rng) < p) {

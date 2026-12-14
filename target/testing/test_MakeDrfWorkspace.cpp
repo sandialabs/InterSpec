@@ -1515,6 +1515,132 @@ BOOST_AUTO_TEST_CASE( save_and_load )
 }//BOOST_AUTO_TEST_CASE( save_and_load )
 
 
+BOOST_AUTO_TEST_CASE( held_sources )
+{
+  set_data_dir();
+
+  // A file as Make Detector Response saves it when an impurity peak was assigned a nuclide, but
+  //  not used: the default source it made for that nuclide is recorded, though its fit left it
+  //  out.  Here an Eu152m source, of an activity never entered (a thousand times the others), whose
+  //  121.8, 344.3 and 963.4 keV lines would add to the Eu152 peaks, were it fit with.
+  const SandiaDecay::Nuclide * const eu152m = nuclide( "Eu152m" );
+  const double distance = 20.0*PhysicalUnits::cm;
+
+  Workspace ws;
+  ws.setGeometry( disk_geometry() );
+  const int id = ws.addOrReplaceEntry( make_entry( "with an impurity", distance ) );
+  set_truth_areas( ws, id );
+  const shared_ptr<PeakDef> impurity = make_shared<PeakDef>( *make_peak( eu152m, 841.6, 0.85, 300.0 ) );
+  impurity->setUseForDrfIntrinsicEffFit( false );
+  const double impurity_energy = MakeDrfCalc::peakGammaEnergy( *impurity );
+  {
+    Workspace::Entry entry = *ws.entry( id );
+    entry.peaks.push_back( impurity );
+    ws.addOrReplaceEntry( entry );
+  }
+
+  Workspace::FitOptions options;
+  options.efficiencyTerms = 3;
+  const Workspace::Fit before = ws.fit( options );
+  BOOST_REQUIRE_EQUAL( before.numFitPoints, 10u );
+
+  Workspace::SourceSpec placeholder;
+  placeholder.nuclide = eu152m;
+  placeholder.activity = 1000.0 * 370.3E3 * PhysicalUnits::bq;  //no date: the activity at the measurement
+  placeholder.distance = distance;
+
+  MakeDrfCalc::CalFileInput input = ws.calFileInput( ws.assembleDrf( "Impurity", "" ) );
+  BOOST_REQUIRE_EQUAL( input.samples.size(), 1u );
+  {
+    MakeDrfCalc::CalFileSource source;
+    source.spec = placeholder;
+    source.peaksNotFitTo = { impurity_energy };
+    input.samples[0].sources.push_back( source );
+  }
+
+  const auto reread = []( const MakeDrfCalc::CalFileInput &in ) -> shared_ptr<SpecMeas> {
+    const shared_ptr<SpecMeas> file = MakeDrfCalc::assembleCalFile( in );
+    BOOST_REQUIRE( file );
+    std::stringstream strm;
+    BOOST_REQUIRE( file->write_2012_N42( strm ) );
+    const shared_ptr<SpecMeas> answer = make_shared<SpecMeas>();
+    BOOST_REQUIRE( answer->load_from_N42( strm ) );
+    return answer;
+  };
+
+  // Loaded, the source is held, with a warning, and the fit is the one it was saved with
+  Workspace loaded;
+  const vector<string> warnings = loaded.loadCalFile( MakeDrfCalc::parseCalFile( *reread( input ) ), "uuid", "impurity.n42" );
+  loaded.setGeometry( disk_geometry() );
+  BOOST_REQUIRE_EQUAL( warnings.size(), 1u );
+  BOOST_CHECK( warnings[0].find( "Eu152m" ) != string::npos );
+  BOOST_REQUIRE_EQUAL( loaded.entries().size(), 1u );
+  const Workspace::Entry &entry = loaded.entries()[0];
+  BOOST_CHECK_EQUAL( entry.sources.size(), 3u );
+  BOOST_REQUIRE_EQUAL( entry.heldSources.size(), 1u );
+  BOOST_CHECK( entry.heldSources[0].spec.nuclide == eu152m );
+  BOOST_CHECK_CLOSE( entry.heldSources[0].spec.activity, placeholder.activity, 1.0E-6 );
+  BOOST_CHECK( loaded.fitOptions().excludedPoints.empty() );
+
+  const Workspace::Fit &after = loaded.currentFit();
+  BOOST_CHECK_EQUAL( after.numFitPoints, before.numFitPoints );
+  BOOST_CHECK_EQUAL( after.numOtherPoints, before.numOtherPoints );
+  BOOST_CHECK_CLOSE( after.results.eff.chi2 + 1.0, before.results.eff.chi2 + 1.0, 1.0E-3 );
+  for( const double energy : { 121.78, 344.28, 964.06 } )
+  {
+    const double was = DetectorPeakResponse::expOfLogPowerSeriesEfficiency( static_cast<float>(energy), before.results.eff.coefs );
+    const double is = DetectorPeakResponse::expOfLogPowerSeriesEfficiency( static_cast<float>(energy), after.results.eff.coefs );
+    BOOST_CHECK_CLOSE( is, was, 1.0E-3 );  //1E-5, as a fraction: the file's float precision
+  }
+
+  // Saved again, it is in the file as it was; loaded again, it is held again
+  const MakeDrfCalc::CalFileInput again = loaded.calFileInput( loaded.assembleDrf( "Impurity", "" ) );
+  BOOST_REQUIRE_EQUAL( again.samples.size(), 1u );
+  BOOST_REQUIRE_EQUAL( again.samples[0].sources.size(), 4u );
+  const MakeDrfCalc::CalFileSource &kept = again.samples[0].sources[3];
+  BOOST_CHECK( kept.spec.nuclide == eu152m );
+  BOOST_CHECK_CLOSE( kept.spec.activity, placeholder.activity, 1.0E-6 );
+  BOOST_REQUIRE_EQUAL( kept.peaksNotFitTo.size(), 1u );
+  BOOST_CHECK_CLOSE( kept.peaksNotFitTo[0], impurity_energy, 1.0E-6 );
+
+  const MakeDrfCalc::CalFileContents contents = MakeDrfCalc::parseCalFile( *reread( again ) );
+  BOOST_REQUIRE_EQUAL( contents.samples.size(), 1u );
+  BOOST_CHECK_EQUAL( contents.samples[0].sources.size(), 4u );
+  Workspace reloaded;
+  BOOST_CHECK_EQUAL( reloaded.loadCalFile( contents, "uuid2", "again.n42" ).size(), 1u );
+  BOOST_REQUIRE_EQUAL( reloaded.entries().size(), 1u );
+  BOOST_CHECK_EQUAL( reloaded.entries()[0].heldSources.size(), 1u );
+
+  // Unusable as recorded (its activity dated after the measurement), it is held all the same - loaded,
+  //  it would leave out the Eu152 peaks its lines would add to - and the warning says so
+  {
+    MakeDrfCalc::CalFileInput unusable = input;
+    unusable.samples[0].sources.back().spec.referenceTime = when( "2030-01-01T00:00:00" );
+    Workspace unusable_ws;
+    const vector<string> why = unusable_ws.loadCalFile( MakeDrfCalc::parseCalFile( *reread( unusable ) ),
+                                                        "uuid3", "unusable.n42" );
+    unusable_ws.setGeometry( disk_geometry() );
+    BOOST_REQUIRE_EQUAL( why.size(), 1u );
+    BOOST_CHECK( why[0].find( "can not be used as recorded" ) != string::npos );
+    BOOST_REQUIRE_EQUAL( unusable_ws.entries().size(), 1u );
+    BOOST_CHECK_EQUAL( unusable_ws.entries()[0].sources.size(), 3u );
+    BOOST_CHECK_EQUAL( unusable_ws.entries()[0].heldSources.size(), 1u );
+    BOOST_CHECK_EQUAL( unusable_ws.currentFit().numFitPoints, before.numFitPoints );
+  }
+
+  // Given as a source of the spectrum, it replaces the held one - and, at that activity, its lines
+  //  take from the Eu152 peaks
+  vector<Workspace::SourceSpec> sources = entry.sources;
+  sources.push_back( placeholder );
+  BOOST_REQUIRE( loaded.setSources( entry.id, sources ) );
+  BOOST_CHECK( loaded.entries()[0].heldSources.empty() );
+  BOOST_CHECK_EQUAL( loaded.calFileInput( loaded.assembleDrf( "With it", "" ) ).samples.at(0).sources.size(), 4u );
+
+  const Workspace::Fit &with_it = loaded.currentFit();
+  BOOST_CHECK_GT( with_it.results.eff.chi2, 100.0*(before.results.eff.chi2 + 1.0) );
+}//BOOST_AUTO_TEST_CASE( held_sources )
+
+
 BOOST_AUTO_TEST_CASE( peak_shape )
 {
   set_data_dir();

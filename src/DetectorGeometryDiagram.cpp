@@ -347,10 +347,11 @@ DetectorGeometryDiagram::Model DetectorGeometryDiagram::buildModel( const ceelo:
            || (material_density(index) < 1.0E-6);
   };
 
-  // --- the crystal: fillet, dead layer and bore (cylinders only) --------------------------------
+  // --- the crystal: dead layer (any shape), fillet and bore (cylinders only) ---------------------
+  //  For a box the side view is the x cross-section, so `R` (the x half-extent) is the "radius".
   const double r_b = box ? 0.0 : std::max( 0.0, gd.bullet_radius_cm );
   double t_f = 0.0, t_s = 0.0, t_b = 0.0;
-  if( !box && gd.dead_layer )
+  if( gd.dead_layer )
   {
     t_f = std::max( 0.0, gd.dead_layer->front );
     t_s = std::max( 0.0, gd.dead_layer->side );
@@ -469,8 +470,10 @@ DetectorGeometryDiagram::Model DetectorGeometryDiagram::buildModel( const ceelo:
   double v_solid = 0.0, v_active = 0.0, v_bore = 0.0, v_dead = 0.0;
   if( box )
   {
+    //The side dead layer is on all four side faces (as RayTrace.cpp's box trace has it)
     v_solid = 4.0*R*hy*L;
-    v_active = v_solid;
+    v_active = 4.0*R_a*std::max( 0.0, hy - t_s )*std::max( 0.0, z_a1 - z_a0 );
+    v_dead = std::max( 0.0, v_solid - v_active );
   }else
   {
     v_solid = kPi*R*R*L - fillet_volume( R, r_b );
@@ -610,8 +613,9 @@ DetectorGeometryDiagram::Model DetectorGeometryDiagram::buildModel( const ceelo:
     model.regions.push_back( layer_regions[k-1] );   //outermost first
 
   // Dead layer: an L (front slab + side band, and a back slab when there is one) as one profile -
-  //  valid because [rmin, rmax] is unique at every z.
-  if( !box && ((t_f > 0.0) || (t_s > 0.0) || (t_b > 0.0)) )
+  //  valid because [rmin, rmax] is unique at every z.  A box has no fillet or bore, so the same
+  //  profile functions give its rectangular shell.
+  if( (t_f > 0.0) || (t_s > 0.0) || (t_b > 0.0) )
   {
     Region dead;
     dead.id = "dead";
@@ -643,14 +647,8 @@ DetectorGeometryDiagram::Model DetectorGeometryDiagram::buildModel( const ceelo:
     Region crystal;
     crystal.id = "crystal";
     crystal.kind = "crystal";
-    if( box )
-    {
-      crystal.profile = { {0.0, 0.0, R}, {L, 0.0, R} };
-    }else
-    {
-      const std::vector<double> zs = sample_zs( z_a0, z_a1, { z_apex, z_apex + R_bore } );
-      crystal.profile = make_profile( zs, rmin_bore_at, rmax_active_at );
-    }
+    const std::vector<double> zs = sample_zs( z_a0, z_a1, { z_apex, z_apex + R_bore } );
+    crystal.profile = make_profile( zs, rmin_bore_at, rmax_active_at );
     crystal.volume_cm3 = v_active;
     crystal.mass_g = v_active * crystal_density;
     crystal.tip_title = text("dgd-crystal").toUTF8();

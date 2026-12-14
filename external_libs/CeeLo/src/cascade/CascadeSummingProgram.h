@@ -953,10 +953,11 @@ private:
                 p.share = f.p_emit / line_emission_[static_cast<size_t>(f.line)];
 
                 if (f.fvac >= 0) {
-                    // A vacancy x-ray of a branch without an accepted level scheme: summed out with every member
-                    // but the gamma its transition converts instead of emitting (the gamma's coincidence links,
-                    // if it has them, else each member's intensity), and with the branch's other vacancies - a
-                    // capture with neither the positron nor another capture.
+                    // A vacancy x-ray of a branch without an accepted level scheme, as fallback_vacancy_cout: a
+                    // conversion's is summed out with the members its gamma's coincidence links give (none with a
+                    // gamma neither links) and the other vacancies but those of transitions exclusive with its own;
+                    // a capture's with each member and vacancy at its marginal, but neither the positron nor
+                    // another capture.
                     const detail::PreparedBranch::FallbackVacancy& v = pb.fallback_vac[static_cast<size_t>(f.fvac)];
                     p.xray = XrayKind::Fallback;
                     const bool have_gamma = (v.gamma_member >= 0) && (static_cast<size_t>(v.gamma_member) < nmem);
@@ -969,15 +970,15 @@ private:
                                 cascade_fallback_photon_probability(dc, static_cast<size_t>(mm)), true});
                             continue;
                         }
-                        double pmate = std::clamp(mate.intensity, 0.0, 1.0);
-                        if (have_gamma)
-                            for (const CoincidenceLink& lk : dc.members[static_cast<size_t>(v.gamma_member)].coincident)
-                                if (lk.partner == mm) { pmate = lk.prob; break; }
+                        const double pmate = have_gamma
+                            ? cascade_linked_partner_prob(dc, static_cast<size_t>(v.gamma_member), static_cast<size_t>(mm))
+                            : std::clamp(mate.intensity, 0.0, 1.0);
                         p.fallback_mates.push_back({energy_index(mate.energy_keV), pmate, false});
                     }
                     for (size_t s2 = 0; s2 < pb.fallback_vac.size(); ++s2) {
                         const detail::PreparedBranch::FallbackVacancy& o = pb.fallback_vac[s2];
                         if (static_cast<int>(s2) == f.fvac || (v.is_ec && o.is_ec)) continue;
+                        if (cascade_transitions_exclusive(dc, v.gamma_member, o.gamma_member)) continue;
                         p.other_vacancies.push_back({o.pK, {o.pL[0], o.pL[1], o.pL[2]}});
                     }
                     br.prims.push_back(std::move(p));
@@ -1044,9 +1045,7 @@ private:
                     for (int mm = 0; mm < static_cast<int>(nmem); ++mm) {
                         const CascadeMember& mate = dc.members[static_cast<size_t>(mm)];
                         if (mm == f.m || mate.type == CascadeParticleType::Annih511) continue;
-                        double pmate = mate.intensity;
-                        for (const CoincidenceLink& lk : primary.coincident)
-                            if (lk.partner == mm) { pmate = lk.prob; break; }
+                        const double pmate = cascade_linked_partner_prob(dc, static_cast<size_t>(f.m), static_cast<size_t>(mm));
                         const std::pair<double, double> a = (angular_ && !p.is_annih)
                             ? detail::member_link_a2a4(dc, f.m, mm) : std::pair<double, double>(0.0, 0.0);
                         p.flat_mates.push_back({energy_index(mate.energy_keV), pmate, a.first, a.second});

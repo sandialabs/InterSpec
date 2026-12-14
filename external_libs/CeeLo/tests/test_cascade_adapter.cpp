@@ -580,7 +580,8 @@ BOOST_AUTO_TEST_CASE(no_ground_feeding_nuclides_sum_to_one) {
 
 BOOST_AUTO_TEST_CASE(whole_database_rejection_rate_is_stable) {
     // Sweeping only the ACCEPTED schemes for feeding <= 1.05 would be circular:
-    // the adapter sets valid == true iff the feeding sum is in (0, 1.05], so such
+    // the adapter sets valid == true iff the raw feeding sum is in (0, max_branch_feed]
+    // (common-scaled to at most 1), so such
     // a check can never fail and would not notice a data regression -- a refresh
     // that broke more transitions would simply reject more branches and still
     // pass. The quantity that actually moves is the REJECTION count, so freeze
@@ -588,107 +589,129 @@ BOOST_AUTO_TEST_CASE(whole_database_rejection_rate_is_stable) {
     const std::vector<const SandiaDecay::Nuclide*>& all = db().nuclides();
     BOOST_REQUIRE_GT(all.size(), 1000u);
 
-    CascadeOptions opts;
-    opts.prompt_equilibrium = false;
+    // The census at the routine-tolerance ceiling, as before 2026-12-12, and at the default.
+    struct Expected {
+        double max_feed;
+        int valid, raw_only, partial_only, both, accepted_e0, accepted_capped;
+    };
+    const Expected expectations[] = {
+        {kLevelSchemeFeedTolerance, 4972, 892, 1441, 1094, 412, 795},
+        {CascadeOptions().max_branch_feed, 5337, 527, 1871, 664, 463, 930}};
+    for (const Expected& expect : expectations) BOOST_TEST_CONTEXT("max_branch_feed " << expect.max_feed) {
+        CascadeOptions opts;
+        opts.prompt_equilibrium = false;
+        opts.max_branch_feed = expect.max_feed;
 
-    int n_valid = 0, n_raw_only = 0, n_partial_only = 0, n_both = 0;
-    int n_invalid_topology_edges = 0;
-    int n_e0 = 0, n_capped = 0;
-    int n_accepted_e0 = 0, n_accepted_capped = 0;
-    int n_graph_e0 = 0, n_residual_e0 = 0;
-    int n_graph_capped = 0, n_residual_capped = 0;
-    for (const SandiaDecay::Nuclide* nuc : all) {
-        if (!nuc) continue;
-        std::vector<BranchFeedingAudit> audit;
-        const std::vector<DecayCascade> cs = build_cascades(nuc, opts, &audit);
-        for (const BranchFeedingAudit& a : audit) {
-            if (a.scheme_valid) {
-                ++n_valid;
-                n_accepted_e0 += a.n_e0_repaired;
-                n_accepted_capped += a.n_intensity_capped;
-            } else if (a.rejected && a.partial_scheme_rejected) {
-                ++n_both;
-            } else if (a.rejected) {
-                ++n_raw_only;
-            } else if (a.partial_scheme_rejected) {
-                ++n_partial_only;
+        int n_valid = 0, n_raw_only = 0, n_partial_only = 0, n_both = 0;
+        int n_invalid_topology_edges = 0;
+        int n_e0 = 0, n_capped = 0;
+        int n_accepted_e0 = 0, n_accepted_capped = 0;
+        int n_graph_e0 = 0, n_residual_e0 = 0;
+        int n_graph_capped = 0, n_residual_capped = 0;
+        for (const SandiaDecay::Nuclide* nuc : all) {
+            if (!nuc) continue;
+            std::vector<BranchFeedingAudit> audit;
+            const std::vector<DecayCascade> cs = build_cascades(nuc, opts, &audit);
+            for (const BranchFeedingAudit& a : audit) {
+                if (a.scheme_valid) {
+                    ++n_valid;
+                    n_accepted_e0 += a.n_e0_repaired;
+                    n_accepted_capped += a.n_intensity_capped;
+                } else if (a.rejected && a.partial_scheme_rejected) {
+                    ++n_both;
+                } else if (a.rejected) {
+                    ++n_raw_only;
+                } else if (a.partial_scheme_rejected) {
+                    ++n_partial_only;
+                }
+                n_invalid_topology_edges += a.n_invalid_topology_edges;
+                n_e0 += a.n_e0_repaired;
+                n_capped += a.n_intensity_capped;
+                n_graph_e0 += a.n_graph_e0_repaired;
+                n_residual_e0 += a.n_residual_e0_repaired;
+                n_graph_capped += a.n_graph_intensity_capped;
+                n_residual_capped += a.n_residual_intensity_capped;
             }
-            n_invalid_topology_edges += a.n_invalid_topology_edges;
-            n_e0 += a.n_e0_repaired;
-            n_capped += a.n_intensity_capped;
-            n_graph_e0 += a.n_graph_e0_repaired;
-            n_residual_e0 += a.n_residual_e0_repaired;
-            n_graph_capped += a.n_graph_intensity_capped;
-            n_residual_capped += a.n_residual_intensity_capped;
+            // Every accepted scheme still has to satisfy the invariant - common-scaled to 1 when its
+            // raw feeding exceeded it, as far as max_branch_feed.
+            for (const DecayCascade& dc : cs) {
+                if (!dc.level_scheme.valid) continue;
+                BOOST_REQUIRE_LE(flux_check(dc.level_scheme).total_feed, 1.0 + 1e-6);
+            }
         }
-        // Every accepted scheme still has to satisfy the invariant.
-        for (const DecayCascade& dc : cs) {
-            if (!dc.level_scheme.valid) continue;
-            BOOST_REQUIRE_LE(flux_check(dc.level_scheme).total_feed, 1.05);
-        }
-    }
-    BOOST_TEST_MESSAGE("valid=" << n_valid
-                       << " raw_only=" << n_raw_only
-                       << " partial_only=" << n_partial_only
-                       << " raw_and_partial=" << n_both
-                       << " invalid_topology_edges=" << n_invalid_topology_edges
-                       << " e0_repaired=" << n_e0
-                       << " (graph=" << n_graph_e0
-                       << ", residual=" << n_residual_e0 << ")"
-                       << " intensity_capped=" << n_capped
-                       << " (graph=" << n_graph_capped
-                       << ", residual=" << n_residual_capped << ")"
-                       << " accepted_repairs=" << n_accepted_e0
-                       << "/" << n_accepted_capped);
+        BOOST_TEST_MESSAGE("valid=" << n_valid
+                           << " raw_only=" << n_raw_only
+                           << " partial_only=" << n_partial_only
+                           << " raw_and_partial=" << n_both
+                           << " invalid_topology_edges=" << n_invalid_topology_edges
+                           << " e0_repaired=" << n_e0
+                           << " (graph=" << n_graph_e0
+                           << ", residual=" << n_residual_e0 << ")"
+                           << " intensity_capped=" << n_capped
+                           << " (graph=" << n_graph_capped
+                           << ", residual=" << n_residual_capped << ")"
+                           << " accepted_repairs=" << n_accepted_e0
+                           << "/" << n_accepted_capped);
 
-    // Exact branch-instance census for the reviewed regenerated XML pinned by
-    // SANDIA_DECAY_XML_PATH. The old single `rejected` count is no longer a
-    // meaningful baseline: a graph can independently fail raw flux and the
-    // partial-topology policy. In the old code partial graphs were rejected
-    // before their raw flux was inspected, so summing the two flags made the
-    // apparent raw rejection count almost double. Keep the categories disjoint,
-    // and freeze repair counts only for accepted graphs (repairs inspected on a
-    // graph that later falls back do not affect engine output).
-    // 2026-08-03, two data corrections, both raising valid at raw-only's expense:
-    //   +28  U235  -> Th231, four unsupported gamma records corrected/removed
-    //                against ENSDF NDS 185 (2022) and microcalorimeter data
-    //   +26  Th231 -> Pa231, gamma set rebuilt from ENSDF (19 -> 47 records);
-    //                its feed sum went 1.81827 -> 0.97581 and every fed level
-    //                now agrees with the shipped evaluated feed law to <= 6%
-    // Each branch appears once per decay chain that reaches it, hence the
-    // multiplicity. No other nuclide moved.
-    // 2026-10-03, A=234 review (ENSDF NDS 207, 2026; JRC/IDB U spectra):
-    //   +9   Pa234m -> U234 now valid (raw feed 1.102 -> 0.015): its 43.5 and
-    //        41.82 keV records held transition flux as photon intensity
-    //        (43.5 keV: 7 transitions per decay). Pa234 -> U234 stays rejected.
-    // 2026-10-19, Sr-89/Y-89m review (SandiaDecay ca2a34a):
-    //   -1   valid: Sr89 -> Y89 lost its spurious 908.96 keV gamma and its IC
-    //        x-rays, so the branch has nothing left to build a scheme from
-    //   +3   capped: Y89m IT 908.96 keV is now ENSDF's 0.9916 with alpha
-    //        0.00851, so I*(1+alpha) = 1.0000384 and the 4-digit rounding is
-    //        clamped; once each in the Y89m, Tc89 and Tc89m builds
-    // The 2026-10-04..09 U-chain line reviews moved no category.
-    // 2026-11-23, SandiaDecay 85d283c (gammas placed from ENSDF decay datasets,
-    // duplicate transitions removed), 26687f1 and 617342a:
-    //   valid 4566 -> 4865, raw_only 754 -> 850, partial_only 1782 -> 1519,
-    //   raw_and_partial 1328 -> 1196: 148 branches (560 instances) moved, all
-    //   with changed data. 144 got ENSDF-consistent fl/tl; Nb96 350.05, Pd118
-    //   125.4 and W185m 23.54 keV swapped two same-energy records' placements;
-    //   Bi214 lost its double-counted lines. 16 duplicated transitions (14
-    //   empty superheavy alphas, Pm155 b-, Tm151m EC) were removed, which drops
-    //   one instance of each branch and no category.
-    //   accepted e0 323 -> 439 and capped 804 -> 788, from the same placements.
-    //   26687f1 left 9 ENSDF E0 lines unplaced, so CeeLo fired them as photons
-    //   and e0 fell to 421 (18 repairs on 6 branches); 617342a marks them
-    //   e0Verified (pure E0 with an RI limit, or 0+ -> 0+): no photon, 439.
-    // The 0743c4a W-187 half-life moved no category.
-    BOOST_CHECK_EQUAL(n_valid, 4865);
-    BOOST_CHECK_EQUAL(n_raw_only, 850);
-    BOOST_CHECK_EQUAL(n_partial_only, 1519);
-    BOOST_CHECK_EQUAL(n_both, 1196);
-    BOOST_CHECK_EQUAL(n_invalid_topology_edges, 0);
-    BOOST_CHECK_EQUAL(n_accepted_e0, 439); // includes reviewed Eu152 615.4-keV E0
-    BOOST_CHECK_EQUAL(n_accepted_capped, 788);  // includes Y89m 908.96 keV x3
+        // Exact branch-instance census for the reviewed regenerated XML pinned by
+        // SANDIA_DECAY_XML_PATH. The old single `rejected` count is no longer a
+        // meaningful baseline: a graph can independently fail raw flux and the
+        // partial-topology policy. In the old code partial graphs were rejected
+        // before their raw flux was inspected, so summing the two flags made the
+        // apparent raw rejection count almost double. Keep the categories disjoint,
+        // and freeze repair counts only for accepted graphs (repairs inspected on a
+        // graph that later falls back do not affect engine output).
+        // 2026-08-03, two data corrections, both raising valid at raw-only's expense:
+        //   +28  U235  -> Th231, four unsupported gamma records corrected/removed
+        //                against ENSDF NDS 185 (2022) and microcalorimeter data
+        //   +26  Th231 -> Pa231, gamma set rebuilt from ENSDF (19 -> 47 records);
+        //                its feed sum went 1.81827 -> 0.97581 and every fed level
+        //                now agrees with the shipped evaluated feed law to <= 6%
+        // Each branch appears once per decay chain that reaches it, hence the
+        // multiplicity. No other nuclide moved.
+        // 2026-10-03, A=234 review (ENSDF NDS 207, 2026; JRC/IDB U spectra):
+        //   +9   Pa234m -> U234 now valid (raw feed 1.102 -> 0.015): its 43.5 and
+        //        41.82 keV records held transition flux as photon intensity
+        //        (43.5 keV: 7 transitions per decay). Pa234 -> U234 stays rejected.
+        // 2026-10-19, Sr-89/Y-89m review (SandiaDecay ca2a34a):
+        //   -1   valid: Sr89 -> Y89 lost its spurious 908.96 keV gamma and its IC
+        //        x-rays, so the branch has nothing left to build a scheme from
+        //   +3   capped: Y89m IT 908.96 keV is now ENSDF's 0.9916 with alpha
+        //        0.00851, so I*(1+alpha) = 1.0000384 and the 4-digit rounding is
+        //        clamped; once each in the Y89m, Tc89 and Tc89m builds
+        // The 2026-10-04..09 U-chain line reviews moved no category.
+        // 2026-11-23, SandiaDecay 85d283c (gammas placed from ENSDF decay datasets,
+        // duplicate transitions removed), 26687f1 and 617342a:
+        //   valid 4566 -> 4865, raw_only 754 -> 850, partial_only 1782 -> 1519,
+        //   raw_and_partial 1328 -> 1196: 148 branches (560 instances) moved, all
+        //   with changed data. 144 got ENSDF-consistent fl/tl; Nb96 350.05, Pd118
+        //   125.4 and W185m 23.54 keV swapped two same-energy records' placements;
+        //   Bi214 lost its double-counted lines. 16 duplicated transitions (14
+        //   empty superheavy alphas, Pm155 b-, Tm151m EC) were removed, which drops
+        //   one instance of each branch and no category.
+        //   accepted e0 323 -> 439 and capped 804 -> 788, from the same placements.
+        //   26687f1 left 9 ENSDF E0 lines unplaced, so CeeLo fired them as photons
+        //   and e0 fell to 421 (18 repairs on 6 branches); 617342a marks them
+        //   e0Verified (pure E0 with an RI limit, or 0+ -> 0+): no photon, 439.
+        // The 0743c4a W-187 half-life moved no category.
+        // 2026-12-12, the 1.05 row re-pinned to the current XML, which the SandiaDecay data commits
+        //   since 2026-11-23 had moved (not reviewed category by category): valid 4865 -> 4972,
+        //   raw_only 850 -> 892, partial_only 1519 -> 1441, raw_and_partial 1196 -> 1094, accepted
+        //   e0 439 -> 412 and capped 788 -> 795.
+        // 2026-12-12, CascadeOptions::max_branch_feed 1.05 -> 1.20 (the second row): graphs with a raw
+        //   feed sum in (1.05, 1.20] are kept, common-scaled; the 1.05 row does not move with it.
+        //   Against the 1.05 census of the same XML: valid 4972 -> 5337, raw_only 892 -> 527;
+        //   partial_only 1441 -> 1871 and raw_and_partial 1094 -> 664, as graphs that failed both now
+        //   fail only the partial-topology bound; accepted e0 412 -> 463 and capped 795 -> 930, the
+        //   repairs of the newly accepted graphs.
+        BOOST_CHECK_EQUAL(n_valid, expect.valid);
+        BOOST_CHECK_EQUAL(n_raw_only, expect.raw_only);
+        BOOST_CHECK_EQUAL(n_partial_only, expect.partial_only);
+        BOOST_CHECK_EQUAL(n_both, expect.both);
+        BOOST_CHECK_EQUAL(n_invalid_topology_edges, 0);
+        BOOST_CHECK_EQUAL(n_accepted_e0, expect.accepted_e0); // includes reviewed Eu152 615.4-keV E0
+        BOOST_CHECK_EQUAL(n_accepted_capped, expect.accepted_capped);  // includes Y89m 908.96 keV x3
+    }
 }
 
 BOOST_AUTO_TEST_CASE(e0_transitions_emit_no_photon) {
@@ -1522,9 +1545,12 @@ BOOST_AUTO_TEST_CASE(unmatched_memberless_e0_counts_toward_partial_gate) {
 // With those fixed the branch's feed sum closes to 1.0013. Pa234m was removed on
 // 2026-10-03 for the same kind of reason (43.5/41.82 keV held transition flux as
 // photons); see pa234m_graph_closes_after_flux_records_corrected. Pa234 remains
-// inconsistent (raw feed 1.25: GEANT4 has no levels for its 880.5/980.3 keV
-// doublets, and the evaluation itself leaves ~0.14 per decay unbalanced at
-// excited levels) and is still guarded here.
+// inconsistent (GEANT4 has no levels for its 880.5/980.3 keV doublets, and the
+// evaluation itself leaves ~0.14 per decay unbalanced at excited levels) and is
+// still guarded here.  Its raw feed was 1.25 when this was written and is 1.166
+// on the 2026-12-12 data - under the 1.20 accepted-feed ceiling, so it is the
+// partial-topology bound that keeps it from a level scheme (and the raw-flux one
+// at 1.05).
 BOOST_AUTO_TEST_CASE(pa234m_graph_closes_after_flux_records_corrected) {
     CascadeOptions opts;
     opts.prompt_equilibrium = false;
@@ -1543,16 +1569,71 @@ BOOST_AUTO_TEST_CASE(pa234m_graph_closes_after_flux_records_corrected) {
     BOOST_CHECK(found);
 }
 
-BOOST_AUTO_TEST_CASE(uranium_flux_inconsistent_graphs_remain_invalid) {
+// Sb-125 -> Te-125's levels emit 5.4% more than they are fed (the 35.49 keV level's I_gamma * (1 + alpha)
+// exceeds what reaches it), past the routine tolerance but under the default accepted-feed ceiling: the
+// scheme is kept, common-scaled to balance, and records its raw sum for hosts to warn about.  Measured at
+// 0.2-16.8 cm from an HPGe, the kept scheme gives the certificate activity to 1.5%.
+BOOST_AUTO_TEST_CASE(feed_beyond_tolerance_is_kept_rescaled_up_to_the_ceiling) {
+    for (const double max_feed : {CascadeOptions().max_branch_feed, kLevelSchemeFeedTolerance}) {
+        CascadeOptions opts;
+        opts.prompt_equilibrium = false;
+        opts.max_branch_feed = max_feed;
+        std::vector<BranchFeedingAudit> audit;
+        const std::vector<DecayCascade> cs = build_cascades(db().nuclide("Sb125"), opts, &audit);
+        const bool kept = (max_feed > kLevelSchemeFeedTolerance);
+        bool found = false;
+        for (const BranchFeedingAudit& a : audit)
+            if (a.parent == "Sb125" && a.child == "Te125") {
+                found = true;
+                BOOST_TEST_CONTEXT("max_branch_feed " << max_feed) {
+                    BOOST_CHECK_CLOSE(a.raw_total_feed, 1.0544, 0.05);
+                    BOOST_CHECK_EQUAL(a.scheme_valid, kept);
+                    BOOST_CHECK_EQUAL(a.rejected, !kept);
+                    if (kept) BOOST_CHECK_CLOSE(a.total_feed, 1.0, 1e-9);
+                }
+            }
+        BOOST_CHECK(found);
+
+        size_t n_flagged = 0;
+        for (const DecayCascade& dc : cs)
+            if (dc.level_scheme.valid && dc.level_scheme.feed_beyond_tolerance()) {
+                ++n_flagged;
+                BOOST_CHECK_CLOSE(dc.level_scheme.raw_feed_sum, 1.0544, 0.05);
+                BOOST_CHECK_GT(cascade_line_rescaled_feed(cs, 427.87, 0.05), kLevelSchemeFeedTolerance);
+            }
+        BOOST_CHECK_EQUAL(n_flagged, kept ? 1u : 0u);
+    }
+    // Schemes within the routine tolerance are not flagged (Ba-133: 1.020)
     CascadeOptions opts;
     opts.prompt_equilibrium = false;
+    const std::vector<DecayCascade> ba = build_cascades(db().nuclide("Ba133"), opts);
+    for (const DecayCascade& dc : ba)
+        BOOST_CHECK(!dc.level_scheme.feed_beyond_tolerance());
+    BOOST_CHECK_EQUAL(cascade_line_rescaled_feed(ba, 356.01, 0.05), 0.0);
+}
+
+BOOST_AUTO_TEST_CASE(uranium_flux_inconsistent_graphs_remain_invalid) {
     for (const char* name : {"Pa234"}) {
-        std::vector<BranchFeedingAudit> audit;
-        (void)build_cascades(db().nuclide(name), opts, &audit);
-        bool rejected = false;
-        for (const BranchFeedingAudit& a : audit)
-            rejected = rejected || a.rejected;
-        BOOST_TEST_CONTEXT(name) { BOOST_CHECK(rejected); }
+        for (const double max_feed : {kLevelSchemeFeedTolerance, CascadeOptions().max_branch_feed}) {
+            CascadeOptions opts;
+            opts.prompt_equilibrium = false;
+            opts.max_branch_feed = max_feed;
+            std::vector<BranchFeedingAudit> audit;
+            (void)build_cascades(db().nuclide(name), opts, &audit);
+            bool found = false, rejected = false;
+            for (const BranchFeedingAudit& a : audit)
+                if (a.parent == name && a.child == "U234") {
+                    found = true;
+                    BOOST_TEST_CONTEXT(name << ", max_branch_feed " << max_feed) {
+                        BOOST_CHECK(!a.scheme_valid);
+                        BOOST_CHECK_GT(a.raw_total_feed, kLevelSchemeFeedTolerance);
+                    }
+                    rejected = rejected || a.rejected;
+                }
+            BOOST_CHECK(found);
+            if (max_feed == kLevelSchemeFeedTolerance)
+                BOOST_CHECK(rejected);
+        }
     }
 }
 

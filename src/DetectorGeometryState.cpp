@@ -269,7 +269,7 @@ ceelo::GeometryDescriptor toDescriptor( const DetectorGeometryState &state )
     }//if( coax )
   }//if( box ) / else
 
-  if( !box )
+  //Dead layer applies to any shape; for a box the side thickness is on all four side faces
   {
     const double dead_front = distance_cm( state.deadFront, Field::DeadFront, -1,
                                            "dgi-fld-dead-front", "front dead layer", true );
@@ -293,7 +293,11 @@ ceelo::GeometryDescriptor toDescriptor( const DetectorGeometryState &state )
       switch( problems.front() )
       {
         case ceelo::GeometryProblem::DimensionsMissing:     field = Field::Dim1;         break;
-        case ceelo::GeometryProblem::DeadLayerTooThick:     field = Field::DeadFront;    break;
+        case ceelo::GeometryProblem::DeadLayerTooThick:
+          //Point at the side layer when the length still has room - it is the side that ran out
+          field = (gd.dead_layer && ((crystal_len - gd.dead_layer->front - gd.dead_layer->back) > 0.0))
+                  ? Field::DeadSide : Field::DeadFront;
+          break;
         case ceelo::GeometryProblem::BulletOnNonCylinder:
         case ceelo::GeometryProblem::BulletNotFinite:
         case ceelo::GeometryProblem::BulletTooWide:

@@ -293,7 +293,7 @@ void DetectorGeometryInput::init()
     m_boreRounded->changed().connect( this, &DetectorGeometryInput::handleUserInput );
   }
 
-  //Dead layer (coax/planar HPGe-style; optional)
+  //Dead layer (any crystal shape; for a box, "side" applies to all four side faces; optional)
   {
     WTableCell *cell = add_row( WString::tr("dgi-dead-layer") );
     m_deadLabel = dynamic_cast<WLabel *>( table->elementAt(row-1,0)->widget(0) );
@@ -426,7 +426,7 @@ void DetectorGeometryInput::updateRowVisibility()
   m_dim3Row->setHidden( !box );                          //third dimension only for boxes
   m_bulletRow->setHidden( box || hide_details );         //a fillet is a cylinder-crystal feature
   m_boreRow->setHidden( !coax || hide_details );         //bore (and its rounded tip) only for coaxial HPGe
-  m_deadRow->setHidden( box || hide_details );           //dead layer for cylinders/HPGe, not boxes
+  m_deadRow->setHidden( hide_details );                  //dead layer applies to every crystal shape
 }//updateRowVisibility()
 
 

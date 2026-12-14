@@ -850,14 +850,34 @@ Found by review on 2026-11-03 and measured there with direct Monte Carlo; not ye
   decay law for the rejected records. Averaging directional conditionals or clamping pairs
   independently cannot define a coherent 3+-member realization. Analytic/Conditional should
   enumerate the forest's pair joints only if that projection becomes part of their contract.
-- **Shows up:** any peak marked `summing_model_complete=false`, especially U-235, Pu-241,
-  Sb-125.
+- **Done (summing-out):** analytic, the compiled program and Conditional take a rejected
+  branch's partner only from the links (`cascade_linked_partner_prob`: own link, else the
+  partner's link Bayes-inverted, else 0 for a gamma pair). They used to sum an unlinked gamma
+  at its full marginal, as if independent; but SandiaDecay `<c>` lists hold only the gammas
+  that follow, so an unlinked pair is usually an alternative de-excitation. A conversion
+  vacancy follows its transition (`cascade_transitions_exclusive`): none for a gamma exclusive
+  with the primary, nor a second shell of the same transition; a capture vacancy stays at its
+  marginal. With no `<c>` lists at all (e.g. a coincidence-free decay XML) a rejected branch
+  now sums out no gamma pairs, where it used to sum them all as independent. Sb-125 (raw feed
+  1.054, rejected before the 1.20 ceiling) was over-corrected 12% at 0.2 cm from an HPGe; with
+  the fix its fallback factors are within 0.5% of the accepted scheme's, which fits the
+  certificate to 1.5%. For richer schemes the pairwise product still treats a line's mutually
+  exclusive partners as independent (Re-182, Ir-190 at contact: 10-25% too little summing-out)
+  and has no crossover summing-in.
+- **Still open:** FullRealization's forest still emits an unlinked member independently at its
+  marginal (a one-parent forest cannot represent exclusivity), so it sums unlinked pairs that
+  the other estimators no longer do.
+- **Shows up:** any peak marked `summing_model_complete=false`, especially U-235, Pu-241.
 
 ### Infeasible ICC/intensity pairs can cost branches their level scheme
 `[medium — decay data]`
 - **Effect:** some records pair a gamma intensity with an ICC for which
   `I_gamma*(1+alpha) > 1`. The adapter bounds the transition and rejects a graph whose
-  reconciled feeding stays infeasible; rejected branches use the pairwise model above. The
+  reconciled feeding stays infeasible (raw feed sum above `CascadeOptions::max_branch_feed`,
+  1.20 by default; 1.05-1.20 is accepted, common-scaled, and recorded in
+  `LevelScheme::raw_feed_sum` for hosts to warn - Sb-125, Ho-166m, Re-182, Ir-190, Tb-160,
+  Hf-179m2, Sn-126, ...; Yb-169 at 1.295 is the first still rejected); rejected branches use
+  the pairwise model above. The
   regenerated-XML audit reports 4566 valid, 754 raw-only, 1782 partial-only and 1328
   raw+partial branch instances, with 323 E0 repairs and 804 intensity caps in accepted
   graphs (a distinct parent→child recount is still needed before quoting a rejection

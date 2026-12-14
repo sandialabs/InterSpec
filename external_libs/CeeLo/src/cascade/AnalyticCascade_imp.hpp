@@ -999,9 +999,8 @@ std::vector<AnalyticPeakResultT<T>> compute_cascade_analytic(
                 if (mm == m ||
                     dc.members[mm].type == CascadeParticleType::Annih511)
                     continue;
-                double pmate = dc.members[mm].intensity;
-                for (const CoincidenceLink& lk : dc.members[m].coincident)
-                    if (lk.partner == mm) { pmate = lk.prob; break; }
+                const double pmate = cascade_linked_partner_prob(
+                    dc, static_cast<std::size_t>(m), static_cast<std::size_t>(mm));
                 const double e_mm = dc.members[mm].energy_keV;
                 const double g = pair_angular_g(b, m, dc.members[m].energy_keV, true, mm, e_mm, false);
                 c *= (1.0 - pmate * eff.tot(e_mm) * g);
@@ -1398,11 +1397,13 @@ std::vector<AnalyticPeakResultT<T>> compute_cascade_analytic(
     };
 
     // C_out of an x-ray line of a rejected branch's vacancy source `s` (PreparedBranch::
-    // fallback_vac): with no level scheme, the branch's other emissions are taken as independent of
-    // it - the pairwise approximation its gamma primaries get (compute_cout) - except what the
-    // source rules out: the gamma of the transition it converts, the branch's other capture
-    // vacancy, and (for a capture) the positron.  A conversion source uses its gamma's coincidence
-    // links where it has them.  Memoized per source; merges its queries into the window's log.
+    // fallback_vac), with no level scheme - the pairwise approximation its gamma primaries get
+    // (compute_cout).  A conversion source sums with the members its gamma's coincidence links
+    // give (cascade_linked_partner_prob: a gamma neither links is exclusive with it), and with the
+    // other vacancies, but not those converting a gamma exclusive with its own.  A capture's shell
+    // vacancy has no gamma, so it takes each member and vacancy at its marginal - but not the
+    // branch's other capture vacancy, nor the positron.  Memoized per source; merges its queries
+    // into the window's log.
     auto fallback_vacancy_cout = [&](int b, int s) -> T {
         detail::BranchEval<T>& be = bev[b];
         const detail::PreparedBranch& pb = branches[b];
@@ -1418,6 +1419,8 @@ std::vector<AnalyticPeakResultT<T>> compute_cascade_analytic(
             const DecayCascade& dc = *pb.dc;
             const detail::PreparedBranch::FallbackVacancy& v = pb.fallback_vac[us];
             T c(1.0);
+            const bool have_gamma = (v.gamma_member >= 0)
+                && (static_cast<std::size_t>(v.gamma_member) < dc.members.size());
             for (int m = 0; m < static_cast<int>(dc.members.size()); ++m) {
                 const CascadeMember& mem = dc.members[static_cast<std::size_t>(m)];
                 if (m == v.gamma_member) continue;
@@ -1428,15 +1431,17 @@ std::vector<AnalyticPeakResultT<T>> compute_cascade_analytic(
                     c *= (1.0 - cascade_fallback_photon_probability(dc, static_cast<std::size_t>(m)) * pair);
                     continue;
                 }
-                double pmate = std::clamp(mem.intensity, 0.0, 1.0);
-                if (v.gamma_member >= 0)
-                    for (const CoincidenceLink& lk : dc.members[static_cast<std::size_t>(v.gamma_member)].coincident)
-                        if (lk.partner == m) { pmate = lk.prob; break; }
+                const double pmate = have_gamma
+                    ? cascade_linked_partner_prob(dc, static_cast<std::size_t>(v.gamma_member),
+                                                  static_cast<std::size_t>(m))
+                    : std::clamp(mem.intensity, 0.0, 1.0);
                 c *= (1.0 - pmate * eff.tot(mem.energy_keV));
             }
             for (std::size_t s2 = 0; s2 < pb.fallback_vac.size(); ++s2) {
                 const detail::PreparedBranch::FallbackVacancy& o = pb.fallback_vac[s2];
                 if (s2 == us || (v.is_ec && o.is_ec)) continue;
+                if (cascade_transitions_exclusive(dc, v.gamma_member, o.gamma_member))
+                    continue;
                 T dep = o.pK * be.sumK;
                 for (int x = 0; x < 3; ++x) dep += o.pL[x] * be.sumL[x];
                 c *= (1.0 - dep);
@@ -1563,11 +1568,11 @@ std::vector<AnalyticPeakResultT<T>> compute_cascade_analytic(
         const bool pure_sum = comps.empty();
         if (pure_sum && !options.report_pure_sums) { res.found = false; results.push_back(res); continue; }
         res.found = !pure_sum;
-        // Rejected branches retain the legacy pairwise member fallback.  Its
-        // coincidence links are not a coherent joint law database-wide, and
-        // this analytic estimator does not enumerate their sum-fed pairs.  Keep
-        // the historical numeric estimate, but make the affected peak explicit
-        // rather than silently presenting it as complete.
+        // Rejected branches use the pairwise member fallback: summing-out with the
+        // members their coincidence links give (cascade_linked_partner_prob).
+        // Those links are not a coherent joint law database-wide, and this
+        // analytic estimator does not enumerate their sum-fed pairs, so the
+        // affected peak is marked rather than silently presented as complete.
         for (const Component& c : comps)
             for (const Prim& p : c.prims)
                 if (!branches[p.b].dag.valid)

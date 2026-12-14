@@ -13389,6 +13389,8 @@ struct RelActAutoCostFcn
                    = cost_functor->source_eval_values<double>( rel_eff_index, source_index, parameters, nullptr ).rel_act;
 
             size_t num_pairwise = 0;
+            double max_effect = 0.0, rescaled_feed = 0.0;
+            bool pairwise_matters = false;
             for( size_t line = 0; line < sum_source.input.line_energies.size(); ++line )
             {
               const double factor = cascade_vals[cascade->line_offset[msrc] + line];
@@ -13397,9 +13399,30 @@ struct RelActAutoCostFcn
               const bool level_scheme = cascade->line_has_level_scheme[msrc][line];
               num_pairwise += !level_scheme;
               info.lines.push_back( { source, sum_source.input.line_energies[line], factor, level_scheme } );
+
+              // Decay data that could not be used as is (see the Activity/Shielding fit's equivalent warnings)
+              max_effect = std::max( max_effect, fabs( 1.0 - factor ) );
+              pairwise_matters = (pairwise_matters || (!level_scheme && (fabs( 1.0 - factor ) >= 0.001)));
+              if( line < sum_source.line_rescaled_feed.size() )
+                rescaled_feed = std::max( rescaled_feed, sum_source.line_rescaled_feed[line] );
             }
             if( num_pairwise )
               info.num_pairwise_lines.emplace_back( source, num_pairwise );
+
+            if( (max_effect >= 0.01) && (rescaled_feed > 0.0) )
+            {
+              char pct[32] = { '\0' };
+              snprintf( pct, sizeof(pct), "%.1f", 100.0*(rescaled_feed - 1.0) );
+              solution.m_warnings.push_back( "Cascade summing correction: " + RelActCalcAuto::to_name( source )
+                    + " uses a decay level scheme whose levels emit " + string(pct) + "% more than they are fed,"
+                    " so an intensity or conversion coefficient in the decay data is off; the scheme was rescaled"
+                    " to balance, and the correction is less certain than usual." );
+            }
+            if( (max_effect >= 0.01) && pairwise_matters )
+              solution.m_warnings.push_back( "Cascade summing correction: some lines of " + RelActCalcAuto::to_name( source )
+                    + " come from a decay with no usable level scheme (its decay data could not be assembled into"
+                    " a consistent one), so they use only the pairwise gamma coincidences listed with the decay"
+                    " data; this misses crossover summing-in and can misjudge summing-out close to the detector." );
 
             for( size_t peak_index = 0; peak_index < sum_source.sum_peaks.size(); ++peak_index )
             {

@@ -21,6 +21,10 @@ function drfChartFormatSigFigs(d, sigFigs) {
 // When the efficiency is flat (min === max), use [0, value * 1.1] so the
 // line is visible and the axis has a sensible scale.  Otherwise add 10%
 // padding above and below, clamping the minimum to 0.
+// Curves are not drawn below this energy; a fit extrapolated towards 0 keV is meaningless, and a
+//  high-order polynomial can be off by many orders of magnitude there.
+const DRF_CHART_MIN_CURVE_KEV = 10;
+
 function drfChartEfficiencyDomain(extent) {
   const lo = extent[0], hi = extent[1];
   if (lo === hi) {
@@ -197,17 +201,17 @@ DrfChart = function (elem, options) {
   // Initialize line generators
   this.efficiencyLine = d3.svg.line()
     .x(d => this.xScale(d.energy))
-    .y(d => this.efficiencyScale(d.efficiency));
+    .y(d => this.clampedY(this.efficiencyScale, d.efficiency));
 
   this.fwhmLine = d3.svg.line()
     .x(d => this.xScale(d.energy))
-    .y(d => this.fwhmScale(d.fwhm));
+    .y(d => this.clampedY(this.fwhmScale, d.fwhm));
 
   // Filled envelope showing +-1 fractional-uncertainty around the efficiency line.
   this.effUncertArea = d3.svg.area()
     .x(d => this.xScale(d.energy))
-    .y0(d => this.efficiencyScale(d.lower))
-    .y1(d => this.efficiencyScale(d.upper));
+    .y0(d => this.clampedY(this.efficiencyScale, d.lower))
+    .y1(d => this.clampedY(this.efficiencyScale, d.upper));
 
   // Create clipping path for chart area
   this.chartArea.append("defs")
@@ -629,6 +633,8 @@ DrfChart.prototype.sampleCurve = function(det, fn, maxValue, ownRange) {
   const pts = [];
   if (!det) return pts;
   const xDomain = this.xScale.domain().slice();
+  xDomain[0] = Math.max(xDomain[0], DRF_CHART_MIN_CURVE_KEV);
+  if (!(xDomain[1] > xDomain[0])) return pts;
   if (ownRange) {
     const r = det.getInitialEnergyRange();
     xDomain[0] = Math.max(xDomain[0], r[0]);
@@ -698,7 +704,7 @@ DrfChart.prototype.updateMainEfficiencyLine = function(refPoints) {
 
   // Get current x-axis domain
   const xDomain = this.xScale.domain();
-  const minEnergy = xDomain[0];
+  const minEnergy = Math.max(xDomain[0], DRF_CHART_MIN_CURVE_KEV);
   const maxEnergy = xDomain[1];
   const numPoints = Math.max(100, Math.min(600, Math.floor(this.chartAreaWidth / 2)));
 
@@ -745,25 +751,20 @@ DrfChart.prototype.updateMainEfficiencyLine = function(refPoints) {
   // updateAngleSeries owns the efficiency domain).  Include the upper band so
   // the envelope is not clipped off the top of the plot.
   if (!angleMode) {
-    // The axis follows what was measured: the curve over the measured energies, the points, and
-    // any compared-against curve.  Past the measured energies the curve is an extrapolation, and the
-    // band can be enormous for a poor fit; neither may stretch the axis more than a few times past
-    // the rest, or everything that was measured is squashed flat against the x-axis.
-    const range = this.dataRange;
+    // The axis is set only by what is within the energy range of the data points (the curve, its
+    //  band, the points, and any compared-against curve); outside it the curve is an extrapolation
+    //  that, for a poor or high-order fit, can be wildly off and squash the measured region flat.
+    const range = this.pointsFitEnergyExtent() || this.dataRange;
     const inRange = d => !range || ((d.energy >= range[0]) && (d.energy <= range[1]));
-    let core = efficiencyPoints.filter(inRange).map(d => d.efficiency);
+    const band = modelBandPoints.length ? modelBandPoints : bandPoints;
+    let effValues = efficiencyPoints.filter(inRange).map(d => d.efficiency)
+      .concat(band.filter(inRange).map(d => d.upper))
+      .concat(refPoints.filter(inRange).map(d => d.efficiency));
     const ptExt = this.pointValueExtent("eff");
     if (ptExt)
-      core = core.concat(ptExt);
-    core = core.concat(refPoints.map(d => d.efficiency));
-    if (!core.length)
-      core = efficiencyPoints.map(d => d.efficiency);
-    const coreMax = d3.max(core);
-    const capped = v => (coreMax > 0) ? Math.min(v, 2.5 * coreMax) : v;
-
-    let effValues = core.concat(efficiencyPoints.map(d => capped(d.efficiency)));
-    const band = modelBandPoints.length ? modelBandPoints : bandPoints;
-    effValues = effValues.concat(band.map(d => capped(d.upper)));
+      effValues = effValues.concat(ptExt);
+    if (!effValues.length)  // e.g., zoomed in away from all the points
+      effValues = efficiencyPoints.map(d => d.efficiency);
     const efficiencyExtent = d3.extent(effValues);
     if (efficiencyExtent[0] !== undefined && efficiencyExtent[1] !== undefined) {
       this.setEfficiencyDomain( drfChartEfficiencyDomain(efficiencyExtent) );
@@ -895,11 +896,11 @@ DrfChart.prototype.updateAngleSeries = function() {
 
   const line = d3.svg.line()
     .x(d => self.xScale(d.energy))
-    .y(d => self.efficiencyScale(d.val));
+    .y(d => self.clampedY(self.efficiencyScale, d.val));
   const band = d3.svg.area()
     .x(d => self.xScale(d.energy))
-    .y0(d => self.efficiencyScale(Math.max(d.lo, self.efficiencyScale.domain()[0])))
-    .y1(d => self.efficiencyScale(d.hi));
+    .y0(d => self.clampedY(self.efficiencyScale, Math.max(d.lo, self.efficiencyScale.domain()[0])))
+    .y1(d => self.clampedY(self.efficiencyScale, d.hi));
 
   // Uncertainty bands (accuracy cue), drawn under the lines.
   const bandSel = g.selectAll("path.drf-angle-band").data(series);
@@ -1326,8 +1327,10 @@ DrfChart.prototype.setReferenceData = function(detectorData, label) {
       mainNode.parentNode.insertBefore(refNode, mainNode);
   }
 
+  // The reference curve joins the efficiency axis range, so the points must be redrawn on it too
   this.updateEfficiencyLine();
   this.updateFwhmLine();
+  this.updateDataPoints();
 };
 
 // A legend entry for the dashed reference curve, when it is drawn and has a label: at the top right
@@ -1443,6 +1446,14 @@ DrfChart.prototype.setPending = function(pending) {
 DrfChart.prototype.pointEnergyExtent = function() {
   if (!this.dataPoints) return null;
   return d3.extent(this.dataPoints, d => d.e);
+};
+
+// [min,max] energy of the points the efficiency curve was fit to (all points if none are flagged
+//  as fit), or null.
+DrfChart.prototype.pointsFitEnergyExtent = function() {
+  if (!this.dataPoints || !this.dataPoints.length) return null;
+  const fitPts = this.dataPoints.filter(p => p.fit !== 0);
+  return d3.extent(fitPts.length ? fitPts : this.dataPoints, d => d.e);
 };
 
 // [min,max] of the visible points' "eff" or "fwhm" values (error bars included), or null.
@@ -1597,6 +1608,16 @@ DrfChart.prototype.wantPullStrip = function() {
   if (this.dataPoints.some(drfChartHasResidual))
     return true;
   return !!(this.pullPending && (this.pullHeight > 0));
+};
+
+
+// Pixel y of `v` on `scale`, limited to a few chart-heights outside the plot.  A poorly constrained
+//  fit extrapolated past the data (e.g., a high-order polynomial near 0 keV) can reach 1E14 px or
+//  more, and browsers then drop the whole path rather than clip it; clamped this far out, the
+//  off-chart segments still leave the plot essentially vertically, so nothing visible changes.
+DrfChart.prototype.clampedY = function(scale, v) {
+  const y = scale(v), h = this.chartAreaHeight, lim = 10 * h;
+  return isFinite(y) ? Math.max(-lim, Math.min(h + lim, y)) : (y > 0 ? h + lim : -lim);
 };
 
 

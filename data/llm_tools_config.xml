@@ -828,6 +828,18 @@ Each returned source includes its characteristic energies (keV) that fall inside
       },
       "required": ["source"]
     }</ParametersSchema>
+    <!-- Listed explicitly (rather than left to every agent) so the KnowledgeBase agent gets it too -->
+    <AvailableFor>
+      <Agent>MainAgent</Agent>
+      <Agent>NuclideId</Agent>
+      <Agent>ActivityFit</Agent>
+      <Agent>Isotopics</Agent>
+      <Agent>KnowledgeBase</Agent>
+      <Agent>EnergyCalibration</Agent>
+      <Agent>SpectrumTimeHistory</Agent>
+      <Agent>InSitu</Agent>
+      <Agent>McpServer</Agent>
+    </AvailableFor>
   </Tool>
 
   <Tool name="nuclide_decay_chain">
@@ -842,6 +854,18 @@ Each returned source includes its characteristic energies (keV) that fall inside
       },
       "required": ["nuclide"]
     }</ParametersSchema>
+    <!-- Listed explicitly (rather than left to every agent) so the KnowledgeBase agent gets it too -->
+    <AvailableFor>
+      <Agent>MainAgent</Agent>
+      <Agent>NuclideId</Agent>
+      <Agent>ActivityFit</Agent>
+      <Agent>Isotopics</Agent>
+      <Agent>KnowledgeBase</Agent>
+      <Agent>EnergyCalibration</Agent>
+      <Agent>SpectrumTimeHistory</Agent>
+      <Agent>InSitu</Agent>
+      <Agent>McpServer</Agent>
+    </AvailableFor>
   </Tool>
 
   <Tool name="decay_calculator">
@@ -880,6 +904,18 @@ Each returned source includes its characteristic energies (keV) that fall inside
       },
       "required": ["nuclide", "activity"]
     }</ParametersSchema>
+    <!-- Listed explicitly (rather than left to every agent) so the KnowledgeBase agent gets it too -->
+    <AvailableFor>
+      <Agent>MainAgent</Agent>
+      <Agent>NuclideId</Agent>
+      <Agent>ActivityFit</Agent>
+      <Agent>Isotopics</Agent>
+      <Agent>KnowledgeBase</Agent>
+      <Agent>EnergyCalibration</Agent>
+      <Agent>SpectrumTimeHistory</Agent>
+      <Agent>InSitu</Agent>
+      <Agent>McpServer</Agent>
+    </AvailableFor>
   </Tool>
 
   <Tool name="run_javascript">
@@ -980,6 +1016,18 @@ Output notes:
       },
       "required": ["source"]
     }</ParametersSchema>
+    <!-- Listed explicitly (rather than left to every agent) so the KnowledgeBase agent gets it too -->
+    <AvailableFor>
+      <Agent>MainAgent</Agent>
+      <Agent>NuclideId</Agent>
+      <Agent>ActivityFit</Agent>
+      <Agent>Isotopics</Agent>
+      <Agent>KnowledgeBase</Agent>
+      <Agent>EnergyCalibration</Agent>
+      <Agent>SpectrumTimeHistory</Agent>
+      <Agent>InSitu</Agent>
+      <Agent>McpServer</Agent>
+    </AvailableFor>
   </Tool>
 
   <!-- Search and Identification Tools -->
@@ -1167,6 +1215,7 @@ Further investigation of top returned candidates is required to make sure they m
     }</ParametersSchema>
     <AvailableFor>
       <Agent>MainAgent</Agent>
+      <Agent>KnowledgeBase</Agent>
       <Agent>McpServer</Agent>
     </AvailableFor>
   </Tool>
@@ -3010,7 +3059,7 @@ Output notes:
         },
         "dead_layer": {
           "type": "object",
-          "description": "Cylinder or coaxial, optional: the inactive (dead) layer of the crystal. With seed_from, only the side given is changed; an empty object says there is none.",
+          "description": "Optional, any shape: the inactive (dead) layer of the crystal (for a box, side is on all four side faces). With seed_from, only the side given is changed; an empty object says there is none.",
           "properties": {
             "front": {
               "type": "string",

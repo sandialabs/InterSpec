@@ -282,6 +282,12 @@ struct CascadeLevel {
     std::vector<LevelOutTransition> out;  ///< de-excitation transitions
 };
 
+/// Level-scheme feeding sums up to this are the routine few-percent mismatch of ENSDF gamma
+/// intensities against GEANT4 conversion coefficients (Ba-133 1.020, Am-241 1.010): the SandiaDecay
+/// adapter common-scales them to 1 without comment.  Above it the decay data are inconsistent by more
+/// than that; see CascadeOptions::max_branch_feed and LevelScheme::raw_feed_sum.
+constexpr double kLevelSchemeFeedTolerance = 1.05;
+
 /// Daughter level scheme for the level-path cascade realization. When valid, the
 /// engine walks it per decay (pick the fed level, then at each level pick a
 /// transition by weight and sample gamma-emit / internal-conversion), which gives
@@ -316,12 +322,14 @@ struct LevelScheme {
     /// capture products, 6860 of them at level 0 -- which is what makes the
     /// per-level EC vacancy yields below possible).
     ///
-    /// Some otherwise accepted schemes have a raw feeding sum between 1 and
-    /// 1.05 because ENSDF intensities and matched ICCs come from different
-    /// evaluations. The adapter now common-scales every transition and feeding
+    /// Some otherwise accepted schemes have a raw feeding sum above 1 because
+    /// ENSDF intensities and matched ICCs come from different evaluations - mostly
+    /// by under kLevelSchemeFeedTolerance, but up to CascadeOptions::max_branch_feed
+    /// (1.20 by default). The adapter common-scales every transition and feeding
     /// in those graphs so the selected feeding sum is exactly one while all
-    /// relative paths are preserved. BranchFeedingAudit retains the raw sum and
-    /// scale; consumers see only the physically bounded graph.
+    /// relative paths are preserved. Consumers see only the physically bounded
+    /// graph; raw_feed_sum (and BranchFeedingAudit) keep the raw sum, so a host
+    /// can caveat a correction from a scheme rescaled beyond the tolerance.
     ///
     /// Nor should very small values be floored. They are the correct answer for a
     /// branch that almost always feeds the ground state directly: Cs-137's 5.30%
@@ -333,6 +341,12 @@ struct LevelScheme {
     /// histories. The Conditional estimator is unaffected, since it reports
     /// efficiencies conditioned on the primary having been emitted.
     double entry_probability = 1.0;
+
+    /// The adapter's feeding sum before its common scale (diagnostic; the engine ignores it), 0 when
+    /// unset (host-built schemes).  Above kLevelSchemeFeedTolerance the scheme was kept only because
+    /// CascadeOptions::max_branch_feed allowed it, and hosts should tell the user.
+    double raw_feed_sum = 0.0;
+    bool feed_beyond_tolerance() const { return raw_feed_sum > kLevelSchemeFeedTolerance; }
 };
 
 /// One decay branch: a set of mutually-correlated potential emissions plus the
@@ -396,6 +410,83 @@ inline double cascade_fallback_photon_probability(const DecayCascade& dc,
     for (const WeakOutcome& o : dc.weak_outcome_law.outcomes)
         if (o.kind == WeakOutcomeKind::Positron) p += o.selected_mass;
     return std::clamp(p, 0.0, 1.0);
+}
+
+/// P(member `mate` emitted | member `primary` emitted) for a branch with no usable level scheme, from
+/// the pairwise coincidence links alone: the primary's own link to the mate, else the mate's link to
+/// the primary inverted by Bayes (P(p|m) I_m / I_p).  SandiaDecay lists, for each gamma, the gammas
+/// that FOLLOW it, so the reverse link supplies the ones that precede it.  A gamma pair neither member
+/// lists is not coincident (0): in a decay scheme an unlisted pair is an alternative de-excitation far
+/// more often than an omission, and taking it as independent (P = I_mate) summed Te-125's mutually
+/// exclusive 463 and 636 keV lines into each other, over-correcting Sb-125 by 12% at contact.  Other
+/// unlinked pairs (legacy flat x-ray members) keep the mate's marginal, as before.
+inline double cascade_linked_partner_prob(const DecayCascade& dc, std::size_t primary,
+                                          std::size_t mate) {
+    if (primary >= dc.members.size() || mate >= dc.members.size()) return 0.0;
+    const CascadeMember& P = dc.members[primary];
+    const CascadeMember& M = dc.members[mate];
+    for (const CoincidenceLink& lk : P.coincident)
+        if (lk.partner == mate) return std::clamp(lk.prob, 0.0, 1.0);
+    for (const CoincidenceLink& lk : M.coincident)
+        if (lk.partner == primary)
+            return (P.intensity > 0.0)
+                ? std::clamp(lk.prob * M.intensity / P.intensity, 0.0, 1.0) : 0.0;
+    const bool gamma_pair = (P.type == CascadeParticleType::Gamma)
+                            && (M.type == CascadeParticleType::Gamma);
+    return gamma_pair ? 0.0 : std::clamp(M.intensity, 0.0, 1.0);
+}
+
+/// Whether, in the pairwise model of a branch with no level scheme, the transitions of gamma members
+/// `a` and `b` (each emitting its gamma or converting instead) never occur in one decay: the same
+/// transition (it converts in one shell, at most), or two gammas neither of whose coincidence links
+/// names the other (cascade_linked_partner_prob is 0).  False for an index out of range or of a
+/// non-gamma member - e.g. -1, a capture vacancy, which goes with every transition.
+inline bool cascade_transitions_exclusive(const DecayCascade& dc, int a, int b) {
+    const int n = static_cast<int>(dc.members.size());
+    if (a < 0 || b < 0 || a >= n || b >= n) return false;
+    if (dc.members[static_cast<std::size_t>(a)].type != CascadeParticleType::Gamma
+        || dc.members[static_cast<std::size_t>(b)].type != CascadeParticleType::Gamma)
+        return false;
+    return (a == b) || !(cascade_linked_partner_prob(dc, static_cast<std::size_t>(a),
+                                                     static_cast<std::size_t>(b)) > 0.0);
+}
+
+/// For a host's caveat: the largest LevelScheme::raw_feed_sum of the branches that emit a gamma within
+/// `tol_keV` of `energy_keV` from a level scheme kept beyond kLevelSchemeFeedTolerance (common-scaled; see
+/// CascadeOptions::max_branch_feed), counting only branches giving at least `min_share` of that line's
+/// emission; 0 if none.
+inline double cascade_line_rescaled_feed(const std::vector<DecayCascade>& cascades, double energy_keV,
+                                         double tol_keV, double min_share = 0.01) {
+    const auto emission = [energy_keV, tol_keV](const DecayCascade& dc) {
+        double sum = 0.0;
+        for (const CascadeMember& m : dc.members)
+            if (m.type == CascadeParticleType::Gamma && std::abs(m.energy_keV - energy_keV) <= tol_keV)
+                sum += dc.branch_weight * m.intensity;
+        return sum;
+    };
+    double total = 0.0;
+    for (const DecayCascade& dc : cascades) total += emission(dc);
+    double answer = 0.0;
+    for (const DecayCascade& dc : cascades)
+        if (dc.level_scheme.valid && dc.level_scheme.feed_beyond_tolerance()
+            && total > 0.0 && emission(dc) >= min_share * total)
+            answer = std::max(answer, dc.level_scheme.raw_feed_sum);
+    return answer;
+}
+
+/// For a host's caveat: the share of the emission of the gammas within `tol_keV` of `energy_keV` that
+/// comes from branches with no accepted level scheme - whose summing uses only the pairwise coincidence
+/// links (cascade_linked_partner_prob); 0 if no branch emits such a gamma.
+inline double cascade_line_pairwise_share(const std::vector<DecayCascade>& cascades, double energy_keV,
+                                          double tol_keV) {
+    double total = 0.0, pairwise = 0.0;
+    for (const DecayCascade& dc : cascades)
+        for (const CascadeMember& m : dc.members)
+            if (m.type == CascadeParticleType::Gamma && std::abs(m.energy_keV - energy_keV) <= tol_keV) {
+                total += dc.branch_weight * m.intensity;
+                if (!dc.level_scheme.valid) pairwise += dc.branch_weight * m.intensity;
+            }
+    return (total > 0.0) ? pairwise / total : 0.0;
 }
 
 /// One node in the coherent fallback realization used when no accepted level
