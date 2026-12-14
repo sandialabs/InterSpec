@@ -44,6 +44,8 @@
 #define BOOST_TEST_MODULE LlmToolRegistry_suite
 #include <boost/test/included/unit_test.hpp>
 
+#include "rapidxml/rapidxml.hpp"
+
 #include "SpecUtils/Filesystem.h"
 #include "SpecUtils/StringAlgo.h"
 
@@ -2138,6 +2140,39 @@ const map<string,pair<string,vector<pair<string,double>>>> sm_truth_mass_fractio
 const set<string> sm_mismatched_presets = { "HPGe multiple U objects", "Multi-enrich U - front higher" };
 
 
+/** The mass-fraction constraint bounds of a shipped preset, by nuclide symbol: a fraction the fit pins at
+ one is reported as that bound, exactly, with however many digits it was written with. */
+map<string,vector<double>> presetMassFractionBounds( const string &preset )
+{
+  const string path = SpecUtils::append_path( SpecUtils::append_path( InterSpec::staticDataDirectory(), "rel_act" ),
+                                              preset + ".xml" );
+  vector<char> data;
+  SpecUtils::load_file_data( path.c_str(), data );
+  BOOST_REQUIRE_MESSAGE( !data.empty(), "Could not read '" << path << "'" );
+
+  rapidxml::xml_document<char> doc;
+  doc.parse<rapidxml::parse_normalize_whitespace | rapidxml::parse_trim_whitespace>( data.data() );
+  const rapidxml::xml_node<char> * const base_node = doc.first_node( "RelActCalcAuto" );
+  BOOST_REQUIRE( base_node );
+
+  RelActCalcAuto::RelActAutoGuiState state;
+  state.deSerialize( base_node );
+
+  map<string,vector<double>> bounds;
+  for( const RelActCalcAuto::RelEffCurveInput &curve : state.options.rel_eff_curves )
+  {
+    for( const RelActCalcAuto::RelEffCurveInput::MassFractionConstraint &constraint : curve.mass_fraction_constraints )
+    {
+      if( !constraint.nuclide )
+        continue;
+      bounds[constraint.nuclide->symbol].push_back( constraint.lower_mass_fraction );
+      bounds[constraint.nuclide->symbol].push_back( constraint.upper_mass_fraction );
+    }
+  }
+  return bounds;
+}//presetMassFractionBounds(...)
+
+
 void checkShippedPresetResult( const string &preset, const string &detail = "" )
 {
   const ShippedPresetCase &c = shippedPresetCase( preset );
@@ -2173,7 +2208,8 @@ void checkShippedPresetResult( const string &preset, const string &detail = "" )
 
   // ...reported at full precision: a change to the result's formatting that rounded them would show as few
   //  significant digits (JSON numbers are written in their shortest exact form).  An exact 0 or 1 - a fraction
-  //  at its bound - has one.
+  //  at its bound - has one, and a fraction pinned at a preset's mass-fraction constraint has that bound's digits.
+  const map<string,vector<double>> constraint_bounds = presetMassFractionBounds( preset );
   const auto significant_digits = []( const string &number ) -> size_t {
     size_t num = 0;
     bool leading = true;
@@ -2193,7 +2229,10 @@ void checkShippedPresetResult( const string &preset, const string &detail = "" )
     if( !nuc.contains( "mass_fraction" ) )
       continue;
     const double value = nuc["mass_fraction"].get<double>();
-    if( (value != 0.0) && (value != 1.0) )
+    const auto bounds_pos = constraint_bounds.find( nuc.value( "nuclide", string() ) );
+    const bool at_constraint = (bounds_pos != end(constraint_bounds))
+                               && (std::find( begin(bounds_pos->second), end(bounds_pos->second), value ) != end(bounds_pos->second));
+    if( (value != 0.0) && (value != 1.0) && !at_constraint )
       BOOST_CHECK_MESSAGE( significant_digits( nuc["mass_fraction"].dump() ) >= 10,
                            preset << " " << nuc.value( "nuclide", string() ) << " mass fraction is reported as "
                            << nuc["mass_fraction"].dump() << " - not at full precision" );

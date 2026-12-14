@@ -4935,7 +4935,19 @@ BOOST_AUTO_TEST_CASE( test_fwhm_uncerts_xml_roundtrip )
   drf->setFwhmCoefficients( { 1.2f, 7.5f, 0.45f }, DetectorPeakResponse::kGadrasResolutionFcn,
                             { 0.1f, 0.2f, 0.03f } );
   BOOST_REQUIRE_EQUAL( drf->resolutionFcnUncertainties().size(), 3u );
-  BOOST_CHECK_NE( drf->hashValue(), hash_without );
+
+  // v1.0.14 stored FWHM uncertainties without hashing them, so they leave a v1.0.14-storable detector
+  //  on its v1.0.14 hash (a10ce641) - else re-importing it would not match its database row.  Once
+  //  the detector has newer content (a total-efficiency curve here), its hash does cover them.
+  BOOST_CHECK_EQUAL( drf->hashValue(), hash_without );
+  {
+    DetectorPeakResponse with_total = *drf;
+    with_total.setTotalEfficiencyCurve( drf->efficiencyCurve() );
+    DetectorPeakResponse with_total_no_uncerts = with_total;
+    with_total_no_uncerts.setFwhmCoefficients( { 1.2f, 7.5f, 0.45f },
+                                               DetectorPeakResponse::kGadrasResolutionFcn );
+    BOOST_CHECK_NE( with_total.hashValue(), with_total_no_uncerts.hashValue() );
+  }
 
   restored = drf_xml_roundtrip( *drf, version );
   BOOST_CHECK_EQUAL( version, 7 );

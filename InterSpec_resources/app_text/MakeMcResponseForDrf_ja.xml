@@ -230,7 +230,6 @@
   <message id="mmr-import-geom-none">「{1}」は検出器ジオメトリを記述していません。</message>
   <message id="mmr-import-geom-none-why">「{1}」は検出器ジオメトリを記述していません: {2}</message>
   <message id="mmr-import-geom-error">「{1}」から検出器ジオメトリを読み取れませんでした: {2}</message>
-  <message id="mmr-import-geom-too-large">選択したファイルは大きすぎるため、アップロードできません。</message>
   <message id="mmr-grid-replaced-note">別の応答を構築または生成すると、.par ファイルからインポートした
     効率グリッドが置き換えられます。保持するには「インポートした効率グリッド」を選択してください。</message>
   <message id="mmr-status-existing">この検出器に既に付属している応答を表示しています。</message>
