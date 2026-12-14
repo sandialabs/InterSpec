@@ -1869,3 +1869,95 @@ BOOST_AUTO_TEST_CASE( test_nonneg_amplitude_gating )
   BOOST_CHECK_CLOSE( dip_amplitude( false, {} ), dip_area, 0.1 );
   BOOST_CHECK_CLOSE( dip_amplitude( false, allow_negative ), dip_area, 0.1 );
 }//test_nonneg_amplitude_gating
+
+
+// A continuum whose coefficients are all pinned, stored about a reference energy outside its ROI (as
+//  a ROI whose edges moved after it was fit, or one built by hand, can be): the fit moves the reference
+//  into the ROI, so it must translate the pinned coefficients with it.  It once evaluated them about the
+//  new reference unchanged - a different continuum, many times too high here - and drove every peak to
+//  zero area.  Checks the translation itself too, for every type it applies to.
+BOOST_AUTO_TEST_CASE( test_pinned_continuum_reference_outside_roi )
+{
+  set_data_dir();
+
+  const size_t num_channels = 400;
+  auto cal = make_shared<SpecUtils::EnergyCalibration>();
+  cal->set_polynomial( num_channels, {500.0f, 0.25f}, {} );
+  const shared_ptr<const vector<float>> energies = cal->channel_energies();
+
+  const double roi_lower = 530.0, roi_upper = 556.0, center = 543.0, mean = 543.0, sigma = 0.8, area = 2.0E4;
+
+  auto blank = make_shared<SpecUtils::Measurement>();
+  blank->set_gamma_counts( make_shared<vector<float>>( num_channels, 0.0f ), 600.0f, 600.0f );
+  blank->set_energy_calibration( cal );
+  // The channels the fit uses for the ROI
+  const size_t lower_channel = blank->find_gamma_channel( static_cast<float>( roi_lower ) );
+  const size_t num_roi_channels = blank->find_gamma_channel( static_cast<float>( roi_upper ) ) - lower_channel + 1;
+
+  using OT = PeakContinuum::OffsetType;
+  for( const pair<OT,vector<double>> &type_coefs : vector<pair<OT,vector<double>>>{
+        { OT::Constant,        { 200.0 } },
+        { OT::Linear,          { 200.0, -2.0 } },
+        { OT::Quadratic,       { 200.0, -2.0, 0.05 } },
+        { OT::Cubic,           { 200.0, -2.0, 0.05, -0.002 } },
+        { OT::FlatStepCDF,     { 200.0, 0.005 } },
+        { OT::LinearStepCDF,   { 200.0, -2.0, 0.005 } },
+        { OT::BiLinearStepCDF, { 200.0, -2.0, 0.005, 1.0E-4 } } } )
+  {
+    const OT type = type_coefs.first;
+    const vector<double> &coefs = type_coefs.second;
+    BOOST_TEST_CONTEXT( "Continuum " << PeakContinuum::offset_type_str( type ) )
+    {
+      // The true continuum, about the ROI's center, and the spectrum it and the peak make
+      auto truth_cont = make_shared<PeakContinuum>();
+      truth_cont->setType( type );
+      truth_cont->setRange( roi_lower, roi_upper );
+      truth_cont->setParameters( center, coefs, vector<double>( coefs.size(), 0.0 ) );
+      auto truth_peak = make_shared<PeakDef>( mean, sigma, area );
+      truth_peak->setContinuum( truth_cont );
+
+      vector<double> truth_cont_counts( num_roi_channels, 0.0 );
+      truth_cont->offset_integral( energies->data() + lower_channel, truth_cont_counts.data(), num_roi_channels,
+                                   blank, vector<shared_ptr<const PeakDef>>{ truth_peak } );
+      vector<double> counts( num_channels, 0.0 );
+      for( size_t i = 0; i < num_roi_channels; ++i )
+        counts[lower_channel + i] = truth_cont_counts[i];
+      truth_peak->gauss_integral( energies->data(), counts.data(), num_channels );
+      auto data = make_shared<SpecUtils::Measurement>( *blank );
+      data->set_gamma_counts( make_shared<vector<float>>( begin(counts), end(counts) ), 600.0f, 600.0f );
+
+      // The same continuum, about 0 keV: translating must not change it
+      const double far_ref = 0.0;
+      vector<double> far_coefs( coefs.size(), 0.0 );
+      PeakContinuum::translate_offset_polynomial( far_coefs.data(), coefs.data(), type, far_ref, center );
+      auto pinned_cont = make_shared<PeakContinuum>( *truth_cont );
+      pinned_cont->setParameters( far_ref, far_coefs, vector<double>( coefs.size(), 0.0 ) );
+      vector<double> translated_counts( num_roi_channels, 0.0 );
+      pinned_cont->offset_integral( energies->data() + lower_channel, translated_counts.data(), num_roi_channels,
+                                    blank, vector<shared_ptr<const PeakDef>>{ truth_peak } );
+      for( size_t i = 0; i < num_roi_channels; i += 13 )
+        BOOST_CHECK_CLOSE( translated_counts[i], truth_cont_counts[i], 1.0E-6 );
+
+      // Fit the peak on that continuum, every coefficient pinned, from a start off in each quantity
+      for( size_t i = 0; i < coefs.size(); ++i )
+        pinned_cont->setPolynomialCoefFitFor( i, false );
+      auto start = make_shared<PeakDef>( mean + 0.3, 1.1*sigma, 0.8*area );
+      start->setContinuum( pinned_cont );
+
+      vector<shared_ptr<const PeakDef>> fit;
+      BOOST_REQUIRE_NO_THROW( fit = PeakFitLM::fit_peaks_in_roi_LM( { start }, data,
+                                               PeakFitUtils::CoarseResolutionType::High, {} ) );
+      BOOST_REQUIRE_EQUAL( fit.size(), 1 );
+      BOOST_CHECK_CLOSE( fit[0]->amplitude(), area, 0.1 );
+      BOOST_CHECK_CLOSE( fit[0]->mean(), mean, 0.001 );
+      BOOST_CHECK_CLOSE( fit[0]->sigma(), sigma, 0.1 );
+
+      // and the continuum it hands back is still the true one
+      vector<double> fit_cont_counts( num_roi_channels, 0.0 );
+      fit[0]->continuum()->offset_integral( energies->data() + lower_channel, fit_cont_counts.data(), num_roi_channels,
+                                            data, fit );
+      for( size_t i = 0; i < num_roi_channels; i += 13 )
+        BOOST_CHECK_CLOSE( fit_cont_counts[i], truth_cont_counts[i], 0.01 );
+    }
+  }//for( loop over continuum types )
+}//test_pinned_continuum_reference_outside_roi

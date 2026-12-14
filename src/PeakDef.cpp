@@ -7293,8 +7293,26 @@ void PeakContinuum::translate_offset_polynomial( double *new_coefs,
       
     case Quadratic:
     case Cubic:
-      throw runtime_error( "translate_offset_polynomial does not yet support "
-                           "quadratic or cubic polynomials" );
+    {
+      // sum_k c_k (E - old)^k, with (E - old) = (E - new) + d, d = new - old, expanded binomially:
+      //  c'_j = sum_{k >= j} c_k * C(k,j) * d^(k-j)
+      const size_t n = static_cast<size_t>( type );
+      const double d = new_center - old_center;
+      double coefs[4] = { 0.0, 0.0, 0.0, 0.0 };
+      for( size_t j = 0; j < n; ++j )
+      {
+        double binom = 1.0, dpow = 1.0;  // C(k,j) and d^(k-j), starting at k = j
+        for( size_t k = j; k < n; ++k )
+        {
+          coefs[j] += old_coefs[k] * binom * dpow;
+          binom = binom * static_cast<double>( k + 1 ) / static_cast<double>( k + 1 - j );
+          dpow *= d;
+        }
+      }
+      for( size_t j = 0; j < n; ++j )
+        new_coefs[j] = coefs[j];
+      break;
+    }//case Quadratic / Cubic
     
     case LinearStep:
     case LinearStepCDF:
