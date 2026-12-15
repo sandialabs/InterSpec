@@ -25,6 +25,7 @@
 
 #include <vector>
 #include <sstream>
+#include <algorithm>
 
 #include <Wt/WText.h>
 #include <Wt/WLabel.h>
@@ -82,7 +83,71 @@ namespace
     assert( edit );
     return edit;
   }//PeakEdit *get_session_peak_editor()
-  
+
+
+  /** Whether two peaks have the same skew: type, and each of its parameters' value, uncertainty, and fit-for. */
+  bool same_skew( const PeakDef &lhs, const PeakDef &rhs )
+  {
+    if( lhs.skewType() != rhs.skewType() )
+      return false;
+
+    const size_t num_pars = PeakDef::num_skew_parameters( lhs.skewType() );
+    for( size_t i = 0; i < num_pars; ++i )
+    {
+      const PeakDef::CoefficientType ct = PeakDef::CoefficientType( PeakDef::SkewPar0 + i );
+      if( (lhs.coefficient( ct ) != rhs.coefficient( ct ))
+         || (lhs.uncertainty( ct ) != rhs.uncertainty( ct ))
+         || (lhs.fitFor( ct ) != rhs.fitFor( ct )) )
+      {
+        return false;
+      }
+    }//for( loop over skew parameters )
+
+    return true;
+  }//bool same_skew(...)
+
+
+  /** Gives `to` the skew of `from`: its type, and each skew parameter's value, uncertainty, and fit-for. */
+  void copy_skew( const PeakDef &from, PeakDef &to )
+  {
+    to.setSkewType( from.skewType() );
+    for( int i = PeakDef::SkewPar0; i <= PeakDef::SkewPar5; ++i )
+    {
+      const PeakDef::CoefficientType ct = PeakDef::CoefficientType( i );
+      to.set_coefficient( from.coefficient( ct ), ct );
+      to.set_uncertainty( from.uncertainty( ct ), ct );
+      to.setFitFor( ct, from.fitFor( ct ) );
+    }
+  }//void copy_skew(...)
+
+
+  /** Whether editing the skew of one peak of a ROI leaves `sibling_type`, the skew of another peak of the ROI, alone.
+
+   The fitter gives all the peaks of a ROI one skew: the highest #PeakDef::SkewType among them, starting from (and
+   with the fit-for flags of) the last peak of that type (see `skew_type_from_prev_peaks(...)` in PeakFitLM.cpp).  So
+   an edited skew goes to the whole ROI; otherwise the next refit would quietly replace it with a sibling's.
+
+   The one mix of skews a ROI refit keeps is PeakFitLM's VoigtPlusBortel exception: VoigtPlusBortel peaks (x-rays,
+   each with its own Lorentzian width) among GaussPlusBortel peaks.  (Whole-spectrum fits also allow it among Bortel
+   peaks, but VoigtPlusBortel is the higher type, so a ROI refit makes such a ROI all VoigtPlusBortel.)
+
+   @param edited_type The skew type the edited peak now has.
+   @param sibling_type The skew type of the other peak.
+   @param siblings_max_type The highest skew type among the other peaks of the ROI.
+   */
+  bool sibling_keeps_own_skew( const PeakDef::SkewType edited_type,
+                               const PeakDef::SkewType sibling_type,
+                               const PeakDef::SkewType siblings_max_type )
+  {
+    if( edited_type == PeakDef::SkewType::GaussPlusBortel )
+      return (sibling_type == PeakDef::SkewType::VoigtPlusBortel);
+
+    if( edited_type == PeakDef::SkewType::VoigtPlusBortel )
+      return (siblings_max_type == PeakDef::SkewType::GaussPlusBortel);
+
+    return false;
+  }//bool sibling_keeps_own_skew(...)
+
 }//namespace
 
 
@@ -1723,9 +1788,6 @@ void PeakEdit::fitTypeChanged( PeakPars t )
   switch( t )
   {
     case Mean: case Sigma: case GaussAmplitude:
-    case SkewPar0: case SkewPar1:
-    case PeakPars::SkewPar2: case PeakPars::SkewPar3:
-    case PeakPars::SkewPar4: case PeakPars::SkewPar5:
     case Chi2DOF:
     {
       const PeakDef::CoefficientType coef = row_to_peak_coef_type( t );
@@ -1734,6 +1796,44 @@ void PeakEdit::fitTypeChanged( PeakPars t )
       //m_currentPeak.setFitFor( coef, isChecked );
       break;
     }//case for one of the PeakDef fitCoefficients
+
+    case SkewPar0: case SkewPar1:
+    case PeakPars::SkewPar2: case PeakPars::SkewPar3:
+    case PeakPars::SkewPar4: case PeakPars::SkewPar5:
+    {
+      // The peaks of a ROI share one skew, so whether a skew parameter is fit goes to the other peaks of
+      //  the ROI with this skew type too (see `sibling_keeps_own_skew(...)`) - unless a change of skew
+      //  type is still to be applied, which will give them the skew, and these flags, then.
+      const PeakDef::CoefficientType coef = row_to_peak_coef_type( t );
+      const PeakModel::PeakShrdPtr peak = m_peakModel->peak( m_peakIndex );
+      size_t num_siblings_changed = 0;
+      if( peak && peak->gausPeak() && (m_skewType->currentIndex() == peak->skewType()) )
+      {
+        vector<PeakModel::PeakShrdPtr> siblings = m_peakModel->peaksSharingRoi( peak );
+        siblings.erase( std::remove( begin(siblings), end(siblings), peak ), end(siblings) );
+
+        PeakDef::SkewType siblings_max_type = PeakDef::SkewType::NoSkew;
+        for( const PeakModel::PeakShrdPtr &p : siblings )
+          siblings_max_type = std::max( siblings_max_type, p->skewType() );
+
+        for( const PeakModel::PeakShrdPtr &p : siblings )
+        {
+          if( p->gausPeak() && (p->skewType() == peak->skewType()) && (p->fitFor( coef ) != isChecked)
+             && !sibling_keeps_own_skew( peak->skewType(), p->skewType(), siblings_max_type ) )
+          {
+            m_peakModel->setPeakFitFor( m_peakModel->indexOfPeak( p ), coef, isChecked );
+            num_siblings_changed += 1;
+          }
+        }//for( const PeakModel::PeakShrdPtr &p : siblings )
+      }//if( no skew type change waiting to be applied )
+
+      m_peakModel->setPeakFitFor( m_peakIndex, coef, isChecked );
+
+      if( num_siblings_changed )
+        passMessage( WString::tr("pe-skew-applied-to-roi").arg( static_cast<int>(num_siblings_changed) ),
+                     WarningWidget::WarningMsgInfo );
+      break;
+    }//case for one of the skew parameters
       
     case OffsetPolynomial0: case OffsetPolynomial1:
     case OffsetPolynomial2: case OffsetPolynomial3: case OffsetPolynomial4:
@@ -3141,9 +3241,39 @@ void PeakEdit::apply()
         }//if( nuctxt.find_first_of( "0123456789" ) == string::npos )
       }//if( nuc ) / else
     }//if( nuclideInfoIsDirty() )
-    
+
+    // An edited skew goes to the other peaks of the ROI (see `sibling_keeps_own_skew(...)`): the peaks
+    //  this changes, and their new versions.
+    vector<shared_ptr<const PeakDef>> skew_siblings;
+    vector<PeakDef> new_skew_siblings;
+    if( m_currentPeak.gausPeak() && !same_skew( m_currentPeak, *orig_peak_ptr ) )
+    {
+      vector<shared_ptr<const PeakDef>> siblings;
+      PeakDef::SkewType siblings_max_type = PeakDef::SkewType::NoSkew;
+      for( const shared_ptr<const PeakDef> &p : starting_peaks )
+      {
+        if( (p != orig_peak_ptr) && (p->continuum() == orig_continuum_ptr) && p->gausPeak() )
+        {
+          siblings.push_back( p );
+          siblings_max_type = std::max( siblings_max_type, p->skewType() );
+        }
+      }//for( const shared_ptr<const PeakDef> &p : starting_peaks )
+
+      for( const shared_ptr<const PeakDef> &p : siblings )
+      {
+        if( same_skew( m_currentPeak, *p )
+           || sibling_keeps_own_skew( m_currentPeak.skewType(), p->skewType(), siblings_max_type ) )
+          continue;
+
+        PeakDef sibling = *p;
+        copy_skew( m_currentPeak, sibling );
+        skew_siblings.push_back( p );
+        new_skew_siblings.push_back( sibling );
+      }//for( const shared_ptr<const PeakDef> &p : siblings )
+    }//if( the skew was edited )
+
     m_blockInfoRefresh = true;
-    
+
     if( !(orig_continuum == *continuum) )
     {
       bool found_orig_peak = false;
@@ -3153,13 +3283,18 @@ void PeakEdit::apply()
         if( p->continuum() == orig_continuum_ptr )
         {
           PeakDef new_peak( *p );
-          
+
           if( p == orig_peak_ptr )
           {
             found_orig_peak = true;
             new_peak = m_currentPeak;
+          }else
+          {
+            const auto skew_pos = std::find( begin(skew_siblings), end(skew_siblings), p );
+            if( skew_pos != end(skew_siblings) )
+              new_peak = new_skew_siblings[skew_pos - begin(skew_siblings)];
           }
-          
+
           new_peak.setContinuum( continuum );
           
           new_peaks.push_back( new_peak );
@@ -3176,6 +3311,14 @@ void PeakEdit::apply()
       m_peakModel->removePeak( m_peakIndex );
       m_peakIndex = m_viewer->addPeak( m_currentPeak, false, SpecUtils::SpectrumType::Foreground );
       m_currentPeak = *m_peakModel->peak( m_peakIndex );
+
+      if( !skew_siblings.empty() )
+      {
+        // Updating the siblings re-inserts their rows, so find the edited peak's row again afterwards
+        const PeakModel::PeakShrdPtr current_peak_ptr = m_peakModel->peak( m_peakIndex );
+        m_peakModel->updatePeaks( skew_siblings, new_skew_siblings );
+        m_peakIndex = m_peakModel->indexOfPeak( current_peak_ptr );
+      }//if( !skew_siblings.empty() )
     }//if( orig_continuum != *m_currentPeak.continuum() )
 
     // If a peak-shape/continuum/ROI/type quantity changed, recompute Chi2/DOF for
@@ -3265,6 +3408,10 @@ void PeakEdit::apply()
     UndoRedoManager *undo_manager = m_viewer->undoRedoManager();
     if( undo_manager && undo_manager->canAddUndoRedoNow() )
       undo_manager->addUndoRedoStep( undo, redo, "Peak edit." );
+
+    if( !skew_siblings.empty() )
+      passMessage( WString::tr("pe-skew-applied-to-roi").arg( static_cast<int>(skew_siblings.size()) ),
+                   WarningWidget::WarningMsgInfo );
   }catch ( std::exception &e)
   {
     if( m_peakIndex.isValid() )

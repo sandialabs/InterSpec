@@ -4978,8 +4978,9 @@ BOOST_AUTO_TEST_CASE( test_addAnalysisPeak_explicit_roi_defaults_and_options )
   const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
   load_uranium_without_peaks( fixture.m_interspec );
 
-  // An array of energies with nothing else: the ROI is chosen from the data, at least 1.5 FWHM past
-  //  the outer peaks, with a Quadratic continuum for three HPGe peaks.
+  // An array of energies with nothing else: the ROI and its continuum are chosen from the data by the
+  //  policy every peak fit shares (PeakRoiPolicy) - here a step continuum, as the dominant 766 keV line
+  //  has a clear step under it - with the ROI past the outer peaks.
   json params = json::object();
   params["energy"] = json::array( { 786.25, 742.8, 766.4 } );  // order shouldnt matter
   params["DoNotAddToAnalysisPeaks"] = true;
@@ -4987,7 +4988,7 @@ BOOST_AUTO_TEST_CASE( test_addAnalysisPeak_explicit_roi_defaults_and_options )
   {
     const json &roi = result["roi"];
     BOOST_REQUIRE_EQUAL( roi["peaks"].size(), 3 );
-    BOOST_CHECK_EQUAL( roi["continuumType"].get<std::string>(), "Quadratic" );
+    BOOST_CHECK_EQUAL( roi["continuumType"].get<std::string>(), "FlatStepCDF" );
     const double low_fwhm = roi["peaks"][0]["fwhm"].get<double>();
     const double high_fwhm = roi["peaks"][2]["fwhm"].get<double>();
     BOOST_CHECK_LE( roi["lowerEnergy"].get<double>(), 742.8 - 1.4*low_fwhm );
@@ -5356,7 +5357,7 @@ BOOST_AUTO_TEST_CASE( test_addAnalysisPeak_explicit_roi_nai )
   const json result = add_peak_ok( registry, params, fixture.m_interspec );
   const json &roi = result["roi"];
   BOOST_REQUIRE_EQUAL( roi["peaks"].size(), 2 );
-  BOOST_CHECK_EQUAL( roi["continuumType"].get<std::string>(), "Quadratic" );  // 2 peaks, low resolution
+  BOOST_CHECK_EQUAL( roi["continuumType"].get<std::string>(), "FlatStepCDF" );  // PeakRoiPolicy: a clear step under 1173 keV
   for( size_t i = 0; i < 2; ++i )
   {
     const double energy = roi["peaks"][i]["energy"].get<double>();
@@ -5364,14 +5365,15 @@ BOOST_AUTO_TEST_CASE( test_addAnalysisPeak_explicit_roi_nai )
     BOOST_CHECK_LT( fabs( energy - (i ? 1332.5 : 1173.2) ), 20.0 );
     BOOST_CHECK( (fwhm > 40.0) && (fwhm < 120.0) );  // ~7% resolution
   }
-  // The default bounds are at least 1.5 expected-FWHM past the outer peaks
-  BOOST_CHECK_LT( roi["lowerEnergy"].get<double>(), 1173.2 - 1.2*roi["peaks"][0]["fwhm"].get<double>() );
-  BOOST_CHECK_GT( roi["upperEnergy"].get<double>(), 1332.5 + 1.2*roi["peaks"][1]["fwhm"].get<double>() );
+  // The default bounds are at least a FWHM past the outer peaks (PeakRoiPolicy's scintillator ROI core
+  //  is 1.25 FWHM of its own width estimate, past the requested energies)
+  BOOST_CHECK_LT( roi["lowerEnergy"].get<double>(), 1173.2 - 1.0*roi["peaks"][0]["fwhm"].get<double>() );
+  BOOST_CHECK_GT( roi["upperEnergy"].get<double>(), 1332.5 + 1.0*roi["peaks"][1]["fwhm"].get<double>() );
 }//test_addAnalysisPeak_explicit_roi_nai
 
 
-// Replacing or combining with an existing ROI keeps its continuum type, if higher order than the
-//  default (as a double-click does).
+// Replacing or combining with an existing ROI keeps its continuum type if the user fixed that continuum
+//  (a parameter not fit for); otherwise the ROI policy chooses it again (as a double-click does).
 BOOST_AUTO_TEST_CASE( test_addAnalysisPeak_keeps_continuum_type )
 {
   InterSpecTestFixture fixture;
@@ -5383,9 +5385,31 @@ BOOST_AUTO_TEST_CASE( test_addAnalysisPeak_keeps_continuum_type )
   params["continuumType"] = "FlatStep";
   add_peak_ok( registry, params, fixture.m_interspec );
 
+  // A continuum type given without fixing anything is not kept
   params = json::object();
   params["energy"] = json::array( { 1001.0, 1010.0 } );
-  const json result = add_peak_ok( registry, params, fixture.m_interspec );
+  json result = add_peak_ok( registry, params, fixture.m_interspec );
+  BOOST_CHECK_NE( result["roi"]["continuumType"].get<std::string>(), "FlatStep" );
+
+  // A fixed continuum keeps its type
+  fixture.m_interspec->peakModel()->removeAllPeaks();
+  params = json::object();
+  params["energy"] = json::array( { 1001.0 } );
+  params["continuumType"] = "FlatStep";
+  add_peak_ok( registry, params, fixture.m_interspec );
+
+  const std::shared_ptr<const PeakDef> peak_1001 = foreground_peak_near( fixture.m_interspec, 1001.0 );
+  BOOST_REQUIRE( peak_1001 );
+  params = json::object();
+  params["energy"] = peak_1001->mean();
+  params["fitForContinuumCoef0"] = false;
+  params["refit"] = false;
+  BOOST_REQUIRE_NO_THROW( result = registry.executeTool( "edit_analysis_peak", params, fixture.m_interspec ) );
+  BOOST_REQUIRE( result["success"].get<bool>() );
+
+  params = json::object();
+  params["energy"] = json::array( { 1001.0, 1010.0 } );
+  result = add_peak_ok( registry, params, fixture.m_interspec );
   BOOST_CHECK_EQUAL( result["roi"]["continuumType"].get<std::string>(), "FlatStep" );
 }//test_addAnalysisPeak_keeps_continuum_type
 

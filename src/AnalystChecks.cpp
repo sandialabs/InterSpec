@@ -4345,6 +4345,35 @@ namespace AnalystChecks
         }
       }
 
+      // The fitter gives all the peaks of a ROI one skew - the highest skew type among them, with its
+      //  values (see `skew_type_from_prev_peaks(...)` in PeakFitLM.cpp) - so an edited skew goes to the
+      //  whole ROI; else a sibling with a higher skew type would silently override the requested one.
+      bool skewEdited = options.skewType.has_value();
+      for( size_t i = 0; i < std::size(skew_pars); ++i )
+        skewEdited |= (skew_pars[i]->has_value() || skew_fit_flags[i]->has_value());
+
+      const string skewNote = (skewEdited && !roiSiblings.empty())
+                    ? (" The skew was applied to all " + std::to_string( roiSiblings.size() + 1 )
+                       + " peaks of the ROI, as they share one skew.")
+                    : string();
+
+      // A ROI sibling of the edited peak: on its continuum, and with its skew if that was edited.
+      const auto as_roi_sibling = [&modifiedPeak, &skew_coef_types, skewEdited]( const PeakDef &sibling ) -> PeakDef {
+        PeakDef copy = sibling;
+        copy.setContinuum( modifiedPeak.getContinuum() );
+        if( skewEdited )
+        {
+          copy.setSkewType( modifiedPeak.skewType() );
+          for( const PeakDef::CoefficientType ct : skew_coef_types )
+          {
+            copy.set_coefficient( modifiedPeak.coefficient( ct ), ct );
+            copy.set_uncertainty( modifiedPeak.uncertainty( ct ), ct );
+            copy.setFitFor( ct, modifiedPeak.fitFor( ct ) );
+          }
+        }//if( skewEdited )
+        return copy;
+      };//as_roi_sibling(...)
+
       // ---- Apply continuum type ----
       shared_ptr<PeakContinuum> continuum = modifiedPeak.getContinuum();
 
@@ -4539,13 +4568,8 @@ namespace AnalystChecks
           vector<shared_ptr<const PeakDef>> peaksToFit;
           peaksToFit.push_back( make_shared<const PeakDef>( modifiedPeak ) );
 
-          const std::shared_ptr<PeakContinuum> newContinuum = modifiedPeak.getContinuum();
           for( const shared_ptr<const PeakDef> &sibling : roiSiblings )
-          {
-            PeakDef siblingCopy = *sibling;
-            siblingCopy.setContinuum( newContinuum );
-            peaksToFit.push_back( make_shared<const PeakDef>( siblingCopy ) );
-          }
+            peaksToFit.push_back( make_shared<const PeakDef>( as_roi_sibling( *sibling ) ) );
 
           // Use full refit for type changes or when explicitly forced with no shape changes.
           // Use medium refinement when parameter values were explicitly set (to stay close to them).
@@ -4631,10 +4655,8 @@ namespace AnalystChecks
 
                   if( !found_sibling )
                   {
-                    // Fall back: copy sibling with new continuum
-                    PeakDef siblingCopy = *origSibling;
-                    siblingCopy.setContinuum( modifiedPeak.getContinuum() );
-                    newPeaks.push_back( siblingCopy );
+                    // Fall back: copy sibling with new continuum (and skew)
+                    newPeaks.push_back( as_roi_sibling( *origSibling ) );
                   }
                 }
               }
@@ -4667,7 +4689,7 @@ namespace AnalystChecks
 
             return EditAnalysisPeakStatus{
               true,
-              "Edited and refit peak at " + std::to_string( modifiedPeak.mean() ) + " keV",
+              "Edited and refit peak at " + std::to_string( modifiedPeak.mean() ) + " keV" + skewNote,
               true,
               updated_peak,
               peaks_in_roi
@@ -4700,14 +4722,10 @@ namespace AnalystChecks
         oldPeaks.push_back( peak );
         newPeaks.push_back( modifiedPeak );
 
-        const std::shared_ptr<PeakContinuum> newContinuum = modifiedPeak.getContinuum();
         for( const shared_ptr<const PeakDef> &sibling : roiSiblings )
         {
           oldPeaks.push_back( sibling );
-
-          PeakDef siblingCopy = *sibling;
-          siblingCopy.setContinuum( newContinuum );
-          newPeaks.push_back( siblingCopy );
+          newPeaks.push_back( as_roi_sibling( *sibling ) );
         }
 
         peakModel->updatePeaks( oldPeaks, newPeaks );
@@ -4736,7 +4754,7 @@ namespace AnalystChecks
       if( !updated_peak )
         updated_peak = make_shared<const PeakDef>( modifiedPeak );
 
-      string msg = "Edited peak at " + std::to_string( modifiedPeak.mean() ) + " keV";
+      string msg = "Edited peak at " + std::to_string( modifiedPeak.mean() ) + " keV" + skewNote;
       if( !refitWarning.empty() )
         msg += refitWarning;
 

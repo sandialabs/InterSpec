@@ -338,7 +338,7 @@ Continuum types (number of coefficients): NoOffset, Constant (1), Linear (2), Qu
           },
           "skewType": {
             "type": "string",
-            "description": "Peak skew type.",
+            "description": "Peak skew type.  All peaks of a ROI share one skew, so this (and the skewPar values) applies to the whole ROI.",
             "enum": ["NoSkew", "Bortel", "GaussExp", "CrystalBall", "ExpGaussExp", "DoubleSidedCrystalBall", "GaussPlusBortel", "DoubleBortel", "VoigtPlusBortel", "GadrasGeneric", "GadrasCZT"]
           },
           "skewPar0": {
