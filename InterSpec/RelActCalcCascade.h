@@ -66,13 +66,16 @@ namespace GammaInteractionCalc{ class ShieldScatterAugment; }
  `SourceInput::line_energies`).  X-rays that are not part of a decay - fluorescence of the source material, or
  of anything else - are not the source's lines, and get no factor.
 
+ A decay whose level scheme CeeLo does not accept is modeled from the pairwise coincidence data alone: its
+ gamma lines and the x-rays of its capture and conversion vacancies get summing-out factors, and its linked
+ photon pairs sum in and make sum peaks, but the data do not say which gammas exclude each other, so these are
+ approximate (see `SummingModel::Source::line_complete`).
+
  Not modeled: sums of three or more photons (at most a few percent of a two-photon peak for uranium, but
  up to a fifth of one for a cascade-rich nuclide like Eu-152 touching the detector); the L x-ray that follows a
  K x-ray (a summing-out channel of the K x-ray line, a few keV, which an endcap or window normally absorbs);
- sum peaks of a decay whose level scheme CeeLo does not accept (its gamma lines, and the x-rays of its capture
- and conversion vacancies, still get summing-out factors, from pairwise coincidence data; see
- `SummingModel::Source::line_complete`); and photons below the energy the detector response is characterized
- from (see `DetectorEfficiencies::lower_energy`), which are taken as not detected.
+ and photons below the energy the detector response is characterized from (see
+ `DetectorEfficiencies::lower_energy`), which are taken as not detected.
 
  The attenuation enters smoothly except through `A_n`, which is interpolated linearly in a table, so has
  kinks (it is continuous) at the table's atomic numbers and areal densities.

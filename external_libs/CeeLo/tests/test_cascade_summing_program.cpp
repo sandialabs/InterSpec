@@ -756,3 +756,73 @@ BOOST_AUTO_TEST_CASE(pair_survival_matches_engine) {
                            << " windows, lowest pair survival " << lowest << ", worst relative difference " << worst);
       }
 }
+
+
+// Real decay data with every level scheme rejected afterwards (as a branch whose data CeeLo can not assemble
+// into one is): the pairwise model.  Engine and program agree on every line's summing-out, now including a
+// rejected beta+ branch's 511 pair and capture x-rays (Na-22), and the pair table carries the summing-in of the
+// linked gammas (Co-60's 1173 + 1332 into its 2505.7 keV crossover), with the engine's joint.
+BOOST_AUTO_TEST_CASE(rejected_real_branches_pairwise_model) {
+    for (const Case& c : {Case{"Co60", 1.0}, Case{"Na22", 1.0}, Case{"Eu152", 1.0}, Case{"Ba133", 1.0}}) {
+        BOOST_TEST_CONTEXT(c.nuclide) {
+            std::vector<DecayCascade> cascades = make_model(c)->cascades();
+            for (DecayCascade& dc : cascades) {
+                dc.level_scheme.valid = false;
+                dc.residual_transitions.clear();  // a rejected branch has none
+            }
+            const auto model = std::make_shared<const AnalyticCascadeModel>(std::move(cascades));
+            for (const detail::PreparedBranch& pb : model->branches()) BOOST_REQUIRE(!pb.dag.valid);
+
+            const std::vector<double> energies = line_energies(*model, 1.0e-7);
+            std::vector<PeakWindow> windows;
+            std::vector<SummingOutProgram::Line> lines;
+            for (const double e : energies) {
+                windows.push_back({e, 1.0e-4});
+                lines.push_back({e, 1.0e-4});
+            }
+            const SummingOutProgram program(model, lines);
+            SummingOutProgram::Workspace<double> ws;
+            std::vector<double> tot(program.energies().size()), out(lines.size());
+            Provider prov;
+            const std::vector<AnalyticPeakResult> ref = compute_cascade_analytic(*model, windows, prov);
+            for (std::size_t k = 0; k < tot.size(); ++k) tot[k] = prov.total(program.energies()[k]);
+            program.evaluate(tot.data(), out.data(), ws);
+            for (std::size_t i = 0; i < lines.size(); ++i) {
+                if (!ref[i].found) continue;
+                BOOST_CHECK(!program.line_complete(i));
+                BOOST_CHECK_MESSAGE(std::abs(out[i] - ref[i].c_out) < 1.0e-12, energies[i] << " keV: program "
+                                    << out[i] << " engine " << ref[i].c_out);
+            }
+
+            if (std::string(c.nuclide) == "Na22") {
+                // The 1274.5 keV gamma is summed out by the 511 pair of the ~90% of decays that are a positron.
+                const auto pos = std::find_if(energies.begin(), energies.end(),
+                                              [](double e) { return std::abs(e - 1274.5) < 0.5; });
+                BOOST_REQUIRE(pos != energies.end());
+                const std::size_t i = static_cast<std::size_t>(pos - energies.begin());
+                BOOST_CHECK_LT(out[i], 1.0 - 0.85 * 2.0 * total_eff(detail::kAnnih511));
+            }
+
+            if (std::string(c.nuclide) == "Co60") {
+                const std::vector<CoincidenceSumPair> pairs = coincidence_sum_pairs(*model, 2504.0, 2507.0);
+                const auto pair = std::find_if(pairs.begin(), pairs.end(), [](const CoincidenceSumPair& p) {
+                    return (std::abs(p.energy_a - 1173.2) < 0.5) && (std::abs(p.energy_b - 1332.5) < 0.5);
+                });
+                BOOST_REQUIRE(pair != pairs.end());
+                BOOST_CHECK(pair->a_is_gamma && pair->b_is_gamma);
+                BOOST_CHECK_EQUAL(pair->transition_a, -1);
+                BOOST_CHECK_GT(pair->joint / pair->emission_a, 0.99);  // 1332 follows (nearly) every 1173
+                BOOST_CHECK_LE(pair->joint, std::min(pair->emission_a, pair->emission_b) * (1.0 + 1.0e-12));
+
+                // The crossover's summing-in, from that pair.
+                AnalyticCascadeOptions opts;
+                opts.report_pure_sums = true;
+                const std::vector<AnalyticPeakResult> sum =
+                    compute_cascade_analytic(*model, {{2505.7, 0.5}}, prov, opts);
+                BOOST_CHECK(sum[0].found ? (sum[0].c_in > 1.0) : (sum[0].pure_sum_rate > 0.0));
+                BOOST_TEST_MESSAGE("Co60 2505.7 keV: found " << sum[0].found << ", c_in " << sum[0].c_in
+                                   << ", pure-sum rate " << sum[0].pure_sum_rate);
+            }
+        }
+    }
+}

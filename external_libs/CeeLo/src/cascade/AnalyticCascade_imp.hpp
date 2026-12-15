@@ -280,6 +280,174 @@ T xray_deposit_sum(double vac_prob, const std::vector<XrayLine>& lines,
     return vac_prob * s;
 }
 
+// ---- The pairwise model of a branch with no accepted level scheme ----------
+//
+// A rejected branch knows only its coincidence links, its members' intensities and its vacancy
+// sources (PreparedBranch::fallback_vac).  Each emission's summing-out, a summing-in pair's joint and
+// that pair's coincident survival all derive from one conditional: P(e | c), the probability that
+// emission e accompanies source c - a member (gamma, flat x-ray, 511) or a vacancy source.  A pair
+// takes the smaller of its two directions (fallback_pair_joint), and a pair's partner the smaller of
+// its two conditionals, so neither exceeds what either photon's own summing-out implies.
+
+/// A rejected branch's source: a member (DecayCascade::members), or a vacancy (PreparedBranch::fallback_vac).
+struct FallbackSrc {
+    int member = -1;
+    int fvac = -1;
+};
+
+inline FallbackSrc fallback_src_of(const Occ& o) { return {o.member, o.fvac}; }
+
+/// cascade_linked_partner_prob(a, b) of rejected branch `pb`, from its resolved links: the listed value, else
+/// 0 for two gammas (an unlinked gamma is an alternative de-excitation), else b's marginal.
+inline double fallback_link(const PreparedBranch& pb, const int a, const int b) {
+    const std::vector<std::pair<int, double>>& row = pb.fallback_links[static_cast<std::size_t>(a)];
+    const auto it = std::lower_bound(row.begin(), row.end(), std::make_pair(b, -1.0));
+    if (it != row.end() && it->first == b) return it->second;
+    const DecayCascade& dc = *pb.dc;
+    const CascadeMember& mb = dc.members[static_cast<std::size_t>(b)];
+    if (dc.members[static_cast<std::size_t>(a)].type == CascadeParticleType::Gamma
+        && mb.type == CascadeParticleType::Gamma)
+        return 0.0;
+    return std::clamp(mb.intensity, 0.0, 1.0);
+}
+
+/// The gamma whose transition source `c` of a rejected branch rides on: the gamma itself, or the gamma a
+/// vacancy converts; -1 for any other source (a flat x-ray, a 511, a capture, an E0).
+inline int fallback_anchor(const PreparedBranch& pb, const FallbackSrc& c) {
+    const DecayCascade& dc = *pb.dc;
+    const int n = static_cast<int>(dc.members.size());
+    int g = -1;
+    if (c.member >= 0) g = c.member;
+    else if (c.fvac >= 0 && c.fvac < static_cast<int>(pb.fallback_vac.size()))
+        g = pb.fallback_vac[static_cast<std::size_t>(c.fvac)].gamma_member;
+    if (g < 0 || g >= n || dc.members[static_cast<std::size_t>(g)].type != CascadeParticleType::Gamma) return -1;
+    return g;
+}
+
+/// P(member `m` emitted | source `c`) in a rejected branch: a member's own link to it, else m's link back
+/// (cascade_linked_partner_prob); for a conversion vacancy, its gamma's (0 for that gamma, which converted
+/// instead); for a source with no gamma (a capture, an E0), m's marginal.
+inline double fallback_member_given(const PreparedBranch& pb, const FallbackSrc& c, const int m) {
+    const DecayCascade& dc = *pb.dc;
+    const int n = static_cast<int>(dc.members.size());
+    if (m < 0 || m >= n || m == c.member) return 0.0;
+    if (c.member >= 0) return (c.member < n) ? fallback_link(pb, c.member, m) : 0.0;
+    if (c.fvac < 0 || c.fvac >= static_cast<int>(pb.fallback_vac.size())) return 0.0;
+    const int g = pb.fallback_vac[static_cast<std::size_t>(c.fvac)].gamma_member;
+    if (g == m) return 0.0;
+    if (g >= 0 && g < n) return fallback_link(pb, g, m);
+    return std::clamp(dc.members[static_cast<std::size_t>(m)].intensity, 0.0, 1.0);
+}
+
+/// The factor on vacancy source `s`'s shell probabilities (its marginals) given source `c` in a rejected
+/// branch.  0 for c's own vacancy, a second capture, or a capture with a positron.  When both ride on gamma
+/// transitions (fallback_anchor), s's transition occurs with c as often as its gamma does, and converts at
+/// its usual rate - a transition's gamma-or-conversion outcome is its own - so P(s | c) = P(g_s | c) P(s) /
+/// I(g_s): the factor is the link over g_s's intensity, 0 for the same transition or an unlinked one, and
+/// capped where inconsistent data would have s's transition T_s occur more than once with c's T_c, or more
+/// often than P(T_s) / P(T_c) allows (PreparedBranch::fallback_trans_prob).  The factor depends only on the two
+/// transitions, so a gamma and its own vacancies condition alike.  Otherwise 1 - the vacancy at its marginal.
+/// A capture also rules out the positron; callers take the two together (PreparedBranch::fallback_capture).
+inline double fallback_vacancy_given(const PreparedBranch& pb, const FallbackSrc& c, const int s) {
+    const DecayCascade& dc = *pb.dc;
+    const int n = static_cast<int>(dc.members.size());
+    const int nvac = static_cast<int>(pb.fallback_vac.size());
+    if (s < 0 || s >= nvac || s == c.fvac) return 0.0;
+    const PreparedBranch::FallbackVacancy& v = pb.fallback_vac[static_cast<std::size_t>(s)];
+    const bool c_member = (c.member >= 0) && (c.member < n);
+    const PreparedBranch::FallbackVacancy* cv = (!c_member && c.fvac >= 0 && c.fvac < nvac)
+        ? &pb.fallback_vac[static_cast<std::size_t>(c.fvac)] : nullptr;
+    if (!c_member && !cv) return 0.0;
+    if (v.is_ec) {
+        if (cv && cv->is_ec) return 0.0;  // one capture, one vacancy
+        if (c_member && dc.members[static_cast<std::size_t>(c.member)].type == CascadeParticleType::Annih511
+            && dc.weak_outcome_law.usable())
+            return 0.0;  // capture and positron emission are alternatives
+    }
+    const int gc = fallback_anchor(pb, c);
+    const int gs = fallback_anchor(pb, {-1, s});
+    if (gc < 0 || gs < 0) return 1.0;
+    if (gc == gs) return 0.0;  // one transition converts at most once
+    const double link = fallback_link(pb, gc, gs);
+    if (!(link > 0.0)) return 0.0;
+    const double i_gs = std::clamp(dc.members[static_cast<std::size_t>(gs)].intensity, 0.0, 1.0);
+    double k = (i_gs > 0.0) ? (link / i_gs) : 1.0;
+    // P(T_s | c) = k P(T_s) <= 1, and P(T_s and T_c) <= P(T_s).
+    const double t_s = pb.fallback_trans_prob[static_cast<std::size_t>(gs)];
+    const double t_c = pb.fallback_trans_prob[static_cast<std::size_t>(gc)];
+    if (t_s > 0.0) k = std::min(k, 1.0 / t_s);
+    if (t_c > 0.0) k = std::min(k, 1.0 / t_c);
+    return k;
+}
+
+/// P(occurrence `o` of rejected branch `pb`) per firing: a member's intensity or a vacancy line's probability
+/// (its factor), and for a 511 its photon count times P(positron) (without a weak law, all in its factor).
+inline double fallback_marginal(const PreparedBranch& pb, const Occ& o) {
+    if (o.is_annih && pb.dc->weak_outcome_law.usable()) return pb.fallback_positron * o.factor;
+    return o.factor;
+}
+
+/// P(occurrence `y` | the source of occurrence `x`) in a rejected branch, on the scale of
+/// fallback_marginal(y): the positron is independent of everything but a capture (no topology to say
+/// otherwise), and is one per decay.
+inline double fallback_occ_given(const PreparedBranch& pb, const Occ& x, const Occ& y) {
+    const bool x_capture = (x.fvac >= 0) && pb.fallback_vac[static_cast<std::size_t>(x.fvac)].is_ec;
+    if (y.is_annih)
+        return (x.is_annih || (x_capture && pb.dc->weak_outcome_law.usable())) ? 0.0 : fallback_marginal(pb, y);
+    if (y.fvac >= 0) return fallback_vacancy_given(pb, fallback_src_of(x), y.fvac) * y.factor;
+    return fallback_member_given(pb, fallback_src_of(x), y.member);
+}
+
+/// Joint P(x and y) of two occurrences of rejected branch `pb`, per firing: the smaller of
+/// P(x) P(y | x) and P(y) P(x | y).  Where the links run one way the two agree; where they disagree the
+/// smaller keeps the pair within what either photon's summing-out implies (and within min(P(x), P(y))).
+/// A gamma pair neither member links is 0: an alternative de-excitation, not a coincidence.
+inline double fallback_pair_joint(const PreparedBranch& pb, const Occ& x, const Occ& y) {
+    if (x.src == y.src || (x.is_annih && y.is_annih)) return 0.0;
+    const double xy = fallback_marginal(pb, x) * fallback_occ_given(pb, x, y);
+    const double yx = fallback_marginal(pb, y) * fallback_occ_given(pb, y, x);
+    return std::max(0.0, std::min(xy, yx));
+}
+
+/// Shell `a` (0 = K, 1-3 = L1-L3) of a rejected branch's vacancies: its lines, and a vacancy's probability of it.
+inline const std::vector<XrayLine>& fallback_shell_lines(const PreparedBranch& pb, const int a) {
+    return (a > 0) ? pb.ll[a - 1] : pb.kl;
+}
+inline double fallback_shell_prob(const PreparedBranch::FallbackVacancy& v, const int a) {
+    return (a > 0) ? v.pL[a - 1] : v.pK;
+}
+
+/// Visits the members (`member(m)`, never a 511) and non-capture vacancies (`vacancy(s)`) of rejected branch
+/// `pb` that may accompany a source.  Given `row`, the links of a gamma the source rides on (fallback_anchor),
+/// only the gammas it lists and their conversions - any other gamma's conditional is 0 - and the members and
+/// vacancies on no gamma; without, all of them.  The capture is the caller's, with the positron.
+template <class Member, class Vacancy>
+inline void fallback_visit_partners(const PreparedBranch& pb, const std::vector<std::pair<int, double>>* row,
+                                    Member&& member, Vacancy&& vacancy) {
+    const DecayCascade& dc = *pb.dc;
+    if (row) {
+        for (const std::pair<int, double>& e : *row) {
+            if (dc.members[static_cast<std::size_t>(e.first)].type != CascadeParticleType::Gamma) continue;
+            member(e.first);
+            for (const int s : pb.fallback_vac_of[static_cast<std::size_t>(e.first)]) vacancy(s);
+        }
+        for (const int m : pb.fallback_free_members) member(m);
+        for (const int s : pb.fallback_free_vacs) vacancy(s);
+    } else {
+        for (int m = 0; m < static_cast<int>(dc.members.size()); ++m)
+            if (dc.members[static_cast<std::size_t>(m)].type != CascadeParticleType::Annih511) member(m);
+        for (int s = 0; s < static_cast<int>(pb.fallback_vac.size()); ++s)
+            if (!pb.fallback_vac[static_cast<std::size_t>(s)].is_ec) vacancy(s);
+    }
+}
+
+/// The links of the gamma rejected-branch source `c` rides on (fallback_anchor), or null if none.
+inline const std::vector<std::pair<int, double>>* fallback_anchor_row(const PreparedBranch& pb,
+                                                                      const FallbackSrc& c) {
+    const int g = fallback_anchor(pb, c);
+    return (g >= 0) ? &pb.fallback_links[static_cast<std::size_t>(g)] : nullptr;
+}
+
 // ---- Per-branch preparation (efficiency independent) -----------------------
 
 inline PreparedBranch::PreparedBranch(const DecayCascade& c)
@@ -339,8 +507,9 @@ inline PreparedBranch::PreparedBranch(const DecayCascade& c)
     // Categorical unmatched transitions coexist independently with the
     // matched graph. Their occurrence factors are already absolute per
     // branch firing (including the transition occurrence probability).
+    // (A rejected branch's members are its occurrences, below.)
     for (int rix = 0;
-         rix < static_cast<int>(c.residual_transitions.size()); ++rix) {
+         dag.valid && rix < static_cast<int>(c.residual_transitions.size()); ++rix) {
         const ResidualTransition& r = c.residual_transitions[
             static_cast<std::size_t>(rix)];
         const int src = nts + 1 + rix;
@@ -385,7 +554,10 @@ inline PreparedBranch::PreparedBranch(const DecayCascade& c)
             ec.pK += o.selected_mass * o.ec_K;
             for (int s = 0; s < 3; ++s) ec.pL[s] += o.selected_mass * o.ec_L * kLOcc[s];
         }
-        if (ec.pK > 0.0 || ec.pL[0] > 0.0) fallback_vac.push_back(ec);
+        if (ec.pK > 0.0 || ec.pL[0] > 0.0) {
+            fallback_capture = static_cast<int>(fallback_vac.size());
+            fallback_vac.push_back(ec);
+        }
         for (const VacancyGroup& g : c.vacancy_groups) {
             const bool ic = (g.kind == VacancyGroupKind::InternalConversion);
             const double w = ic ? gate(g.gamma_member) : 1.0;
@@ -406,6 +578,107 @@ inline PreparedBranch::PreparedBranch(const DecayCascade& c)
             else for (int s = 0; s < 3; ++s) v.pL[s] = p * kLOcc[s];
             if (p > 0.0) fallback_vac.push_back(v);
         }
+
+        const bool has_511 = std::any_of(c.members.begin(), c.members.end(), [](const CascadeMember& m) {
+            return m.type == CascadeParticleType::Annih511;
+        });
+        if (has_511 && c.weak_outcome_law.usable())
+            fallback_positron = weak_kind_mass(c, WeakOutcomeKind::Positron);
+
+        // The links, resolved per member (each listed on one or both of its two members), and which
+        // emissions a gamma's conditional can leave nonzero (fallback_pair_survival's candidates).
+        const std::size_t nmem = c.members.size();
+        fallback_links.resize(nmem);
+        for (std::size_t a = 0; a < nmem; ++a)
+            for (const CoincidenceLink& lk : c.members[a].coincident)
+                if (lk.partner < nmem && lk.partner != a) {
+                    fallback_links[a].push_back({static_cast<int>(lk.partner), 0.0});
+                    fallback_links[lk.partner].push_back({static_cast<int>(a), 0.0});
+                }
+        for (std::size_t a = 0; a < nmem; ++a) {
+            std::vector<std::pair<int, double>>& row = fallback_links[a];
+            std::sort(row.begin(), row.end());
+            row.erase(std::unique(row.begin(), row.end()), row.end());
+            for (std::pair<int, double>& e : row)
+                e.second = cascade_linked_partner_prob(c, a, static_cast<std::size_t>(e.first));
+        }
+        fallback_vac_of.resize(nmem);
+        for (int s = 0; s < static_cast<int>(fallback_vac.size()); ++s) {
+            const FallbackVacancy& v = fallback_vac[static_cast<std::size_t>(s)];
+            const bool of_gamma = (v.gamma_member >= 0) && (static_cast<std::size_t>(v.gamma_member) < nmem)
+                && (c.members[static_cast<std::size_t>(v.gamma_member)].type == CascadeParticleType::Gamma);
+            if (of_gamma) fallback_vac_of[static_cast<std::size_t>(v.gamma_member)].push_back(s);
+            else if (!v.is_ec) fallback_free_vacs.push_back(s);
+        }
+        fallback_trans_prob.assign(nmem, 0.0);
+        for (std::size_t m = 0; m < nmem; ++m) {
+            if (c.members[m].type != CascadeParticleType::Gamma) continue;
+            double t = std::clamp(c.members[m].intensity, 0.0, 1.0);
+            for (const int s : fallback_vac_of[m]) {
+                const FallbackVacancy& v = fallback_vac[static_cast<std::size_t>(s)];
+                t += v.pK + v.pL[0] + v.pL[1] + v.pL[2];
+            }
+            fallback_trans_prob[m] = t;
+        }
+        for (int m = 0; m < static_cast<int>(nmem); ++m) {
+            const CascadeParticleType t = c.members[static_cast<std::size_t>(m)].type;
+            if (t != CascadeParticleType::Gamma && t != CascadeParticleType::Annih511)
+                fallback_free_members.push_back(m);
+        }
+
+        // Summing-in occurrences of the pairwise model (fallback_pair_joint): each gamma or flat x-ray
+        // member at its intensity, and each vacancy source's lines at their absolute probability, one
+        // exclusivity key per source.  The 511s are already in, as for every branch.
+        const int base = nts + 1 + static_cast<int>(c.residual_transitions.size());
+        for (int m = 0; m < static_cast<int>(c.members.size()); ++m) {
+            const CascadeMember& mem = c.members[static_cast<std::size_t>(m)];
+            const double p = std::clamp(mem.intensity, 0.0, 1.0);
+            if (mem.type != CascadeParticleType::Annih511 && p > 0.0)
+                occ.push_back({-1, mem.energy_keV, p, base + m, false, false, false, m});
+        }
+        for (int s = 0; s < static_cast<int>(fallback_vac.size()); ++s) {
+            const FallbackVacancy& v = fallback_vac[static_cast<std::size_t>(s)];
+            const int src = base + static_cast<int>(c.members.size()) + s;
+            auto add_lines = [&](const std::vector<XrayLine>& lines, double p_vac, bool isL) {
+                if (!(p_vac > 0.0)) return;
+                for (const XrayLine& ln : lines)
+                    occ.push_back({-1, ln.energy, p_vac * ln.weight, src, v.is_ec, isL, false, -1, -1, s});
+            };
+            add_lines(kl, v.pK, false);
+            for (int x = 0; x < 3; ++x) add_lines(ll[x], v.pL[x], true);
+        }
+
+        // The vacancy pairs that can coincide: a source on a gamma's transition with those of the gammas
+        // linked to it and with each source not on a gamma's; such a source with every other.
+        fallback_vac_src = base + static_cast<int>(nmem);
+        const int nvac = static_cast<int>(fallback_vac.size());
+        std::vector<int> unanchored;
+        for (int s = 0; s < nvac; ++s)
+            if (fallback_anchor(*this, {-1, s}) < 0) unanchored.push_back(s);
+        auto add_vv = [&](const int sx, const int sy) {
+            if (sy <= sx) return;
+            const double cxy = std::min(fallback_vacancy_given(*this, {-1, sx}, sy),
+                                        fallback_vacancy_given(*this, {-1, sy}, sx));
+            if (cxy > 0.0) fallback_vv_pairs.push_back({sx, sy, cxy});
+        };
+        for (int sx = 0; sx < nvac; ++sx) {
+            const int g = fallback_anchor(*this, {-1, sx});
+            if (g < 0) {
+                for (int sy = sx + 1; sy < nvac; ++sy) add_vv(sx, sy);
+                continue;
+            }
+            for (const std::pair<int, double>& e : fallback_links[static_cast<std::size_t>(g)])
+                for (const int sy : fallback_vac_of[static_cast<std::size_t>(e.first)]) add_vv(sx, sy);
+            for (const int sy : unanchored) add_vv(sx, sy);
+        }
+        for (const FallbackVacancyPair& q : fallback_vv_pairs) {
+            const FallbackVacancy& vx = fallback_vac[static_cast<std::size_t>(q.sx)];
+            const FallbackVacancy& vy = fallback_vac[static_cast<std::size_t>(q.sy)];
+            for (int a = 0; a < 4; ++a)
+                for (int b = 0; b < 4; ++b)
+                    fallback_vv[a][b] += q.c * (fallback_shell_prob(vx, a) * fallback_shell_prob(vy, b)
+                                                + fallback_shell_prob(vy, a) * fallback_shell_prob(vx, b));
+        }
     }//if (!dag.valid)
 
     // Sorted by energy, so each window can sweep its partner range.
@@ -415,6 +688,12 @@ inline PreparedBranch::PreparedBranch(const DecayCascade& c)
               [this](int p, int q) { return occ[p].energy < occ[q].energy; });
     es.resize(ord.size());
     for (int k = 0; k < (int)ord.size(); ++k) es[k] = occ[ord[k]].energy;
+    if (!dag.valid)
+        for (std::size_t k = 0; k < ord.size(); ++k) {
+            const bool vac = (occ[static_cast<std::size_t>(ord[k])].fvac >= 0);
+            (vac ? fallback_ord_v : fallback_ord_nv).push_back(ord[k]);
+            (vac ? fallback_es_v : fallback_es_nv).push_back(es[k]);
+        }
 }
 
 // ---- Per-call, per-branch efficiency-dependent state -----------------------
@@ -455,6 +734,11 @@ struct BranchEval {
     std::vector<signed char> fvac_done;
     std::vector<T> fvac_cout;
     std::vector<std::vector<double>> fvac_miss;
+
+    // PreparedBranch::fallback_vv with each source pair's coincident survival (memo), and its lookups' misses.
+    bool fvv_done = false;
+    T fvv[4][4];
+    std::vector<double> fvv_miss;
 };
 
 /// Memo key for a summing-in pair's coincident survival: everything
@@ -472,6 +756,16 @@ inline bool pair_survival_key(const Occ& x, const Occ& y, std::uint64_t& key) {
                               | (x.is_annih ? 4u : 0u) | (y.is_ec ? 8u : 0u)
                               | (y.ec_isL ? 16u : 0u) | (y.is_annih ? 32u : 0u);
     key = tx | (ty << 16) | (rx << 32) | (ry << 44) | (flags << 56);
+    return true;
+}
+
+/// The same for a pair of a rejected branch, whose occurrences carry no transition or residual: its
+/// survival depends only on the pair's two sources, each named by its exclusivity key (order free).
+inline bool fallback_pair_survival_key(const Occ& x, const Occ& y, std::uint64_t& key) {
+    if (x.src < 0 || y.src < 0 || x.src >= (1 << 28) || y.src >= (1 << 28)) return false;
+    const std::uint64_t lo = static_cast<std::uint64_t>(std::min(x.src, y.src));
+    const std::uint64_t hi = static_cast<std::uint64_t>(std::max(x.src, y.src));
+    key = lo | (hi << 28);
     return true;
 }
 
@@ -506,6 +800,7 @@ double occurrence_pair_joint(const PreparedBranch& pb, const Occ& x, const Occ& 
     const LevelDag& dag = pb.dag;
     const LegacyEcShellStarts& legacy_ec = pb.legacy_ec;
     if (x.src == y.src) return 0.0;  // same transition / same vacancy
+    if (!dag.valid) return fallback_pair_joint(pb, x, y);
     // annih vs annih: two 511s of one positron are one physical event
     // (handled specially below); different-member 511s are rare -> skip.
     if (x.is_annih && y.is_annih) return 0.0;
@@ -985,7 +1280,7 @@ std::vector<AnalyticPeakResultT<T>> compute_cascade_analytic(
         for (int mm = 0; mm < (int)dc.members.size(); ++mm) {
             if (dc.members[mm].type != CascadeParticleType::Annih511) continue;
             if (dc.weak_outcome_law.usable())
-                continue;  // folded into the exact outcome mixture above
+                continue;  // folded into the outcome mixture: above, or below for a rejected branch
             if (mm == m)
                 c *= T(1.0);  // detected primary's partner points away
             else {
@@ -1012,6 +1307,37 @@ std::vector<AnalyticPeakResultT<T>> compute_cascade_analytic(
                 const double pself =
                     std::min(1.0, 2.0 * pm.self_pair_prob / pm.intensity);
                 c *= (1.0 - pself * eff.tot(pm.energy_keV));
+            }
+            // The branch's conversion vacancies, as the primary's coincident x-rays
+            // (fallback_vacancy_given: a linked gamma's at the link's rate, none of an unlinked one).
+            const detail::FallbackSrc self{m, -1};
+            for (int s = 0; s < static_cast<int>(pb.fallback_vac.size()); ++s) {
+                const detail::PreparedBranch::FallbackVacancy& v = pb.fallback_vac[static_cast<std::size_t>(s)];
+                if (v.is_ec) continue;  // with the positron, below
+                const double k = detail::fallback_vacancy_given(pb, self, s);
+                if (!(k > 0.0)) continue;
+                T dep = detail::xray_deposit_sum(k * v.pK, pb.kl, eff);
+                for (int x = 0; x < 3; ++x) dep += detail::xray_deposit_sum(k * v.pL[x], pb.ll[x], eff);
+                c *= (1.0 - dep);
+            }
+            // Its decay is a capture, a positron, or neither (the weak-outcome law): the capture's
+            // x-rays and the 511 pair never both.  A 511 primary is the positron; its partner points away.
+            if (dc.weak_outcome_law.usable() && pm.type != CascadeParticleType::Annih511) {
+                T dep(0.0);
+                if (pb.fallback_capture >= 0) {
+                    const detail::PreparedBranch::FallbackVacancy& v =
+                        pb.fallback_vac[static_cast<std::size_t>(pb.fallback_capture)];
+                    dep = detail::xray_deposit_sum(v.pK, pb.kl, eff);
+                    for (int x = 0; x < 3; ++x) dep += detail::xray_deposit_sum(v.pL[x], pb.ll[x], eff);
+                }
+                if (pb.fallback_positron > 0.0) {
+                    T pair = 2.0 * eff.tot(kAnnih511);
+                    if (pair > 1.0) pair = T(1.0);
+                    dep += pb.fallback_positron * pair;
+                }
+                T w = 1.0 - dep;
+                if (w < 0.0) w = T(0.0);
+                c *= w;
             }
         }
         return c;
@@ -1114,6 +1440,65 @@ std::vector<AnalyticPeakResultT<T>> compute_cascade_analytic(
         }
     };
 
+    // compute_pair_survival (below) for a pair of a rejected branch, in its pairwise model: each other
+    // member or (non-capture) vacancy accompanies the pair with the smaller of its probabilities given
+    // either photon, and the decay's capture-or-positron alternative is taken as for a primary - unless
+    // the pair is itself the capture's or the positron's.  No angular factor, as for every pair survival.
+    auto fallback_pair_survival = [&](int b, const Occ& x, const Occ& y) -> T {
+        const detail::PreparedBranch& pb = branches[b];
+        const DecayCascade& dc = *pb.dc;
+        const detail::BranchEval<T>& be = bev[b];
+        const detail::FallbackSrc cx = detail::fallback_src_of(x), cy = detail::fallback_src_of(y);
+        T c(1.0);
+        auto take_member = [&](const int m) {
+            if (m == x.member || m == y.member) return;
+            const double p = std::min(detail::fallback_member_given(pb, cx, m),
+                                      detail::fallback_member_given(pb, cy, m));
+            if (p > 0.0) c *= (1.0 - p * eff.tot(dc.members[static_cast<std::size_t>(m)].energy_keV));
+        };
+        auto take_vacancy = [&](const int s) {
+            const double k = std::min(detail::fallback_vacancy_given(pb, cx, s),
+                                      detail::fallback_vacancy_given(pb, cy, s));
+            if (!(k > 0.0)) return;
+            const detail::PreparedBranch::FallbackVacancy& v = pb.fallback_vac[static_cast<std::size_t>(s)];
+            T dep = k * v.pK * be.sumK;
+            for (int l = 0; l < 3; ++l) dep += k * v.pL[l] * be.sumL[l];
+            c *= (1.0 - dep);
+        };
+        // Either photon on a gamma's transition leaves the gammas that gamma does not list at 0; the shorter
+        // list (of the two, when both are) is enough.  The capture is taken with the positron, below.
+        const std::vector<std::pair<int, double>>* row = detail::fallback_anchor_row(pb, cx);
+        const std::vector<std::pair<int, double>>* row_y = detail::fallback_anchor_row(pb, cy);
+        if (row_y && (!row || row_y->size() < row->size())) row = row_y;
+        detail::fallback_visit_partners(pb, row, take_member, take_vacancy);
+        T pair = 2.0 * be.et511;
+        if (pair > 1.0) pair = T(1.0);
+        if (dc.weak_outcome_law.usable()) {
+            const auto is_capture = [&pb](const Occ& o) {
+                return (o.fvac >= 0) && pb.fallback_vac[static_cast<std::size_t>(o.fvac)].is_ec;
+            };
+            if (!(x.is_annih || y.is_annih || is_capture(x) || is_capture(y))) {
+                T dep(0.0);
+                if (pb.fallback_capture >= 0) {
+                    const detail::PreparedBranch::FallbackVacancy& v =
+                        pb.fallback_vac[static_cast<std::size_t>(pb.fallback_capture)];
+                    dep = v.pK * be.sumK;
+                    for (int l = 0; l < 3; ++l) dep += v.pL[l] * be.sumL[l];
+                }
+                dep += pb.fallback_positron * pair;
+                T w = 1.0 - dep;
+                if (w < 0.0) w = T(0.0);
+                c *= w;
+            }
+        } else {
+            for (int m = 0; m < static_cast<int>(dc.members.size()); ++m)
+                if (dc.members[static_cast<std::size_t>(m)].type == CascadeParticleType::Annih511
+                    && m != x.member && m != y.member)
+                    c *= (1.0 - std::min(1.0, dc.members[static_cast<std::size_t>(m)].intensity) * pair);
+        }
+        return c;
+    };
+
     // Coincident-survival factor for a summing-in pair (x,y): the pair
     // already deposits E_x+E_y ≈ peak, so ANY OTHER coincident emission
     // depositing shifts the sum out of the window (summing-out applied to
@@ -1128,6 +1513,7 @@ std::vector<AnalyticPeakResultT<T>> compute_cascade_analytic(
         const LevelDag& dag = pb.dag;
         detail::BranchEval<T>& be = bev[b];
         pair_ft_state(b);
+        if (!dag.valid) return fallback_pair_survival(b, x, y);
 
         std::vector<int> defs;
         if (x.trans >= 0) defs.push_back(x.trans);
@@ -1344,7 +1730,9 @@ std::vector<AnalyticPeakResultT<T>> compute_cascade_analytic(
     auto pair_coincident_survival = [&](int b, const Occ& x, const Occ& y) -> T {
         detail::BranchEval<T>& be = bev[b];
         std::uint64_t key = 0;
-        if (!detail::pair_survival_key(x, y, key)) {
+        const bool have_key = branches[b].dag.valid ? detail::pair_survival_key(x, y, key)
+                                                    : detail::fallback_pair_survival_key(x, y, key);
+        if (!have_key) {
             std::vector<double> miss;
             T v(1.0);
             {
@@ -1396,14 +1784,12 @@ std::vector<AnalyticPeakResultT<T>> compute_cascade_analytic(
         return c;
     };
 
-    // C_out of an x-ray line of a rejected branch's vacancy source `s` (PreparedBranch::
-    // fallback_vac), with no level scheme - the pairwise approximation its gamma primaries get
-    // (compute_cout).  A conversion source sums with the members its gamma's coincidence links
-    // give (cascade_linked_partner_prob: a gamma neither links is exclusive with it), and with the
-    // other vacancies, but not those converting a gamma exclusive with its own.  A capture's shell
-    // vacancy has no gamma, so it takes each member and vacancy at its marginal - but not the
-    // branch's other capture vacancy, nor the positron.  Memoized per source; merges its queries
-    // into the window's log.
+    // C_out of an x-ray line of a rejected branch's vacancy source `s` (PreparedBranch::fallback_vac), in the
+    // pairwise model its gamma primaries get (compute_cout): each member at fallback_member_given, each other
+    // non-capture vacancy at fallback_vacancy_given (a conversion's linked transitions at the link's rate, an
+    // unlinked one's never; a capture's at their marginals), and the decay's capture-or-positron alternative -
+    // unless the source is the capture, which rules out both (without a weak law, each 511 member's pair, as
+    // for a gamma).  No angular factor.  Memoized per source; merges its queries into the window's log.
     auto fallback_vacancy_cout = [&](int b, int s) -> T {
         detail::BranchEval<T>& be = bev[b];
         const detail::PreparedBranch& pb = branches[b];
@@ -1417,34 +1803,43 @@ std::vector<AnalyticPeakResultT<T>> compute_cascade_analytic(
         if (!be.fvac_done[us]) {
             MissScope scope(eff, &be.fvac_miss[us]);
             const DecayCascade& dc = *pb.dc;
-            const detail::PreparedBranch::FallbackVacancy& v = pb.fallback_vac[us];
+            const detail::FallbackSrc self{-1, s};
             T c(1.0);
-            const bool have_gamma = (v.gamma_member >= 0)
-                && (static_cast<std::size_t>(v.gamma_member) < dc.members.size());
-            for (int m = 0; m < static_cast<int>(dc.members.size()); ++m) {
-                const CascadeMember& mem = dc.members[static_cast<std::size_t>(m)];
-                if (m == v.gamma_member) continue;
-                if (mem.type == CascadeParticleType::Annih511) {
-                    if (v.is_ec) continue;  // capture and positron emission are exclusive
-                    T pair = 2.0 * eff.tot(mem.energy_keV);  // back-to-back: one can deposit
-                    if (pair > 1.0) pair = T(1.0);
-                    c *= (1.0 - cascade_fallback_photon_probability(dc, static_cast<std::size_t>(m)) * pair);
-                    continue;
-                }
-                const double pmate = have_gamma
-                    ? cascade_linked_partner_prob(dc, static_cast<std::size_t>(v.gamma_member),
-                                                  static_cast<std::size_t>(m))
-                    : std::clamp(mem.intensity, 0.0, 1.0);
-                c *= (1.0 - pmate * eff.tot(mem.energy_keV));
-            }
-            for (std::size_t s2 = 0; s2 < pb.fallback_vac.size(); ++s2) {
-                const detail::PreparedBranch::FallbackVacancy& o = pb.fallback_vac[s2];
-                if (s2 == us || (v.is_ec && o.is_ec)) continue;
-                if (cascade_transitions_exclusive(dc, v.gamma_member, o.gamma_member))
-                    continue;
-                T dep = o.pK * be.sumK;
-                for (int x = 0; x < 3; ++x) dep += o.pL[x] * be.sumL[x];
+            auto take_member = [&](const int m) {
+                const double p = detail::fallback_member_given(pb, self, m);
+                if (p > 0.0) c *= (1.0 - p * eff.tot(dc.members[static_cast<std::size_t>(m)].energy_keV));
+            };
+            auto take_vacancy = [&](const int o) {
+                const double k = detail::fallback_vacancy_given(pb, self, o);
+                if (!(k > 0.0)) return;
+                const detail::PreparedBranch::FallbackVacancy& v = pb.fallback_vac[static_cast<std::size_t>(o)];
+                T dep = k * v.pK * be.sumK;
+                for (int x = 0; x < 3; ++x) dep += k * v.pL[x] * be.sumL[x];
                 c *= (1.0 - dep);
+            };
+            detail::fallback_visit_partners(pb, detail::fallback_anchor_row(pb, self), take_member, take_vacancy);
+            if (!pb.fallback_vac[us].is_ec) {
+                auto pair511 = [&eff]() -> T {  // back-to-back: one can deposit
+                    const T p = 2.0 * eff.tot(kAnnih511);
+                    return (p > 1.0) ? T(1.0) : p;
+                };
+                if (dc.weak_outcome_law.usable()) {
+                    T dep(0.0);
+                    if (pb.fallback_capture >= 0) {
+                        const detail::PreparedBranch::FallbackVacancy& v =
+                            pb.fallback_vac[static_cast<std::size_t>(pb.fallback_capture)];
+                        dep = v.pK * be.sumK;
+                        for (int x = 0; x < 3; ++x) dep += v.pL[x] * be.sumL[x];
+                    }
+                    if (pb.fallback_positron > 0.0) dep += pb.fallback_positron * pair511();
+                    T w = 1.0 - dep;
+                    if (w < 0.0) w = T(0.0);
+                    c *= w;
+                } else {
+                    for (const CascadeMember& mem : dc.members)
+                        if (mem.type == CascadeParticleType::Annih511)
+                            c *= (1.0 - std::min(1.0, mem.intensity) * pair511());
+                }
             }
             be.fvac_cout[us] = c;
             be.fvac_done[us] = 1;
@@ -1568,11 +1963,11 @@ std::vector<AnalyticPeakResultT<T>> compute_cascade_analytic(
         const bool pure_sum = comps.empty();
         if (pure_sum && !options.report_pure_sums) { res.found = false; results.push_back(res); continue; }
         res.found = !pure_sum;
-        // Rejected branches use the pairwise member fallback: summing-out with the
-        // members their coincidence links give (cascade_linked_partner_prob).
-        // Those links are not a coherent joint law database-wide, and this
-        // analytic estimator does not enumerate their sum-fed pairs, so the
-        // affected peak is marked rather than silently presented as complete.
+        // Rejected branches use the pairwise model (fallback_pair_joint): summing-out
+        // and summing-in from what their coincidence links give.  Those links are
+        // not a coherent joint law database-wide (they do not say which gammas
+        // exclude each other), so the affected peak is marked rather than silently
+        // presented as complete.
         for (const Component& c : comps)
             for (const Prim& p : c.prims)
                 if (!branches[p.b].dag.valid)
@@ -1667,6 +2062,123 @@ std::vector<AnalyticPeakResultT<T>> compute_cascade_analytic(
                 };
 
                 in_state(b);
+
+                // A rejected branch, by its pairwise model: a member or 511 with another or with a vacancy
+                //  line one pair at a time, and two vacancy lines a shell pair at a time - every vacancy of the
+                //  branch has the same lines, so a pair's joint is their factors times its two sources'
+                //  coefficient (PreparedBranch::fallback_vv).  No triples: the links give no triple joint.  Each
+                //  such pair is approximate (cascade_invalid_branch_can_feed_peak above sees member pairs only).
+                if (!pb.dag.valid) {
+                    const double lo = pk.energy_keV - win, hi = pk.energy_keV + win;
+                    auto add_pair = [&](const Occ& x, const Occ& y) {
+                        if (is_peak_line(y)) return;
+                        const double J = detail::fallback_pair_joint(pb, x, y);
+                        if (J <= 0.0) return;
+                        if (dc.branch_weight * J > 1e-9) res.summing_model_complete = false;
+                        const double g = (x.is_annih || y.is_annih) ? 1.0
+                            : pair_angular_g(b, x.member, x.energy, true, y.member, y.energy, true);
+                        const T w = dc.branch_weight * J * eff.fep(x.energy) * eff.fep(y.energy) * g
+                                    * pair_coincident_survival(b, x, y);
+                        gain += w;
+                        if (e_num) {
+                            const double ws = detail::scalar_part(w);
+                            *e_num += ws * (x.energy + y.energy);
+                            *e_den += ws;
+                        }
+                    };
+                    const std::vector<int>& onv = pb.fallback_ord_nv;
+                    const std::vector<int>& ov = pb.fallback_ord_v;
+                    const std::vector<double>& env = pb.fallback_es_nv;
+                    const std::vector<double>& ev = pb.fallback_es_v;
+                    for (std::size_t i = 0; i < onv.size(); ++i) {
+                        const Occ& x = occ[static_cast<std::size_t>(onv[i])];
+                        if (is_peak_line(x)) continue;
+                        const auto later = env.begin() + static_cast<std::ptrdiff_t>(i) + 1;
+                        for (auto it = std::lower_bound(later, env.end(), lo - x.energy);
+                             (it != env.end()) && (*it <= hi - x.energy); ++it)
+                            add_pair(x, occ[static_cast<std::size_t>(onv[static_cast<std::size_t>(it - env.begin())])]);
+                        for (auto it = std::lower_bound(ev.begin(), ev.end(), lo - x.energy);
+                             (it != ev.end()) && (*it <= hi - x.energy); ++it)
+                            add_pair(x, occ[static_cast<std::size_t>(ov[static_cast<std::size_t>(it - ev.begin())])]);
+                    }
+
+                    if (pb.fallback_vv_pairs.empty()) continue;
+                    // S[a][c]: the window's line pairs of shells a and c, by weight and efficiency.
+                    auto is_peak_energy = [&](const double e) {
+                        for (const auto& comp : comps)
+                            if (std::abs(e - comp.energy) <= options.match_tol_keV) return true;
+                        return false;
+                    };
+                    T S[4][4];
+                    double W[4][4] = {}, S0[4][4] = {}, SE[4][4] = {};
+                    bool any = false;
+                    for (int a = 0; a < 4; ++a)
+                        for (int c = 0; c < 4; ++c) {
+                            S[a][c] = T(0.0);
+                            for (const detail::XrayLine& li : detail::fallback_shell_lines(pb, a))
+                                for (const detail::XrayLine& lj : detail::fallback_shell_lines(pb, c)) {
+                                    const double sum = li.energy + lj.energy;
+                                    if (sum < lo || sum > hi || is_peak_energy(li.energy) || is_peak_energy(lj.energy))
+                                        continue;
+                                    const T f = li.weight * lj.weight * eff.fep(li.energy) * eff.fep(lj.energy);
+                                    S[a][c] += f;
+                                    W[a][c] += li.weight * lj.weight;
+                                    any = true;
+                                    if (e_num) {
+                                        S0[a][c] += detail::scalar_part(f);
+                                        SE[a][c] += detail::scalar_part(f) * sum;
+                                    }
+                                }
+                        }
+                    if (!any) continue;
+                    // The source pairs' coefficients times their coincident survivals (once per call).
+                    detail::BranchEval<T>& be = bev[b];
+                    if (!be.fvv_done) {
+                        const std::size_t first_miss = window_miss.size();
+                        for (int a = 0; a < 4; ++a)
+                            for (int c = 0; c < 4; ++c) be.fvv[a][c] = T(0.0);
+                        using FallbackVacancy = detail::PreparedBranch::FallbackVacancy;
+                        auto vac = [&pb](const int s) -> const FallbackVacancy& {
+                            return pb.fallback_vac[static_cast<std::size_t>(s)];
+                        };
+                        auto rep = [&](const int s) {  // a line of source s, for its survival memo key
+                            return Occ{-1, 0.0, 0.0, pb.fallback_vac_src + s, vac(s).is_ec, false, false, -1, -1, s};
+                        };
+                        for (const detail::PreparedBranch::FallbackVacancyPair& q : pb.fallback_vv_pairs) {
+                            const T cs = q.c * pair_coincident_survival(b, rep(q.sx), rep(q.sy));
+                            const FallbackVacancy& vx = vac(q.sx);
+                            const FallbackVacancy& vy = vac(q.sy);
+                            for (int a = 0; a < 4; ++a)
+                                for (int c = 0; c < 4; ++c) {
+                                    using detail::fallback_shell_prob;
+                                    be.fvv[a][c] += cs * (fallback_shell_prob(vx, a) * fallback_shell_prob(vy, c)
+                                                          + fallback_shell_prob(vy, a) * fallback_shell_prob(vx, c));
+                                }
+                        }
+                        be.fvv_miss.assign(window_miss.begin() + static_cast<std::ptrdiff_t>(first_miss),
+                                           window_miss.end());
+                        be.fvv_done = true;
+                    } else {
+                        append_misses(window_miss, be.fvv_miss);
+                    }
+                    T vv(0.0);
+                    double joint = 0.0;
+                    for (int a = 0; a < 4; ++a)
+                        for (int c = 0; c < 4; ++c) {
+                            vv += be.fvv[a][c] * S[a][c];
+                            joint += pb.fallback_vv[a][c] * W[a][c];
+                        }
+                    gain += 0.5 * dc.branch_weight * vv;  // ordered source pairs: each line pair twice
+                    if (0.5 * dc.branch_weight * joint > 1e-9) res.summing_model_complete = false;
+                    if (e_num)
+                        for (int a = 0; a < 4; ++a)
+                            for (int c = 0; c < 4; ++c) {
+                                const double q = 0.5 * dc.branch_weight * detail::scalar_part(be.fvv[a][c]);
+                                *e_num += q * SE[a][c];
+                                *e_den += q * S0[a][c];
+                            }
+                    continue;
+                }
 
                 // Pairs. Occurrences are sorted by energy; for each x, the partners are
                 // those after x whose energy lies in [peak-win - E_x, peak+win - E_x],
@@ -1855,6 +2367,40 @@ inline std::vector<double> coincidence_sum_energies(
         const std::vector<int>& ord = pb.ord;
         const std::vector<double>& es = pb.es;
         const std::size_t nocc = ord.size();
+        if (!pb.dag.valid) {
+            // As compute_cascade_analytic sums a rejected branch's pairs in: a member or 511 with another or
+            //  with a vacancy line, if the pairwise model joins them (not e.g. a gamma pair neither links),
+            //  and the line pairs of two shells any two of its vacancies can give together.
+            const std::vector<double>& env = pb.fallback_es_nv;
+            const std::vector<double>& ev = pb.fallback_es_v;
+            for (std::size_t i = 0; i < env.size(); ++i) {
+                const detail::Occ& x = occ[static_cast<std::size_t>(pb.fallback_ord_nv[i])];
+                const auto later = env.begin() + static_cast<std::ptrdiff_t>(i) + 1;
+                for (auto it = std::lower_bound(later, env.end(), lo_keV - x.energy);
+                     (it != env.end()) && (*it <= hi_keV - x.energy); ++it)
+                    if (detail::fallback_pair_joint(pb, x, occ[static_cast<std::size_t>(
+                            pb.fallback_ord_nv[static_cast<std::size_t>(it - env.begin())])]) > 0.0)
+                        sums.push_back(x.energy + *it);
+                for (auto it = std::lower_bound(ev.begin(), ev.end(), lo_keV - x.energy);
+                     (it != ev.end()) && (*it <= hi_keV - x.energy); ++it)
+                    if (detail::fallback_pair_joint(pb, x, occ[static_cast<std::size_t>(
+                            pb.fallback_ord_v[static_cast<std::size_t>(it - ev.begin())])]) > 0.0)
+                        sums.push_back(x.energy + *it);
+            }
+            for (int sa = 0; sa < 4; ++sa)
+                for (int sb = sa; sb < 4; ++sb) {
+                    if (!(pb.fallback_vv[sa][sb] > 0.0)) continue;
+                    const std::vector<detail::XrayLine>& la = detail::fallback_shell_lines(pb, sa);
+                    const std::vector<detail::XrayLine>& lb = detail::fallback_shell_lines(pb, sb);
+                    for (std::size_t i = 0; i < la.size(); ++i)
+                        for (std::size_t j = (sa == sb) ? i : 0; j < lb.size(); ++j) {
+                            const double sum = la[i].energy + lb[j].energy;
+                            if ((sum >= lo_keV) && (sum <= hi_keV) && (la[i].weight * lb[j].weight > 0.0))
+                                sums.push_back(sum);
+                        }
+                }
+            continue;
+        }
         for (std::size_t ia = 0; ia < nocc; ++ia) {
             const detail::Occ& x = occ[static_cast<std::size_t>(ord[ia])];
             if (2.0 * es[ia] > hi_keV) break;  // sorted: every later pair is above

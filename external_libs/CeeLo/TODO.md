@@ -842,8 +842,9 @@ Found by review on 2026-11-03 and measured there with direct Monte Carlo; not ye
   10,355 linked pairs whose implied joint exceeds `min(P(a),P(b))`; 3,172 of 131,851 pairs
   whose two directional reconstructions disagree by >1%). FullRealization projects them onto
   a deterministic one-parent Bayesian forest (every pair joint Fréchet-bounded, every
-  marginal preserved), so incompatible links go unused; Conditional and analytic do not
-  invent gamma-gamma sum-fed joints for rejected branches. All three set per-peak
+  marginal preserved), so incompatible links go unused; analytic takes each pair's joint as the
+  smaller of its two directional reconstructions (`detail::fallback_pair_joint`), and
+  Conditional does not enumerate rejected branches' sum-fed pairs. All three set per-peak
   `summing_model_complete=false` when an invalid primary or a possible invalid-branch photon
   pair affects the peak.
 - **Implementation:** recover authoritative level topology or a consistent multivariate
@@ -862,11 +863,57 @@ Found by review on 2026-11-03 and measured there with direct Monte Carlo; not ye
   1.054, rejected before the 1.20 ceiling) was over-corrected 12% at 0.2 cm from an HPGe; with
   the fix its fallback factors are within 0.5% of the accepted scheme's, which fits the
   certificate to 1.5%. For richer schemes the pairwise product still treats a line's mutually
-  exclusive partners as independent (Re-182, Ir-190 at contact: 10-25% too little summing-out)
-  and has no crossover summing-in.
+  exclusive partners as independent (Re-182, Ir-190 at contact: 10-25% too little summing-out).
+- **Done (summing-in, 511, x-rays; 2026-12-14):** analytic and the pair table
+  (`coincidence_sum_pairs`, so InterSpec's fits and sum peaks) sum a rejected branch's linked
+  pairs in - gammas, 511s, and the lines of its capture and conversion vacancies - with
+  joint `min(P(a)P(b|a), P(b)P(a|b))`, and their coincident survival from the smaller of each
+  partner's conditionals; triples are not enumerated. Before, a rejected branch had no
+  summing-in at all (not even Co-60's 2505 keV sum, when forced onto the fallback). A rejected
+  gamma's summing-out (analytic and program) now also takes the decay's capture-or-positron
+  alternative (one factor: a weak-law branch's 511 pair had been dropped, so a rejected β+
+  branch such as Na-22 got none) and the conversion x-rays of the gammas it is linked with:
+  `P(vacancy of g | c) = P(g|c) P(vacancy)/I(g)` (a transition's gamma-or-conversion outcome is
+  its own), capped by the two transitions alone - g's occurs once at most, and with c's no more
+  often than `P(T_g)/P(T_c)` (`fallback_trans_prob`), so a gamma and its x-rays condition alike
+  (`t28`; capping by the gamma's or the one vacancy's probability instead let inconsistent links
+  give them a partner's probability up to 0.75 apart, Yb-169) - exact where the level scheme is
+  (`t25`), where Conditional's gating `(1 - P(g|c)) P(shell | g not emitted)` is not, and blew
+  up on weak links to strong gammas (Ho-158 1138 keV c_out 0.75 -> 0.15). A vacancy's x-ray
+  lines (`fallback_vacancy_cout`, and the program) take the same conditionals and alternative,
+  but a capture's line neither (`t27`, with and without a weak law); they had taken linked
+  conversions at their marginal, and the capture and positron as independent (scan total
+  efficiency ~0.27 at 100 keV: Pa-234's U K x-rays 0.659 -> 0.623, Pa-233's and Np-237's ~1%
+  lower, Tl-201's unchanged). Pairs of two vacancy lines are summed a shell pair at a time
+  (every vacancy has the branch's lines;
+  `PreparedBranch::fallback_vv`), which keeps the cost near HEAD's (Np-237 26 ms vs 12 ms per
+  call; a database scan ~1.5x HEAD's) and the pair table at one entry per line pair. Checked
+  against FullRealization and Conditional on a synthetic rejected β+/EC cascade with no
+  conversions (`test_cascade_summing`, |z| < 1.5).
 - **Still open:** FullRealization's forest still emits an unlinked member independently at its
   marginal (a one-parent forest cannot represent exclusivity), so it sums unlinked pairs that
-  the other estimators no longer do.
+  the other estimators no longer do. Conditional's sum channels (`cascade_sum_pair_channels`)
+  still skip rejected branches, so FullRealization is the reference for their summing-in.
+  Conditional and FullRealization still gate a conversion by `1 - P(g|c)`, so disagree with
+  analytic where conversions matter (`t25` is the exact reference meanwhile). A pair's
+  coincident survival takes each partner's smaller conditional, right for exclusivity but too
+  little for a partner above or below the pair in a cascade (t21's scheme as a level scheme at
+  total efficiency 0.25: c_in 6% high, sum peaks 9-12% high). A cascade being Markov, a photon e
+  above both of x and y goes with the pair as with the upper one, below both as with the lower,
+  and between at `P(e|x) P(y|e) / P(y|x)` - all from the links, exact for a consistent scheme.
+  The order could come from the gammas' level indices (SandiaDecay's `from_level`/`to_level`,
+  kept on most rejected gammas: Pa-234 337 of 367, Np-237 68 of 75), else the links' direction
+  (a `<c>` list holds the gammas that follow: Pa-233 has levels on 45 of 231, lists on 203); a
+  test like `t25` with total efficiency > 0 would check it. A gamma and its own conversion are
+  separate product factors though alternatives (~1.5% at total efficiency 0.25-0.3). Host-built
+  cascades only (the adapter makes none of these): a `k_vacancies` capture source
+  (`gamma_member` -1) is taken as a non-capture vacancy, so not as the positron's alternative; a
+  weak-law branch with two 511 members would count each as the decay's whole positron; and flat
+  x-ray members alongside a daughter Z with vacancies would sum their x-rays twice (the adapter
+  sets Z = 0 in flat mode). InterSpec's `RelActCalcAuto.h` (`LineFactor::from_level_scheme`)
+  says Pa-234's pairwise factors give about the measured change with distance; they have since
+  dropped at close geometry (scan: 131.3 keV 0.713 -> 0.538, 946 keV 0.854 -> 0.739, U K x-rays
+  0.659 -> 0.623) - recheck against those measurements.
 - **Shows up:** any peak marked `summing_model_complete=false`, especially U-235, Pu-241.
 
 ### Infeasible ICC/intensity pairs can cost branches their level scheme
@@ -914,9 +961,9 @@ Found by review on 2026-11-03 and measured there with direct Monte Carlo; not ye
 `[low]`
 - **Effect:** a sum peak fed by three-photon sums is under-predicted: order eps^3, so
   nothing by a few cm, and at contact 0.4% of a two-photon peak for U-235 but up to 21% for
-  Eu-152 (`test_RelActCalcCascade`'s `sum_peaks_match_engine` prints it). The pairs of a
-  branch without an accepted level scheme are not listed at all, and nothing says so (the
-  engine has `cascade_invalid_branch_can_feed_peak` -> `summing_model_complete`).
+  Eu-152 (`test_RelActCalcCascade`'s `sum_peaks_match_engine` prints it). A branch without an
+  accepted level scheme lists its pairwise-model pairs, approximate, and nothing says so (the
+  engine marks such windows `summing_model_complete = false`).
 - **Fix:** export the engine's `sum_three` occurrences the same way; return, per range, a
   flag that a rejected branch can feed it.
 

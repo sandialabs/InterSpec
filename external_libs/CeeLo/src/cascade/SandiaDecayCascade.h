@@ -103,8 +103,8 @@ struct CascadeOptions {
     /// certificate, against 12% over).  Such schemes record their raw sum in
     /// LevelScheme::raw_feed_sum for the host to warn about.  The 1.20 default sits in the widest gap
     /// of the database's main-branch sums (1.186 -> 1.295, Yb-169); no scheme up to there sums out
-    /// less than its pairwise links imply (an over-scaled or miswired level would), and each adds the
-    /// crossover summing-in the fallback lacks.  Set 1.05 to reject them, as before.
+    /// less than its pairwise links imply (an over-scaled or miswired level would), and each knows which
+    /// of its gammas exclude each other, which the links do not say.  Set 1.05 to reject them, as before.
     double max_branch_feed = 1.20;
     /// Drop members whose per-branch intensity is below this.
     double min_intensity = 0.0;

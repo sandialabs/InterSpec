@@ -13422,7 +13422,8 @@ struct RelActAutoCostFcn
               solution.m_warnings.push_back( "Cascade summing correction: some lines of " + RelActCalcAuto::to_name( source )
                     + " come from a decay with no usable level scheme (its decay data could not be assembled into"
                     " a consistent one), so they use only the pairwise gamma coincidences listed with the decay"
-                    " data; this misses crossover summing-in and can misjudge summing-out close to the detector." );
+                    " data; these do not say which gammas exclude each other, so their summing-out, summing-in and"
+                    " sum peaks are less certain than usual, especially close to the detector." );
 
             for( size_t peak_index = 0; peak_index < sum_source.sum_peaks.size(); ++peak_index )
             {

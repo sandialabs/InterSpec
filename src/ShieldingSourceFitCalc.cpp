@@ -3232,7 +3232,8 @@ static void check_for_fit_warnings( ShieldingSourceFitCalc::ModelFitResults &res
   //  they are fed by more than the usual few percent (an intensity or conversion coefficient is off) has
   //  its level scheme kept, rescaled to balance, up to ceelo::cascade_adapter::CascadeOptions::max_branch_feed.
   //  Past that, or when the decay data can not be assembled into a consistent level scheme at all, CeeLo
-  //  uses only the pairwise coincidences tabulated with the decay data, which miss crossover summing-in.
+  //  uses only the pairwise coincidences tabulated with the decay data, which do not say which gammas exclude
+  //  each other.
   //  Either is less certain than usual - worth saying, per line, once a nuclide's summing reaches 1% on
   //  some peak.
   if( chi2Fcn.cascadeCalc() && chi2Fcn.options().correct_for_cascade_summing && results.peak_calc_details )
@@ -3323,8 +3324,9 @@ static void check_for_fit_warnings( ShieldingSourceFitCalc::ModelFitResults &res
       if( !pairwise.empty() )
         results.warnings.push_back( "Cascade summing for " + nuc->symbol + " (" + peak_list( pairwise )
           + ") could not use a decay level scheme, since its decay data could not be assembled into a"
-          " consistent one, so it uses only the pairwise gamma coincidences listed with the decay data; this"
-          " misses crossover summing-in and can misjudge summing-out close to the detector." );
+          " consistent one, so it uses only the pairwise gamma coincidences listed with the decay data; these"
+          " do not say which gammas exclude each other, so its summing-out, summing-in and sum peaks are less"
+          " certain than usual, especially close to the detector." );
     }//for( each nuclide )
   }//if( cascade summing correction )
 

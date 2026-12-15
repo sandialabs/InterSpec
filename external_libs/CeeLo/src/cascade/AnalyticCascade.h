@@ -217,10 +217,11 @@ struct AnalyticPeakResultT {
     /// (has()==false). Non-empty => an incomplete provider, treat as an error.
     std::vector<double> unmatched_energies;
     /// True only when every branch material to this peak has an accepted level
-    /// graph.  False means the numeric result is retained for compatibility but
-    /// is incomplete: an invalid primary uses the legacy pairwise summing-out
-    /// approximation, or a plausible invalid-branch photon pair is omitted from
-    /// analytic summing-in.  Use FullRealization for a numeric cross-check, while
+    /// graph.  False means part of the result comes from the pairwise model of
+    /// a branch without one (its coincidence links; see fallback_pair_joint):
+    /// an invalid primary's summing-out, or summing-in from an invalid-branch
+    /// photon pair.  The links do not say which gammas exclude each other, so
+    /// this is approximate.  Use FullRealization for a numeric cross-check, while
     /// noting its invalid-branch sampler is itself only an approximate model.
     bool summing_model_complete = true;
     /// With AnalyticCascadeOptions::report_pure_sums, for a window holding no
@@ -274,6 +275,7 @@ struct Occ {
     bool is_annih;
     int member;     // gamma/annih member index (for angular links); else -1
     int residual = -1;  // categorical unmatched transition, else -1
+    int fvac = -1;      // a rejected branch's vacancy x-ray line: its PreparedBranch::fallback_vac source, else -1
 };
 
 /// Everything about one decay branch that compute_cascade_analytic needs and
@@ -291,10 +293,10 @@ struct PreparedBranch {
     std::vector<int> ord;                ///< `occ` indices sorted by energy
     std::vector<double> es;              ///< `occ` energies, in `ord` order
 
-    /// A rejected branch's (no valid level scheme) atomic-vacancy sources, whose x-ray lines are not
-    /// in `occ`: the capture, each conversion group, and any host-built k_vacancies.  Per firing of
-    /// the branch: the K and L1-L3 vacancy probabilities, and the gamma member whose transition
-    /// converts (-1 for a capture or an E0).  Empty for a valid branch.
+    /// A rejected branch's (no valid level scheme) atomic-vacancy sources: the capture, each conversion
+    /// group, and any host-built k_vacancies.  Per firing of the branch: the K and L1-L3 vacancy
+    /// probabilities, and the gamma member whose transition converts (-1 for a capture or an E0).  Their
+    /// lines are window primaries, and summing-in occurrences (Occ::fvac).  Empty for a valid branch.
     struct FallbackVacancy {
         double pK = 0.0;
         double pL[3] = {0.0, 0.0, 0.0};
@@ -302,6 +304,42 @@ struct PreparedBranch {
         bool is_ec = false;
     };
     std::vector<FallbackVacancy> fallback_vac;
+    /// A rejected branch with a weak-outcome law: its capture's index in fallback_vac (-1 if none), and
+    /// P(positron) per firing (0 without a 511 member).  The two are alternatives, so are taken together
+    /// (see fallback_vacancy_given).
+    int fallback_capture = -1;
+    double fallback_positron = 0.0;
+    /// A rejected branch's coincidence links, resolved once: per member, every member it is linked with
+    /// (either way), sorted by index, with cascade_linked_partner_prob(member, partner).  Unlisted
+    /// partners are 0 for a gamma pair, else at their marginal (detail::fallback_link).
+    std::vector<std::vector<std::pair<int, double>>> fallback_links;
+    /// Per member, the fallback_vac sources that convert its transition, if it is a gamma.
+    std::vector<std::vector<int>> fallback_vac_of;
+    /// Per gamma member, P(its transition) per firing as far as the data give: its intensity plus its
+    /// vacancies' (fallback_vac_of); 0 for other members.
+    std::vector<double> fallback_trans_prob;
+    /// The members (not gammas or 511s) and non-capture vacancy sources (not of a gamma) that a gamma
+    /// leaves at their marginal - with the linked gammas and their vacancies, all that can accompany one.
+    std::vector<int> fallback_free_members, fallback_free_vacs;
+    /// Occ::src of fallback_vac[0]; source s's is this plus s.
+    int fallback_vac_src = 0;
+    /// A rejected branch's `ord` split: its members' and 511s' occurrences, and its vacancy lines', each
+    /// in energy order, with their energies.  Summing-in takes the first with each other and with the
+    /// second one pair at a time, but two vacancy lines a shell pair at a time (fallback_vv).
+    std::vector<int> fallback_ord_nv, fallback_ord_v;
+    std::vector<double> fallback_es_nv, fallback_es_v;
+    /// Two vacancy sources that can coincide (sx < sy), and the smaller of P(sy | sx) / P(sy) and
+    /// P(sx | sy) / P(sx) (fallback_vacancy_given): each line pair's joint is the two lines' factors times it.
+    struct FallbackVacancyPair {
+        int sx = -1;
+        int sy = -1;
+        double c = 0.0;
+    };
+    std::vector<FallbackVacancyPair> fallback_vv_pairs;
+    /// Sum over ordered source pairs of c p_a(sx) p_b(sy), shells a, b = K, L1, L2, L3 (symmetric): every
+    /// vacancy has the branch's lines, so a pair of lines' joint is their weights times this - half of it
+    /// for a line with itself (two vacancies).
+    double fallback_vv[4][4] = {};
 
     explicit PreparedBranch(const DecayCascade& c);
 };
