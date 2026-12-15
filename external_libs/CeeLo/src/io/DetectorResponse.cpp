@@ -196,6 +196,7 @@ const char* child_value(const XmlNode* node, const char* name) {
 const char* to_string(ResponseFlag f) {
     switch (f) {
         case ResponseFlag::Ok:                 return "ok";
+        case ResponseFlag::GroundingExtrapolated: return "grounding_extrapolated";
         case ResponseFlag::OutOfRangeClamped:  return "out_of_range_clamped";
         case ResponseFlag::NearFieldUnmodeled: return "near_field_unmodeled";
         case ResponseFlag::Shadowed:           return "shadowed";
@@ -1340,7 +1341,7 @@ void DetectorResponse::fep_budget(double energy_keV, EvalCommon& ec,
     if (!grounding.empty()) {
         bool k_clamped = false;
         ln_k = grounding.eval_ln_k(energy_keV, k_clamped);
-        if (k_clamped) raise_flag(ec.flag, ResponseFlag::OutOfRangeClamped);
+        if (k_clamped) raise_flag(ec.flag, ResponseFlag::GroundingExtrapolated);
         b.var_ln_k = grounding.var_ln_k(energy_keV);
         const SigmaTransferModel::Components c = grounding.transfer.components(
             ec.a_cm > 0.0 ? ec.d_near_cm / ec.a_cm : 1e6, ec.cos_theta, energy_keV);
@@ -1434,7 +1435,7 @@ EffResult DetectorResponse::total_prefactor(
             if (!grounding.empty()) {
                 bool k_clamped = false;
                 ln_k = grounding.eval_ln_k(energy_keV, k_clamped);
-                if (k_clamped) raise_flag(ec.flag, ResponseFlag::OutOfRangeClamped);
+                if (k_clamped) raise_flag(ec.flag, ResponseFlag::GroundingExtrapolated);
             }
             value = std::exp(ln_eta + ln_k);
             node_sig = tot_eff.eta_tot.node_frac_sigma(energy_keV, ec.cos_theta,
@@ -1508,7 +1509,7 @@ EffResult DetectorResponse::eps_total_impl(
             if (!grounding.empty()) {
                 bool k_clamped = false;
                 ln_k = grounding.eval_ln_k(energy_keV, k_clamped);
-                if (k_clamped) raise_flag(ec.flag, ResponseFlag::OutOfRangeClamped);
+                if (k_clamped) raise_flag(ec.flag, ResponseFlag::GroundingExtrapolated);
             }
             value = std::exp(ln_eta + ln_k) *
                     kernel_K(energy_keV, q, MuChoice::Total, t_src);

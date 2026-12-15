@@ -85,9 +85,12 @@ namespace ceelo {
 
 /// Provenance flag returned with every efficiency query (spec sec 4.5).
 /// Priority order when several apply: NeedsMc > Shadowed >
-/// NearFieldUnmodeled > OutOfRangeClamped > Ok.
+/// NearFieldUnmodeled > OutOfRangeClamped > GroundingExtrapolated > Ok.
 enum class ResponseFlag : uint8_t {
     Ok = 0,               ///< inside validated ranges
+    GroundingExtrapolated,///< E inside the modeled range, but outside the energies the
+                          ///< measured points constrain k(E) over: the modeled shape is
+                          ///< used with k held at its nearest knot
     OutOfRangeClamped,    ///< E or theta outside node range; value clamped
     NearFieldUnmodeled,   ///< d below measured breakpoint, no near model
                           ///< (far-field profile queried close in)

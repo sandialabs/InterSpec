@@ -331,6 +331,42 @@ BOOST_AUTO_TEST_CASE(flag_out_of_range_clamped) {
     BOOST_CHECK(ok.flag == ResponseFlag::Ok);
 }
 
+// Past the measured points but inside the modeled range, the response is the modeled shape with
+// k(E) held at its edge knot - flagged GroundingExtrapolated, not OutOfRangeClamped.  Past the
+// modeled range, the (more severe) clamp flag still wins.
+BOOST_AUTO_TEST_CASE(flag_grounding_extrapolated) {
+    auto plain = make_synthetic_nai();
+    auto grounded = make_synthetic_nai();
+    // Different ratios per point, so holding k at its top knot differs from extrapolating it.
+    std::vector<GroundingPoint> pts;
+    for (const std::pair<double, double> e_ratio : {std::make_pair(60.0, 1.0),
+                                                   std::make_pair(400.0, 1.1),
+                                                   std::make_pair(1000.0, 1.25)}) {
+        const double e = e_ratio.first;
+        GroundingPoint p;
+        p.energy_keV = e;
+        p.distance_cm = 25.0;
+        p.cos_theta = 1.0;
+        p.measured_eff = e_ratio.second * plain->eps_fep(e, 0.0, 0.0, 25.0).value;
+        p.frac_stat_sigma = 0.01;
+        p.source_key = "src";
+        pts.push_back(p);
+    }
+    ResponseGenerator::ground_to_points(*grounded, pts, /*curve_derived=*/false);
+    BOOST_REQUIRE(!grounded->grounding.empty());
+
+    BOOST_CHECK(grounded->eps_fep(662.0, 0.0, 0.0, 25.0).flag == ResponseFlag::Ok);
+
+    const EffResult past = grounded->eps_fep(2000.0, 0.0, 0.0, 25.0);
+    BOOST_CHECK(past.flag == ResponseFlag::GroundingExtrapolated);
+    // The modeled shape, times k at the top knot.
+    bool clamped = false;
+    const double k_top = std::exp(grounded->grounding.eval_ln_k(1000.0, clamped));
+    BOOST_CHECK_CLOSE(past.value, k_top * plain->eps_fep(2000.0, 0.0, 0.0, 25.0).value, 1e-6);
+
+    BOOST_CHECK(grounded->eps_fep(8000.0, 0.0, 0.0, 25.0).flag == ResponseFlag::OutOfRangeClamped);
+}
+
 BOOST_AUTO_TEST_CASE(flag_near_field_unmodeled_for_farfield_profile) {
     auto r = make_synthetic_nai();
     // Far-field profile: no near model, validity floor at 2a.
@@ -379,9 +415,9 @@ BOOST_AUTO_TEST_CASE(grounding_k_and_covariance) {
     BOOST_CHECK_CLOSE(r->grounding.cov_ln_k(60.0, 400.0),
                       r->grounding.cov_ln_k(400.0, 60.0), 1e-9);
 
-    // Outside the calibrated range: clamped + flagged.
+    // Outside the calibrated range (but inside the modeled one): k held + flagged.
     const EffResult outside = r->eps_fep(2900.0, 0.0, 0.0, 50.0);
-    BOOST_CHECK(outside.flag == ResponseFlag::OutOfRangeClamped);
+    BOOST_CHECK(outside.flag == ResponseFlag::GroundingExtrapolated);
 
     // Multi-energy covariance: PSD-ish sanity + near-energy correlation.
     const std::vector<double> Es{121.8, 344.3, 661.7, 1408.0};

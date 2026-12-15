@@ -3039,6 +3039,13 @@ static void check_for_fit_warnings( ShieldingSourceFitCalc::ModelFitResults &res
         case EffFlag::Ok:
           break;
 
+        case EffFlag::GroundingExtrapolated:
+          results.warnings.push_back( "The peaks at " + flag_list.second + " keV are outside the"
+            " energy range of the detector response's measured efficiency points; their"
+            " efficiencies follow the response's modeled shape, with its correction to the"
+            " measurements held at its value at the nearest measured energy." );
+          break;
+
         case EffFlag::OutOfRangeClamped:
           // CeeLo raises this flag for an energy OR an angle outside its nodes.
           results.warnings.push_back( "The peaks at " + flag_list.second + " keV are outside the"
