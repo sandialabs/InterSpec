@@ -311,6 +311,7 @@
   <message id="dgi-err-bore-invalid">The bore diameter and depth are not valid distances.</message>
   <message id="dgi-err-bore-round">A rounded bore tip needs the bore to be at least as deep as its radius.</message>
   <message id="dgi-err-bore-fillet">The bore ends inside the rounded front edge, where the crystal is narrower than the bore - reduce the bore diameter, the bore depth, or the fillet radius.</message>
+  <message id="dgi-err-aperture-plate">An aperture (pinhole) collimator plate is malformed, or is not wholly in front of the detector housing.</message>
   <message id="dgi-err-bore-dead">The bore is wider than the active crystal - reduce the bore diameter or the side dead layer.</message>
   <message id="dgi-err-dims">Please give the crystal dimensions.</message>
   <message id="dgi-err-dead-thick">The dead layer leaves no active crystal (the side layer must be less than half the diameter, or half the smaller of width and height) - reduce it.</message>

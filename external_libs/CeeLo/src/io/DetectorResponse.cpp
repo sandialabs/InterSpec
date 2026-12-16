@@ -1248,9 +1248,12 @@ DetectorResponse::EvalCommon DetectorResponse::common_eval(
     //   - with side & back nodes: within ~5-8% above s 0.3, but 20-70% off below it, beside the
     //     crystal as well as behind it (the nodes' scatter-dominated values interpolate badly
     //     between them) - so gated everywhere past the face plane.
+    //  An aperture plate is a collimator wall for this purpose: what it blocks, its scatter refills.
+    const bool collimated = descriptor.collimator.has_value()
+                            || !descriptor.aperture_plates.empty();
     const bool shadow_gate = (ec.cos_theta >= 0.0)
-        ? descriptor.collimator.has_value()
-        : (!behind_uncovered || behind_back_plane || descriptor.collimator.has_value());
+        ? collimated
+        : (!behind_uncovered || behind_back_plane || collimated);
     if (shadow_gate && q.omega_frac_active > 0.0) {
         const double s = kernel_transmitted(energy_keV, q) / q.omega_frac_active;
         if (s < model_sigma::shadow_refuse_s) {
@@ -1765,6 +1768,16 @@ void write_detector_node(XmlDoc& doc, XmlNode* parent,
         append_attrib(doc, c, "zStart", fmt_double(descriptor.collimator->z_start_cm));
         append_attrib(doc, c, "zEnd", fmt_double(descriptor.collimator->z_end_cm));
     }
+    // Written only when present, so a descriptor without plates serializes (and hashes)
+    // exactly as before the feature existed.
+    for (const AperturePlateSpec& p : descriptor.aperture_plates) {
+        XmlNode* a = append_node(doc, d, "AperturePlate");
+        append_attrib(doc, a, "material", std::to_string(p.material_index));
+        append_attrib(doc, a, "holeRadius", fmt_double(p.hole_radius_cm));
+        append_attrib(doc, a, "outerRadius", fmt_double(p.outer_radius_cm));
+        append_attrib(doc, a, "zStart", fmt_double(p.z_start_cm));
+        append_attrib(doc, a, "zEnd", fmt_double(p.z_end_cm));
+    }
     XmlNode* mats = append_node(doc, d, "Materials");
     for (size_t i = 0; i < descriptor.materials.size(); ++i) {
         const MaterialSpec& m = descriptor.materials[i];
@@ -1831,6 +1844,16 @@ GeometryDescriptor read_detector_node(const XmlNode* d) {
         cs.z_start_cm = attrib_double(c, "zStart", 0.0);
         cs.z_end_cm = attrib_double(c, "zEnd", 0.0);
         gd.collimator = cs;
+    }
+    for (const XmlNode* a = d->first_node("AperturePlate"); a;
+         a = a->next_sibling("AperturePlate")) {
+        AperturePlateSpec p;
+        p.material_index = static_cast<int>(attrib_double(a, "material", -1));
+        p.hole_radius_cm = attrib_double(a, "holeRadius", 0.0);
+        p.outer_radius_cm = attrib_double(a, "outerRadius", 0.0);
+        p.z_start_cm = attrib_double(a, "zStart", 0.0);
+        p.z_end_cm = attrib_double(a, "zEnd", 0.0);
+        gd.aperture_plates.push_back(p);
     }
     if (const XmlNode* mats = d->first_node("Materials")) {
         for (const XmlNode* mn = mats->first_node("Material"); mn;
@@ -1920,6 +1943,15 @@ void hash_detector(ContentHasher& h, const GeometryDescriptor& descriptor) {
         h.number(descriptor.collimator->side_thickness_cm);
         h.number(descriptor.collimator->z_start_cm);
         h.number(descriptor.collimator->z_end_cm);
+    }
+
+    for (const AperturePlateSpec& p : descriptor.aperture_plates) {
+        h.tag("AperturePlate");
+        h.integer(p.material_index);
+        h.number(p.hole_radius_cm);
+        h.number(p.outer_radius_cm);
+        h.number(p.z_start_cm);
+        h.number(p.z_end_cm);
     }
 
     h.integer(static_cast<int64_t>(descriptor.materials.size()));

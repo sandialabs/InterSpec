@@ -543,6 +543,7 @@ namespace
       case ceelo::GeometryProblem::BoreTipTooBlunt:       return "bore_tip_too_blunt";
       case ceelo::GeometryProblem::BoreOutsideFillet:     return "bore_outside_front_edge_radius";
       case ceelo::GeometryProblem::BoreInsideDeadLayer:   return "bore_inside_dead_layer";
+      case ceelo::GeometryProblem::AperturePlateInvalid:  return "aperture_plate_invalid";
     }//switch( problem )
 
     assert( 0 );

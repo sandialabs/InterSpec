@@ -674,6 +674,11 @@ public:
     void add_collimator(const Material* material, double side_thickness,
                         double z_start, double z_end);
 
+    /// Add a free-standing plate with a coaxial hole in front of the detector
+    /// (Geometry::add_aperture_plate).  Cylindrical crystals only.
+    void add_aperture_plate(const Material* material, double hole_radius,
+                            double outer_radius, double z_start, double z_end);
+
     // --- Source Configuration ---
 
     /// Configure a point source at the given position (detector frame, cm).
