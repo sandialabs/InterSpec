@@ -610,6 +610,11 @@ void set_rate_surface_anchor_geometry(DetectorRateSurfaceAnchor& anchor,
     if (geometry.shape != DetectorShape::Cylinder)
         throw std::invalid_argument(
             "the rate-surface anchor needs a cylindrical crystal");
+    // The anchor's shells cover the whole face uniformly; a plate with a hole does not, so
+    // it cannot be represented here - refuse rather than silently drop its attenuation.
+    if (!geometry.aperture_plates.empty())
+        throw std::invalid_argument(
+            "the rate-surface anchor cannot represent aperture plates");
     // build_geometry() runs problems() and gives the envelope exactly as the
     // detector campaign computes it.
     std::vector<std::unique_ptr<Material>> materials;

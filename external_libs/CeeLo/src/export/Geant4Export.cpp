@@ -351,6 +351,11 @@ void write_gdml(const Geometry& geom, const std::string& filename,
                 bool vacuum_world,
                 double min_world_half_xy_cm,
                 double min_world_half_z_cm) {
+    // Not exported yet; refusing beats writing a GDML that silently lacks the plate.
+    if (!geom.aperture_plates().empty()) {
+        throw std::runtime_error("write_gdml: aperture plates are not supported by the GDML export");
+    }
+
     std::ofstream out(filename);
     if (!out) {
         throw std::runtime_error("write_gdml: cannot open file: " + filename);

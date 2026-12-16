@@ -306,6 +306,7 @@ ceelo::GeometryDescriptor toDescriptor( const DetectorGeometryState &state )
         case ceelo::GeometryProblem::BoreTipTooBlunt:
         case ceelo::GeometryProblem::BoreOutsideFillet:
         case ceelo::GeometryProblem::BoreInsideDeadLayer:   field = Field::BoreDiameter; break;
+        case ceelo::GeometryProblem::AperturePlateInvalid:  field = Field::None; break;  //not editable here
       }//switch( problems.front() )
 
       StateError error( ceelo::to_string( problems.front() ), field, -1,

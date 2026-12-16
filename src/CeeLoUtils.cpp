@@ -1015,6 +1015,7 @@ const char *geometryProblemMsgId( const ceelo::GeometryProblem problem )
     case ceelo::GeometryProblem::BoreTipTooBlunt:       return "dgi-err-bore-round";
     case ceelo::GeometryProblem::BoreOutsideFillet:     return "dgi-err-bore-fillet";
     case ceelo::GeometryProblem::BoreInsideDeadLayer:   return "dgi-err-bore-dead";
+    case ceelo::GeometryProblem::AperturePlateInvalid:  return "dgi-err-aperture-plate";
   }//switch( problem )
 
   assert( 0 );  //a GeometryProblem was added without a message for it
@@ -1054,6 +1055,7 @@ void relaxGeometryFeatures( ceelo::GeometryDescriptor &gd,
       case ceelo::GeometryProblem::BoreTooWide:
       case ceelo::GeometryProblem::BoreTooDeep:
       case ceelo::GeometryProblem::BoreInsideDeadLayer:
+      case ceelo::GeometryProblem::AperturePlateInvalid:
         break;
     }//switch( problem )
   }//for( const ceelo::GeometryProblem problem : problems )

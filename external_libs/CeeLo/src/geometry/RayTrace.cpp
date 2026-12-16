@@ -129,6 +129,15 @@ void Geometry::add_collimator(const Material* material, double side_thickness,
     rebuild_safety_surfaces();
 }
 
+void Geometry::add_aperture_plate(const Material* material, double hole_radius,
+                                  double outer_radius, double z_start, double z_end) {
+    assert(shape_ == DetectorShape::Cylinder && "Aperture plates need a cylindrical crystal");
+    assert(hole_radius >= 0.0 && hole_radius < outer_radius);
+    assert(z_start < z_end);
+    aperture_plates_.push_back({material, hole_radius, outer_radius, z_start, z_end});
+    rebuild_safety_surfaces();
+}
+
 double Geometry::detector_radius() const {
     assert(shape_ == DetectorShape::Cylinder);
     return radius_;
@@ -167,6 +176,11 @@ double Geometry::outer_bounding_radius() const {
         r += att.side_thickness;
     }
 
+    // A free-standing plate may be wider than the stack behind it.
+    for (const auto& ap : aperture_plates_) {
+        r = std::max(r, ap.outer_radius);
+    }
+
     return r;
 }
 
@@ -193,6 +207,11 @@ std::pair<double, double> Geometry::outer_z_extent() const {
         z_max = std::max(z_max, att.z_end);
         shell_z_min = std::min(shell_z_min - att.front_thickness, att.z_start);
         shell_z_max = std::max(shell_z_max, att.z_end);
+    }
+
+    for (const auto& ap : aperture_plates_) {
+        z_min = std::min(z_min, ap.z_start);
+        z_max = std::max(z_max, ap.z_end);
     }
 
     return {std::min(z_min, shell_z_min), std::max(z_max, shell_z_max)};
@@ -557,6 +576,31 @@ void Geometry::trace_cylinder_geometry(
         have_prev_outer = true;
     }
 
+    // Aperture plates: the plate's outer cylinder minus its hole, the same
+    // subtraction as a side-only collimator tube above.  They lie in front of
+    // every shell (GeometryDescriptor::problems()), so they overlap nothing.
+    for (const auto& ap : aperture_plates_) {
+        const auto outer_hit = intersect_cylinder(origin, direction, ap.outer_radius,
+                                                  ap.z_start, ap.z_end);
+        if (!outer_hit || !outer_hit->valid())
+            continue;
+        const double t0_out = std::max(outer_hit->t_enter, 0.0);
+        const double t1_out = outer_hit->t_exit;
+        const auto hole_hit = (ap.hole_radius > 0.0)
+            ? intersect_cylinder(origin, direction, ap.hole_radius, ap.z_start, ap.z_end)
+            : std::optional<RayHit>{};
+        if (hole_hit && hole_hit->valid()) {
+            const double t0_in = std::max(hole_hit->t_enter, 0.0);
+            const double t1_in = hole_hit->t_exit;
+            if (t0_out < t0_in - 1e-12)
+                segments.push_back({t0_out, t0_in, ap.material, false});
+            if (t1_in < t1_out - 1e-12)
+                segments.push_back({t1_in, t1_out, ap.material, false});
+        } else {
+            segments.push_back({t0_out, t1_out, ap.material, false});
+        }
+    }
+
     // Sort segments by t_start
     std::sort(segments.begin(), segments.end(),
               [](const PathSegment& a, const PathSegment& b) {
@@ -752,6 +796,12 @@ void Geometry::rebuild_safety_surfaces() {
         cylinder(r);
         plane_z(inner_z_min);
         plane_z(inner_z_max);
+    }
+    for (const auto& ap : aperture_plates_) {
+        if (ap.hole_radius > 0.0) cylinder(ap.hole_radius);
+        cylinder(ap.outer_radius);
+        plane_z(ap.z_start);
+        plane_z(ap.z_end);
     }
     safety_ = std::move(s);
 }

@@ -1077,8 +1077,33 @@ BOOST_AUTO_TEST_CASE(failed_refinalize_leaves_response_usable) {
     BOOST_CHECK_CLOSE(before.value, after.value, 1e-9);
 }
 
+// An aperture plate (a pinhole collimator in front of the detector) round-trips through the
+// geometry XML and moves the content hash; without one the bytes are as before the feature.
+BOOST_AUTO_TEST_CASE(aperture_plate_xml_round_trip) {
+    GeometryDescriptor gd;
+    gd.set_dimensions(CylinderDims{3.46, 2.58});
+    gd.materials.push_back(MaterialSpec::from(make_HPGe()));
+    gd.materials.push_back(MaterialSpec::from(make_Aluminum()));
+    gd.materials.push_back(MaterialSpec::from(make_Lead()));
+    gd.crystal_material_index = 0;
+    gd.layers.push_back({1, 0.15, 0.15, 0.0, 2.58});
+    const std::string without = gd.to_xml_string();
+    BOOST_CHECK(without.find("AperturePlate") == std::string::npos);
+
+    gd.aperture_plates.push_back({2, 0.73345, 5.0, -2.2, -0.15});
+    gd.aperture_plates.push_back({1, 0.0, 5.0, -2.3, -2.2});
+    const GeometryDescriptor back = GeometryDescriptor::from_xml_string(gd.to_xml_string());
+    BOOST_REQUIRE_EQUAL(back.aperture_plates.size(), 2u);
+    BOOST_CHECK_EQUAL(back.aperture_plates[0].material_index, 2);
+    BOOST_CHECK_CLOSE(back.aperture_plates[0].hole_radius_cm, 0.73345, 1e-12);
+    BOOST_CHECK_CLOSE(back.aperture_plates[0].outer_radius_cm, 5.0, 1e-12);
+    BOOST_CHECK_CLOSE(back.aperture_plates[1].z_start_cm, -2.3, 1e-12);
+    BOOST_CHECK_EQUAL(back.to_xml_string(), gd.to_xml_string());
+    BOOST_CHECK(back.problems().empty());
+}
+
 BOOST_AUTO_TEST_CASE(every_problem_has_a_description) {
-    for (int i = 0; i <= static_cast<int>(GeometryProblem::BoreInsideDeadLayer); ++i) {
+    for (int i = 0; i <= static_cast<int>(GeometryProblem::AperturePlateInvalid); ++i) {
         const char* d = to_string(static_cast<GeometryProblem>(i));
         BOOST_REQUIRE(d != nullptr);
         BOOST_CHECK_GT(std::string(d).size(), 0u);

@@ -419,6 +419,11 @@ void EfficiencyCalculator::add_collimator(const Material* material, double side_
     geometry_.add_collimator(material, side_thickness, z_start, z_end);
 }
 
+void EfficiencyCalculator::add_aperture_plate(const Material* material, double hole_radius,
+                                              double outer_radius, double z_start, double z_end) {
+    geometry_.add_aperture_plate(material, hole_radius, outer_radius, z_start, z_end);
+}
+
 void EfficiencyCalculator::set_point_source(const Eigen::Vector3d& position) {
     source_type_ = SourceType::Point;
     source_position_ = position;
