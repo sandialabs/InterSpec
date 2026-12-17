@@ -252,6 +252,58 @@ BOOST_AUTO_TEST_CASE( stall_detector_flags_only_a_creeping_solve )
   }
 }
 
+BOOST_AUTO_TEST_CASE( severe_crawl_detector_flags_only_a_slow_severe_misfit )
+{
+  // A crawl at a severe misfit (the Pu70 Pb04 case: chi2 ~5E6, ~10 gained a step): five steps gain
+  //  5E-5 of the objective, under the 1% asked for; flagged once more than `window` steps are recorded.
+  {
+    SevereCrawlDetector detector( 5, 0.01, 1.0E5, 0 );
+    double objective = 5.0E6;
+    for( int step = 0; step < 5; ++step )
+    {
+      objective -= 10.0;
+      BOOST_CHECK( !detector.successful_step( objective ) );
+    }
+    objective -= 10.0;
+    BOOST_CHECK( detector.successful_step( objective ) );
+  }
+
+  // The same pace below the misfit floor is left alone (that is `StallDetector`'s business).
+  {
+    SevereCrawlDetector detector( 5, 0.01, 1.0E5, 0 );
+    double objective = 5.0E4;
+    for( int step = 0; step < 30; ++step )
+    {
+      objective -= 10.0;
+      BOOST_CHECK( !detector.successful_step( objective ) );
+    }
+  }
+
+  // A severe misfit still falling fast (0.5% a step, about 2.5% over the window) is not a crawl.
+  {
+    SevereCrawlDetector detector( 5, 0.01, 1.0E5, 0 );
+    double objective = 5.0E6;
+    for( int step = 0; step < 30; ++step )
+    {
+      objective *= 0.995;
+      BOOST_CHECK( !detector.successful_step( objective ) );
+    }
+  }
+
+  // A crawl is left alone until the solve has taken `min_steps` successful steps, then flagged.
+  {
+    SevereCrawlDetector detector( 5, 0.01, 1.0E5, 20 );
+    double objective = 5.0E6;
+    for( int step = 1; step < 20; ++step )
+    {
+      objective -= 10.0;
+      BOOST_CHECK( !detector.successful_step( objective ) );
+    }
+    objective -= 10.0;
+    BOOST_CHECK( detector.successful_step( objective ) );
+  }
+}
+
 BOOST_AUTO_TEST_CASE( duplicate_basins_are_collapsed_after_ranking )
 {
   const std::vector<DeterministicSearchScore> scores{

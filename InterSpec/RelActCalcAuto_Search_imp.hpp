@@ -600,6 +600,48 @@ private:
   std::deque<double> m_objectives;
 };//class StallDetector
 
+
+/** Detects a solve creeping through a severe misfit: once it has taken at least `min_steps` successful
+    steps, the objective is above `min_objective`, and its last `window` successful steps have together
+    lowered it by less than `min_relative_drop` of its value.
+
+    `StallDetector`'s fixed drop means nothing at a misfit like that: a solve following a curved valley
+    far from the minimum (chi2 in the millions) gains tens of chi2 a step, so it is never stopped, yet at
+    that pace it would need hundreds of thousands of iterations to get anywhere.  `min_steps` leaves alone
+    every solve that ends within it: a severe-misfit fit's answer depends on the path its solves take, and
+    a solve still slowing down in its first few hundred steps can yet find a better basin. */
+class SevereCrawlDetector
+{
+public:
+  SevereCrawlDetector( const size_t window, const double min_relative_drop, const double min_objective,
+                       const size_t min_steps )
+    : m_window( window ), m_min_relative_drop( min_relative_drop ), m_min_objective( min_objective ),
+      m_min_steps( min_steps ), m_num_steps( 0 )
+  {
+  }
+
+  /** Records the objective after a successful step, returning true if the solve is crawling. */
+  bool successful_step( const double objective )
+  {
+    ++m_num_steps;
+    m_objectives.push_back( objective );
+    if( m_objectives.size() <= m_window )
+      return false;
+    const double drop = m_objectives.front() - objective;
+    m_objectives.pop_front();
+    return (m_num_steps >= m_min_steps) && (objective > m_min_objective)
+           && (drop < m_min_relative_drop*objective);
+  }
+
+private:
+  const size_t m_window;
+  const double m_min_relative_drop;
+  const double m_min_objective;
+  const size_t m_min_steps;
+  size_t m_num_steps;
+  std::deque<double> m_objectives;
+};//class SevereCrawlDetector
+
 struct BackwardEliminationScore
 {
   std::string semantic_key;

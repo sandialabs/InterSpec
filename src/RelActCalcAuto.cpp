@@ -795,15 +795,24 @@ static bool skew_component_coefficients( const PeakDef::SkewType type, const siz
 static constexpr size_t sm_stall_window_steps = 50;
 static constexpr double sm_stall_min_chi2_drop = 0.01;
 
+/** A solve that has taken `sm_severe_crawl_min_steps` successful steps, whose chi2 per degree of freedom
+ is above `sm_severe_crawl_chi2_dof` (the misfit that sends a fit to the severe-misfit candidate search),
+ and whose last `sm_stall_window_steps` successful steps together lowered chi2 by less than
+ `sm_severe_crawl_min_rel_drop` of it is stopped too - see `solve_stopping_creep(...)`. */
+static constexpr double sm_severe_crawl_chi2_dof = 100.0;
+static constexpr double sm_severe_crawl_min_rel_drop = 0.01;
+static constexpr size_t sm_severe_crawl_min_steps = 1000;
+
 /** A solve allowed to stop at a pressed bound does so once a parameter has been pressed against one for
  `sm_pressed_bound_window_steps` iterations, over which chi2 dropped by less than
  `sm_pressed_bound_max_chi2_drop` - see `RelActCalcAutoImp::ActiveSet::BoundPressDetector`. */
 static constexpr size_t sm_pressed_bound_window_steps = 10;
 static constexpr double sm_pressed_bound_max_chi2_drop = 1.0;
 
-/** Runs `ceres::Solve`, ending it - as a success - once it only creeps (see `StallDetector`), or, if
- `stop_at_pressed_bound`, once it is held back by a parameter pressed against a bound (see
- `BoundPressDetector`); returns whether it ended for that second reason.
+/** Runs `ceres::Solve`, ending it - as a success - once it only creeps (see `StallDetector`), or creeps
+ through a severe misfit (see `SevereCrawlDetector`), or, if `stop_at_pressed_bound`, once it is held back
+ by a parameter pressed against a bound (see `BoundPressDetector`); returns whether it ended for that last
+ reason.
 
  The tolerances the fits use (function 1E-9, parameter 1E-11) let a solve follow a nearly flat valley -
  e.g., between a physical-model attenuator and its correction curve - for thousands of iterations, each
@@ -818,6 +827,19 @@ static constexpr double sm_pressed_bound_max_chi2_drop = 1.0;
  severe-misfit search's candidates, and the polish's own rounds.  On the uranium, plutonium, and CZT
  benchmarks this cut the CPU time by about 4%, 18%, and 33%, with all but a few path-sensitive fits
  unchanged.
+
+ A fixed chi2 drop cannot tell a creep at a severe misfit: a solve following a curved valley far from any
+ minimum (chi2/dof in the thousands, e.g. the polynomial FWHM coefficients running away together while the
+ activities slowly catch up) gains tens of chi2 a step, so it never stalls, yet at that pace it needs tens
+ of thousands of iterations.  Such a fit goes to the severe-misfit candidate search anyway, which looks for
+ a better basin from other seeds, and whose candidates get as many iterations as the primary solve took -
+ so a primary crawl also made every candidate crawl.  One plutonium spectrum (JRC 16 h Pu70 10 cm Pb04) took
+ 6400 s of CPU this way, and 260-380 s once these crawls are stopped, with the same answer.  Only a solve
+ that has already taken `sm_severe_crawl_min_steps` steps is stopped: a severely misfit fit's answer
+ depends on the path its solves take, and stopping sooner re-routed fits that were not crawling (a sibling
+ Pu61 Pb04 spectrum moved to a different basin).  On the uranium, plutonium, and CZT benchmarks no other
+ fit is changed.  Holding the FWHM during a severe misfit was tried as a way to avoid the crawl instead: it
+ sped up the Pu70 fit, but sent the Pu61 one from its correct basin to wrong ones.
  */
 static bool solve_stopping_creep( const ceres::Solver::Options &options,
                                   ceres::Problem &problem,
@@ -827,14 +849,17 @@ static bool solve_stopping_creep( const ceres::Solver::Options &options,
   class StallCallback : public ceres::IterationCallback
   {
     StallDetector m_detector;
+    SevereCrawlDetector m_severe_crawl;
     std::unique_ptr<RelActCalcAutoImp::ActiveSet::BoundPressDetector> m_bound_press;
     const double *m_x;
   public:
     bool m_stopped_at_pressed_bound = false;
 
     StallCallback( std::unique_ptr<RelActCalcAutoImp::ActiveSet::BoundPressDetector> bound_press,
-                   const double *x )
+                   const double *x, const double severe_misfit_cost )
      : m_detector( sm_stall_window_steps, 0.5*sm_stall_min_chi2_drop ), // Ceres' cost is chi2/2
+       m_severe_crawl( sm_stall_window_steps, sm_severe_crawl_min_rel_drop, severe_misfit_cost,
+                       sm_severe_crawl_min_steps ),
        m_bound_press( std::move(bound_press) ),
        m_x( x )
     {
@@ -842,7 +867,8 @@ static bool solve_stopping_creep( const ceres::Solver::Options &options,
 
     virtual ceres::CallbackReturnType operator()( const ceres::IterationSummary &iteration )
     {
-      if( iteration.step_is_successful && m_detector.successful_step( iteration.cost ) )
+      if( iteration.step_is_successful && (m_detector.successful_step( iteration.cost )
+                                           || m_severe_crawl.successful_step( iteration.cost )) )
         return ceres::CallbackReturnType::SOLVER_TERMINATE_SUCCESSFULLY;
 
       // `m_x` is the parameter block, into which Ceres copies its best point so far every iteration
@@ -898,7 +924,26 @@ static bool solve_stopping_creep( const ceres::Solver::Options &options,
     }//if( a single, non-constant, parameter block )
   }//if( stop_at_pressed_bound )
 
-  StallCallback stall_callback( std::move(bound_press), x );
+  // The cost above which a fit is a severe misfit, for `SevereCrawlDetector`: the degrees of freedom are the
+  //  residuals less the parameters this solve can move.
+  double severe_misfit_cost = std::numeric_limits<double>::infinity();
+  {
+    std::vector<double *> par_blocks;
+    problem.GetParameterBlocks( &par_blocks );
+    int num_free = 0;
+    for( double * const block : par_blocks )
+    {
+      if( problem.IsParameterBlockConstant( block ) )
+        continue;
+      const ceres::Manifold * const manifold = problem.GetManifold( block );
+      num_free += manifold ? manifold->TangentSize() : problem.ParameterBlockSize( block );
+    }
+    const int num_residuals = problem.NumResiduals();
+    if( num_residuals > num_free )
+      severe_misfit_cost = 0.5*sm_severe_crawl_chi2_dof*(num_residuals - num_free); // Ceres' cost is chi2/2
+  }
+
+  StallCallback stall_callback( std::move(bound_press), x, severe_misfit_cost );
   stall_options.callbacks.push_back( &stall_callback );
   run_ceres_solve( stall_options, problem, summary );
 
