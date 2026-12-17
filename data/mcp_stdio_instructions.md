@@ -7,7 +7,7 @@ no session argument.
    as the background); its `summary` says what was displayed - choose others with `sampleNumbers`.
 2. Peaks: get_peaks (automated search and analysis peaks), add_analysis_peaks_for_source (all the
    lines of a source at once), add_analysis_peak / edit_analysis_peak.
-3. Identify sources: search_sources_by_energy, get_unidentified_peaks; attribute peaks to the ultimate
+3. Identify sources: search_sources_by_energy, get_peaks with filter "unidentified"; attribute peaks to the ultimate
    parent (Ra226 for Bi214/Pb214 lines, Th232 for Tl208, U238 for Pa234m).
 4. Quantify: load_detector_efficiency_function, then activity_fit_one_off / activity_fit (activity and
    shielding), currie_mda_calc (detection limits), or the isotopics tools (U enrichment, Pu

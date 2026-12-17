@@ -587,7 +587,7 @@ If the source you want to fit peaks for will likely have overlapping ROIs with p
   <!-- Spectrum Information Tools -->
 
   <Tool name="get_spectrum_info">
-    <Description>Get information about the currently loaded spectrum. If fileInfo is true, also returns details about the entire spectrum file (all sample numbers, detector names, per-sample details for files with fewer than about 12 samples, and whether the file is search-mode/passthrough data via the searchMode boolean field).</Description>
+    <Description>Get information about the currently loaded spectrum: the sample numbers summed for it (displayedSamples; a list, or a range string like "1-196" for more than 20), live/real/dead time, start time, channels and energy range, the energy calibration in use (type and coefficients; a warning if the file gave none), neutron counts and their excess over background, instrument model/serial, GPS, and any dose or exposure rate the instrument recorded. If fileInfo is true, also returns details about the entire spectrum file (all sample numbers, detector names, per-sample details for files with fewer than about 12 samples, and whether the file is search-mode/passthrough data via the searchMode boolean field).</Description>
     <ParametersSchema>{
       "type": "object",
       "properties": {
@@ -598,7 +598,7 @@ If the source you want to fit peaks for will likely have overlapping ROIs with p
           },
           "fileInfo": {
             "type": "boolean",
-            "description": "Optional: If true, also returns information about the entire spectrum file including all sample numbers (compact), gamma and neutron detector names, manufacturer, serial number, and per-sample details (title, live/real time, gamma/neutron CPS) if fewer than about 12 samples. Default: false."
+            "description": "Optional: If true, also returns information about the entire spectrum file including all sample numbers (compact), gamma and neutron detector names, manufacturer, serial number, file remarks, and per-sample details (title, live/real time, gamma/neutron CPS, dose rate, source type) if fewer than about 12 samples. Default: false."
           }
       }
     }</ParametersSchema>
@@ -1426,7 +1426,7 @@ Further investigation of top returned candidates is required to make sure they m
         "geometry": {
           "type": "string",
           "enum": ["Spherical", "CylinderSideOn", "CylinderEndOn", "Rectangular"],
-          "description": "Shielding geometry type. All shielding layers share this geometry. Default: Spherical for point sources."
+          "description": "Shielding geometry type. All shielding layers share this geometry. Default: Spherical for point sources. For ground or surface contamination, use CylinderEndOn with a thin (~1 cm length) Air layer carrying a trace source, and a radius matching the contaminated area (~100 m for broad ground deposition)."
         },
         "shielding": {
           "type": "array",
@@ -1435,7 +1435,7 @@ Further investigation of top returned candidates is required to make sure they m
             "properties": {
               "material": {
                 "type": "string",
-                "description": "Material name (e.g., 'Fe', 'Pb', 'Steel') or chemical formula (e.g., 'H2O')"
+                "description": "Material name from get_materials (e.g., 'Fe', 'Pb', 'Steel', 'Water', 'Concrete', 'Polyethylene'), or a formula of element mass fractions with a density (e.g., 'H0.112O0.888 d=1.0'); a formula like 'H2O' is not read as atom counts, so use the material name instead."
               },
               "radial_thickness": {
                 "type": "string",

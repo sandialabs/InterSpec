@@ -10849,7 +10849,9 @@ struct RelActAutoCostFcn
         }
       }//if( success )
 
-      // Same bound-active test the post-fit uses for `m_param_at_bound`.  A constrained
+      // The bound-active test the post-fit uses for `m_param_at_bound`, except that activity slots
+      // keep the looser 1e-3 tolerance here: a nuclide far below its initial estimate is worth a
+      // wider search, even though it is not reported as at its bound.  A constrained
       // element-total carrier is at a bound by construction; it is not evidence of a bad basin.
       bool relevant_bound_pathology = false;
       for( size_t i = 0; success && !relevant_bound_pathology && (i < parameters.size()); ++i )
@@ -12414,7 +12416,13 @@ struct RelActAutoCostFcn
         const double val = parameters[i];
         const std::optional<double> &lo = lower_bounds[i];
         const std::optional<double> &hi = upper_bounds[i];
-        constexpr double tol_frac = 1.0e-3;
+        // A nuclide's activity slot is (activity / initial estimate) + offset, with the offset as its
+        //  lower bound, so a relative tolerance on it would call a nuclide at under 1/1000 of its
+        //  (possibly poor) initial estimate "fit to zero", though it is well above zero (e.g., U-235
+        //  in depleted uranium).  Ceres clamps onto a bound exactly, so only a much tighter tolerance
+        //  is used for these; small activities above zero are judged by `absent_source_par` instead.
+        const bool is_activity_slot = SpecUtils::starts_with( solution.m_parameter_names[i], "Act" );
+        const double tol_frac = is_activity_slot ? 1.0e-9 : 1.0e-3;
         bool at_bound = false;
         if( lo.has_value() && hi.has_value() && (*hi > *lo) )
         {

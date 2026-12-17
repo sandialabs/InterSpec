@@ -3009,9 +3009,17 @@ std::shared_ptr<DetectorPeakResponse> DetectorPeakResponse::parseSingleCsvLineRe
   
   vector<string> fields;
   fields.reserve( 20 );
-  
-  split_escaped_csv( fields, line );
-  
+
+  // Callers scan every TSV/CSV under the data directories, so a line that isnt a DRF (e.g., one
+  //  with a backslash, which boost's tokenizer throws on) must not abort their whole search.
+  try
+  {
+    split_escaped_csv( fields, line );
+  }catch( std::exception & )
+  {
+    return det;  // not logged: most such lines are from files that hold no DRFs at all
+  }
+
   // If the line is a "URL" encoded DRF, try parsing it.  Right now I'm being a little frugal
   //  about only letting there be 4 fields, and there are probably some more smaller issues to
   //  be taken care of.

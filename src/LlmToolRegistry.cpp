@@ -13,6 +13,8 @@
 #include <algorithm>
 #include <stdexcept>
 
+#include <boost/math/special_functions/erf.hpp>
+#include <boost/math/special_functions/beta.hpp>
 #include <boost/math/distributions/chi_squared.hpp>
 
 #include "rapidxml/rapidxml.hpp"
@@ -98,6 +100,7 @@
 #include "InterSpec/LlmRelActManualTool.h"
 
 #if( BUILD_AS_MCP_HTTP_SERVER )
+#include "target/mcp_http/McpAgentTools.h"
 #include "target/mcp_http/McpSessionManager.h"
 #endif
 
@@ -151,6 +154,13 @@ namespace {
    at all for the same reason; MCP cannot do that without parking an HTTP worker thread forever.
    */
   const int sm_assistant_prompt_tool_timeout_ms = 3600000;  // 1 hour
+
+  /** Deadline for add_analysis_peaks_for_source.  Fits of rich (HPGe, 100+ peak, many-Mcount)
+   spectra or many-line sources legitimately take several minutes; abandoning them at the default
+   5 minutes leaves the fit running anyway (it can not be cancelled), with later session calls
+   queued behind it, so give it more time.
+   */
+  const int sm_fit_peaks_for_source_timeout_ms = 900000;  // 15 minutes
 
   // JSON conversion for SpecUtils::SpectrumType enum
   NLOHMANN_JSON_SERIALIZE_ENUM(SpecUtils::SpectrumType, {
@@ -2296,6 +2306,132 @@ std::string resolve_client_file_path( const std::string &path )
 }//resolve_client_file_path(...)
 
 
+#if( BUILD_AS_MCP_STDIO_SERVER || BUILD_AS_MCP_HTTP_SERVER )
+/** For the chart-image tools of the MCP servers: if `params` has a "save_path", returns a callback
+ that writes the image in `result["_image"]` to that file (so a client can use it in a report), and
+ records it as "savedTo" (and, for the HTTP server, in "files", which gets it a download_url); if
+ "return_image" is false, the image is then left out of the result (saving the client's context).
+ Without a "save_path", returns `callback` unchanged.
+
+ The arguments and path are checked here, before the chart is made, and throws if not acceptable.
+ The stdio server writes to the absolute path given, replacing an existing image file there; the
+ HTTP server writes "output/<filename>" in the session's directory, counted against the session's
+ storage limit, under a numbered name if that file exists.
+ */
+static SharedTool::AsyncCallback save_chart_image_callback( const json &params, SharedTool::AsyncCallback callback )
+{
+  if( params.contains( "return_image" ) && !params["return_image"].is_boolean() )
+    throw runtime_error( "'return_image' must be true or false." );
+  if( params.contains( "save_path" ) && !params["save_path"].is_string() )
+    throw runtime_error( "'save_path' must be a string." );
+
+  const bool return_image = params.value( "return_image", true );
+  const string given = params.value( "save_path", string() );
+  if( given.empty() )
+  {
+    if( !return_image )
+      throw runtime_error( "'return_image': false is only allowed with a 'save_path'." );
+    return callback;
+  }
+
+  string format = "png";
+  const string format_key = find_case_insensitive_key( "format", params );
+  if( !format_key.empty() && params[format_key].is_string() )
+    format = params[format_key].get<string>();
+  const bool is_png = (format != "jpeg");
+
+  const string filename = SpecUtils::filename( given );
+  const vector<string> exts = is_png ? vector<string>{ ".png" } : vector<string>{ ".jpg", ".jpeg" };
+  if( !std::any_of( begin(exts), end(exts), [&filename]( const string &ext ){
+        return (filename.size() > ext.size()) && SpecUtils::iends_with( filename, ext ); } ) )
+    throw runtime_error( "'save_path' must be a file name ending in " + string(is_png ? ".png" : ".jpg")
+                         + " (to match 'format')." );
+  if( filename.find( ':' ) != string::npos )
+    throw runtime_error( "'save_path' may not have a ':' in its file name." );
+
+#if( BUILD_AS_MCP_HTTP_SERVER )
+  const string handle = McpSessionManager::currentHandle();
+  if( handle.empty() )
+    throw runtime_error( "Saving files is only available within an MCP session." );
+  if( !SpecUtils::starts_with( given, "output/" ) || (given.find_first_of( "/\\", 7 ) != string::npos) )
+    throw runtime_error( "'save_path' must be a file in the session's output directory, like \"output/<filename>\"." );
+#else
+  if( !SpecUtils::is_absolute_path( given ) )
+    throw runtime_error( "'save_path' must be an absolute path." );
+  if( !SpecUtils::is_directory( SpecUtils::parent_path( given ) ) )
+    throw runtime_error( "The directory of 'save_path' ('" + SpecUtils::parent_path( given ) + "') does not exist." );
+  if( SpecUtils::is_directory( given ) )
+    throw runtime_error( "'save_path' ('" + given + "') is a directory: give the file to write." );
+#endif
+
+  // Writes the image; returns the path written, relative to the session for the HTTP server.
+  const auto save = [=]( const string &bytes ) -> string {
+#if( BUILD_AS_MCP_HTTP_SERVER )
+    return McpAgentTools::saveOutputFile( handle, filename, bytes );
+#else
+    // Only replace an existing file if it is an image too (a typo shouldnt overwrite someone's document).
+    if( SpecUtils::is_file( given ) )
+    {
+      char head[4] = { 0, 0, 0, 0 };
+#ifdef _WIN32
+      std::ifstream existing( SpecUtils::convert_from_utf8_to_utf16( given ).c_str(), std::ios::binary );
+#else
+      std::ifstream existing( given.c_str(), std::ios::binary );
+#endif
+      existing.read( head, 4 );
+      const bool was_png = (head[0] == '\x89') && (head[1] == 'P') && (head[2] == 'N') && (head[3] == 'G');
+      const bool was_jpeg = (head[0] == '\xFF') && (head[1] == '\xD8');
+      if( !was_png && !was_jpeg )
+        throw runtime_error( "'" + given + "' already exists and is not an image, so will not be replaced." );
+    }//if( SpecUtils::is_file( given ) )
+
+#ifdef _WIN32
+    std::ofstream out( SpecUtils::convert_from_utf8_to_utf16( given ).c_str(), std::ios::binary | std::ios::trunc );
+#else
+    std::ofstream out( given.c_str(), std::ios::binary | std::ios::trunc );
+#endif
+    out.write( bytes.data(), static_cast<std::streamsize>( bytes.size() ) );
+    out.close();  // so a failure flushing (e.g., disk full) is caught too
+    if( !out )
+      throw runtime_error( "Could not write '" + given + "'." );
+    return given;
+#endif
+  };//save
+
+  return [return_image, is_png, save, callback = std::move(callback)]( std::variant<json, std::string> result ){
+    if( json * const result_json = std::get_if<json>( &result ) )
+    {
+      try
+      {
+        if( !result_json->contains( "_image" ) || !(*result_json)["_image"].contains( "base64Data" ) )
+          throw runtime_error( "No image was made, so nothing was saved." );
+
+        // In case 'format' was read differently by the tool (e.g., from a wrapper object).
+        const string mime = (*result_json)["_image"].value( "mimeType", string() );
+        if( SpecUtils::icontains( mime, "png" ) != is_png )
+          throw runtime_error( "The image made is '" + mime + "', which does not match the 'save_path'"
+                               " extension, so nothing was saved." );
+
+        const string bytes = Wt::Utils::base64Decode( (*result_json)["_image"]["base64Data"].get<string>() );
+        const string path = save( bytes );
+        (*result_json)["savedTo"] = path;
+#if( BUILD_AS_MCP_HTTP_SERVER )
+        (*result_json)["files"] = json::array( { json{ {"path", path}, {"bytes", static_cast<uint64_t>( bytes.size() )} } } );
+#endif
+        if( !return_image )
+          result_json->erase( "_image" );
+      }catch( std::exception &e )
+      {
+        result = std::string( e.what() );
+      }
+    }//if( the tool gave a result )
+
+    callback( std::move(result) );
+  };
+}//save_chart_image_callback(...)
+#endif //#if( BUILD_AS_MCP_STDIO_SERVER || BUILD_AS_MCP_HTTP_SERVER )
+
+
 std::vector<LlmToolCall::ImageContent> images_from_mcp_param( const nlohmann::json &images,
                                                              const uint64_t max_bytes )
 {
@@ -2696,6 +2832,7 @@ SharedTool ToolRegistry::createToolWithExecutor( const std::string &toolName )
             callback( result_json );
           });
       };
+      tool.asyncTimeoutMs = sm_fit_peaks_for_source_timeout_ms;
     }else if( toolName == "get_counts_in_energy_range" )
     {
       tool.executor = [](const json& params, InterSpec* interspec, shared_ptr<LlmInteraction>, LlmConversationHistory*) -> json {
@@ -2933,6 +3070,17 @@ SharedTool ToolRegistry::createToolWithExecutor( const std::string &toolName )
       tool.asyncExecutor = [](const json& params, InterSpec* interspec,
           shared_ptr<LlmInteraction> convo, LlmConversationHistory* history,
           SharedTool::AsyncCallback callback) {
+#if( BUILD_AS_MCP_STDIO_SERVER || BUILD_AS_MCP_HTTP_SERVER )
+        // Optionally also write the image to a file the client names (see save_chart_image_callback).
+        try
+        {
+          callback = save_chart_image_callback( params, callback );  // a copy, so still usable on a throw
+        }catch( std::exception &e )
+        {
+          callback( std::string( e.what() ) );
+          return;
+        }
+#endif
         executeGetSpectrumImageAsync(params, interspec, convo, history, std::move(callback));
       };
     }else if( toolName == "get_time_history_count_rates" )
@@ -2958,6 +3106,17 @@ SharedTool ToolRegistry::createToolWithExecutor( const std::string &toolName )
       tool.asyncExecutor = [](const json& params, InterSpec* interspec,
           shared_ptr<LlmInteraction> convo, LlmConversationHistory* history,
           SharedTool::AsyncCallback callback) {
+#if( BUILD_AS_MCP_STDIO_SERVER || BUILD_AS_MCP_HTTP_SERVER )
+        // Optionally also write the image to a file the client names (see save_chart_image_callback).
+        try
+        {
+          callback = save_chart_image_callback( params, callback );  // a copy, so still usable on a throw
+        }catch( std::exception &e )
+        {
+          callback( std::string( e.what() ) );
+          return;
+        }
+#endif
         executeGetTimeChartImageAsync(params, interspec, convo, history, std::move(callback));
       };
     }else
@@ -3087,6 +3246,25 @@ void ToolRegistry::registerDefaultTools( const LlmConfig &config )
       // Apply parameter schema (already parsed and validated; {} is a valid empty schema)
       if( !toolConfig.parametersSchema.is_null() )
         tool.parameters_schema = toolConfig.parametersSchema;
+
+#if( BUILD_AS_MCP_STDIO_SERVER || BUILD_AS_MCP_HTTP_SERVER )
+      // These servers' clients can save chart images to files (e.g., for report figures).
+      if( (toolConfig.name == "get_spectrum_image") || (toolConfig.name == "get_time_chart_image") )
+      {
+        json &props = tool.parameters_schema["properties"];
+        props["save_path"] = {
+          {"type", "string"},
+          {"description", BUILD_AS_MCP_HTTP_SERVER
+            ? "Optional: also save the image to this file in the session's output directory, like \"output/spectrum.png\" (extension .png, or .jpg for format jpeg); if that file exists a numbered name is used - see 'savedTo' and 'files' for the path and download_url."
+            : "Optional: also save the image to this absolute path (extension .png, or .jpg for format jpeg); an existing image file there is replaced."}
+        };
+        props["return_image"] = {
+          {"type", "boolean"},
+          {"default", true},
+          {"description", "Optional, with save_path: false to only save the image, and not return it."}
+        };
+      }
+#endif
 
       // Apply role-specific descriptions
       tool.roleDescriptions = toolConfig.roleDescriptions;
@@ -4266,7 +4444,10 @@ json ToolRegistry::executeGetSpectrumInfo( const json &params, InterSpec *inters
 
   result["startTime"] = SpecUtils::to_iso_string( spectrum->start_time() );
   result["numChannels"] = spectrum->num_gamma_channels();
-  result["displayedSamples"] = displayedSamples;
+  if( displayedSamples.size() > 20 )  // e.g., "1-196", rather than listing every sample
+    result["displayedSamples"] = SpecUtils::sequencesToBriefString( displayedSamples );
+  else
+    result["displayedSamples"] = displayedSamples;
   result["includesNeutron"] = spectrum->contained_neutron();
   if( spectrum->contained_neutron() )
   {
@@ -4308,6 +4489,42 @@ json ToolRegistry::executeGetSpectrumInfo( const json &params, InterSpec *inters
         result["neutronCPS_excess_sigma"] = excess_sigma;
         result["backgroundNeutronCPS"] = LlmTools::compact_rate( bg_cps );
       }
+
+      // With few counts the Gaussian sigma above misstates significance, so also give an exact
+      //  one-sided p-value, and its equivalent Gaussian sigma, that accounts for the background's own
+      //  counting uncertainty: if the two rates are equal, then of the N = n_fg + n_bg counts, the
+      //  number in the foreground is Binomial(N, p), with p = t_fg / (t_fg + t_bg); so
+      //  P(X >= n_fg) = I_p(n_fg, n_bg + 1), the regularized incomplete beta function.  This also
+      //  works for a background with no counts, and approaches the known-background Poisson
+      //  p-value when the background is much longer than the foreground.
+      const double n_fg = std::floor( spectrum->neutron_counts_sum() + 0.5 );
+      const double n_bg = std::floor( bg_spectrum->neutron_counts_sum() + 0.5 );
+      const double t_fg = spectrum->neutron_live_time(), t_bg = bg_spectrum->neutron_live_time();
+      if( (n_fg >= 1.0) && (n_bg >= 0.0) )
+      {
+        try
+        {
+          const double p_fg = t_fg / (t_fg + t_bg);
+          const double p_value = boost::math::ibeta( n_fg, n_bg + 1.0, p_fg );
+          result["neutronExpectedCountsFromBackground"] = LlmTools::compact_rate( bg_cps * t_fg );
+          result["neutronExcessPValue"] = p_value;
+          if( (p_value > 0.0) && (p_value < 0.5) )
+          {
+            result["neutronExcess_sigma_exact"] = std::sqrt( 2.0 ) * boost::math::erfc_inv( 2.0 * p_value );
+          }else if( p_value <= 0.0 )
+          {
+            // The p-value underflowed: the excess is at least ~37 sigma; keep the field a number.
+            result["neutronExcess_sigma_exact"] = 37.0;
+            result["neutronExcess_sigma_exact_isLowerLimit"] = true;
+          }else
+          {
+            result["neutronExcess_sigma_exact"] = 0.0;
+          }
+        }catch( std::exception & )
+        {
+          // Not given if it can not be computed; the Gaussian sigma above still is.
+        }
+      }//if( (n_fg >= 1.0) && (n_bg >= 0.0) )
     }//if( background has neutron data )
   }//if( foreground has neutron data )
 
@@ -4329,6 +4546,84 @@ json ToolRegistry::executeGetSpectrumInfo( const json &params, InterSpec *inters
 
   result["minimumGammaEnergy"] = spectrum->gamma_energy_min();
   result["maximumGammaEnergy"] = spectrum->gamma_energy_max();
+
+  // Energy calibration actually in use, so a client can tell an uncalibrated file (SpecUtils
+  //  assigns a default 0-3 MeV polynomial) or a stale calibration, and track its own recalibrations.
+  const shared_ptr<const SpecUtils::EnergyCalibration> cal = spectrum->energy_calibration();
+  if( cal )
+  {
+    json calJson;
+    switch( cal->type() )
+    {
+      case SpecUtils::EnergyCalType::Polynomial:         calJson["type"] = "Polynomial";        break;
+      case SpecUtils::EnergyCalType::FullRangeFraction:  calJson["type"] = "FullRangeFraction"; break;
+      case SpecUtils::EnergyCalType::LowerChannelEdge:   calJson["type"] = "LowerChannelEdge";  break;
+      case SpecUtils::EnergyCalType::UnspecifiedUsingDefaultPolynomial:
+        calJson["type"] = "Polynomial";
+        // Set by SpecUtils when no calibration in the file could be used for this spectrum; the
+        //  default it assumes varies by format (e.g., 0-3000 keV, or 3 keV/channel).
+        calJson["warning"] = "No energy calibration from the file could be used for this spectrum, so a"
+                             " default was assumed (the coefficients given) - calibrate on known peaks"
+                             " before identifying peaks.";
+        break;
+      case SpecUtils::EnergyCalType::InvalidEquationType: calJson["type"] = "Invalid"; break;
+    }//switch( cal->type() )
+
+    if( (cal->type() == SpecUtils::EnergyCalType::Polynomial)
+       || (cal->type() == SpecUtils::EnergyCalType::FullRangeFraction)
+       || (cal->type() == SpecUtils::EnergyCalType::UnspecifiedUsingDefaultPolynomial) )
+    {
+      calJson["coefficients"] = cal->coefficients();
+      if( !cal->deviation_pairs().empty() )
+        calJson["numDeviationPairs"] = cal->deviation_pairs().size();
+    }
+    result["energyCalibration"] = calJson;
+  }//if( cal )
+
+  // Dose and exposure rates the instrument recorded with the displayed samples (averaged over
+  //  samples, taking the largest value among a sample's detectors, as instruments usually give one value).
+  {
+    double dose_sum = 0.0, dose_max = -1.0, exposure_sum = 0.0, exposure_max = -1.0;
+    size_t num_dose = 0, num_exposure = 0;
+    for( const int sample : displayedSamples )
+    {
+      float sample_dose = -1.0f, sample_exposure = -1.0f;
+      for( const shared_ptr<const SpecUtils::Measurement> &m : meas->sample_measurements( sample ) )
+      {
+        if( m )
+        {
+          sample_dose = std::max( sample_dose, m->dose_rate() );
+          sample_exposure = std::max( sample_exposure, m->exposure_rate() );
+        }
+      }//for( measurements in sample )
+
+      if( sample_dose >= 0.0f )
+      {
+        dose_sum += sample_dose;
+        dose_max = std::max( dose_max, static_cast<double>(sample_dose) );
+        num_dose += 1;
+      }
+      if( sample_exposure >= 0.0f )
+      {
+        exposure_sum += sample_exposure;
+        exposure_max = std::max( exposure_max, static_cast<double>(sample_exposure) );
+        num_exposure += 1;
+      }
+    }//for( const int sample : displayedSamples )
+
+    if( num_dose )
+    {
+      result["instrumentDoseRate_uSv_per_h"] = LlmTools::compact_rate( dose_sum / num_dose );
+      if( num_dose > 1 )
+        result["instrumentDoseRateMax_uSv_per_h"] = LlmTools::compact_rate( dose_max );
+    }
+    if( num_exposure )
+    {
+      result["instrumentExposureRate_mR_per_h"] = LlmTools::compact_rate( exposure_sum / num_exposure );
+      if( num_exposure > 1 )
+        result["instrumentExposureRateMax_mR_per_h"] = LlmTools::compact_rate( exposure_max );
+    }
+  }
 
   if( spectrum->gamma_counts() && !spectrum->gamma_counts()->empty() )
     result["totalCounts"] = spectrum->gamma_count_sum();
@@ -4359,6 +4654,18 @@ json ToolRegistry::executeGetSpectrumInfo( const json &params, InterSpec *inters
     if( !meas->instrument_type().empty() )
       fileInfoJson["instrumentType"] = meas->instrument_type();
 
+    // File remarks often hold operator notes (distance, item description) or instrument settings.
+    string remarks;
+    for( const string &remark : meas->remarks() )
+      remarks += (remarks.empty() ? "" : " | ") + remark;
+    if( remarks.size() > 1500 )
+    {
+      SpecUtils::utf8_limit_str_size( remarks, 1500 );
+      remarks += " ...";
+    }
+    if( !remarks.empty() )
+      fileInfoJson["remarks"] = remarks;
+
     fileInfoJson["totalMeasurements"] = static_cast<int>( meas->num_measurements() );
     fileInfoJson["searchMode"] = meas->passthrough();
 
@@ -4373,8 +4680,11 @@ json ToolRegistry::executeGetSpectrumInfo( const json &params, InterSpec *inters
 
         double maxLiveTime = 0.0, maxRealTime = 0.0;
         double gammaCPS = 0.0, neutronCPS = 0.0;
+        float doseRate = -1.0f;
         bool hasNeutron = false;
         string title;
+        vector<string> sampleRemarks;  // e.g., an identiFINDER's min/max dose rates and neutron counts
+        SpecUtils::SourceType sourceType = SpecUtils::SourceType::Unknown;
 
         for( const string &detName : meas->detector_names() )
         {
@@ -4384,6 +4694,14 @@ json ToolRegistry::executeGetSpectrumInfo( const json &params, InterSpec *inters
 
           if( title.empty() && !m->title().empty() )
             title = m->title();
+          for( const string &remark : m->remarks() )
+          {
+            if( std::find( begin(sampleRemarks), end(sampleRemarks), remark ) == end(sampleRemarks) )
+              sampleRemarks.push_back( remark );
+          }
+          if( sourceType == SpecUtils::SourceType::Unknown )
+            sourceType = m->source_type();
+          doseRate = std::max( doseRate, m->dose_rate() );
           if( m->live_time() > 0.0f )
             maxLiveTime = std::max( maxLiveTime, static_cast<double>( m->live_time() ) );
           if( m->real_time() > 0.0f )
@@ -4407,6 +4725,28 @@ json ToolRegistry::executeGetSpectrumInfo( const json &params, InterSpec *inters
         sampleJson["gammaCPS"] = LlmTools::compact_rate( gammaCPS );
         if( hasNeutron )
           sampleJson["neutronCPS"] = LlmTools::compact_rate( neutronCPS );
+        if( doseRate >= 0.0f )
+          sampleJson["doseRate_uSv_per_h"] = LlmTools::compact_rate( doseRate );
+        if( !sampleRemarks.empty() )
+        {
+          string joined;
+          for( const string &remark : sampleRemarks )
+            joined += (joined.empty() ? "" : " | ") + remark;
+          if( joined.size() > 600 )
+          {
+            SpecUtils::utf8_limit_str_size( joined, 600 );
+            joined += " ...";
+          }
+          sampleJson["remarks"] = joined;
+        }
+        switch( sourceType )
+        {
+          case SpecUtils::SourceType::IntrinsicActivity: sampleJson["sourceType"] = "IntrinsicActivity"; break;
+          case SpecUtils::SourceType::Calibration:       sampleJson["sourceType"] = "Calibration";       break;
+          case SpecUtils::SourceType::Background:        sampleJson["sourceType"] = "Background";        break;
+          case SpecUtils::SourceType::Foreground:        sampleJson["sourceType"] = "Foreground";        break;
+          case SpecUtils::SourceType::Unknown:           break;
+        }//switch( sourceType )
 
         samplesArray.push_back( sampleJson );
       }//for( loop over sample numbers )
@@ -8605,6 +8945,21 @@ namespace
 
     return answer;
   }//library_detectors_by_name(...)
+
+
+  /** A DRF name lower-cased and trimmed for loose matching; with `strip_suffix`, without a trailing
+   " (...)" like the " (160%)" library names can carry.
+   */
+  string drf_library_base_name( const string &name, const bool strip_suffix )
+  {
+    string base = name;
+    const size_t paren = base.rfind( " (" );
+    if( strip_suffix && (paren != string::npos) && !base.empty() && (base.back() == ')') )
+      base = base.substr( 0, paren );
+    SpecUtils::to_lower_ascii( base );
+    SpecUtils::trim( base );
+    return base;
+  }//drf_library_base_name(...)
 }//namespace
 
 
@@ -8965,29 +9320,76 @@ std::shared_ptr<DetectorPeakResponse> ToolRegistry::findDetectorByIdentifier(
     return nullptr;
   };
 
-  // Try loading based on source hint: the detector of this name in the Detector Efficiency dialog's
-  //  Library (the one a lookup by name gets - see library_detectors_by_name).
-  if( sourceHint == "DefaultAvailable" || sourceHint == "AnySource" )
-  {
+  // The detector of this name in the Detector Efficiency dialog's Library (the one a lookup by name
+  //  gets - see library_detectors_by_name).  With `inexact`, a unique case-insensitive match, or a
+  //  unique library name whose base (a " (160%)"-like suffix removed) is the identifier as given -
+  //  the identifier's own suffix is not removed, so "Foo (40%)" never loads "Foo (160%)".
+  const auto tryLoadFromLibrary = [&identifier, interspec]( const bool inexact ) -> shared_ptr<DetectorPeakResponse> {
     try
     {
-      for( const pair<string,DrfLibrary::Entry> &named : library_detectors_by_name( interspec ) )
-      {
-        if( named.first != identifier )
-          continue;
+      const vector<pair<string,DrfLibrary::Entry>> library = library_detectors_by_name( interspec );
 
-        const shared_ptr<const DetectorPeakResponse> det = DrfLibrary::loadDrf( named.second, nullptr );
-        if( det && det->isValid() )
+      // The one entry `is_match` picks out, or nullptr if none or several.
+      const auto unique_match = [&library]( const std::function<bool(const string &)> &is_match )
+                                                                      -> const DrfLibrary::Entry * {
+        const DrfLibrary::Entry *found = nullptr;
+        for( const pair<string,DrfLibrary::Entry> &named : library )
         {
-          drf = make_shared<DetectorPeakResponse>( *det );
-          loadedFrom = "DefaultAvailable";
+          if( !is_match( named.first ) )
+            continue;
+          if( found )
+            return nullptr;
+          found = &named.second;
         }
-        break;
+        return found;
+      };//unique_match
+
+      const DrfLibrary::Entry *match = nullptr;
+      if( !inexact )
+      {
+        for( const pair<string,DrfLibrary::Entry> &named : library )
+        {
+          if( named.first == identifier )
+          {
+            match = &named.second;
+            break;
+          }
+        }
+      }else
+      {
+        match = unique_match( [&identifier]( const string &name ){
+          return SpecUtils::iequals_ascii( name, identifier );
+        } );
+
+        if( !match )
+        {
+          const string wanted = drf_library_base_name( identifier, false );
+          match = unique_match( [&wanted]( const string &name ){
+            return drf_library_base_name( name, true ) == wanted;
+          } );
+        }
+      }//if( !inexact ) / else
+
+      if( match )
+      {
+        const shared_ptr<const DetectorPeakResponse> det = DrfLibrary::loadDrf( *match, nullptr );
+        if( det && det->isValid() )
+          return make_shared<DetectorPeakResponse>( *det );
       }
     }catch( std::exception &e )
     {
       std::cerr << "Error loading '" << identifier << "' from the detector library: " << e.what() << std::endl;
     }
+
+    return nullptr;
+  };//tryLoadFromLibrary
+
+  const bool use_library = ((sourceHint == "DefaultAvailable") || (sourceHint == "AnySource"));
+  if( use_library )
+  {
+    drf = tryLoadFromLibrary( false );
+    if( drf )
+      loadedFrom = "DefaultAvailable";
   }
 
   // Try from user previously used
@@ -9042,6 +9444,15 @@ std::shared_ptr<DetectorPeakResponse> ToolRegistry::findDetectorByIdentifier(
     {
       // Not a valid URI or failed to parse
     }
+  }
+
+  // Only once no source has the exact name, a near-miss of a library name (e.g., without its
+  //  " (NN%)" suffix) - so it never shadows, e.g., a previously used DRF of exactly that name.
+  if( !drf && use_library )
+  {
+    drf = tryLoadFromLibrary( true );
+    if( drf )
+      loadedFrom = "DefaultAvailable";
   }
 
   return drf;
@@ -9266,6 +9677,30 @@ nlohmann::json ToolRegistry::executeLoadDetectorEfficiency( const nlohmann::json
       if( !detectorName.empty() )
         errorMsg += " with detector name '" + detectorName + "'";
       errorMsg += " from source hint: " + sourceHint;
+
+      // Suggest library names containing the identifier, so a near-miss name can be corrected.
+      try
+      {
+        // Without any " (...)" suffix, so e.g. "Foo (40%)" suggests "Foo (160%)".
+        const string wanted = drf_library_base_name( identifier, true );
+        string similar;
+        size_t num_similar = 0;
+        for( const pair<string,DrfLibrary::Entry> &named : library_detectors_by_name( interspec ) )
+        {
+          string name = named.first;
+          SpecUtils::to_lower_ascii( name );
+          if( !wanted.empty() && (name.find( wanted ) != string::npos) && (num_similar < 10) )
+          {
+            similar += (num_similar ? ", '" : "'") + named.first + "'";
+            num_similar += 1;
+          }
+        }
+        if( num_similar )
+          errorMsg += ". Similar names in available_detector_efficiency_functions: " + similar;
+      }catch( std::exception & )
+      {
+      }
+
       throw std::runtime_error( errorMsg );
     }
   }

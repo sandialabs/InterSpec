@@ -1076,8 +1076,9 @@ LlmMcpDispatcher::Outcome LlmMcpDispatcher::handle_tool_call( const json &id, co
       const std::shared_ptr<McpSessionManager> manager = McpSessionManager::instance();
       try
       {
-        // Images are also saved as files, so a client can hand them on.
-        if( manager && result.contains( "_image" ) && result["_image"].is_object() )
+        // Images are also saved as files, so a client can hand them on - unless the tool already saved
+        //  it where the client asked (a chart tool's 'save_path'; listed in "files" below).
+        if( manager && result.contains( "_image" ) && result["_image"].is_object() && !result.contains( "savedTo" ) )
         {
           const std::string mime = result["_image"].value( "mimeType", "image/png" );
           const std::string data = Wt::Utils::base64Decode( result["_image"].value( "base64Data", "" ) );

@@ -886,8 +886,10 @@ BOOST_AUTO_TEST_CASE( test_executeGetSpectrumInfo )
   BOOST_CHECK( result["numChannels"].is_number() );
   BOOST_CHECK( result["numChannels"].get<int>() > 0 );
 
-  // displayedSamples should be an array
-  BOOST_CHECK( result["displayedSamples"].is_array() );
+  // displayedSamples is an array, or for more than 20 samples a brief range string like "1-196"
+  const json &displayed_samples = result["displayedSamples"];
+  BOOST_CHECK( displayed_samples.is_array()
+               || (displayed_samples.is_string() && !displayed_samples.get<string>().empty()) );
 
   // Test error handling - invalid spectrum type
   params["specType"] = "InvalidType";
