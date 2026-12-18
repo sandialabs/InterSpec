@@ -326,7 +326,10 @@ CascadeSummingCalc::CascadeSummingCalc(
               const double shield_fracH,
               const bool shields_present,
               const std::string &data_directory,
-              const std::vector<const SandiaDecay::Nuclide *> &age_fit_nuclides )
+              const std::vector<const SandiaDecay::Nuclide *> &age_fit_nuclides,
+              const bool angular_correlation,
+              const std::vector<double> &extra_partner_energies )
+  : m_angular_correlation( angular_correlation )
 {
   if( !drfHasNeededInfo(drf) )
     throw runtime_error( "Cascade summing correction requires the detector"
@@ -361,6 +364,17 @@ CascadeSummingCalc::CascadeSummingCalc(
   }
 
   m_partner_energies = partner_energies_of( all_cascades );
+
+  // Energies the caller will query beyond the cascades' own (kept sorted).  One within 0.25 keV of
+  //  an entry is already served by it - and ShieldScatterAugment::evaluate takes the FIRST entry
+  //  within 0.25 keV, so a near-duplicate would be shadowed there anyway.
+  for( const double energy : extra_partner_energies )
+  {
+    if( !(energy > 0.0) || (nearestEnergyIndex( m_partner_energies, energy ) >= 0) )
+      continue;
+    m_partner_energies.insert( std::upper_bound( begin(m_partner_energies), end(m_partner_energies), energy ),
+                               energy );
+  }
 
   // The detector-side constants of every partner energy; see #partnerFepIntrinsic.
   for( const double energy : m_partner_energies )
@@ -420,7 +434,8 @@ CascadeSummingCalc::CascadeSummingCalc(
 CascadeSummingCalc::CascadeSummingCalc( const CascadeSummingCalc &other,
                     const std::vector<std::pair<double,double>> &peak_energy_widths,
                     const double photopeak_cluster_sigma )
-  : m_partner_energies( other.m_partner_energies ),
+  : m_angular_correlation( other.m_angular_correlation ),
+    m_partner_energies( other.m_partner_energies ),
     m_partner_fep_int( other.m_partner_fep_int ),
     m_partner_tot_int( other.m_partner_tot_int ),
     m_scatter( other.m_scatter )

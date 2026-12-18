@@ -505,7 +505,8 @@ shared_ptr<DetectorPeakResponse> init_drf_from_name( std::string drf_file, std::
         return drfs[0];
       }else
       {
-        if( (drfs[0]->name() != drf_name) || (drfs[0]->description() != drf_name) )
+        // The given name may match either the DRF's name or its description.
+        if( (drfs[0]->name() != drf_name) && (drfs[0]->description() != drf_name) )
           throw runtime_error( "The DRF in '" + drf_file + "' is named '"
                               + drfs[0]->name() + "', but you specified a name of '"
                                 + drf_name + "'" );

@@ -4087,7 +4087,8 @@ namespace
         aug_input.foreground_peaks.push_back( flagged );
 
         // A synthetic (not fitted) peak stays synthetic, so it is not taken as a constituent of the
-        //  random sums - which would change the used peaks' sum-in counts from the fit's.
+        //  random sums - which would change the used peaks' sum-in counts from the fit's.  (This
+        //  model is only evaluated, never fit, so a synthetic peak may be flagged.)
         if( std::find( begin(aug_input.synthetic_peaks), end(aug_input.synthetic_peaks), peak )
             != end(aug_input.synthetic_peaks) )
           aug_input.synthetic_peaks.push_back( flagged );
@@ -5739,6 +5740,20 @@ void fit_model( const std::string wtsession,
   typedef ShieldingSourceChi2Fcn::CalcStatus CalcStatus;
 
   assert( results );
+
+#if( PERFORM_DEVELOPER_CHECKS )
+  // Synthetic peaks stand in for peaks that werent actually observed, so they must not be fit to.
+  {
+    const ShieldingSourceChi2Fcn::ShieldSourceInput &input = chi2Fcn->createInput();
+    const vector<bool> &used = chi2Fcn->inputPeakUsed();
+    for( size_t i = 0; i < input.foreground_peaks.size(); ++i )
+    {
+      const bool synthetic = (std::find( begin(input.synthetic_peaks), end(input.synthetic_peaks),
+                                         input.foreground_peaks[i] ) != end(input.synthetic_peaks));
+      assert( !synthetic || (i >= used.size()) || !used[i] );
+    }
+  }
+#endif
 
   results->successful = ShieldingSourceFitCalc::ModelFitResults::FitStatus::InvalidOther;
   results->distance = chi2Fcn->distance();

@@ -591,6 +591,7 @@ set(sources
     src/BatchPeak.cpp
     src/BatchActivity.cpp
     src/BatchInfoLog.cpp
+    src/BatchCascadeFactors.cpp
     src/BatchSampleSelect.cpp
     src/js_inline/SpectrumChart.js
     src/js_inline/InterSpec.js
@@ -770,6 +771,7 @@ set(headers
     InterSpec/BatchPeak.h
     InterSpec/BatchActivity.h
     InterSpec/BatchInfoLog.h
+    InterSpec/BatchCascadeFactors.h
     InterSpec/BatchSampleSelect.h
 )
 

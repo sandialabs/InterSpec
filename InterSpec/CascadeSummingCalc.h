@@ -239,6 +239,12 @@ public:
    @param age_fit_nuclides  Those of the nuclides whose age may change during the fit; their
           partner energies cover every member of their decay chain (see #partnerEnergies), the
           others' only what their cascades at the given age emit.
+   @param angular_correlation  Whether evaluations apply the gamma-gamma angular correlation
+          (`ceelo::AnalyticCascadeOptions::apply_angular_correlation`).
+   @param extra_partner_energies  Further energies (keV) the efficiency functors and per-partner
+          tables must cover - e.g., the pure-sum windows a volumetric source integrates (see
+          DistributedSrcCalcT::m_cascadePureSumTol).  One within 0.25 keV of a partner energy is
+          already covered (#nearestEnergyIndex), so is not added.
 
    Throws std::runtime_error on missing DRF info or scatter-db load failure.
    */
@@ -249,7 +255,9 @@ public:
                       const double shield_fracH,
                       const bool shields_present,
                       const std::string &data_directory,
-                      const std::vector<const SandiaDecay::Nuclide *> &age_fit_nuclides = {} );
+                      const std::vector<const SandiaDecay::Nuclide *> &age_fit_nuclides = {},
+                      const bool angular_correlation = true,
+                      const std::vector<double> &extra_partner_energies = {} );
 
   /** Re-windowing copy: same physics as `other` (cascade enumeration, partner energies and the
    shield-scatter table are all peak-independent), but for a different set of fit peaks.
@@ -486,6 +494,7 @@ public:
     prov.moments_f = &moments;
 
     ceelo::AnalyticCascadeOptions opts;  //defaults: triples + finite-solid-angle angular correlation on
+    opts.apply_angular_correlation = m_angular_correlation;
     opts.report_pure_sums = report_pure_sums;
     // A pure sum is an absolute rate, compared against lines whose expected counts (and so the
     //  fitted activity) use SandiaDecay's tabulated intensities - put it on that same scale.
@@ -504,8 +513,12 @@ public:
     return results;
   }//evaluate(...)
 
+  /** Whether evaluations apply the gamma-gamma angular correlation; see the constructor. */
+  bool angularCorrelation() const { return m_angular_correlation; }
+
 private:
   std::vector<ceelo::PeakWindow> m_windows;
+  bool m_angular_correlation = true;
   std::vector<double> m_partner_energies;
   std::vector<double> m_partner_fep_int, m_partner_tot_int;
   ShieldScatterAugment m_scatter;

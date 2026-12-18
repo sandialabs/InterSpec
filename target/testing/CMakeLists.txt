@@ -999,6 +999,21 @@ add_test( NAME TShieldSourceRandomSum
   WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
 )
 
+add_executable( test_BatchCascadeFactors test_BatchCascadeFactors.cpp )
+target_link_libraries( test_BatchCascadeFactors PRIVATE InterSpecLib )
+add_test( NAME TBatchCascadeFactors
+  COMMAND $<TARGET_FILE:test_BatchCascadeFactors> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
+
+# --batch-cascade-factors against measured certified sources on a GEM35-70 HPGe (test_data/gem35_70_summing).
+add_executable( test_CascadeSummingMeasured test_CascadeSummingMeasured.cpp )
+target_link_libraries( test_CascadeSummingMeasured PRIVATE InterSpecLib )
+add_test( NAME TCascadeSummingMeasured
+  COMMAND $<TARGET_FILE:test_CascadeSummingMeasured> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
+
 add_executable( test_PeakDefSumPeak test_PeakDefSumPeak.cpp )
 target_link_libraries( test_PeakDefSumPeak PRIVATE InterSpecLib )
 add_test( NAME TPeakDefSumPeak
