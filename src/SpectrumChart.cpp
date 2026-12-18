@@ -361,11 +361,11 @@ std::string fit_text_middle( WPainter &painter, const std::string &text, const d
       head.pop_back();
     while( !tail.empty() && is_space( tail.front() ) )
       tail.erase( 0, 1 );
-    return head + U"…" + tail;
+    return head + U"\u2026" + tail;
   };
 
   // Binary search for the most characters we can keep
-  std::u32string best = U"…";
+  std::u32string best = U"\u2026";
   size_t lo = 1, hi = (chars.size() > 1) ? (chars.size() - 1) : 0;
   while( lo <= hi )
   {
