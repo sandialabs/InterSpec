@@ -843,6 +843,11 @@ static constexpr double sm_pressed_bound_max_chi2_drop = 1.0;
  fit is changed.  Holding the FWHM during a severe misfit was tried as a way to avoid the crawl instead: it
  sped up the Pu70 fit, but sent the Pu61 one from its correct basin to wrong ones.
  */
+/** How many solves on this thread `SevereCrawlDetector` has stopped; a caller compares it before and
+ after its solves to learn whether any of them ended that way (which reports as `USER_SUCCESS`, the same as
+ the other early stops).  Per thread, as each fit's solves all run on the thread that called it. */
+static thread_local size_t sm_num_severe_crawl_stops = 0;
+
 static bool solve_stopping_creep_impl( const ceres::Solver::Options &options,
                                        ceres::Problem &problem,
                                        ceres::Solver::Summary &summary,
@@ -870,9 +875,17 @@ static bool solve_stopping_creep_impl( const ceres::Solver::Options &options,
 
     virtual ceres::CallbackReturnType operator()( const ceres::IterationSummary &iteration )
     {
-      if( iteration.step_is_successful && (m_detector.successful_step( iteration.cost )
-                                           || m_severe_crawl.successful_step( iteration.cost )) )
-        return ceres::CallbackReturnType::SOLVER_TERMINATE_SUCCESSFULLY;
+      if( iteration.step_is_successful )
+      {
+        if( m_detector.successful_step( iteration.cost ) )
+          return ceres::CallbackReturnType::SOLVER_TERMINATE_SUCCESSFULLY;
+
+        if( m_severe_crawl.successful_step( iteration.cost ) )
+        {
+          ++sm_num_severe_crawl_stops;
+          return ceres::CallbackReturnType::SOLVER_TERMINATE_SUCCESSFULLY;
+        }
+      }//if( iteration.step_is_successful )
 
       // `m_x` is the parameter block, into which Ceres copies its best point so far every iteration
       //  when this is watching (see `BoundPressDetector::iteration`).
@@ -10313,6 +10326,7 @@ struct RelActAutoCostFcn
     // Single-curve solves may hand a parameter pressed against a bound over to the bound polish below,
     //  which finishes the solve (see `BoundPressDetector`); multi-curve solves are not polished.
     const bool allow_bound_polish = (options.rel_eff_curves.size() <= 1);
+    const size_t severe_crawl_stops_before_primary = sm_num_severe_crawl_stops;
     const bool main_stopped_at_bound = solve_stopping_creep( ceres_options, problem, summary, allow_bound_polish );
     //std::cout << summary.BriefReport() << "\n";
 
@@ -10787,6 +10801,13 @@ struct RelActAutoCostFcn
       return is_severe( parameters ) || ((pre_polish_parameters != parameters) && is_severe( pre_polish_parameters ));
     }();
 
+    // Whether the primary fit (the main solve, its polish, or the multi-curve restarts) had a solve
+    //  stopped crawling through a severe misfit - see `SevereCrawlDetector`.  Such a stop reports as
+    //  convergence, so if the answer this returns is still that point, it is flagged below.
+    const bool primary_had_severe_crawl_stop = (sm_num_severe_crawl_stops != severe_crawl_stops_before_primary);
+    // Cleared if the candidate search below adopts a candidate's answer instead of the primary's.
+    bool answer_is_primary = true;
+
     // ---- Deterministic multi-start candidate search -------------------------------------------------
     // A data-only chi2 may trigger the search, but candidate ranking is ALWAYS a fresh evaluation of
     // the complete configured objective.  Once triggered, every applicable named candidate is
@@ -11254,6 +11275,7 @@ struct RelActAutoCostFcn
         assert( results[selected].final_parameters.size() == parameters.size() );
         std::copy( begin(results[selected].final_parameters),
                    end(results[selected].final_parameters), begin(parameters) );
+        answer_is_primary = (selected == 0);
         if( (selected != 0) && results[selected].usable && !success )
         {
           // A rescue candidate converged where the primary did not.
@@ -11277,6 +11299,35 @@ struct RelActAutoCostFcn
                   : std::string()) );
       }//if( search triggered )
     }//if( production candidate search is allowed and could have candidates )
+
+    // A solve stopped crawling far from any minimum is not converged: before the stop existed it ran on
+    //  until its budget was exhausted, and the budget audit flagged it.  When no candidate replaced that
+    //  answer - no search ran (e.g., a multi-curve fit, where only the attribution rescue can), or the
+    //  primary won it - and the answer is still a severe misfit, say so rather than report a success.
+    if( primary_had_severe_crawl_stop && answer_is_primary
+        && (solution.m_status == RelActCalcAuto::RelActAutoSolution::Status::Success) )
+    {
+      bool still_severe = false;
+      try
+      {
+        const size_t nresid = cost_functor->number_residuals();
+        const size_t nfree = (num_pars > constant_parameters.size()) ? (num_pars - constant_parameters.size()) : size_t(0);
+        // Counted like `SevereCrawlDetector`'s threshold: the complete objective, every residual.
+        if( nresid > nfree )
+          still_severe = ((*cost_functor)(parameters) / static_cast<double>(nresid - nfree)) > sm_severe_crawl_chi2_dof;
+      }catch( std::exception & )
+      {
+        still_severe = true;
+      }
+
+      if( still_severe )
+      {
+        solution.m_status = RelActCalcAuto::RelActAutoSolution::Status::UsableWithWarnings;
+        solution.m_warnings.push_back( "The fit stopped while still improving slowly far from a good fit"
+            " (chi2/dof above " + SpecUtils::printCompact(sm_severe_crawl_chi2_dof, 3) + "), so the result"
+            " is not shown to be the minimum." );
+      }
+    }//if( the answer is a point a severe-crawl stop left )
 
     // ---- Begin Auto-simplify ------------------------------------------------------------------------
     // Backward elimination: at each round evaluate every eligible one-DOF removal from the SAME
