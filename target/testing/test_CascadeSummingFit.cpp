@@ -1861,6 +1861,118 @@ BOOST_AUTO_TEST_CASE( LineVsElementCascadeField )
 }//BOOST_AUTO_TEST_CASE( LineVsElementCascadeField )
 
 
+/** The line path's cascade field against the correction evaluated directly at every chord node
+ (sm_cascade_direct_eval), on optically thick sources: the extended Ba-133 / Co-60 truth scenes
+ with their water swapped for iron or uranium.  The field interpolates C on a coarse node grid;
+ a dense source's summing correction varies across a skin a few mean free paths deep, so the
+ field factors the depth dependence out (a shape measured on a depth column, CascadeFieldT).
+ Before that, trilinear interpolation of C itself read these scenes' deficits 2-19x too large.
+ Flat-disk legs and no held single-scatter ratio, which the direct evaluation needs.  No fit, no
+ Monte Carlo: a few model evaluations per scene.
+ */
+BOOST_AUTO_TEST_CASE( LineCascadeFieldVsDirectDense )
+{
+  using namespace GammaInteractionCalc;
+  set_data_dir();
+
+  struct Hold
+  {
+    const bool legs = sm_cascade_response_legs_front;
+    const bool scatter = ShieldingSourceChi2Fcn::sm_cascade_single_scatter;
+    const bool direct = sm_cascade_direct_eval;
+    Hold()
+    {
+      sm_cascade_response_legs_front = false;
+      ShieldingSourceChi2Fcn::sm_cascade_single_scatter = false;
+    }
+    ~Hold()
+    {
+      sm_cascade_response_legs_front = legs;
+      ShieldingSourceChi2Fcn::sm_cascade_single_scatter = scatter;
+      sm_cascade_direct_eval = direct;
+    }
+  } hold;
+
+  const auto evaluate = [&]( const ShieldingSourceChi2Fcn::ShieldSourceInput &input,
+                             const bool direct ) -> vector<PeakResultPlotInfo>
+  {
+    pair<shared_ptr<ShieldingSourceChi2Fcn>, ShieldingSourceFitCalc::FitParameters> fcn_pars
+                                                     = ShieldingSourceChi2Fcn::create( input );
+    const vector<double> params = fcn_pars.second.values();
+    const vector<double> errors( params.size(), 0.0 );
+    ShieldingSourceChi2Fcn::NucMixtureCache cache;
+    const ScopedVolumetricIntegratorOverride force( VolumetricIntegrator::Line );
+    sm_cascade_direct_eval = direct;
+    vector<PeakResultPlotInfo> answer = fcn_pars.first->energy_chi_contributions( params, errors, cache, nullptr );
+    sm_cascade_direct_eval = false;
+    return answer;
+  };
+
+  const vector<TruthScene> scenes = truth_scenes();
+  struct Case { const char *id; const char *mat; };
+  const Case cases[] = { { "ba133_cyl_5", "Fe" }, { "ba133_cyl_5", "U" }, { "co60_cyl_5", "U" },
+                         { "ba133_disk_1", "U" } };
+  double worst = 0.0;
+  string worst_where;
+  size_t num_compared = 0;
+  for( const Case &cs : cases )
+  {
+    const TruthScene *base = nullptr;
+    for( const TruthScene &s : scenes )
+      if( string( s.id ) == cs.id )
+        base = &s;
+    BOOST_REQUIRE_MESSAGE( base, "no truth scene " << cs.id );
+    TruthScene sc = *base;
+    sc.src_mat = cs.mat;
+
+    const ShieldingSourceChi2Fcn::ShieldSourceInput on = build_scene_input( sc, true );
+    const ShieldingSourceChi2Fcn::ShieldSourceInput off = build_scene_input( sc, false );
+    const vector<PeakResultPlotInfo> field = evaluate( on, false );
+    const vector<PeakResultPlotInfo> direct = evaluate( on, true );
+    const vector<PeakResultPlotInfo> none = evaluate( off, false );
+    BOOST_REQUIRE( !field.empty() );
+    BOOST_REQUIRE_EQUAL( field.size(), direct.size() );
+    BOOST_REQUIRE_EQUAL( field.size(), none.size() );
+
+    for( size_t i = 0; i < field.size(); ++i )
+    {
+      BOOST_REQUIRE( (field[i].expectedCounts > 0.0) && (direct[i].expectedCounts > 0.0)
+                     && (none[i].expectedCounts > 0.0) );
+      // The summing deficit (or gain) each way: 1 - C, relative to the source's uncorrected counts.
+      const double d_field = field[i].expectedCounts/none[i].expectedCounts - 1.0;
+      const double d_direct = direct[i].expectedCounts/none[i].expectedCounts - 1.0;
+      if( !(std::fabs( d_direct ) > 5.0E-4) )
+      {
+        // Summing in and out cancel (or there is none): a ratio would test round-off.
+        BOOST_TEST_MESSAGE( "    " << cs.id << " in " << cs.mat << " @ " << field[i].energy
+                            << " keV: correction " << d_direct << " too small to compare" );
+        continue;
+      }
+      ++num_compared;
+      const double rel = 100.0*(d_field/d_direct - 1.0);
+      std::ostringstream row;
+      row << "    " << cs.id << " in " << cs.mat << std::fixed << std::setprecision(1) << std::setw(8)
+          << field[i].energy << " keV: deficit field " << std::showpos << std::setprecision(5) << d_field
+          << ", direct " << d_direct << "  (" << std::setprecision(2) << rel << "%)";
+      BOOST_TEST_MESSAGE( row.str() );
+      if( std::fabs( rel ) > worst )
+      {
+        worst = std::fabs( rel );
+        worst_where = string(cs.id) + " in " + cs.mat + " @ " + std::to_string( field[i].energy ) + " keV";
+      }
+    }//for( peaks )
+  }//for( cases )
+
+  BOOST_REQUIRE_MESSAGE( num_compared >= 8, "only " << num_compared << " peaks had a correction to compare" );
+  BOOST_TEST_MESSAGE( "  worst |field/direct - 1| of the deficit: " << std::fixed << std::setprecision(2)
+                      << worst << "% (" << worst_where << ")" );
+  // 2.5% at the time of writing; interpolating C itself (before the depth shape) read these
+  //  deficits 2-19x too large.
+  BOOST_CHECK_MESSAGE( worst < 5.0, "the cascade field's summing deficit is off the direct "
+                       "evaluation by " << worst << "% at " << worst_where );
+}//BOOST_AUTO_TEST_CASE( LineCascadeFieldVsDirectDense )
+
+
 /** Fits `input` with the cascade memos on and off, and requires the same values AND uncertainties,
  to `rel_tol`. */
 void check_cascade_memo_invariance( const GammaInteractionCalc::ShieldingSourceChi2Fcn::ShieldSourceInput &input,

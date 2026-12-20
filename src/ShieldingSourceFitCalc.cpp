@@ -6131,6 +6131,44 @@ void fit_model( const std::string wtsession,
       }
     }//if( fit_generic_an_indices.empty() ) / else
 
+    // CASCADE SCATTER REFRESH.  The single-scatter correction of the cascade partner totals is held
+    //  constant through each solve (CascadeScatterModel.h), at the geometry it was computed for - the
+    //  start.  Recompute it at the answer, and if it moved re-solve from there with it; it follows the
+    //  geometry slowly, so one refresh is the norm.  (An activity-only fit leaves the geometry, so the
+    //  memoised correction comes back unchanged and nothing is re-solved.)
+    for( int refresh = 0; (refresh < 2) && !final_var_indices.empty()
+         && (chi2Fcn->currentCancelStatus() == CalcStatus::NotCanceled); ++refresh )
+    {
+      // A refresh not followed by a successful re-solve puts the previous correction back, so
+      //  results->chi2 and the uncertainty evaluations below use the one fit_full was solved with.
+      const shared_ptr<const CascadeScatterModel::Correction> solved_with = chi2Fcn->cascadeScatterCorrection();
+      const double change = chi2Fcn->refreshCascadeScatterCorrection( fit_full );
+      if( !(change > 0.005) )
+      {
+        chi2Fcn->adoptCascadeScatterCorrection( solved_with );
+        break;
+      }
+
+      vector<double> refreshed_full, refreshed_errors;
+      string refreshed_cov_errmsg, refreshed_conv_msg;
+      try
+      {
+        const double chi2 = run_iterated_gls_solve( chi2Fcn, par_defs, fit_full, final_var_indices,
+                                                    observed, observed_uncert, refreshed_full,
+                                                    &refreshed_errors, &refreshed_cov_errmsg, &num_evals,
+                                                    &refreshed_conv_msg, /*use_recovery=*/false );
+        fit_full = refreshed_full;
+        var_errors = refreshed_errors;
+        cov_errmsg = refreshed_cov_errmsg;
+        conv_msg = refreshed_conv_msg;
+        results->chi2 = chi2;
+      }catch( std::exception & )
+      {
+        chi2Fcn->adoptCascadeScatterCorrection( solved_with );
+        break;   //the answer stands, with the correction it was solved with
+      }
+    }//for( refresh the cascade scatter correction )
+
     // The parameter search is done; the evaluations below are for the uncertainties (some with
     //  perturbed observed counts), so must not become the best-so-far answer.
     if( gui_progress_info )

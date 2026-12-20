@@ -65,6 +65,7 @@
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/SumPeakUtils.h"
 #include "InterSpec/CascadeSummingCalc.h"
+#include "InterSpec/CascadeScatterModel.h"
 #include "InterSpec/DetectorEffG2kPar.h"
 #include "InterSpec/MakeFixedGeomResponse.h"
 #include "InterSpec/WarningWidget.h"
@@ -106,6 +107,34 @@ namespace GammaInteractionCalc
 
 namespace
 {
+  /** The shield stack's AD-weighted hydrogen mass fraction at the shieldings' STARTING dimensions (a
+   fixed, second-order input of the shield-scatter table), and whether any shielding has mass. */
+  double shield_stack_hydrogen_fraction( const std::vector<ShieldingSourceFitCalc::ShieldingInfo> &shieldings,
+                                         bool &shields_present )
+  {
+    double h_mass = 0.0, total_mass = 0.0;
+    shields_present = false;
+    for( const ShieldingSourceFitCalc::ShieldingInfo &shield : shieldings )
+    {
+      if( shield.m_isGenericMaterial )
+      {
+        const double ad = shield.m_dimensions[1] * PhysicalUnits::cm2 / PhysicalUnits::g;
+        shields_present = (shields_present || (ad > 0.0));
+        total_mass += std::max( 0.0, ad );
+      }else if( shield.m_material )
+      {
+        const double thick = shield.m_dimensions[0];
+        const double ad = shield.m_material->density * thick
+                          * PhysicalUnits::cm2 / PhysicalUnits::g;
+        shields_present = (shields_present || (ad > 0.0));
+        total_mass += std::max( 0.0, ad );
+        h_mass += std::max( 0.0, ad ) * material_hydrogen_mass_fraction( *shield.m_material );
+      }
+    }//for( shieldings )
+    return (total_mass > 0.0) ? (h_mass / total_mass) : 0.0;
+  }//shield_stack_hydrogen_fraction(...)
+
+
   template<typename Dest, typename Src>
   void copySourceFitBase( Dest &dst, const Src &src )
   {
@@ -1661,28 +1690,8 @@ std::pair<std::shared_ptr<ShieldingSourceChi2Fcn>, ShieldingSourceFitCalc::FitPa
         age_fit_nuclides.push_back( src.nuclide );
     }
 
-    // The shield stack's AD-weighted hydrogen mass fraction, at the starting
-    //  dimensions (a fixed, second-order input of the scatter table).
-    double h_mass = 0.0, total_mass = 0.0;
     bool shields_present = false;
-    for( const ShieldingSourceFitCalc::ShieldingInfo &shield : shieldings )
-    {
-      if( shield.m_isGenericMaterial )
-      {
-        const double ad = shield.m_dimensions[1] * PhysicalUnits::cm2 / PhysicalUnits::g;
-        shields_present = (shields_present || (ad > 0.0));
-        total_mass += std::max( 0.0, ad );
-      }else if( shield.m_material )
-      {
-        const double thick = shield.m_dimensions[0];
-        const double ad = shield.m_material->density * thick
-                          * PhysicalUnits::cm2 / PhysicalUnits::g;
-        shields_present = (shields_present || (ad > 0.0));
-        total_mass += std::max( 0.0, ad );
-        h_mass += std::max( 0.0, ad ) * material_hydrogen_mass_fraction( *shield.m_material );
-      }
-    }//for( shieldings )
-    const double shield_frac_h = (total_mass > 0.0) ? (h_mass / total_mass) : 0.0;
+    const double shield_frac_h = shield_stack_hydrogen_fraction( shieldings, shields_present );
 
     answer->m_cascadeCalc = make_shared<const CascadeSummingCalc>( nuc_ages,
                     cascade_windows, options.photopeak_cluster_sigma,
@@ -2155,8 +2164,175 @@ std::pair<std::shared_ptr<ShieldingSourceChi2Fcn>, ShieldingSourceFitCalc::FitPa
   if( num_expected != num_input_pars )
     throw logic_error( "ShieldingSourceDisplay::shieldingFitnessFcn(...): "
                       "mismatch between num expected fit parameters, and number actual fit pars." );
+  // The held single-scatter correction of the cascade partner totals, at the starting parameters
+  //  (a fit refreshes it at its answer - ShieldingSourceFitCalc::fit_model).
+  answer->m_cascadeScatter = answer->computeCascadeScatterCorrection( inputPrams.values() );
+
   return {answer, inputPrams};
 }//pair<shared_ptr<ShieldingSourceChi2Fcn>,ShieldingSourceFitCalc::FitParameters> create(...)
+
+
+shared_ptr<const CascadeScatterModel::Correction> ShieldingSourceChi2Fcn::cascadeScatterCorrection() const
+{
+  std::lock_guard<std::mutex> lock( m_cascadeScatterMutex );
+  return m_cascadeScatter;
+}
+
+
+double ShieldingSourceChi2Fcn::refreshCascadeScatterCorrection( const std::vector<double> &params )
+{
+  const shared_ptr<const CascadeScatterModel::Correction> previous = cascadeScatterCorrection();
+  const shared_ptr<const CascadeScatterModel::Correction> fresh = computeCascadeScatterCorrection( params );
+  if( !fresh && !previous )
+    return 0.0;
+
+  const double change = (fresh && previous) ? fresh->maxRelativeChange( *previous )
+                                            : std::numeric_limits<double>::infinity();
+  adoptCascadeScatterCorrection( fresh );
+  return change;
+}//refreshCascadeScatterCorrection(...)
+
+
+void ShieldingSourceChi2Fcn::adoptCascadeScatterCorrection(
+                                 const shared_ptr<const CascadeScatterModel::Correction> &correction )
+{
+  {
+    std::lock_guard<std::mutex> lock( m_cascadeScatterMutex );
+    if( m_cascadeScatter == correction )
+      return;
+    m_cascadeScatter = correction;
+  }
+  {
+    // The point-source cascade memos hold corrections made with the previous ratios.
+    std::lock_guard<std::mutex> lock( m_cascadeCorrMutex );
+    m_cascadeCorrCache.clear();
+    m_sumWindowCache.clear();
+  }
+}//adoptCascadeScatterCorrection(...)
+
+
+shared_ptr<const CascadeScatterModel::Correction>
+             ShieldingSourceChi2Fcn::computeCascadeScatterCorrection( const vector<double> &params ) const
+{
+  if( !sm_cascade_single_scatter || !m_cascadeCalc || !m_options.correct_for_cascade_summing
+     || !m_detector || !m_detector->isValid() || m_detector->isFixedGeometry() )
+    return nullptr;
+
+  const vector<double> &partners = m_cascadeCalc->allPartnerEnergies();
+  if( partners.empty() )
+    return nullptr;
+
+  // The scene, as the fit's own shells describe it at `params`.
+  CascadeScatterModel::Scene scene;
+  scene.geometry = m_geometry;
+  scene.distance = m_distance;
+  scene.source_offset[0] = m_sourceOffsets[0];
+  scene.source_offset[1] = m_sourceOffsets[1];
+
+  bool any_mass = false;
+  for( size_t i = 0; i < m_initial_shieldings.size(); ++i )
+  {
+    const ShieldingSourceFitCalc::ShieldingInfo &shield = m_initial_shieldings[i];
+    CascadeScatterModel::Layer layer;
+    if( isGenericMaterial( i ) )
+    {
+      layer.generic_an = atomicNumber_imp<double>( i, params );
+      layer.generic_ad = arealDensity_imp<double>( i, params );
+      any_mass = (any_mass || (layer.generic_ad > 0.0));
+    }else
+    {
+      if( !shield.m_material )
+        return nullptr;
+      layer.material = shield.m_material;
+      switch( m_geometry )
+      {
+        case GeometryType::Spherical:
+          layer.thickness[0] = sphericalThickness_imp<double>( i, params );
+          break;
+        case GeometryType::CylinderEndOn:
+        case GeometryType::CylinderSideOn:
+          layer.thickness[0] = cylindricalRadiusThickness_imp<double>( i, params );
+          layer.thickness[1] = cylindricalLengthThickness_imp<double>( i, params );
+          break;
+        case GeometryType::Rectangular:
+          layer.thickness[0] = rectangularWidthThickness_imp<double>( i, params );
+          layer.thickness[1] = rectangularHeightThickness_imp<double>( i, params );
+          layer.thickness[2] = rectangularDepthThickness_imp<double>( i, params );
+          break;
+        case GeometryType::NumGeometryType:
+          return nullptr;
+      }//switch( m_geometry )
+      any_mass = (any_mass || ((shield.m_material->density > 0.0) && (layer.thickness[0] > 0.0)));
+    }//if( generic ) / else
+
+    // A layer is a source layer when it holds self-attenuating or trace sources, as
+    //  #build_volumetric_calculators makes calculators for.
+    bool is_source = !shield.m_traceSources.empty();
+    for( const auto &el_nucs : shield.m_nuclideFractions_ )
+    {
+      for( const std::tuple<const SandiaDecay::Nuclide *,double,bool> &nuc : el_nucs.second )
+        is_source = (is_source || (std::get<0>(nuc) != nullptr));
+    }
+    if( is_source )
+      scene.source_layers.push_back( i );
+
+    scene.layers.push_back( layer );
+  }//for( shieldings )
+
+  if( !any_mass )
+    return nullptr;
+
+  scene.centre_point = false;
+  for( size_t i = 0; i < numNuclides(); ++i )
+    scene.centre_point = (scene.centre_point || !isVolumetricSource( nuclide( static_cast<int>(i) ) ));
+  if( !scene.centre_point && scene.source_layers.empty() )
+    return nullptr;
+
+  // The denominator mirrors production's partner total: the fan's transmission beside or behind the
+  //  detector, else the central ray's - to the face centre for point sources, and for volumetric
+  //  ones to the crystal centre when their legs are the response's (build_cascade_fields).
+  scene.production_fan_transmission = usePointFan();
+  scene.production_scatter_table = m_cascadeCalc->scatterAugment().valid();
+  bool shields_present = false;
+  scene.production_frac_h = shield_stack_hydrogen_fraction( m_initial_shieldings, shields_present );
+
+  CascadeScatterModel::Detector det;
+  det.crystal_radius = 0.5 * m_detector->modeledCrystalDiameter();
+  det.crystal_setback = m_detector->modeledCrystalSetback();
+  const shared_ptr<const ceelo::DetectorResponse> response = m_detector->ceeloResponse();
+  det.crystal_length = response ? (response->geometry().detector_length() * PhysicalUnits::cm)
+                                : m_detector->modeledCrystalDiameter();
+  if( !(det.crystal_radius > 0.0) || !(det.crystal_length > 0.0) )
+    return nullptr;
+
+  scene.point_ray_depth = 0.0;
+  scene.volume_ray_depth = (m_volEffResponse && (sm_cascade_response_legs_front || m_extendedScene))
+                           ? (det.crystal_setback + 0.5*det.crystal_length) : 0.0;
+
+  // The far-field, normal-incidence intrinsic total - as CascadeSummingCalc's scatter table takes it.
+  const shared_ptr<const DetectorPeakResponse> drf = m_detector;
+  det.intrinsic_total = [drf]( const double energy ) -> double {
+    try
+    {
+      const double far = 1.0E6 * PhysicalUnits::cm;
+      return drf->totalEfficiencyEval( static_cast<float>(energy), 0.0, 0.0, far ).value
+             / DetectorPeakResponse::fractionalSolidAngle( drf->detectorDiameter(), far + drf->detectorSetback() );
+    }catch( std::exception & )
+    {
+      return 0.0;
+    }
+  };
+
+  try
+  {
+    return CascadeScatterModel::computeCached( scene, det, partners, InterSpec::staticDataDirectory() );
+  }catch( std::exception &e )
+  {
+    // Production's own partner totals stand.
+    cerr << "ShieldingSourceChi2Fcn: single-scatter cascade correction not computed: " << e.what() << endl;
+    return nullptr;
+  }
+}//computeCascadeScatterCorrection(...)
   
 
 //This class evaluated the chi2 of a given hypothesis, where it is assumed the

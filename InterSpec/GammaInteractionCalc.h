@@ -54,6 +54,7 @@ class PeakDef;
 struct Material;
 class DetectorPeakResponse;
 namespace CeeLoUtils{ struct McUseNeeds; }
+namespace CascadeScatterModel{ class Correction; }
 
 namespace rapidxml
 {
@@ -2078,6 +2079,16 @@ protected:
    */
   std::vector<double> m_cascadePartnerAirMu;
 
+  /** The held single-scatter correction (#cascadeScatterCorrection), its ratios per
+   `m_cascadeCalc->allPartnerEnergies()`.  Replaced only between solves; the mutex is for readers
+   on other threads (the progress callback's provisional results). */
+  std::shared_ptr<const CascadeScatterModel::Correction> m_cascadeScatter;
+  mutable std::mutex m_cascadeScatterMutex;
+
+  /** The single-scatter model's correction for this problem at `params`; null when not in use. */
+  std::shared_ptr<const CascadeScatterModel::Correction>
+                        computeCascadeScatterCorrection( const std::vector<double> &params ) const;
+
   /** The windows ({energy, tolerance} keV, as ceelo::PeakWindow) of the sum peaks whose two lines
    are a decay cascade of a fit nuclide, for their
    cascade-sum counts (CascadeSummingCalc::evaluateWindows with `report_pure_sums`); empty unless
@@ -2253,6 +2264,27 @@ public:
     std::lock_guard<std::mutex> lock( m_lineCacheMutex );
     return !m_lineCaches.empty();
   }
+
+  /** Cascade summing: the held single-scatter correction of the partner totals (see
+   CascadeScatterModel.h) - computed in #create at the starting parameters, refreshed at a converged
+   fit's by #refreshCascadeScatterCorrection.  Null when not in use (no cascade-summing correction, a
+   fixed-geometry DRF, no material, or #sm_cascade_single_scatter off). */
+  std::shared_ptr<const CascadeScatterModel::Correction> cascadeScatterCorrection() const;
+
+  /** Recomputes the held correction at `params` and adopts it, for the evaluations that follow.
+   Returns the largest relative change of any of its ratios: 0 when the correction is not in use,
+   infinity when there was none before.  Never call while a solve is evaluating (it would step the
+   objective) - ShieldingSourceFitCalc::fit_model calls it between solves. */
+  double refreshCascadeScatterCorrection( const std::vector<double> &params );
+
+  /** Holds `correction` (may be null) for the evaluations that follow - e.g. to put back the one a
+   fit's answer was solved with, when a refresh is not followed by a re-solve.  Same rule as
+   #refreshCascadeScatterCorrection: never while a solve is evaluating. */
+  void adoptCascadeScatterCorrection( const std::shared_ptr<const CascadeScatterModel::Correction> &correction );
+
+  /** Test hook: false leaves every partner total as production's own scatter table makes it (no held
+   single-scatter correction), as before 2026-12-15. */
+  static inline bool sm_cascade_single_scatter = true;
 
   /** Hard ceiling on the per-energy point-efficiency memos; reaching it clears them (a cache, never
    a correctness dependency).  Far above the few hundred distinct energies a fit ever asks about. */

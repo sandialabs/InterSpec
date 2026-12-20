@@ -587,6 +587,84 @@ inline void record_shell_path_imp( const DistributedSrcCalcT<T> &calc, const She
 }//record_shell_path_imp(...)
 
 
+/** Points on a cascade field's depth column (#CascadeFieldT), graded D_k = L (k/(n-1))^2.
+ CascadeScatterModel tabulates its held ratio on the same points (Correction::layerColumnRatios,
+ which mirrors #CascadeFieldFrameT's column), so a change here must be made there too. */
+inline constexpr int sm_cascade_field_column_points = 17;
+static_assert( sm_cascade_field_column_points == ::CascadeScatterModel::kFieldColumnPoints,
+               "CascadeScatterModel tabulates R on the line path's depth column: keep the counts equal" );
+
+
+/** The source path D(p) and geometric divisor q(p) at which a cascade field's parts are evaluated
+ (#CascadeFieldT).  D is the path through the source shell's OWN material (its outer solid less the
+ next shell in) along the straight line from p to `target`, the point the field's node walks go to:
+ #ShellPathT::own_len of the source shell for the walk from p (#shell_path_toward_imp), formed from
+ the two intervals alone.  q is how the partner totals fall off with p's position, as the legs model
+ it: the squared distance to `target` (the crystal centre) for the response legs, and the inverse of
+ the flat-disk factor (#detector_response_factor, `target` then being the detector point) for the
+ flat-disk legs, whose partner totals are built from that factor - 1/d^2 to the face centre is a
+ poor stand-in for it within a detector radius of the face. */
+template<typename T>
+struct CascadeDepthT
+{
+  GeometryType geometry = GeometryType::NumGeometryType;
+  std::array<T,3> dims{ { T(0.0), T(0.0), T(0.0) } };   //the source shell's outer dims
+  std::array<T,3> core{ { T(0.0), T(0.0), T(0.0) } };   //the next shell in, when `has_core`
+  bool has_core = false;
+  T target[3] = { T(0.0), T(0.0), T(0.0) };
+  bool flat_disk = false;           //q from the flat-disk factor of the detector below
+  double disk_radius = 0.0, disk_setback = 0.0;
+
+  void at( const T p[3], T &D, T &q ) const
+  {
+    using namespace std;
+    using namespace ceres;
+    const T e[3] = { target[0] - p[0], target[1] - p[1], target[2] - p[2] };
+    const T d2 = e[0]*e[0] + e[1]*e[1] + e[2]*e[2];
+    D = T(0.0);
+    q = T(1.0);
+    if( !(scalar_of(d2) > 0.0) )
+      return;   //(a chord node never sits on the walk target; keep q finite regardless)
+    const T dist = sqrt( d2 );
+    q = flat_disk ? (T(1.0) / fractional_solid_angle_imp( 2.0*disk_radius, dist + disk_setback )) : d2;
+    // The line p - s*back, back = -e/|e|: from p toward the target for s > 0.
+    const T back[3] = { -e[0]/dist, -e[1]/dist, -e[2]/dist };
+    T a, b;
+    if( !line_shell_interval_imp( geometry, dims, p, back, a, b ) || !(scalar_of(b) > 0.0) )
+      return;
+    D = b - select_max( a, T(0.0) );
+    if( has_core && line_shell_interval_imp( geometry, core, p, back, a, b ) && (scalar_of(b) > 0.0) )
+      D -= b - select_max( a, T(0.0) );
+    if( scalar_of(D) < 0.0 )
+      D = T(0.0);
+  }
+};//struct CascadeDepthT
+
+
+/** ln F_k = ln(S_k/S_0) of a depth column, each S floored at 1e-12 (S_out is formed as 1 - c_out,
+ so below ~1e-14 it is round-off); empty, i.e. F = 1, when the column cannot define a shape: S_0
+ not clearly positive (a part that is absent), or anything non-finite. */
+template<typename T>
+std::vector<T> cascade_depth_shape_imp( const std::vector<T> &s )
+{
+  using namespace std;
+  using namespace ceres;
+  const double floor = 1.0e-12;
+  std::vector<T> ln_f;
+  if( (s.size() < 2) || !(scalar_of(s[0]) > floor) )
+    return ln_f;
+  for( const T &v : s )
+  {
+    if( !std::isfinite( scalar_of(v) ) )
+      return ln_f;
+  }
+  ln_f.resize( s.size() );
+  for( size_t k = 0; k < s.size(); ++k )
+    ln_f[k] = log( select_max( s[k], T(floor) ) / s[0] );
+  return ln_f;
+}//cascade_depth_shape_imp(...)
+
+
 /** The cascade-summing correction C(r) of one calculator, tabulated on a coarse grid over the
  source and interpolated along every chord - how the line path applies `cascade_correction_factor`,
  which the element path evaluates once per element from a centre-ray walk.
@@ -594,18 +672,66 @@ inline void record_shell_path_imp( const DistributedSrcCalcT<T> &calc, const She
  WHY A FIELD.  The correction needs, per emission point, the per-partner optical depths of the
  centre ray to the detector (the scratch `record_path` fills) and then a run of the cascade engine
  for this calculator's window; per line node that is far too expensive, but C is a smooth ratio of
- order 0.8-1 over the source, so a handful of nodes and trilinear interpolation carry it.  The grid
- is in NORMALISED source coordinates, so it rides on the (T-valued) dimensions and every node's C
- keeps its derivative lanes: the walk, the flat-disk factor and the engine all run in T.
+ order 0.8-1 over the source, so a handful of nodes and interpolation carry it.  The grid is in
+ NORMALISED source coordinates, so it rides on the (T-valued) dimensions and every node's C keeps
+ its derivative lanes: the walk, the flat-disk factor and the engine all run in T.
 
  NODES are equally spaced INCLUDING the end points (interpolation, not quadrature: the face nearest
  the detector is where C changes fastest, and Gauss-Legendre nodes would leave it to clamped
- extrapolation).  On-axis detectors get the symmetric reductions the element integrator uses (no
- theta axis for a cylinder, |x|,|y| for a box), so 16-36 nodes; off-axis 64.  A hollow shell is
- gridded over the OUTER solid: nodes inside the core are walked like any other point (the walk is
- well defined from there) and only anchor the interpolation, since no chord node lies in the core.
- Trilinear interpolation smears the kink C has at the core's silhouette - second order in a
- correction that is itself a few percent; `LineVsElementCascadeField` measures it on a hollow case.
+ extrapolation).  A detector on the axis of an end-on cylinder or a box gets the symmetric
+ reductions the element integrator uses (no azimuth for the cylinder, |x|,|y| for the box), so
+ 16-36 nodes; off-axis, and a side-on cylinder always (its far side is not its near side), 64.  A
+ hollow shell is gridded over the OUTER solid: nodes inside the core are walked like any other point
+ (the walk is well defined from there) and only anchor the interpolation, since no chord node lies
+ in the core.  Interpolation smears the kink C has at the core's silhouette - second order in a
+ correction that is itself a few percent (no test isolates it: LineVsElementCascadeField's scenes
+ are solid).
+
+ WHAT IS INTERPOLATED.  C = 1 - S_out + c_in, the summing-out deficit and the summing-in gain, and
+ each part S is carried as
+
+     S(p) = G(u) F(D(p)) / q(p),     G at a node = S q / F(D_node),
+
+ G trilinear in u, the result then held to the range of the corner nodes' S (a limiter: a shape
+ that misfits a cell cannot leave it).  q is how the partner totals fall off with position, as the
+ legs model it (#CascadeDepthT): d^2 to the crystal centre for the response legs, the inverse
+ flat-disk factor for the flat-disk legs; 4 nodes do not resolve either near the detector.  D(p)
+ is the path through the source's own material toward the node walks' target, and F the part's
+ DEPTH SHAPE, S(D)/S(0), measured by the engine on a column: the walk from the source's surface
+ point facing the detector (#CascadeFieldFrameT::column_p0) with its source path set to D_k,
+ graded quadratically over the source's depth (#sm_cascade_field_column_points).
+
+ A dense source's partners reach the crystal from a skin a few of their mean free paths deep,
+ which 4 depth nodes cannot resolve.  Interpolating C itself read the summing deficit of a 5 cm
+ uranium cylinder 5 cm from a Detective-X up to 19x too large (Ba-133; 2.2-2.9x for iron, 2.0-2.5x
+ for a 1 mm uranium disk at 1 cm), against C evaluated at every chord node (#sm_cascade_direct_eval,
+ test LineCascadeFieldVsDirectDense); with the shape factored out those agree to 2.5%.  On the
+ single-scatter study's volume cases (exact source-averaged partner totals with the response legs)
+ it was +197% for a 3 cm U sphere (344 keV partner) and +29%
+ for a side-on Fe cylinder, whose field then had no azimuth; now within 2% where the partner total
+ is 5% or more, sources at contact included.  Each piece is needed: without q a 10 cm water
+ sphere is 7-8% off and an iron sphere at contact 10-13%; 1/d^2 to the face centre in place of the
+ flat-disk factor puts 1% on a disk at contact; 9 column points instead of 17 put 10% on the
+ uranium cylinder.
+
+ The held single-scatter ratio R (CascadeScatterModel) is read on the column's own points too
+ (Correction::layerColumnRatios), so F carries the profile R has across the skin; a shape measured
+ without R, applied to the R-amplified nodes, was off by up to 60%.  The nodes do not hold R's point
+ values, which this interpolation reads wrong in a dense source: R changes across the skin faster
+ than 4 nodes resolve (at the lateral surface the fan escapes sideways, and R reaches its cap in a
+ skin about a mean free path thick), and G takes the attenuation out, so a node dead deep in the
+ source, its R meaningless, weighs as much as a live one and carries its R up into the skin.
+ CascadeScatterModel::compute fits them instead (its NODE FIT) so that this interpolant - the
+ limiter aside - carries the model's held-R partner total over the source, the interpolation of
+ production's own total included.  On the study's volume cases that is within 0.7% where the
+ partner total is 5% or more (74% with point values, 15% with only the side-wall nodes fitted), and
+ at contact within 6.5% (a 5 cm U cylinder 0.5 cm away, a 344 keV partner: +120% with point values,
+ +97% with the side-wall nodes fitted, -0.3% now; a side-on one +452%, now +6.5%, the 3-D cells'
+ quadrature).  A uranium skin at 122 keV, 0.13 mm, is under-resolved: up to 10% either way on
+ partner totals of about 1%.  The fit models this F, of the virtual column, so it holds off the
+ axis too (test_CascadeScatterModel NodeFitCarriesTheModel).  A part with S(0) ~ 0, or a
+ source with no column (a tube, whose axis lies in its core), keeps F = 1:
+ the q normalisation alone.
  */
 template<typename T>
 struct CascadeFieldT
@@ -614,34 +740,130 @@ struct CascadeFieldT
   bool on_axis = false;
   bool periodic1 = false;     //axis 1 is the cylinder azimuth: nodes at k/n, wrapping
   int n[3] = { 1, 1, 1 };
-  std::vector<T> C;           //[i0][i1][i2]
 
-  /** For the calculation log only (#VolumetricCascadeLog): C's summing-in part at each node, and
-   whether the engine found the calculator's line in its cascades at any node. */
-  std::vector<double> C_in;
+  /** Per node ([i0][i1][i2]): the parts as the engine gives them (the limiter's ranges), and the
+   G = S q / F(D) that are interpolated. */
+  std::vector<T> s_out, c_in;
+  std::vector<T> g_out, g_in;
+
+  /** The depth column's D_k, and each part's ln F there (empty: F = 1). */
+  std::vector<T> col_D, ln_f_out, ln_f_in;
+
+  /** Whether any node has summing-in (most lines have none, and then that part is skipped). */
+  bool has_in = false;
+
+  CascadeDepthT<T> depth;
+
+  /** For the calculation log only (#VolumetricCascadeLog): whether the engine found the
+   calculator's line in its cascades at any node. */
   bool found = false;
 
-  bool empty() const { return C.empty(); }
+  bool empty() const { return s_out.empty(); }
 
   size_t index( const int i0, const int i1, const int i2 ) const
   {
     return static_cast<size_t>( (i0*n[1] + i1)*n[2] + i2 );
   }
 
-  /** Trilinear C at normalised coordinates u (each in [0,1]; the periodic axis wraps). */
-  T eval( const T u[3] ) const
+  /** C at the chord point `p` (assembly frame), whose normalised coordinates are `u`; `in`, when
+   given, receives the summing-in part of it. */
+  T eval( const T u[3], const T p[3], T *in = nullptr ) const
   {
-    return interpolate( C, u );
+    size_t idx[8];
+    T w[8];
+    cell( u, idx, w );
+    T D, q;
+    depth.at( p, D, q );
+    size_t k;
+    T t;
+    bracket( D, k, t );
+    const T so = part( g_out, s_out, idx, w, shape( ln_f_out, k, t ) / q );
+    const T ci = has_in ? part( g_in, c_in, idx, w, shape( ln_f_in, k, t ) / q ) : T(0.0);
+    if( in )
+      *in = ci;
+    return T(1.0) - so + ci;
   }
 
-  /** Trilinear #C_in, as #eval. */
-  T eval_in( const T u[3] ) const
+  /** F(D) of a part: log-linear on the column, flat beyond its ends; 1 with no column. */
+  T shape( const std::vector<T> &ln_f, const T &D ) const
   {
-    return interpolate( C_in, u );
+    size_t k;
+    T t;
+    bracket( D, k, t );
+    return shape( ln_f, k, t );
   }
 
-  template<typename V>
-  T interpolate( const std::vector<V> &values, const T u[3] ) const
+private:
+  /** Where D falls on the column, for #shape: k and the fraction t of [D_k, D_k+1] (k = 0, t = 0
+   at or before its start; k the last point, t = 0, at or beyond its end).  The parts share it. */
+  void bracket( const T &D, size_t &k, T &t ) const
+  {
+    const size_t nk = col_D.size();
+    k = 0;
+    t = T(0.0);
+    if( nk < 2 )
+      return;
+    const double Ds = scalar_of(D), Dmax = scalar_of(col_D.back());
+    if( Ds <= scalar_of(col_D.front()) )
+      return;
+    if( Ds >= Dmax )
+    {
+      k = nk - 1;
+      return;
+    }
+    // D_k = Dmax (k/(nk-1))^2: the bracket from the inverse, then made exact.
+    k = std::min( nk - 2, static_cast<size_t>( (nk - 1)*std::sqrt( Ds/Dmax ) ) );
+    while( (k > 0) && (Ds < scalar_of(col_D[k])) )
+      --k;
+    while( (k + 2 < nk) && (Ds > scalar_of(col_D[k+1])) )
+      ++k;
+    t = (D - col_D[k]) / (col_D[k+1] - col_D[k]);
+  }
+
+  /** F at a #bracket position: ln F linear in D between column points. */
+  T shape( const std::vector<T> &ln_f, const size_t k, const T &t ) const
+  {
+    using namespace std;
+    using namespace ceres;
+    if( ln_f.size() < 2 )
+      return T(1.0);
+    if( k + 1 >= ln_f.size() )
+      return exp( ln_f[k] );
+    return exp( ln_f[k] + t*(ln_f[k+1] - ln_f[k]) );
+  }
+
+  /** One part at a chord point: G interpolated and scaled by F/q, then limited to the corner nodes'
+   range of S (corners of zero weight excluded). */
+  T part( const std::vector<T> &g, const std::vector<T> &raw, const size_t idx[8], const T w[8],
+          const T &scale ) const
+  {
+    T v( 0.0 );
+    int lo = -1, hi = -1;
+    for( int c = 0; c < 8; ++c )
+    {
+      v += w[c] * g[idx[c]];
+      if( !(scalar_of(w[c]) > 0.0) )
+        continue;
+      const double r = scalar_of( raw[idx[c]] );
+      if( (lo < 0) || (r < scalar_of( raw[idx[lo]] )) )
+        lo = c;
+      if( (hi < 0) || (r > scalar_of( raw[idx[hi]] )) )
+        hi = c;
+    }
+    v = v * scale;
+    if( lo >= 0 )
+    {
+      if( scalar_of(v) < scalar_of( raw[idx[lo]] ) )
+        return raw[idx[lo]];
+      if( scalar_of(v) > scalar_of( raw[idx[hi]] ) )
+        return raw[idx[hi]];
+    }
+    return v;
+  }//part(...)
+
+  /** The 8 corners and trilinear weights of the cell holding normalised coordinates u (each in
+   [0,1]; the periodic axis wraps, the others are clamped). */
+  void cell( const T u[3], size_t idx[8], T w[8] ) const
   {
     int i0[3], i1[3];
     T t[3];
@@ -680,20 +902,20 @@ struct CascadeFieldT
     }
 
     const T one( 1.0 );
-    T val( 0.0 );
     for( int c = 0; c < 8; ++c )
     {
       const bool b0 = c & 1, b1 = c & 2, b2 = c & 4;
-      const T w = (b0 ? t[0] : one - t[0]) * (b1 ? t[1] : one - t[1]) * (b2 ? t[2] : one - t[2]);
-      val += w * values[index( b0 ? i1[0] : i0[0], b1 ? i1[1] : i0[1], b2 ? i1[2] : i0[2] )];
+      w[c] = (b0 ? t[0] : one - t[0]) * (b1 ? t[1] : one - t[1]) * (b2 ? t[2] : one - t[2]);
+      idx[c] = index( b0 ? i1[0] : i0[0], b1 ? i1[1] : i0[1], b2 ? i1[2] : i0[2] );
     }
-    return val;
-  }//interpolate(...)
+  }//cell(...)
 };//struct CascadeFieldT
 
 
 /** Normalised-coordinate <-> assembly-frame maps of #CascadeFieldT for a calculator's source shell
- (the OUTER solid of shell `m`; the sphere's radial axis spans the shell itself). */
+ (the OUTER solid of shell `m`; the sphere's radial axis spans the shell itself), and its depth
+ column.  CascadeScatterModel mirrors all of it (init_field_frame, field_node_u, field_column_point
+ in CascadeScatterModel.cpp). */
 template<typename T>
 struct CascadeFieldFrameT
 {
@@ -704,17 +926,30 @@ struct CascadeFieldFrameT
   T det_dir[3];              //unit direction to the detector (sphere polar axis)
   T det_perp[3];             //a unit vector perpendicular to it
 
+  /** The depth column: from the source shell's outer surface where it faces the detector (the
+   sphere's along `det_dir`; a cylinder's or box's on its axis, on the detector's side), straight in
+   along that axis for `column_length` - through the whole solid, or down to the next shell in.
+   Length 0: no column (a tube, whose axis lies in its core). */
+  T column_p0[3];
+  T column_length;
+
+  /** Geometry of #CascadeDepthT (its target is the builder's). */
+  CascadeDepthT<T> depth;
+
   CascadeFieldFrameT( const DistributedSrcCalcT<T> &calc )
   {
     using namespace std;
     using namespace ceres;
     geometry = calc.m_geometry;
-    outer = calc.m_shells[calc.m_materialIndex].dims;
-    inner_radius = ((geometry == GeometryType::Spherical) && (calc.m_materialIndex > 0))
-                     ? calc.m_shells[calc.m_materialIndex-1].dims[0] : T(0.0);
+    const size_t m = calc.m_materialIndex;
+    outer = calc.m_shells[m].dims;
+    inner_radius = ((geometry == GeometryType::Spherical) && (m > 0))
+                     ? calc.m_shells[m-1].dims[0] : T(0.0);
     on_axis = (scalar_of(calc.m_detector.position[0]) == 0.0) && (scalar_of(calc.m_detector.position[1]) == 0.0);
+    // A side-on cylinder's axis (z) is perpendicular to the detector's direction: its far side is
+    //  not its near side, so it always keeps the azimuth.
     if( geometry == GeometryType::CylinderSideOn )
-      on_axis = (scalar_of(calc.m_detector.position[1]) == 0.0) && (scalar_of(calc.m_detector.position[2]) == 0.0);
+      on_axis = false;
 
     T dist( 0.0 );
     for( int i = 0; i < 3; ++i )
@@ -730,7 +965,54 @@ struct CascadeFieldFrameT
     const T pn = sqrt( p[0]*p[0] + p[1]*p[1] + p[2]*p[2] );
     for( int i = 0; i < 3; ++i )
       det_perp[i] = p[i] / pn;
-  }
+
+    depth.geometry = geometry;
+    depth.dims = outer;
+    depth.has_core = (m > 0) && (scalar_of(calc.m_shells[m-1].dims[0]) > 0.0);
+    if( depth.has_core )
+      depth.core = calc.m_shells[m-1].dims;
+
+    // The column.
+    const std::array<T,3> &core = depth.core;
+    for( int i = 0; i < 3; ++i )
+      column_p0[i] = T(0.0);
+    column_length = T(0.0);
+    const auto side = [&calc]( const int axis ) -> double {
+      return (scalar_of(calc.m_detector.position[axis]) < 0.0) ? -1.0 : 1.0;
+    };
+    switch( geometry )
+    {
+      case GeometryType::Spherical:
+        for( int i = 0; i < 3; ++i )
+          column_p0[i] = outer[0]*det_dir[i];
+        column_length = depth.has_core ? (outer[0] - inner_radius) : T(2.0)*outer[0];
+        break;
+      case GeometryType::CylinderEndOn:
+        column_p0[2] = T(side( 2 ))*outer[1];
+        column_length = depth.has_core ? (outer[1] - core[1]) : T(2.0)*outer[1];
+        break;
+      case GeometryType::CylinderSideOn:
+        column_p0[0] = T(side( 0 ))*outer[0];
+        column_length = depth.has_core ? (outer[0] - core[0]) : T(2.0)*outer[0];
+        break;
+      case GeometryType::Rectangular:
+        column_p0[2] = T(side( 2 ))*outer[2];
+        column_length = depth.has_core ? (outer[2] - core[2]) : T(2.0)*outer[2];
+        break;
+      case GeometryType::NumGeometryType:
+        assert( 0 );
+        break;
+    }
+    // No column through a degenerate solid (a tube, floored to a sliver - #floor_source_extent):
+    //  its F is 1, and 17 engine runs would buy nothing.  CascadeScatterModel's init_field_frame
+    //  applies the same rule.
+    double largest = 0.0;
+    for( int i = 0; i < 3; ++i )
+      largest = std::max( largest, std::fabs( scalar_of(outer[i]) ) );
+    if( !(scalar_of(column_length) > 1.0E-6*largest) )
+      column_length = T(0.0);
+  }//CascadeFieldFrameT(...)
+
 
   /** Grid shape and periodicity for this frame. */
   void shape( int n[3], bool &periodic1 ) const
@@ -848,11 +1130,11 @@ struct CascadeFieldFrameT
 
 
 /** Builds the cascade fields of a line group: one #CascadeFieldT per calculator (empty for a
- calculator without `m_cascade`).  The per-node shell walk is shared by the group (identical shells
- and partner coefficients - `cascade_mu` is per material and partner energy, not per calculator);
- each calculator then runs its own window through the cascade engine at every node, in parallel
- over calculators when `multithread` (each has its own scratch; the engine's cascade memo is
- mutex-guarded). */
+ calculator without `m_cascade`).  The per-node shell walk, and the depth column's walk, are shared
+ by the group (identical shells and partner coefficients - `cascade_mu` is per material and partner
+ energy, not per calculator); each calculator then runs its own window through the cascade engine
+ at every column point and node, in parallel over calculators when `multithread` (each has its own
+ scratch; the engine's cascade memo is mutex-guarded). */
 template<typename T>
 std::vector<CascadeFieldT<T>> build_cascade_fields( const std::vector<DistributedSrcCalcT<T>*> &group,
                                                     const bool multithread )
@@ -867,12 +1149,15 @@ std::vector<CascadeFieldT<T>> build_cascade_fields( const std::vector<Distribute
   if( with_cascade.empty() )
     return fields;
 
-  const DistributedSrcCalcT<T> &lead = *group.front();
+  // The lead is a calculator WITH the cascade: the legs depend on it (a group can hold nuclides of
+  //  one shell that are and are not cascade-active, in any order).
+  const DistributedSrcCalcT<T> &lead = *group[with_cascade.front()];
   const CascadeFieldFrameT<T> frame( lead );
   int n[3];
   bool periodic1;
   frame.shape( n, periodic1 );
   const size_t num_nodes = static_cast<size_t>( n[0]*n[1]*n[2] );
+  using Legs = typename DistributedSrcCalcT<T>::CascadeLegs;
 
   // The partner legs take the response's own absolute efficiencies at each node, walked toward the
   //  crystal: beside or behind the detector the flat-disk, face-on legs are undefined, and in front
@@ -892,11 +1177,93 @@ std::vector<CascadeFieldT<T>> build_cascade_fields( const std::vector<Distribute
       crystal_a[i] = lead.m_detector.position[i]
                      + T( (lc->M[i][0]*rel[0] + lc->M[i][1]*rel[1] + lc->M[i][2]*rel[2])*cm );
   }
-  vector<typename DistributedSrcCalcT<T>::CascadeLegs> legs( response_legs ? num_nodes : 0 );
 
-  // Node positions, walks and flat-disk factors: once per group.
+  // The parts' D(p) and q(p) are toward the same target the walks go to, and q follows the legs.
+  CascadeDepthT<T> depth = frame.depth;
+  for( int i = 0; i < 3; ++i )
+    depth.target[i] = response_legs ? crystal_a[i] : lead.m_detector.position[i];
+  depth.flat_disk = !response_legs;
+  depth.disk_radius = lead.m_detector.radius;
+  depth.disk_setback = lead.m_detector.setback;
+
+  // A point's walk, flat-disk factor and (response) legs.
+  const auto setup_point = [&]( const T p[3], ShellPathT<T> &walk, T &det_factor, Legs &lg )
+  {
+    if( !response_legs )
+    {
+      shell_path_from_point_imp( lead, p, walk );
+      det_factor = detector_response_factor( lead.m_detector, p );
+      return;
+    }
+
+    // Walk toward the crystal; the air ends where that walk enters the detector's outside.
+    shell_path_toward_imp( lead, p, crystal_a, walk );
+    const double cm = PhysicalUnits::cm;
+    const Eigen::Vector3d ps( scalar_of(p[0]), scalar_of(p[1]), scalar_of(p[2]) );
+    const Eigen::Vector3d cs( scalar_of(crystal_a[0]), scalar_of(crystal_a[1]), scalar_of(crystal_a[2]) );
+    const double s_end = (cs - ps).norm();
+    // Crystal frame (cm): the response's own frame.
+    Eigen::Vector3d pc;
+    {
+      const Eigen::Vector3d dpa = (ps - Eigen::Vector3d( scalar_of(lead.m_detector.position[0]),
+                                                         scalar_of(lead.m_detector.position[1]),
+                                                         scalar_of(lead.m_detector.position[2]) ))/cm;
+      for( int i = 0; i < 3; ++i )
+        pc[i] = lc->ref_c[i] + lc->M[0][i]*dpa[0] + lc->M[1][i]*dpa[1] + lc->M[2][i]*dpa[2];
+    }
+    const Eigen::Vector3d dir_c = (Eigen::Vector3d( 0.0, 0.0, lead.m_effResponse->geometry().detector_length()/2.0 )
+                                   - pc).normalized();
+    const auto &env = lc->envelope;
+    double entry_cm = (cs - ps).norm()/cm;   //fall back to the whole walk
+    {
+      // Entry into the envelope from outside along dir_c: exit of the reversed ray from the
+      //  crystal centre, measured back from the node.
+      const std::array<double,3> centre = { 0.0, 0.0, lead.m_effResponse->geometry().detector_length()/2.0 };
+      const double back[3] = { -dir_c[0], -dir_c[1], -dir_c[2] };
+      const double from_centre = envelope_exit_from_imp<double>( env, centre, back );
+      entry_cm = std::max( 0.0, s_end/cm - from_centre );
+    }
+    walk.air = select_max( walk.air - T(s_end - entry_cm*cm), T(0.0) );
+    det_factor = T(1.0);
+
+    // The response at the point, every partner energy, on one aperture.
+    const ceelo::DetectorResponse &resp = *lead.m_effResponse;
+    const ceelo::ApertureQuadrature q = resp.make_quadrature( pc );
+    const std::vector<double> &partners = lead.m_cascade->partner_energies;
+    lg.fep.resize( partners.size() );
+    lg.tot.resize( partners.size() );
+    const bool have_tot = resp.tot_eff.characterized();
+    for( size_t j = 0; j < partners.size(); ++j )
+    {
+      lg.fep[j] = std::max( 0.0, resp.eps_fep_at( partners[j], pc, q ).value );
+      if( have_tot )
+      {
+        lg.tot[j] = std::max( 0.0, resp.eps_total_at( partners[j], pc, q ).value );
+      }else
+      {
+        // The partner tables are the DRF's own curves, on one disk: their ratio is the
+        //  far-field peak-to-total (DetectorPeakResponse::curveTotalToPeak).
+        const double fep_int = lead.m_cascade->partner_fep_int[j];
+        const double tot_int = lead.m_cascade->partner_tot_int[j];
+        lg.tot[j] = ((fep_int > 0.0) && (tot_int > 0.0)) ? (lg.fep[j] * std::max( 1.0, tot_int/fep_int )) : 0.0;
+      }
+    }
+    ceelo::DirectionMomentAccumulator dir_acc;
+    for( const ceelo::KernelRay &ray : q.rays )
+    {
+      if( ray.active_len > 0.0f )
+        dir_acc.add( ray.omega_w, ray.dir.x(), ray.dir.y(), ray.dir.z() );
+    }
+    lg.moments = dir_acc.result();
+    const T dx = p[0] - crystal_a[0], dy = p[1] - crystal_a[1], dz = p[2] - crystal_a[2];
+    lg.carrier = T(s_end*s_end) / (dx*dx + dy*dy + dz*dz);
+  };//setup_point
+
+  // Node positions, walks, flat-disk factors and depths: once per group.
   vector<ShellPathT<T>> walks( num_nodes );
-  vector<T> det_factors( num_nodes );
+  vector<T> det_factors( num_nodes ), node_D( num_nodes ), node_q( num_nodes );
+  vector<Legs> legs( response_legs ? num_nodes : 0 );
+  Legs no_legs;
   for( int i0 = 0; i0 < n[0]; ++i0 )
   {
     for( int i1 = 0; i1 < n[1]; ++i1 )
@@ -910,77 +1277,30 @@ std::vector<CascadeFieldT<T>> build_cascade_fields( const std::vector<Distribute
         T p[3];
         frame.point( u, p );
         const size_t idx = static_cast<size_t>( (i0*n[1] + i1)*n[2] + i2 );
-        if( !response_legs )
-        {
-          shell_path_from_point_imp( lead, p, walks[idx] );
-          det_factors[idx] = detector_response_factor( lead.m_detector, p );
-          continue;
-        }
-
-        // Walk toward the crystal; the air ends where that walk enters the detector's outside.
-        shell_path_toward_imp( lead, p, crystal_a, walks[idx] );
-        const double cm = PhysicalUnits::cm;
-        const Eigen::Vector3d ps( scalar_of(p[0]), scalar_of(p[1]), scalar_of(p[2]) );
-        const Eigen::Vector3d cs( scalar_of(crystal_a[0]), scalar_of(crystal_a[1]), scalar_of(crystal_a[2]) );
-        const double s_end = (cs - ps).norm();
-        // Crystal frame (cm): the response's own frame.
-        Eigen::Vector3d pc;
-        {
-          const Eigen::Vector3d dpa = (ps - Eigen::Vector3d( scalar_of(lead.m_detector.position[0]),
-                                                             scalar_of(lead.m_detector.position[1]),
-                                                             scalar_of(lead.m_detector.position[2]) ))/cm;
-          for( int i = 0; i < 3; ++i )
-            pc[i] = lc->ref_c[i] + lc->M[0][i]*dpa[0] + lc->M[1][i]*dpa[1] + lc->M[2][i]*dpa[2];
-        }
-        const Eigen::Vector3d dir_c = (Eigen::Vector3d( 0.0, 0.0, lead.m_effResponse->geometry().detector_length()/2.0 )
-                                       - pc).normalized();
-        const auto &env = lc->envelope;
-        double entry_cm = (cs - ps).norm()/cm;   //fall back to the whole walk
-        {
-          // Entry into the envelope from outside along dir_c: exit of the reversed ray from the
-          //  crystal centre, measured back from the node.
-          const std::array<double,3> centre = { 0.0, 0.0, lead.m_effResponse->geometry().detector_length()/2.0 };
-          const double back[3] = { -dir_c[0], -dir_c[1], -dir_c[2] };
-          const double from_centre = envelope_exit_from_imp<double>( env, centre, back );
-          entry_cm = std::max( 0.0, s_end/cm - from_centre );
-        }
-        walks[idx].air = select_max( walks[idx].air - T(s_end - entry_cm*cm), T(0.0) );
-        det_factors[idx] = T(1.0);
-
-        // The response at the node, every partner energy, on one aperture.
-        typename DistributedSrcCalcT<T>::CascadeLegs &lg = legs[idx];
-        const ceelo::DetectorResponse &resp = *lead.m_effResponse;
-        const ceelo::ApertureQuadrature q = resp.make_quadrature( pc );
-        const std::vector<double> &partners = lead.m_cascade->partner_energies;
-        lg.fep.resize( partners.size() );
-        lg.tot.resize( partners.size() );
-        const bool have_tot = resp.tot_eff.characterized();
-        for( size_t j = 0; j < partners.size(); ++j )
-        {
-          lg.fep[j] = std::max( 0.0, resp.eps_fep_at( partners[j], pc, q ).value );
-          if( have_tot )
-          {
-            lg.tot[j] = std::max( 0.0, resp.eps_total_at( partners[j], pc, q ).value );
-          }else
-          {
-            // The partner tables are the DRF's own curves, on one disk: their ratio is the
-            //  far-field peak-to-total (DetectorPeakResponse::curveTotalToPeak).
-            const double fep_int = lead.m_cascade->partner_fep_int[j];
-            const double tot_int = lead.m_cascade->partner_tot_int[j];
-            lg.tot[j] = ((fep_int > 0.0) && (tot_int > 0.0)) ? (lg.fep[j] * std::max( 1.0, tot_int/fep_int )) : 0.0;
-          }
-        }
-        ceelo::DirectionMomentAccumulator dir_acc;
-        for( const ceelo::KernelRay &ray : q.rays )
-        {
-          if( ray.active_len > 0.0f )
-            dir_acc.add( ray.omega_w, ray.dir.x(), ray.dir.y(), ray.dir.z() );
-        }
-        lg.moments = dir_acc.result();
-        const T dx = p[0] - crystal_a[0], dy = p[1] - crystal_a[1], dz = p[2] - crystal_a[2];
-        lg.carrier = T(s_end*s_end) / (dx*dx + dy*dy + dz*dz);
+        setup_point( p, walks[idx], det_factors[idx], response_legs ? legs[idx] : no_legs );
+        depth.at( p, node_D[idx], node_q[idx] );
       }
     }
+  }
+
+  // The depth column: the facing surface point's walk, legs and factor, its source path then set to
+  //  each D_k (the rest of the walk, the solid angle and the legs held, so the column sees the
+  //  source's own attenuation alone).
+  const size_t m = lead.m_materialIndex;
+  const int n_col = (scalar_of(frame.column_length) > 0.0) ? sm_cascade_field_column_points : 0;
+  vector<T> col_D( static_cast<size_t>( n_col ) );
+  ShellPathT<T> col_walk;
+  T col_det_factor( 1.0 );
+  Legs col_legs;
+  if( n_col > 1 )
+  {
+    for( int k = 0; k < n_col; ++k )
+    {
+      const double x = static_cast<double>( k )/(n_col - 1);
+      col_D[k] = frame.column_length * T(x*x);
+    }
+    setup_point( frame.column_p0, col_walk, col_det_factor, col_legs );
+    col_walk.crossed[m] = 1;
   }
 
   const auto build_one = [&]( const size_t c )
@@ -992,16 +1312,113 @@ std::vector<CascadeFieldT<T>> build_cascade_fields( const std::vector<Distribute
     f.periodic1 = periodic1;
     for( int ax = 0; ax < 3; ++ax )
       f.n[ax] = n[ax];
-    f.C.resize( num_nodes );
-    f.C_in.resize( num_nodes );
+    f.depth = depth;
+    f.s_out.resize( num_nodes );
+    f.c_in.resize( num_nodes );
+    f.g_out.resize( num_nodes );
+    f.g_in.resize( num_nodes );
+
+    // The held single-scatter correction is tabulated on exactly these nodes and column points
+    //  (same grid, normalised coordinates and order - CascadeScatterModel::Correction's
+    //  layerNodeRatios and layerColumnRatios), so it is read, not interpolated.
+    const std::vector<std::vector<double>> *scatter_ratios = calc.m_cascadeScatter
+                     ? calc.m_cascadeScatter->layerNodeRatios( calc.m_materialIndex, n ) : nullptr;
+
+#if( PERFORM_DEVELOPER_CHECKS )
+    // The two frames (CascadeFieldFrameT here, init_field_frame & co in CascadeScatterModel.cpp) are
+    //  separate code: a mismatch would silently read R = 1, or R at the wrong points.
+    if( calc.m_cascadeScatter )
+    {
+      const std::vector<std::array<double,3>> csm_nodes = calc.m_cascadeScatter->layerNodePositions( calc.m_materialIndex );
+      if( !csm_nodes.empty() )
+      {
+        double scale = 0.0;
+        for( int i = 0; i < 3; ++i )
+          scale = std::max( scale, std::fabs( scalar_of(frame.outer[i]) ) );
+        const double tol = 1.0E-6 * std::max( scale, 1.0E-6*PhysicalUnits::cm );
+        const auto far_apart = [tol]( const std::array<double,3> &a, const T b[3] ) -> bool {
+          double d2 = 0.0;
+          for( int i = 0; i < 3; ++i )
+            d2 += (a[i] - scalar_of(b[i])) * (a[i] - scalar_of(b[i]));
+          return std::sqrt( d2 ) > tol;
+        };
+
+        bool frames_agree = (scatter_ratios != nullptr) && (csm_nodes.size() == num_nodes);
+        for( int i0 = 0; frames_agree && (i0 < n[0]); ++i0 )
+          for( int i1 = 0; frames_agree && (i1 < n[1]); ++i1 )
+            for( int i2 = 0; frames_agree && (i2 < n[2]); ++i2 )
+            {
+              const double u[3] = { (n[0] > 1) ? static_cast<double>(i0)/(n[0] - 1) : 0.0,
+                                    periodic1 ? static_cast<double>(i1)/n[1]
+                                              : ((n[1] > 1) ? static_cast<double>(i1)/(n[1] - 1) : 0.0),
+                                    (n[2] > 1) ? static_cast<double>(i2)/(n[2] - 1) : 0.0 };
+              T p[3];
+              frame.point( u, p );
+              frames_agree = !far_apart( csm_nodes[static_cast<size_t>( (i0*n[1] + i1)*n[2] + i2 )], p );
+            }
+
+        // The column: same start, same length (its points are then D_k = L (k/(n-1))^2 on both).
+        const std::vector<std::array<double,3>> csm_col = calc.m_cascadeScatter->layerColumnPositions( calc.m_materialIndex );
+        if( frames_agree && (n_col > 1) )
+        {
+          frames_agree = (csm_col.size() == static_cast<size_t>( n_col ))
+                         && !far_apart( csm_col.front(), frame.column_p0 );
+          if( frames_agree )
+          {
+            double len2 = 0.0;
+            for( int i = 0; i < 3; ++i )
+              len2 += (csm_col.back()[i] - csm_col.front()[i]) * (csm_col.back()[i] - csm_col.front()[i]);
+            frames_agree = (std::fabs( std::sqrt( len2 ) - scalar_of(frame.column_length) ) <= tol);
+          }
+        }else if( frames_agree )
+        {
+          frames_agree = csm_col.empty();
+        }
+
+        if( !frames_agree )
+          std::cerr << "build_cascade_fields: CascadeScatterModel's field frame does not match the"
+                       " line path's (layer " << calc.m_materialIndex << ")" << std::endl;
+        assert( frames_agree );
+      }//if( the model has a field for this layer )
+    }//if( calc.m_cascadeScatter )
+#endif
+
+    if( n_col > 1 )
+    {
+      const std::vector<std::vector<double>> *col_ratios = calc.m_cascadeScatter
+                     ? calc.m_cascadeScatter->layerColumnRatios( calc.m_materialIndex, n_col ) : nullptr;
+      ShellPathT<T> walk = col_walk;
+      vector<T> so( n_col ), ci( n_col );
+      for( int k = 0; k < n_col; ++k )
+      {
+        walk.own_len[m] = col_D[k];
+        record_shell_path_imp( calc, walk );
+        calc.m_cascade_scatter_ratio = col_ratios ? &(*col_ratios)[k] : nullptr;
+        T in( 0.0 );
+        const T net = calc.cascade_correction_factor( col_det_factor, 1.0, response_legs ? &col_legs : nullptr, &in );
+        so[k] = T(1.0) - (net - in);
+        ci[k] = in;
+      }
+      f.col_D = col_D;
+      f.ln_f_out = cascade_depth_shape_imp( so );
+      f.ln_f_in = cascade_depth_shape_imp( ci );
+    }
+
     for( size_t idx = 0; idx < num_nodes; ++idx )
     {
       record_shell_path_imp( calc, walks[idx] );
-      f.C[idx] = calc.cascade_correction_factor( det_factors[idx], 1.0,
-                                                 response_legs ? &legs[idx] : nullptr );
-      f.C_in[idx] = calc.m_cascade_last.in;
+      calc.m_cascade_scatter_ratio = scatter_ratios ? &(*scatter_ratios)[idx] : nullptr;
+      T in( 0.0 );
+      const T net = calc.cascade_correction_factor( det_factors[idx], 1.0,
+                                                    response_legs ? &legs[idx] : nullptr, &in );
+      f.s_out[idx] = T(1.0) - (net - in);
+      f.c_in[idx] = in;
+      f.g_out[idx] = f.s_out[idx] * node_q[idx] / f.shape( f.ln_f_out, node_D[idx] );
+      f.g_in[idx] = f.c_in[idx] * node_q[idx] / f.shape( f.ln_f_in, node_D[idx] );
+      f.has_in = (f.has_in || (scalar_of(f.c_in[idx]) != 0.0));
       f.found = (f.found || calc.m_cascade_last.found);
     }
+    calc.m_cascade_scatter_ratio = nullptr;
   };
 
   if( multithread && (with_cascade.size() > 1) )
@@ -1340,6 +1757,13 @@ inline int sm_prefactor_grid_nodes_per_octave = 12;
  evaluation carries no derivative lane - so it throws for a Jet.  Isolates the grid's interpolation
  error from everything else in the line integrand. */
 inline bool sm_prefactor_direct_eval = false;
+
+/** TEST HOOK - evaluate the cascade correction DIRECTLY (`cascade_correction_factor` on the point's
+ own walk) at every chord node instead of interpolating it from #CascadeFieldT: the field's
+ reference.  T = double only, flat-disk legs only (sm_cascade_response_legs_front off, no
+ response-based legs) and no held single-scatter ratio - it throws otherwise; the lines are then
+ summed on one thread (the calculators' scratch is per calculator). */
+inline bool sm_cascade_direct_eval = false;
 
 /** Number of contiguous index blocks the line set is summed in (#line_source_integration_imp):
  fixes the reduction order independently of the thread count, and the spread of the block estimates
@@ -3502,15 +3926,41 @@ void line_source_integration_imp( const std::vector<DistributedSrcCalcT<T>*> &gr
             {
               T u[3];
               cascade_frame.coords( p, u );
+              T c_in( 0.0 );
+              T c_net( 1.0 );
+              if constexpr( std::is_same_v<T,double> )
+              {
+                if( sm_cascade_direct_eval )
+                {
+                  // TEST HOOK: the correction at the chord node itself, no field (see the flag).
+                  const DistributedSrcCalcT<T> &cc = *group[c];
+                  if( (cc.m_effResponse && cc.m_lineCache && (cc.m_lineCache->extended || sm_cascade_response_legs_front))
+                      || cc.m_cascadeScatter )
+                    throw logic_error( "sm_cascade_direct_eval needs flat-disk legs and no held scatter ratio" );
+                  ShellPathT<T> walk;
+                  shell_path_from_point_imp( cc, p, walk );
+                  record_shell_path_imp( cc, walk );
+                  cc.m_cascade_scatter_ratio = nullptr;
+                  c_net = cc.cascade_correction_factor( detector_response_factor( cc.m_detector, p ), 1.0, nullptr, &c_in );
+                }else
+                {
+                  c_net = cascade_fields[c].eval( u, p, &c_in );
+                }
+              }else
+              {
+                if( sm_cascade_direct_eval )
+                  throw logic_error( "sm_cascade_direct_eval is double-only" );
+                c_net = cascade_fields[c].eval( u, p, &c_in );
+              }
               if constexpr( std::is_same_v<T,double> )
               {
                 if( acc_cascade )
                 {
                   mean_uncorr += gl_w[n] * val;
-                  mean_in += gl_w[n] * val * cascade_fields[c].eval_in( u );
+                  mean_in += gl_w[n] * val * c_in;
                 }
               }
-              val *= cascade_fields[c].eval( u );
+              val *= c_net;
             }
             mean += T(gl_w[n]) * val;
           }//for( GL nodes )
@@ -3579,7 +4029,7 @@ void line_source_integration_imp( const std::vector<DistributedSrcCalcT<T>*> &gr
     }//for( lines in chunk )
   };//do_chunk
 
-  if( multithread && (num_chunks > 1) && (num_lines > 4096) )
+  if( multithread && (num_chunks > 1) && (num_lines > 4096) && !sm_cascade_direct_eval )
   {
     SpecUtilsAsync::ThreadPool pool;
     for( size_t chunk = 0; chunk < num_chunks; ++chunk )

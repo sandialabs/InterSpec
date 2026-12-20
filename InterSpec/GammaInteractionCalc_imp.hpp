@@ -75,6 +75,7 @@
 #include "InterSpec/CeeLoUtils.h"
 #include "InterSpec/SumPeakUtils.h"
 #include "InterSpec/CascadeSummingCalc.h"
+#include "InterSpec/CascadeScatterModel.h"
 #include "InterSpec/MassAttenuationTool_imp.hpp"
 
 #include "io/ResponseKernel.h"    // ceelo::make_aperture_quadrature for the per-element aperture
@@ -1360,6 +1361,19 @@ struct DistributedSrcCalcT
   std::shared_ptr<const CascadeBlock> m_cascade;
   double m_cascade_age = 0.0;
 
+  /** The fit's held single-scatter correction of the partner totals (null: none), and the ratio per
+   `CascadeBlock::partner_energies` that the next #cascade_correction_factor call applies (null: 1) -
+   set per node by build_cascade_fields, or per element by #set_cascade_scatter_at.  Same
+   one-thread-per-calculator rule as the scratch below. */
+  std::shared_ptr<const CascadeScatterModel::Correction> m_cascadeScatter;
+  mutable const std::vector<double> *m_cascade_scatter_ratio = nullptr;
+  mutable std::vector<double> m_cascade_scatter_scratch;
+
+  /** Points #m_cascade_scatter_ratio at the held correction interpolated at an element, `point` in
+   the assembly frame - or, for the sphere's element walk (`det_on_z`), in its frame rotated to put
+   the detector on +z, where only the radius and the polar cosine matter. */
+  void set_cascade_scatter_at( const T point[3], const bool det_on_z ) const;
+
   // Per-ray accumulation scratch (reset at the top of each eval when accumulating).
   //  Only one thread may evaluate a given calculator when accumulating.
   mutable double m_ray_ad = 0.0;       //sum of density_l * dist_l (+ generic ADs)
@@ -1492,8 +1506,10 @@ struct DistributedSrcCalcT
     ceelo::DirectionMoments moments = ceelo::DirectionMoments::collinear();
   };
 
+  /** `c_in`, when given, receives the summing-in part of the returned factor (T: the line path's
+   cascade field shapes the two parts separately - build_cascade_fields); 0 when there is none. */
   T cascade_correction_factor( const T &det_factor, double near_field_ratio,
-                               const CascadeLegs *legs = nullptr ) const;
+                               const CascadeLegs *legs = nullptr, T *c_in = nullptr ) const;
 
   /** Maps the flat-disk geometric factor `flat` (from #detector_response_factor at `eval_point`,
    with `det` the detector geometry that produced it) to the per-element efficiency actually applied
@@ -1516,9 +1532,11 @@ struct DistributedSrcCalcT
 template<typename T>
 T DistributedSrcCalcT<T>::cascade_correction_factor( const T &det_factor,
                                                      const double near_field_ratio,
-                                                     const CascadeLegs *legs ) const
+                                                     const CascadeLegs *legs, T *c_in ) const
 {
   m_cascade_last = CascadeEval{};
+  if( c_in )
+    *c_in = T(0.0);
 
   if( !m_cascade || !m_cascade->calc || !m_nuclide )
     return T(1.0);
@@ -1614,6 +1632,10 @@ T DistributedSrcCalcT<T>::cascade_correction_factor( const T &det_factor,
     T shield_part = exp( -m_ray_partner_mu_d[j] );
     if( scatter.valid() )
       shield_part += scatter.evaluate( energy, eff_an, ad_gcm2 );
+    // The held single-scatter correction here (CascadeScatterModel): a constant, so the parameter
+    //  dependence stays this model's own.
+    if( m_cascade_scatter_ratio && (static_cast<size_t>(j) < m_cascade_scatter_ratio->size()) )
+      shield_part *= (*m_cascade_scatter_ratio)[j];
     T v = legs ? (legs->carrier * legs->tot[j] * shield_part)
                : (nf * det_factor * cb.partner_tot_int[j] * shield_part);
     if( m_attenuateForAir )
@@ -1642,9 +1664,43 @@ T DistributedSrcCalcT<T>::cascade_correction_factor( const T &det_factor,
   m_cascade_last.net = scalar_of( results[0].c_net );
   m_cascade_last.in = scalar_of( results[0].c_in );
   m_cascade_last.found = true;
+  if( c_in )
+    *c_in = results[0].c_in;
 
   return results[0].c_net;
 }//cascade_correction_factor(...)
+
+
+template<typename T>
+void DistributedSrcCalcT<T>::set_cascade_scatter_at( const T point[3], const bool det_on_z ) const
+{
+  m_cascade_scatter_ratio = nullptr;
+  if( !m_cascadeScatter || !m_cascade )
+    return;
+
+  double p[3] = { scalar_of(point[0]), scalar_of(point[1]), scalar_of(point[2]) };
+  if( det_on_z )
+  {
+    // Back to the assembly frame: the same radius and polar cosine about the detector direction.
+    const double r = std::sqrt( p[0]*p[0] + p[1]*p[1] + p[2]*p[2] );
+    const double ct = (r > 0.0) ? (p[2]/r) : 1.0, st = std::sqrt( std::max( 0.0, 1.0 - ct*ct ) );
+    double dir[3] = { scalar_of(m_detector.position[0]), scalar_of(m_detector.position[1]),
+                      scalar_of(m_detector.position[2]) };
+    const double dn = std::sqrt( dir[0]*dir[0] + dir[1]*dir[1] + dir[2]*dir[2] );
+    for( int i = 0; i < 3; ++i )
+      dir[i] /= dn;
+    const int k = (std::fabs( dir[0] ) < 0.6) ? 0 : 1;
+    double e[3] = { 0.0, 0.0, 0.0 };
+    e[k] = 1.0;
+    double perp[3] = { dir[1]*e[2] - dir[2]*e[1], dir[2]*e[0] - dir[0]*e[2], dir[0]*e[1] - dir[1]*e[0] };
+    const double pn = std::sqrt( perp[0]*perp[0] + perp[1]*perp[1] + perp[2]*perp[2] );
+    for( int i = 0; i < 3; ++i )
+      p[i] = r*(ct*dir[i] + st*perp[i]/pn);
+  }//if( det_on_z )
+
+  if( m_cascadeScatter->layerRatios( m_materialIndex, p, m_cascade_scatter_scratch ) )
+    m_cascade_scatter_ratio = &m_cascade_scatter_scratch;
+}//set_cascade_scatter_at(...)
 
 
 template<typename T>
@@ -2137,7 +2193,10 @@ T DistributedSrcCalcT<T>::eval_spherical( const double xx[], const int ndim ) co
     }//if( flat-disk ) / else
 
     if( m_cascade )
+    {
+      set_cascade_scatter_at( eval_point, true );
       trans *= cascade_correction_factor( det_factor, near_field_ratio );
+    }
   }// end apply detector response
 
   if( m_normalizeByVolume )
@@ -2507,7 +2566,10 @@ T DistributedSrcCalcT<T>::eval_cylinder( const double xx[], const int ndim ) con
     }//if( flat-disk ) / else
 
     if( m_cascade )
+    {
+      set_cascade_scatter_at( eval_point, false );
       trans *= cascade_correction_factor( det_factor, near_field_ratio );
+    }
   }
 
   if( m_normalizeByVolume )
@@ -2857,7 +2919,10 @@ T DistributedSrcCalcT<T>::eval_rect( const double xx[], const int ndim ) const
     }//if( flat-disk ) / else
 
     if( m_cascade )
+    {
+      set_cascade_scatter_at( eval_loc, false );
       trans *= cascade_correction_factor( det_factor, near_field_ratio );
+    }
   }
 
   if( m_normalizeByVolume )
@@ -4642,8 +4707,11 @@ std::vector<std::unique_ptr<DistributedSrcCalcT<T>>> ShieldingSourceChi2Fcn::bui
   std::map<const SandiaDecay::Nuclide *, bool> cascade_nuc_active;
   // The calculator also exists, without the option, for the cascade part of sum peaks; that is
   //  point sources only, so volumetric sources are corrected only with the option on.
+  // The held single-scatter correction, its ratios per `partner_energies` (one snapshot per build).
+  std::shared_ptr<const CascadeScatterModel::Correction> cascade_scatter;
   if( m_cascadeCalc && m_options.correct_for_cascade_summing && m_detector && m_detector->isValid() )
   {
+    cascade_scatter = cascadeScatterCorrection();
     cascade_block = std::make_shared<typename DistributedSrcCalcT<T>::CascadeBlock>();
     cascade_block->calc = m_cascadeCalc.get();
     cascade_block->partner_energies = m_cascadeCalc->allPartnerEnergies();
@@ -5124,6 +5192,7 @@ std::vector<std::unique_ptr<DistributedSrcCalcT<T>>> ShieldingSourceChi2Fcn::bui
         {
           calculator->m_cascade = cascade_block;
           calculator->m_cascade_age = scalar_of( thisage );
+          calculator->m_cascadeScatter = cascade_scatter;
         }
 
         // The line path needs the fit's detector-side line set for this source shell: built once
@@ -6238,10 +6307,22 @@ void ShieldingSourceChi2Fcn::applyCascadeToClusterMap( std::map<double,T> &clust
     return result * std::max( 0.0, pointSourceFepEff( energy ).value ) / m_cascadeFepScale;
   };
 
+  // The held single-scatter correction of the point at the geometry centre (CascadeScatterModel):
+  //  one constant ratio per partner energy on top of the shield part below.
+  const std::shared_ptr<const CascadeScatterModel::Correction> scatter_corr = cascadeScatterCorrection();
+  const std::vector<double> *scatter_ratios = (scatter_corr && scatter_corr->hasCentre())
+                                              ? &scatter_corr->centreRatios() : nullptr;
+  const auto scatter_ratio = [&]( const double energy ) -> double {
+    if( !scatter_ratios )
+      return 1.0;
+    const int j = CascadeSummingCalc::nearestEnergyIndex( m_cascadeCalc->allPartnerEnergies(), energy );
+    return ((j >= 0) && (static_cast<size_t>(j) < scatter_ratios->size())) ? (*scatter_ratios)[j] : 1.0;
+  };
+
   // Absolute total (any-deposit) efficiency: the shield-scatter continuum
   //  keeps this higher than pure transmission -
-  //    eps_tot = eps_tot_bare * ( T_shield + A(E; AN, AD) ) * air
-  //  (see ShieldScatterAugment / the GADRAS benchmark recipe).
+  //    eps_tot = eps_tot_bare * ( T_shield + A(E; AN, AD) ) * air * R(E)
+  //  (see ShieldScatterAugment / the GADRAS benchmark recipe; R the held correction above).
   const auto tot_raw = [&]( const double energy ) -> T {
     if( atten_ctx.fan_tot_abs )
     {
@@ -6256,7 +6337,7 @@ void ShieldingSourceChi2Fcn::applyCascadeToClusterMap( std::map<double,T> &clust
           aug *= exp( -transmission_length_coefficient_air( energy ) * atten_ctx.air_dist );
         v += aug;
       }
-      return v;
+      return v * scatter_ratio( energy );
     }
     T att(0.0);
     for( const std::function<T(double)> &f : atten_ctx.att_fcns )
@@ -6266,7 +6347,7 @@ void ShieldingSourceChi2Fcn::applyCascadeToClusterMap( std::map<double,T> &clust
       shield_part += scatter.evaluate( energy, atten_ctx.eff_an, atten_ctx.total_ad_gcm2 );
     if( do_air )
       shield_part *= exp( -transmission_length_coefficient_air( energy ) * atten_ctx.air_dist );
-    return shield_part * std::max( 0.0, pointSourceTotEff( energy ).value );
+    return shield_part * scatter_ratio( energy ) * std::max( 0.0, pointSourceTotEff( energy ).value );
   };
 
   // The cascade engine queries these once per emission of every enumerated cascade, which for a
