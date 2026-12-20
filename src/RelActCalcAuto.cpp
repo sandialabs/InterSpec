@@ -796,7 +796,9 @@ static constexpr size_t sm_stall_window_steps = 50;
 static constexpr double sm_stall_min_chi2_drop = 0.01;
 
 /** A solve that has taken `sm_severe_crawl_min_steps` successful steps, whose chi2 per degree of freedom
- is above `sm_severe_crawl_chi2_dof` (the misfit that sends a fit to the severe-misfit candidate search),
+ is above `sm_severe_crawl_chi2_dof` (the threshold the severe-misfit candidate search uses - though that
+ test counts only the data residuals, while this one counts every residual of the problem, priors included,
+ so near the threshold the two can disagree),
  and whose last `sm_stall_window_steps` successful steps together lowered chi2 by less than
  `sm_severe_crawl_min_rel_drop` of it is stopped too - see `solve_stopping_creep(...)`. */
 static constexpr double sm_severe_crawl_chi2_dof = 100.0;
@@ -841,10 +843,11 @@ static constexpr double sm_pressed_bound_max_chi2_drop = 1.0;
  fit is changed.  Holding the FWHM during a severe misfit was tried as a way to avoid the crawl instead: it
  sped up the Pu70 fit, but sent the Pu61 one from its correct basin to wrong ones.
  */
-static bool solve_stopping_creep( const ceres::Solver::Options &options,
-                                  ceres::Problem &problem,
-                                  ceres::Solver::Summary &summary,
-                                  const bool stop_at_pressed_bound = false )
+static bool solve_stopping_creep_impl( const ceres::Solver::Options &options,
+                                       ceres::Problem &problem,
+                                       ceres::Solver::Summary &summary,
+                                       const bool stop_at_pressed_bound,
+                                       const bool stop_severe_crawl )
 {
   class StallCallback : public ceres::IterationCallback
   {
@@ -939,7 +942,7 @@ static bool solve_stopping_creep( const ceres::Solver::Options &options,
       num_free += manifold ? manifold->TangentSize() : problem.ParameterBlockSize( block );
     }
     const int num_residuals = problem.NumResiduals();
-    if( num_residuals > num_free )
+    if( stop_severe_crawl && (num_residuals > num_free) )
       severe_misfit_cost = 0.5*sm_severe_crawl_chi2_dof*(num_residuals - num_free); // Ceres' cost is chi2/2
   }
 
@@ -948,7 +951,28 @@ static bool solve_stopping_creep( const ceres::Solver::Options &options,
   run_ceres_solve( stall_options, problem, summary );
 
   return stall_callback.m_stopped_at_pressed_bound;
+}//solve_stopping_creep_impl(...)
+
+
+static bool solve_stopping_creep( const ceres::Solver::Options &options,
+                                  ceres::Problem &problem,
+                                  ceres::Solver::Summary &summary,
+                                  const bool stop_at_pressed_bound = false )
+{
+  return solve_stopping_creep_impl( options, problem, summary, stop_at_pressed_bound, true );
 }//solve_stopping_creep(...)
+
+
+/** `solve_stopping_creep(...)` without the severe-crawl stop, for solves whose callers take an early stop
+ as convergence and must not: the profile-likelihood conditional solves, where a point left above the
+ conditional minimum would narrow the interval (their creep stop gives up under 0.01 chi2, which is
+ harmless next to the profile's chi2 thresholds; the severe-crawl stop can give up thousands). */
+static void solve_stopping_creep_to_convergence( const ceres::Solver::Options &options,
+                                                 ceres::Problem &problem,
+                                                 ceres::Solver::Summary &summary )
+{
+  solve_stopping_creep_impl( options, problem, summary, false, false );
+}//solve_stopping_creep_to_convergence(...)
 
 
 /** Tracks the progress of one `RelActCalcAuto::solve(...)`, passing every change on to the caller's
@@ -11146,7 +11170,10 @@ struct RelActAutoCostFcn
                     = solve_stopping_creep( candidate_options, problem, candidate_summary, allow_bound_polish );
 
               // A candidate that cannot converge within budget is not a trustworthy basin; the
-              // budget-exhaustion audit is reserved for the primary solve.
+              // budget-exhaustion audit is reserved for the primary solve.  (One stopped crawling through
+              // a severe misfit - see `SevereCrawlDetector` - is kept: it can only win with a lower
+              // objective than every other candidate, and the polish below finishes it as it does the
+              // primary.)
               bool usable = ((candidate_summary.termination_type == ceres::CONVERGENCE)
                              || (candidate_summary.termination_type == ceres::USER_SUCCESS));
 
@@ -21804,7 +21831,7 @@ struct ProfileConditionalHost
 
     ceres::Solver::Summary summary;
     m_solve_in_flight = true;
-    solve_stopping_creep( m_solver_options, m_problem, summary );
+    solve_stopping_creep_to_convergence( m_solver_options, m_problem, summary );
     m_solve_in_flight = false;
     ++m_num_conditional_solves;
 
@@ -21887,7 +21914,7 @@ struct ProfileConditionalHost
 
         ceres::Solver::Summary repair_summary;
         m_solve_in_flight = true;
-        solve_stopping_creep( m_solver_options, m_problem, repair_summary );
+        solve_stopping_creep_to_convergence( m_solver_options, m_problem, repair_summary );
         m_solve_in_flight = false;
         ++m_num_conditional_solves;
         ++result.restarts_used;
@@ -22005,7 +22032,7 @@ struct ProfileConditionalHost
 
         ceres::Solver::Summary restart_summary;
         m_solve_in_flight = true;
-        solve_stopping_creep( m_solver_options, m_problem, restart_summary );
+        solve_stopping_creep_to_convergence( m_solver_options, m_problem, restart_summary );
         m_solve_in_flight = false;
         ++m_num_conditional_solves;
         ++result.restarts_used;
