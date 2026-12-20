@@ -613,6 +613,15 @@ add_test( NAME TCascadeSummingFit
 #  reports as a slow test rather than as a bare ctest timeout, which is how it read before them.
 set_tests_properties( TCascadeSummingFit PROPERTIES TIMEOUT 1800 )
 
+# The held single-scatter correction of the cascade partner totals (CascadeScatterModel) vs CeeLo
+# full-physics MC partner totals; fixtures in test_data/cascade_scatter/ (committed, no MC is run).
+add_executable( test_CascadeScatterModel test_CascadeScatterModel.cpp )
+target_link_libraries( test_CascadeScatterModel PRIVATE InterSpecLib )
+add_test( NAME TCascadeScatterModel
+  COMMAND $<TARGET_FILE:test_CascadeScatterModel> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
+
 # CeeLo MC-parameterized detector-response validation: golden response XMLs +
 # fresh MC probe banks live in test_data/ceelo_drf/ (committed fixtures); the
 # test never runs Monte Carlo.

@@ -532,6 +532,7 @@ set(sources
     src/MakeFwhmForDrf.cpp
     src/CeeLoUtils.cpp
     src/CascadeSummingCalc.cpp
+    src/CascadeScatterModel.cpp
     src/MakeFixedGeomResponse.cpp
     src/MakeMcResponseForDrf.cpp
     src/DetectorGeometryState.cpp
@@ -711,6 +712,7 @@ set(headers
     InterSpec/MakeFwhmForDrf.h
     InterSpec/CeeLoUtils.h
     InterSpec/CascadeSummingCalc.h
+    InterSpec/CascadeScatterModel.h
     InterSpec/MakeFixedGeomResponse.h
     InterSpec/MakeMcResponseForDrf.h
     InterSpec/DetectorGeometryState.h
