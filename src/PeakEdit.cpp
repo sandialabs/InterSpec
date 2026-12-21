@@ -885,9 +885,13 @@ void PeakEdit::isotopeChanged()
   
   SpecUtils::trim( txt );
   
+  // A reaction may be named by an isotope ("W182(n,n)", "Cd113(n,g)")
+  const size_t close_paren = txt.find( ')' );
+  const bool is_reaction_txt = (close_paren != string::npos) && (txt.find( '(' ) < close_paren);
+  
   const SandiaDecay::SandiaDecayDataBase *db = DecayDataBaseServer::database();
-  const SandiaDecay::Nuclide *nuc = db->nuclide( txt );
-  const SandiaDecay::Element *el = db->element( txt );
+  const SandiaDecay::Nuclide *nuc = is_reaction_txt ? nullptr : db->nuclide( txt );
+  const SandiaDecay::Element *el = is_reaction_txt ? nullptr : db->element( txt );
 
   if( nuc )
   {
@@ -905,14 +909,10 @@ void PeakEdit::isotopeChanged()
     {
       rctndb->gammas( txt, possible_rctns );
     }catch(...){}
-    //XXX - just taking first reaction, however there may be multiple
-    const ReactionGamma::Reaction *rctn = NULL;
-    if( possible_rctns.size() )
-      rctn = possible_rctns[0].reaction;
 
-    if( rctn )
+    if( !possible_rctns.empty() )
     {
-      setNuclideFields( rctn, m_currentPeak.mean() );
+      setNuclideFields( txt, m_currentPeak.mean() );
     }else
     {
       if( txt.empty() || SpecUtils::iequals_ascii(txt.c_str(), "none") )
@@ -1420,7 +1420,7 @@ void PeakEdit::refreshPeakInfo()
   else if( el )
     setNuclideFields( el, m_currentPeak.xrayEnergy() );
   else if( rctn )
-    setNuclideFields( rctn, m_currentPeak.reactionEnergy() );
+    setNuclideFields( rctn->name(), m_currentPeak.reactionEnergy() );
   else
     setNuclideFields( nuclide, m_currentPeak.mean(),
                      (m_currentPeak.gausPeak() ? m_currentPeak.sigma() : m_currentPeak.roiWidth()),
@@ -1481,34 +1481,50 @@ void PeakEdit::refreshPeakInfo()
 }//void refreshPeakInfo()
 
 
-void PeakEdit::setNuclideFields( const ReactionGamma::Reaction *rctn,
+void PeakEdit::setNuclideFields( const std::string &reaction_name,
                                  const float mean )
 {
   
   m_nuclide->setText( "" );
   m_photoPeakEnergy->clear();
   
-  if( !rctn )
-    return;
+  // The lines of every target the name gives - ex. "Fe(n,p)" is the Fe54 and Fe56 targets, and
+  //  "Cd113(n,g)" the Cd113 lines of Cd(n,g) - by energy.
+  vector<ReactionGamma::ReactionPhotopeak> lines;
+  try
+  {
+    const ReactionGamma * const rctndb = ReactionGammaServer::database();
+    if( rctndb )
+      rctndb->gammas( reaction_name, lines );
+  }catch( std::exception & )
+  {
+  }
   
-  const size_t ngammas = rctn->gammas.size();
+  std::stable_sort( begin(lines), end(lines),
+    []( const ReactionGamma::ReactionPhotopeak &lhs, const ReactionGamma::ReactionPhotopeak &rhs ){
+      return lhs.energy < rhs.energy;
+  } );
+  
   size_t nearest = 0;
   double nearestDE = 999999.9;
   
-  for( size_t i = 0; i < ngammas; ++i )
+  for( size_t i = 0; i < lines.size(); ++i )
   {
-    const float thisDE = fabs( rctn->gammas[i].energy - mean );
+    const float thisDE = fabs( lines[i].energy - mean );
     if( thisDE < nearestDE )
     {
       nearest = i;
       nearestDE = thisDE;
     }//if( thisDE < nearestE )
     
+    // (only the leading energy is read back from this text; "I=?" if the data has no yield)
     char text[128];
-    snprintf( text, sizeof(text), "%.4f keV I=%.1e",
-              rctn->gammas[i].energy, rctn->gammas[i].abundance );
+    if( lines[i].yield_known() )
+      snprintf( text, sizeof(text), "%.4f keV I=%.1e", lines[i].energy, lines[i].abundance );
+    else
+      snprintf( text, sizeof(text), "%.4f keV I=?", lines[i].energy );
     m_photoPeakEnergy->addItem( text );
-  }//for( size_t i = 0; i < nxray; ++i )
+  }//for( size_t i = 0; i < lines.size(); ++i )
   
   if( nearestDE > 999999.0 )
   {
@@ -1516,9 +1532,9 @@ void PeakEdit::setNuclideFields( const ReactionGamma::Reaction *rctn,
     return;
   }//if( nearestDE > 999999.0 )
   
-  m_nuclide->setText( rctn->name() );
+  m_nuclide->setText( WString::fromUTF8( reaction_name ) );
   m_photoPeakEnergy->setCurrentIndex( static_cast<int>(nearest) );  
-}//void setNuclideFields( ReactionGamma::Reaction *rctn, double mean )
+}//void setNuclideFields( const std::string &reaction_name, const float mean )
 
 
 void PeakEdit::setNuclideFields( const SandiaDecay::Element *el,
@@ -2539,10 +2555,13 @@ bool PeakEdit::nuclideInfoIsDirty() const
     rctndb->gammas( nuctxt, possible_rctns );
   }catch(...){}
   
-  //XXX - just taking first reaction, however there may be multiple
+  // Several targets can share a name (ex "Fe(n,p)"): unchanged if the peak's is one of them
   const ReactionGamma::Reaction *rctn = NULL;
-  if( possible_rctns.size() )
-    rctn = possible_rctns[0].reaction;
+  for( const ReactionGamma::ReactionPhotopeak &line : possible_rctns )
+  {
+    if( !rctn || (line.reaction == m_currentPeak.reaction()) )
+      rctn = line.reaction;
+  }
 
   if( rctn != m_currentPeak.reaction() )
     return true;
@@ -3132,8 +3151,12 @@ void PeakEdit::apply()
       PeakDef::SourceGammaType srcType;
       PeakDef::gammaTypeFromUserInput( nuctxt, srcType );
       
+      // A reaction may be named by an isotope ("W182(n,n)", "Cd113(n,g)")
+      const size_t close_paren = nuctxt.find( ')' );
+      const bool is_reaction_txt = (close_paren != string::npos) && (nuctxt.find( '(' ) < close_paren);
+      
       const SandiaDecay::SandiaDecayDataBase *db = DecayDataBaseServer::database();
-      const SandiaDecay::Nuclide *nuc = db->nuclide( nuctxt );
+      const SandiaDecay::Nuclide *nuc = is_reaction_txt ? nullptr : db->nuclide( nuctxt );
       
       double energy;
       string currentTrans = m_photoPeakEnergy->currentText().narrow();
@@ -3201,12 +3224,12 @@ void PeakEdit::apply()
       {
         m_currentPeak.setNuclearTransition( NULL, NULL, -1, PeakDef::NormalGamma );
         //try for an xray
-        if( nuctxt.find_first_of( "0123456789" ) == string::npos )
+        if( is_reaction_txt || (nuctxt.find_first_of( "0123456789" ) == string::npos) )
         {
           SpecUtils::ireplace_all( nuctxt, "xray", "" );
           SpecUtils::ireplace_all( nuctxt, "x-ray", "" );
           SpecUtils::trim( nuctxt );
-          const SandiaDecay::Element *el = db->element( nuctxt );
+          const SandiaDecay::Element *el = is_reaction_txt ? nullptr : db->element( nuctxt );
           const SandiaDecay::EnergyIntensityPair *nearpair
           = PeakDef::findNearestXray( el, energy );
           
@@ -3215,30 +3238,14 @@ void PeakEdit::apply()
             m_currentPeak.setXray( el, nearpair->energy );
           }else
           {
-            //Try for a reaction
-            const ReactionGamma *rctndb = ReactionGammaServer::database();
-            vector<ReactionGamma::ReactionPhotopeak> possible_rctns;
-            try
-            {
-              rctndb->gammas( nuctxt, possible_rctns );
-            }catch(...){}
-            
-            //XXX - just taking first reaction, however there may be multiple
-            const ReactionGamma::Reaction *rctn = NULL;
-            if( possible_rctns.size() )
-              rctn = possible_rctns[0].reaction;
-            
-            if( rctn )
-            {
-              double nearestE = -999.9;
-              for( const ReactionGamma::Reaction::EnergyYield &eip : rctn->gammas )
-                if( fabs(eip.energy-energy) < fabs(nearestE-energy) )
-                  nearestE = eip.energy;
-              m_currentPeak.setReaction( rctn, static_cast<float>(nearestE), srcType );
-            }else
+            // Try for a reaction: the line nearest the energy, among all the targets the name gives
+            const PeakModel::SetGammaSource result = (energy > 1.0)
+                  ? PeakModel::setReaction( m_currentPeak, nuctxt, srcType, energy, 0.0 )
+                  : PeakModel::SetGammaSource::FailedSourceChange;
+            if( result == PeakModel::SetGammaSource::FailedSourceChange )
               m_currentPeak.setReaction( NULL, 0.0f, PeakDef::NormalGamma );
           }//if( near ) / else (try for a reaction )
-        }//if( nuctxt.find_first_of( "0123456789" ) == string::npos )
+        }//if( a reaction, or no digits )
       }//if( nuc ) / else
     }//if( nuclideInfoIsDirty() )
 

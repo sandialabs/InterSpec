@@ -3569,6 +3569,7 @@ void SpectrumChart::renderReferncePhotoPeakLines( Wt::WPainter &painter,
     double energy = 0.0, h = 0.0, hu = 0.0;  // hu is the height without cascade summing
     std::set<std::string> particles;
     bool major = false;
+    bool unknown_amp = true;  // none of the lines here has a known amplitude
     WColor color;
   };//struct DrawnLine
 
@@ -3599,10 +3600,16 @@ void SpectrumChart::renderReferncePhotoPeakLines( Wt::WPainter &painter,
     }
 
     DrawnLine &drawn = lines.back();
-    drawn.h += line->m_normalized_intensity;
-    drawn.hu += line->m_uncorrected_intensity;
     drawn.particles.insert( line->particlestr() );
     drawn.major = (drawn.major || line->m_major_line);
+    
+    // The nominal height of a line of unknown amplitude is not an amplitude to add
+    if( line->m_intensity_unknown )
+      continue;
+    
+    drawn.unknown_amp = false;
+    drawn.h += line->m_normalized_intensity;
+    drawn.hu += line->m_uncorrected_intensity;
   }//for( const ReferenceLineInfo::RefLine *line : sorted )
 
   // The uncorrected height is only used if cascade summing changed the height
@@ -3612,11 +3619,17 @@ void SpectrumChart::renderReferncePhotoPeakLines( Wt::WPainter &painter,
       line.hu = line.h;
   }
 
+  // Lines of unknown amplitude are drawn at a fixed height, so do not set the scale of the others
+  bool any_unknown = false;
   double max_amp = 0.0;
   for( const DrawnLine &line : lines )
-    max_amp = std::max( max_amp, std::max( line.h, line.hu ) );
+  {
+    any_unknown = (any_unknown || line.unknown_amp);
+    if( !line.unknown_amp )
+      max_amp = std::max( max_amp, std::max( line.h, line.hu ) );
+  }
 
-  if( !(max_amp > 0.0) )
+  if( !(max_amp > 0.0) && !any_unknown )
     return;
 
   const WColor source_color = nuc.m_input.m_color.isDefault() ? WColor( "#0000FF" ) : nuc.m_input.m_color;
@@ -3664,11 +3677,27 @@ void SpectrumChart::renderReferncePhotoPeakLines( Wt::WPainter &painter,
   const double threshold = 1.0E-4 * max_amp;
   for( const DrawnLine &line : lines )
   {
+    const WColor color = line.color.isDefault() ? source_color : line.color;
+    const double x = mapToDevice( line.energy, miny ).x();
+    
+    if( line.unknown_amp )
+    {
+      // As SpectrumChartD3.js does: a dash-dot line to a fixed height, with a "?" on top
+      const double frac = ReferenceLineInfo::RefLine::sm_unknown_intensity_height;
+      const double y = area.top() + std::min( h - (h - top_pad)*frac, h - 2.0 );
+      add_dashed_vline( path_for( color, 1.0 ), x, area.bottom(), y, { 7.0, 3.0, 2.0, 3.0 } );
+      
+      painter.save();
+      painter.setPen( WPen( color ) );
+      painter.drawText( WRectF( x - 10.0, y - 15.0, 20.0, 13.0 ),
+                        AlignmentFlag::Center | AlignmentFlag::Bottom, "?" );
+      painter.restore();
+      continue;
+    }//if( line.unknown_amp )
+    
     if( (std::max( line.h, line.hu ) < threshold) && !line.major )
       continue;
 
-    const WColor color = line.color.isDefault() ? source_color : line.color;
-    const double x = mapToDevice( line.energy, miny ).x();
     const bool gain = (line.h > 1.0001*line.hu);  // summing-in made the line taller
     const bool loss = (line.hu > 1.0001*line.h);  // summing-out made the line shorter
 

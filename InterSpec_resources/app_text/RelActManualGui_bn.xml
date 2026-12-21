@@ -14,6 +14,7 @@
   <message id="mrend-spec-act">নির্দিষ্ট কার্যকলাপ</message>
   <message id="mrend-X(a,n)">{1} এ আলফা নিউট্রন তৈরি করছে</message>
   <message id="mrend-X(n,a)">{1} এ নিউট্রন আলফা তৈরি করছে</message>
+  <message id="mrend-X(n,p)">{1} এ নিউট্রন প্রোটন তৈরি করছে</message>
   <message id="mrend-X(a,p)">{1} এ আলফা প্রোটন তৈরি করছে</message>
   <message id="mrend-X(n,g)">{1} এ ধীর নিউট্রন ক্যাপচার হচ্ছে</message>
   <message id="mrend-X(n,n)">{1} থেকে দ্রুত নিউট্রন অস্থিতিস্থাপক বিক্ষেপণ</message>

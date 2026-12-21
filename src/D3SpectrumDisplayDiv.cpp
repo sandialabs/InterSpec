@@ -1158,6 +1158,7 @@ std::string D3SpectrumDisplayDiv::localizedStringsJson() const
   "legendShowTypes: " + WString::tr("d3sdd-legendShowTypes").jsStringLiteral() + ",\n\t"        // "Show foreground/background"
   "legendCompact: " + WString::tr("d3sdd-legendCompact").jsStringLiteral() + ",\n\t"            // "Compact legend"
   "legendExpand: " + WString::tr("d3sdd-legendExpand").jsStringLiteral() + ",\n\t"              // "Show legend details"
+  "refLineAmpUnknown: " + WString::tr("d3sdd-refLineAmpUnknown").jsStringLiteral() + ",\n\t"    // "rel. amp. not known"
   "}";
   
   // In JS, probably need to call: `self.handleResize( false );`

@@ -6252,14 +6252,23 @@ nlohmann::json ToolRegistry::executeGetSourceInfo(const nlohmann::json& params, 
   {
     const ReactionGamma * const rctn_db = ReactionGammaServer::database();
     
+    // Several targets of an element can share a reaction name (ex "Fe(n,p)" for Fe54 and Fe56)
+    std::vector<const ReactionGamma::Reaction *> all_targets;
     try
     {
       std::vector<ReactionGamma::ReactionPhotopeak> possible_rctns;
       if( rctn_db )
         rctn_db->gammas( nuclide, possible_rctns );
       
-      if( !possible_rctns.empty() && possible_rctns[0].reaction ) // Take the first reaction found
-        rctn = possible_rctns[0].reaction;
+      for( const ReactionGamma::ReactionPhotopeak &line : possible_rctns )
+      {
+        if( line.reaction
+           && (std::find( begin(all_targets), end(all_targets), line.reaction ) == end(all_targets)) )
+          all_targets.push_back( line.reaction );
+      }
+      
+      if( !all_targets.empty() ) // The first reaction found describes them all, except for the target
+        rctn = all_targets.front();
     }catch( std::exception & )
     {
       // Happens for example when there isnt an opening and closing paranthesis in the string
@@ -6272,6 +6281,17 @@ nlohmann::json ToolRegistry::executeGetSourceInfo(const nlohmann::json& params, 
       result["source"] = rctn->name();
       if( !rctn->remark.empty() )
         result["remark"] = rctn->remark;
+      if( !rctn->conditions.empty() )
+        result["conditions"] = rctn->conditions;  //what the yields assume (neutron spectrum, alpha energy, ...)
+      if( rctn->yield_100_cross_section > 0.0f )  //puts the relative yields of different targets on one scale
+        result["crossSectionOfYield100_barns"] = rctn->yield_100_cross_section;
+      if( !rctn->sources.empty() )
+      {
+        nlohmann::json references = nlohmann::json::array();
+        for( const ReactionGamma::DataSource * const src : rctn->sources )
+          references.push_back( src->citation + (src->url.empty() ? string() : (" " + src->url)) );
+        result["references"] = std::move(references);
+      }
       
       if( rctn->targetNuclide )
         result["targetNuclide"] = rctn->targetNuclide->symbol;
@@ -6279,6 +6299,23 @@ nlohmann::json ToolRegistry::executeGetSourceInfo(const nlohmann::json& params, 
         result["targetElement"] = rctn->targetElement->symbol;
       if( rctn->productNuclide )
         result["productNuclide"] = rctn->productNuclide->symbol;
+      
+      if( all_targets.size() > 1 )
+      {
+        nlohmann::json targets = nlohmann::json::array();
+        for( const ReactionGamma::Reaction * const target : all_targets )
+        {
+          nlohmann::json target_obj;
+          if( target->targetNuclide )
+            target_obj["targetNuclide"] = target->targetNuclide->symbol;
+          if( target->productNuclide )
+            target_obj["productNuclide"] = target->productNuclide->symbol;
+          if( !target->remark.empty() )
+            target_obj["remark"] = target->remark;
+          targets.push_back( std::move(target_obj) );
+        }
+        result["targets"] = std::move(targets);  //the data has a separate list of lines for each
+      }//if( all_targets.size() > 1 )
       
       switch( rctn->type )
       {
@@ -6309,6 +6346,10 @@ nlohmann::json ToolRegistry::executeGetSourceInfo(const nlohmann::json& params, 
         case ReactionType::AnnihilationReaction:
           result["process"] = "Annihilation";
           result["processDescription"] = "gamma -> two 511 keV gammas";
+          break;
+        case ReactionType::NeutronProton:   //gammas produced by fast-neutron n,p reactions; X(n,p).  ex. Ca40 + neutron -> K40 + proton + gammas
+          result["process"] = "neutron-proton";
+          result["processDescription"] = "nucleus + fast neutron -> nucleus_{-1p+1n} + proton + gammas";
           break;
         case ReactionType::NumReactionType:
           break;
@@ -7455,6 +7496,9 @@ nlohmann::json ToolRegistry::executeGetSourcePhotons(const nlohmann::json& param
   const SandiaDecay::Nuclide *nuc = nullptr;
   const SandiaDecay::Element *el = nullptr;
   const ReactionGamma::Reaction *rctn = nullptr;
+  // The lines of every target the reaction name gives (ex "Fe(n,p)" is Fe54 and Fe56, and
+  //  "Cd113(n,g)" the Cd113 lines of Cd(n,g)); `rctn` is the first of them.
+  std::vector<ReactionGamma::ReactionPhotopeak> rctn_lines;
 
   nuc = db->nuclide(src);
 
@@ -7484,12 +7528,11 @@ nlohmann::json ToolRegistry::executeGetSourcePhotons(const nlohmann::json& param
 
     try
     {
-      std::vector<ReactionGamma::ReactionPhotopeak> possible_rctns;
       if( rctn_db )
-        rctn_db->gammas( src, possible_rctns );
+        rctn_db->gammas( src, rctn_lines );
       
-      if( !possible_rctns.empty() && possible_rctns[0].reaction ) // Take the first reaction found
-        rctn = possible_rctns[0].reaction;
+      if( !rctn_lines.empty() && rctn_lines[0].reaction )
+        rctn = rctn_lines[0].reaction;
     }catch( std::exception & )
     {
       // Happens for example when there isnt an opening and closing parenthesis
@@ -7597,6 +7640,7 @@ nlohmann::json ToolRegistry::executeGetSourcePhotons(const nlohmann::json& param
     double energy;
     double intensity;
     string parent_label; // empty when includePhotonParent is false
+    bool intensity_known = true; // false for a reaction gamma the data has no yield for
   };
 
   vector<PhotonEntry> result;
@@ -7822,13 +7866,13 @@ nlohmann::json ToolRegistry::executeGetSourcePhotons(const nlohmann::json& param
   }else
   {
     assert( rctn );
-    result.reserve( rctn->gammas.size() );
+    result.reserve( rctn_lines.size() );
     double max_abundance = 0.0;
-    for( const ReactionGamma::Reaction::EnergyYield &g : rctn->gammas )
+    for( const ReactionGamma::ReactionPhotopeak &g : rctn_lines )
     {
       const double abundance = static_cast<double>(g.abundance);
       max_abundance = std::max( max_abundance, abundance );
-      result.push_back( { static_cast<double>(g.energy), abundance, "" } );
+      result.push_back( { static_cast<double>(g.energy), abundance, "", g.yield_known() } );
     }
     if( (max_abundance != 1.0) && (max_abundance > 0.0) )
     {
@@ -7873,12 +7917,17 @@ nlohmann::json ToolRegistry::executeGetSourcePhotons(const nlohmann::json& param
 
   nlohmann::json rows = nlohmann::json::array();
 
+  bool any_unknown_intensity = false;
   for( const PhotonEntry &val : result )
   {
+    // A line whose yield the data does not give has a null intensity
+    any_unknown_intensity = (any_unknown_intensity || !val.intensity_known);
+    const nlohmann::json intensity = val.intensity_known ? nlohmann::json( round_to_sig_figs(val.intensity, 4) )
+                                                         : nlohmann::json( nullptr );
     if( val.parent_label.empty() )
-      rows.push_back( { round_to_decimal_places(val.energy, 2), round_to_sig_figs(val.intensity, 4) } );
+      rows.push_back( { round_to_decimal_places(val.energy, 2), intensity } );
     else
-      rows.push_back( { round_to_decimal_places(val.energy, 2), round_to_sig_figs(val.intensity, 4), val.parent_label } );
+      rows.push_back( { round_to_decimal_places(val.energy, 2), intensity, val.parent_label } );
   }
 
   // Intensity semantics are encoded in the column name: photons per Bq of parent activity for
@@ -7900,7 +7949,15 @@ nlohmann::json ToolRegistry::executeGetSourcePhotons(const nlohmann::json& param
     answer["source"] = el->symbol;
   }else if( rctn )
   {
-    answer["source"] = rctn->name();
+    // A query for the lines of one isotope of an element target (ex "Cd113(n,g)") keeps its name
+    size_t num_from_rctn = 0;
+    for( const ReactionGamma::ReactionPhotopeak &g : rctn_lines )
+      num_from_rctn += (g.reaction == rctn);
+    answer["source"] = (num_from_rctn < rctn->gammas.size()) ? SpecUtils::trim_copy( src ) : rctn->name();
+    if( !rctn->conditions.empty() )
+      answer["conditions"] = rctn->conditions;
+    if( any_unknown_intensity )
+      answer["note"] = "A null intensity means the line is known to be emitted, but the data has no yield for it.";
   }else if( fission_nuc )
   {
     const char *type_str = "";
@@ -9866,8 +9923,16 @@ nlohmann::json ToolRegistry::executeSearchSourcesByEnergy(nlohmann::json params,
       const std::string energy_str = match.m_displayData[IsotopeSearchByEnergyModel::Energy].toUTF8();
       energy_match["matched_energy"] = std::stod( energy_str );
 
-      const std::string br_str = match.m_displayData[IsotopeSearchByEnergyModel::BranchRatio].toUTF8();
-      energy_match["relative_br"] = std::stod( br_str );
+      // A reaction line the data has no yield for shows "?" as its B.R.
+      if( match.m_reaction && !match.m_reactionEnergy.yield_known() )
+      {
+        energy_match["relative_br"] = nullptr;
+        energy_match["yield_unknown"] = true;
+      }else
+      {
+        const std::string br_str = match.m_displayData[IsotopeSearchByEnergyModel::BranchRatio].toUTF8();
+        energy_match["relative_br"] = std::stod( br_str );
+      }
 
       if( match.m_nuclide && match.m_transition )
       {

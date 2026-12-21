@@ -420,6 +420,7 @@ public:
         case NeutronInelasticScatter: infostr = WString::tr("mrend-X(n,n)").arg(target); break;
         case AlphaInelasticScatter:   infostr = WString::tr("mrend-X(a,a)").arg(target); break;
         case AnnihilationReaction:    infostr = WString::tr("mrend-annih");              break;
+        case NeutronProton:           infostr = WString::tr("mrend-X(n,p)").arg(target); break;
         case NumReactionType:         infostr = WString::tr("mrend-unknown-rxctn");      break;
       }//switch( m_reaction->type )
       

@@ -23,11 +23,15 @@
 
 #include "InterSpec_config.h"
 
+#include <locale>
 #include <string>
 #include <vector>
+#include <cassert>
+#include <cstring>
 #include <fstream>
 #include <sstream>
 #include <iostream>
+#include <algorithm>
 #include <stdexcept>
 
 #include "rapidxml/rapidxml.hpp"
@@ -40,6 +44,60 @@
 #include "InterSpec/DecayDataBaseServer.h"
 
 using namespace std;
+
+namespace
+{
+  /** Value of the named attribute, or of the named child element if there is no such attribute
+   (the pre-2026 format of the data file used child elements); empty if neither.
+   */
+  string attrib_or_child_value( const rapidxml::xml_node<char> * const node, const char * const name )
+  {
+    const size_t name_len = strlen( name );
+    const rapidxml::xml_attribute<char> * const att = node->first_attribute( name, name_len );
+    if( att )
+      return string( att->value(), att->value_size() );
+    
+    const rapidxml::xml_node<char> * const child = node->first_node( name, name_len );
+    string answer = child ? string( child->value(), child->value_size() ) : string();
+    SpecUtils::trim( answer );
+    return answer;
+  }//attrib_or_child_value(...)
+  
+  
+  string attrib_value( const rapidxml::xml_node<char> * const node, const char * const name )
+  {
+    const rapidxml::xml_attribute<char> * const att = node->first_attribute( name, strlen(name) );
+    return att ? string( att->value(), att->value_size() ) : string();
+  }
+  
+  
+  bool attrib_is_true( const rapidxml::xml_node<char> * const node, const char * const name )
+  {
+    const string val = attrib_value( node, name );
+    return (SpecUtils::iequals_ascii( val, "true" ) || (val == "1"));
+  }
+  
+  
+  /** Parses text to a float, independent of the global locale, throwing if the (whitespace trimmed)
+   text is not entirely a number.
+   */
+  float parse_data_float( const string &str, const char * const what )
+  {
+    istringstream strm( str );
+    strm.imbue( std::locale::classic() );
+    
+    float val = 0.0f;
+    if( !(strm >> val) )
+      throw runtime_error( "ReactionGamma: couldnt convert '" + str + "' to a number, for " + what );
+    
+    string remaining;
+    if( strm >> remaining )
+      throw runtime_error( "ReactionGamma: unexpected text after number in '" + str + "', for " + what );
+    
+    return val;
+  }//parse_data_float(...)
+}//namespace
+
 
 string ReactionGammaServer::sm_xmlFileLocation = "data/sandia.reactiongamma.xml";
 std::mutex ReactionGammaServer::sm_dataBaseMutex;
@@ -129,6 +187,8 @@ bool ReactionGamma::EnergyAbundance::less_than( const EnergyAbundance &lhs,
 
 ReactionGamma::Reaction::Reaction()
   : type( NumReactionType ),
+    isotopic( false ),
+    yield_100_cross_section( 0.0f ),
     targetNuclide( NULL ),
     targetElement( NULL ),
     productNuclide( NULL )
@@ -140,7 +200,9 @@ string ReactionGamma::Reaction::name() const
 {
   string answer;
 
-  if( targetElement )
+  if( isotopic && targetNuclide )
+    answer = targetNuclide->symbol;
+  else if( targetElement )
     answer = targetElement->symbol;
   else if( targetNuclide )
     answer = targetNuclide->symbol;
@@ -154,6 +216,7 @@ string ReactionGamma::Reaction::name() const
     case NeutronInelasticScatter: answer += "(n,n)";        break; // TODO: Add a prime to the second n, the nuclide suggestion code will then need to be updated - the character to add is probably: "\xE2\x80\xB2", "&prime;", "&#8242;" 
     case AlphaInelasticScatter:   answer += "(a,a)";        break; // TODO: Add a prime to the second a...
     case AnnihilationReaction:    answer =  "Annihilation"; break;
+    case NeutronProton:           answer += "(n,p)";        break;
     case NumReactionType:         break;
   }//switch( type )
 
@@ -184,6 +247,40 @@ bool ReactionGamma::Reaction::less_than( const Reaction &lhs,
     return lhs_mn < rhs_mn;
   return lhs_an < rhs_an;
 }//less_than(...)
+
+
+const vector<const ReactionGamma::DataSource *> &ReactionGamma::Reaction::line_sources(
+                                                            const EnergyYield &line ) const
+{
+  return line.sources.empty() ? sources : line.sources;
+}
+
+
+string ReactionGamma::line_note( const Reaction::EnergyYield &line )
+{
+  string answer;
+  const auto add = [&answer]( const char * const txt ){
+    answer += (answer.empty() ? "" : ", ");
+    answer += txt;
+  };
+  
+  switch( line.yield_type )
+  {
+    case Reaction::YieldType::Measured:   break;
+    case Reaction::YieldType::Calculated: add( "calculated yield" ); break;
+    case Reaction::YieldType::Estimated:  add( "estimated yield" );  break;
+    case Reaction::YieldType::Unknown:    add( "yield not known" );  break;
+  }//switch( line.yield_type )
+  
+  if( line.doppler_broadened )
+    add( "Doppler broadened" );
+  if( line.delayed )
+    add( "delayed" );
+  if( line.xray )
+    add( "x-ray" );
+  
+  return answer;
+}//string line_note( const Reaction::EnergyYield &line )
 
 
 
@@ -217,7 +314,7 @@ ReactionGamma::ReactionParticle ReactionGamma::to_particle( const std::string &l
     return ProtonParticle;
   else if( label=="g" || label=="gamma" )
     return GammaParticle;
-  else if( label=="a" || label=="alpha" )
+  else if( label=="a" || label=="alpha" || label=="a'" )
     return AlphaParticle;
   throw runtime_error( "Particle, " + label + ", is an invalid particle type"
                        " (valid types: a,g,p,n,alpha,gamma,proton,neutron)" );
@@ -235,6 +332,7 @@ ReactionGamma::ReactionParticle ReactionGamma::ingoing_particle( ReactionType ty
     case NeutronInelasticScatter: return NeutronParticle;
     case AlphaInelasticScatter:   return AlphaParticle;
     case AnnihilationReaction:    return GammaParticle;
+    case NeutronProton:           return NeutronParticle;
     case NumReactionType: break;
   }//switch( type )
 
@@ -253,30 +351,50 @@ ReactionGamma::ReactionParticle ReactionGamma::outgoing_particle( ReactionType t
     case NeutronInelasticScatter: return NeutronParticle;
     case AlphaInelasticScatter:   return AlphaParticle;
     case AnnihilationReaction:    return GammaParticle;
+    case NeutronProton:           return ProtonParticle;
     case NumReactionType: break;
   }//switch( type )
 
   throw runtime_error( "ReactionGamma::outgoing_particle(...): invalid input" );
 }//ReactionParticle outgoing_particle( ReactionType type )
 
-//gammas(...): returns the reactions described by names similar to
-//  Fe(n,g), Al(a,p), Al(n,g), Ge(n,n'), O(a,n)
-//Note that if you specify only the element, and not specific isotope, then
-//  resulting abundances will be normalized according to natural material
-//  fractions.
-//An exception will be thrown if the input is mal-formed (eg invalid element
-//  or isotope, non enclosing parenthesis, or invalid reaction types).
-//(a,n) is alphaneutron   : Be9, C13, O17, O18, F19,
-//(n,a) is neutronalpha   : B10
-//(a,p) is alphaproton    : N14, Al27
-//(n,g) is neutroncapture : Al27, Be9, Bi, Ca, C, Cl, Cr, Cu, Fe, Ge, H, Mg, N, Ni, O, Pb, Si, Ta,
-//(n,n') is neutroninelasticscatter : Al27, Fe
-//(a,a') is alphainelasticscatter : Al(27(a,a'g),
 std::string ReactionGamma::gammas( const string &name,
                          vector<ReactionGamma::ReactionPhotopeak> &answer ) const
 {
   string reactionNames;
+  vector<string> names_added;
   answer.clear();
+  
+  // If `only_isotope` is non-null, only the lines attributed to that isotope are added
+  const auto add_reaction = [&answer,&reactionNames,&names_added]( const Reaction * const rctn,
+                                          const SandiaDecay::Nuclide * const only_isotope = nullptr ){
+    bool added_line = false;
+    for( const Reaction::EnergyYield &ea : rctn->gammas )
+    {
+      if( only_isotope && (ea.isotope != only_isotope) )
+        continue;
+      
+      added_line = true;
+      ReactionPhotopeak rp;
+      rp.energy = ea.energy;
+      rp.abundance = ea.abundance;
+      rp.remark = ea.remark;
+      rp.reaction = rctn;
+      rp.line = &ea;
+      answer.push_back( rp );
+    }//for( const EnergyAbundance &ea : rctn->gammas )
+    
+    if( !added_line )
+      return;
+    
+    // Targets of an element that share a yield scale also share a name; list it once
+    const string rctn_name = rctn->name();
+    if( std::find( begin(names_added), end(names_added), rctn_name ) == end(names_added) )
+    {
+      names_added.push_back( rctn_name );
+      reactionNames += (reactionNames.empty() ? "" : ",") + rctn_name;
+    }
+  };//add_reaction lambda
 
   if( SpecUtils::icontains(name,"ann") )
   {
@@ -284,11 +402,7 @@ std::string ReactionGamma::gammas( const string &name,
     const Reaction *rcnt = m_reactions[AnnihilationReaction][0];
     assert( rcnt->gammas.size() > 0 );
     
-    ReactionPhotopeak rcnanswer;
-    rcnanswer.energy = rcnt->gammas[0].energy;
-    rcnanswer.abundance = rcnt->gammas[0].abundance;
-    rcnanswer.reaction = rcnt;
-    answer.push_back( rcnanswer );
+    add_reaction( rcnt );
     
     return "Annihilation";
   }//if( SpecUtils::icontains(name,"ann") )
@@ -343,6 +457,8 @@ std::string ReactionGamma::gammas( const string &name,
     reaction_type = NeutronAlpha;
   else if( first_prtcl==AlphaParticle && second_prtcl==ProtonParticle )
     reaction_type = AlphaProton;
+  else if( first_prtcl==NeutronParticle && second_prtcl==ProtonParticle )
+    reaction_type = NeutronProton;
   else if( first_prtcl==NeutronParticle && second_prtcl==GammaParticle )
     reaction_type = NeutronCapture;
   else if( first_prtcl==NeutronParticle && second_prtcl==NeutronParticle )
@@ -352,55 +468,44 @@ std::string ReactionGamma::gammas( const string &name,
   else
     throw runtime_error( "Invalid reaction: " + first_rctn + "->"+second_rctn );
 
-  const SandiaDecay::SandiaDecayDataBase *db = m_decayDatabase;
-
   const vector<const Reaction *> &reactions = m_reactions[reaction_type];
-  for( const Reaction *rctn : reactions )
+  
+  if( el )
   {
-    const SandiaDecay::Element *rctn_el = rctn->targetElement;
-    const SandiaDecay::Nuclide *rctn_nuc = rctn->targetNuclide;
-
-    //user asked for reactions cooresponding to this element or nuclide
-    //else if user asked for this element, this reaction is for one its isotope
-    //XXX - right now we're reying on the reaction data having at most one
-    //      isotope per atom, if this changes
-    if( (rctn_el && (el==rctn_el)) || (rctn_nuc && nuc && (nuc==rctn_nuc)) )
+    // The element's natural-abundance targets: given for the element itself, or attributed to one
+    //  of its isotopes; these share one yield scale.  Isotopically-pure targets are not part of it.
+    for( const Reaction *rctn : reactions )
     {
-      for( const Reaction::EnergyYield &ea : rctn->gammas )
-      {
-        ReactionPhotopeak rp;
-        rp.energy = ea.energy;
-        rp.abundance = ea.abundance;
-        rp.remark = ea.remark;
-        rp.reaction = rctn;
-        answer.push_back( rp );
-      }//for( const EnergyAbundance &ea : rctn->gammas )
-
-//      answer.insert( answer.end(), rctn->gammas.begin(), rctn->gammas.end() );
-      if( !reactionNames.empty() )
-        reactionNames += ",";
-      reactionNames += rctn->name();
-    }else if( rctn_nuc && el && (el==db->element(rctn_nuc->atomicNumber)) )
-    {
-//      answer.insert( answer.end(), rctn->gammas.begin(), rctn->gammas.end() );
-      for( const Reaction::EnergyYield &ea : rctn->gammas )
-      {
-        ReactionPhotopeak rp;
-        rp.energy = ea.energy;
-        rp.abundance = ea.abundance;
-        rp.remark = ea.remark;
-        rp.reaction = rctn;
-        answer.push_back( rp );
-      }//for( const EnergyAbundance &ea : rctn->gammas )
-
-      if( !reactionNames.empty() )
-        reactionNames += ",";
-      reactionNames += rctn->name();
+      if( !rctn->isotopic && (rctn->targetElement == el) )
+        add_reaction( rctn );
     }
-
-    //THere is some unecessary ;ooping here - in principle
-    // 'if( answer.empty() ) break;' would be fine _with_current_data_
-  }//for( const Reaction *rctn : reactions )
+  }else
+  {
+    // Isotopically-pure data for the nuclide, if there is any; otherwise the natural-element lines
+    //  attributed to the nuclide.
+    for( const bool want_isotopic : {true, false} )
+    {
+      for( const Reaction *rctn : reactions )
+      {
+        if( (rctn->targetNuclide == nuc) && (rctn->isotopic == want_isotopic) )
+          add_reaction( rctn );
+      }
+      
+      if( !answer.empty() )
+        break;
+    }//for( const bool want_isotopic : {true, false} )
+    
+    // Or, the lines of the natural element's data that are attributed to this isotope
+    if( answer.empty() )
+    {
+      for( const Reaction *rctn : reactions )
+      {
+        if( !rctn->isotopic && !rctn->targetNuclide && rctn->targetElement
+           && (rctn->targetElement->atomicNumber == nuc->atomicNumber) )
+          add_reaction( rctn, nuc );
+      }
+    }//if( answer.empty() )
+  }//if( el ) / else
 
   if( answer.empty() )
     throw runtime_error( "Reaction data doesnt contain: " + name );
@@ -525,11 +630,53 @@ void ReactionGamma::reactions( float lower_energy,
         photopeak.energy = ea.energy;
         photopeak.remark = ea.remark;
         photopeak.reaction = reaction;
+        photopeak.line = &ea;
         answer.push_back( photopeak );
       }//if( ea.energy >= lower_energy && ea.energy <= upper_energy )
     }//for( size_t j = 0; j < gammas.size(); ++j )
   }//for( size_t i = 0; i < answer.size(); ++i )
 }//void ReactionGamma::reactions(...)
+
+
+const vector<unique_ptr<const ReactionGamma::DataSource>> &ReactionGamma::data_sources() const
+{
+  return m_data_sources;
+}
+
+
+const ReactionGamma::DataSource *ReactionGamma::data_source( const std::string &id ) const
+{
+  for( const unique_ptr<const DataSource> &src : m_data_sources )
+  {
+    if( src->id == id )
+      return src.get();
+  }
+  
+  return nullptr;
+}//data_source( id )
+
+
+vector<const ReactionGamma::DataSource *> ReactionGamma::parse_source_ids( const string &ids ) const
+{
+  vector<const DataSource *> answer;
+  
+  vector<string> fields;
+  SpecUtils::split( fields, ids, ", \t\n\r" );
+  for( const string &id : fields )
+  {
+    if( id.empty() )
+      continue;
+    
+    const DataSource * const src = data_source( id );
+    if( !src )
+      throw runtime_error( "ReactionGamma: data source '" + id + "' is not in the <sources> list" );
+    
+    if( std::find( begin(answer), end(answer), src ) == end(answer) )
+      answer.push_back( src );
+  }//for( const string &id : fields )
+  
+  return answer;
+}//parse_source_ids(...)
 
 
 void ReactionGamma::populate_reaction( const rapidxml::xml_node<char> *parent,
@@ -550,6 +697,12 @@ void ReactionGamma::populate_reaction( const rapidxml::xml_node<char> *parent,
          << type << endl;
     return;
   }//if( !parent )
+  
+  const SandiaDecay::SandiaDecayDataBase * const db = m_decayDatabase;
+  
+  // A section may give the source and conditions of all its targets; a target may override them
+  const string section_conditions = attrib_value( parent, "conditions" );
+  const vector<const DataSource *> section_sources = parse_source_ids( attrib_value( parent, "src" ) );
 
   try
   {
@@ -557,119 +710,216 @@ void ReactionGamma::populate_reaction( const rapidxml::xml_node<char> *parent,
         node;
         node = node->next_sibling( "target", 6 ) )
     {
-      const rapidxml::xml_node<char> *nuclide_node  = node->first_node( "nuclide", 7 );
-      const rapidxml::xml_node<char> *product_node  = node->first_node( "product", 7 );
-      const rapidxml::xml_node<char> *energies_node = node->first_node( "energies", 8 );
-      const rapidxml::xml_node<char> *yeilds_node   = node->first_node( "yields", 6 );
-      const rapidxml::xml_node<char> *remark_node   = node->first_node( "remark", 6 );
+      // A target gives its nuclide (or element), and product, as attributes, and its lines as
+      //  <line> elements.  Before 2026 these were all child elements, with the energies and the
+      //  yields in two separate lists; that form is still read.
+      const rapidxml::xml_node<char> * const remark_node = node->first_node( "remark", 6 );
+      const rapidxml::xml_node<char> * const first_line_node = node->first_node( "line", 4 );
       
-      Reaction rctn;
-      rctn.type = type;
-
-      if( !nuclide_node )
-        throw runtime_error( "ReactionGamma::populate_reaction(...) Could not "
-                             "find nuclide node for a target" );
-
-      if( !nuclide_node->value() )
-        throw runtime_error( "ReactionGamma::populate_reaction(...) Empty "
-                             "nuclide node for a target" );
-
-      //not checking product_node, since this is optional
-      if( !energies_node )
-        throw runtime_error( "ReactionGamma::populate_reaction(...) Could not "
-                             "find energies node for a target" );
-      if( !yeilds_node )
-        throw runtime_error( "ReactionGamma::populate_reaction(...) Could not "
-                             "find yields node for a target" );
-
+      unique_ptr<Reaction> rctn = make_unique<Reaction>();
+      rctn->type = type;
+      
+      const string nuclide_name = attrib_or_child_value( node, "nuclide" );
+      if( nuclide_name.empty() )
+        throw runtime_error( "ReactionGamma::populate_reaction(...) No nuclide given for a target" );
+      
       if( remark_node && remark_node->value_size() )
-        rctn.remark.append( remark_node->value(), remark_node->value_size() );
+        rctn->remark.append( remark_node->value(), remark_node->value_size() );
       
-      const SandiaDecay::SandiaDecayDataBase *db = m_decayDatabase;
-
-      const string nuclide_name = nuclide_node->value();
+      rctn->conditions = attrib_value( node, "conditions" );
+      if( rctn->conditions.empty() )
+        rctn->conditions = section_conditions;
+      
+      rctn->sources = parse_source_ids( attrib_value( node, "src" ) );
+      if( rctn->sources.empty() )
+        rctn->sources = section_sources;
+      
       const bool nucNameHasNumbers = (nuclide_name.find_first_of("0123456789") != string::npos);
       
-      rctn.targetNuclide = nucNameHasNumbers ? db->nuclide(nuclide_name) : nullptr;
-      if( rctn.targetNuclide )
-      {
-        rctn.targetElement = db->element( rctn.targetNuclide->atomicNumber );
-      }else
-      {
-        rctn.targetElement = db->element(nuclide_name);
-//        if( type == NeutronCapture )
-//        check if only one natural nuclide and if so, fill that out
-      }//if( the nuclide is listed ) / else
+      rctn->targetNuclide = nucNameHasNumbers ? db->nuclide(nuclide_name) : nullptr;
+      if( rctn->targetNuclide )
+        rctn->targetElement = db->element( rctn->targetNuclide->atomicNumber );
+      else
+        rctn->targetElement = db->element(nuclide_name);
 
-      if( !rctn.targetNuclide && !rctn.targetElement )
+      if( !rctn->targetNuclide && !rctn->targetElement )
         throw runtime_error( "ReactionGamma::populate_reaction(...) Couldn't "
                              "find a isotope or element by the name '" + nuclide_name
                               + "', for a target." );
-
-      if( product_node && product_node->value() && product_node->value_size() )
+      
+      rctn->isotopic = attrib_is_true( node, "isotopic" );
+      if( rctn->isotopic && !rctn->targetNuclide )
+        throw runtime_error( "ReactionGamma::populate_reaction(...) target '" + nuclide_name
+                             + "' is marked isotopic, but is not a nuclide." );
+      
+      const string xs100_str = attrib_value( node, "xs100" );
+      if( !xs100_str.empty() )
       {
-        const string name = product_node->value();
-        if( name.find_first_of("0123456789") != string::npos )
-          rctn.productNuclide = db->nuclide( name );
+        rctn->yield_100_cross_section
+                = static_cast<float>( parse_data_float( xs100_str, (nuclide_name + " xs100").c_str() ) );
+        if( rctn->yield_100_cross_section <= 0.0f )
+          throw runtime_error( "ReactionGamma::populate_reaction(...) target '" + nuclide_name
+                               + "' has an invalid xs100." );
       }
 
-      for( const rapidxml::xml_node<char> *enode = energies_node->first_node( "energy", 6 );
-           enode;
-           enode = enode->next_sibling( "energy", 6 ) )
+      // The product is optional, and for natural-element data may be the element
+      const string product_name = attrib_or_child_value( node, "product" );
+      if( product_name.find_first_of("0123456789") != string::npos )
+        rctn->productNuclide = db->nuclide( product_name );
+      
+      if( first_line_node )
       {
-        if( enode->value() )
+        for( const rapidxml::xml_node<char> *line = first_line_node;
+             line;
+             line = line->next_sibling( "line", 4 ) )
         {
-          const string str = enode->value();
+          const string where = nuclide_name + " target";
+          
           Reaction::EnergyYield val;
-          if( !(stringstream(str) >> val.energy) )
-            throw runtime_error( "ReactionGamma::populate_reaction(...) "
-                                 "Couldnt convert " + str + " to a float" );
+          const string energy_str = attrib_value( line, "energy" );
+          if( energy_str.empty() )
+            throw runtime_error( "ReactionGamma::populate_reaction(...) a line of the " + where
+                                 + " has no energy" );
+          
+          val.energy = parse_data_float( energy_str, where.c_str() );
+          if( !(val.energy > 0.0f) )
+            throw runtime_error( "ReactionGamma::populate_reaction(...) a line of the " + where
+                                 + " has an energy that is not positive" );
           val.energy *= static_cast<float>(PhysicalUnits::keV);
           
-          const rapidxml::xml_attribute<char> *remark = enode->first_attribute( "remark", 6 );
-          if( remark && remark->value_size() )
-            val.remark.append( remark->value(), remark->value_size() );
+          // No "yield" attribute means the yield is not known
+          const rapidxml::xml_attribute<char> * const yield_att = line->first_attribute( "yield", 5 );
+          const string yield_type = attrib_value( line, "yield_type" );
           
-          rctn.gammas.push_back( val );
-        }//if( enode->value() )
-      }//for( loop over energy nodes )
-
-      size_t yeild_num = 0;
-      for( const rapidxml::xml_node<char> *ynode = yeilds_node->first_node( "yield", 5 );
-           ynode;
-           ynode = ynode->next_sibling( "yield", 5 ) )
-      {
-        if( ynode->value() )
-        {
-          if( yeild_num >= rctn.gammas.size() )
-            throw runtime_error( "ReactionGamma::populate_reaction(...) Less "
-                                 "energies than yields" );
-
-          const string str = ynode->value();
-          if( !(stringstream(str) >> rctn.gammas[yeild_num].abundance) )
-            throw runtime_error( "ReactionGamma::populate_reaction(...) Couldnt"
-                                 " convert '" + str + "' to a float" );
-          rctn.gammas[yeild_num].abundance /= 100.0;
-          
-          const rapidxml::xml_attribute<char> *remark = ynode->first_attribute( "remark", 6 );
-          if( remark && remark->value_size() )
+          if( yield_att )
           {
-            if( !rctn.gammas[yeild_num].remark.empty() )
-              rctn.gammas[yeild_num].remark += ". ";
-            rctn.gammas[yeild_num].remark.append( remark->value(), remark->value_size() );
-          }//if( remark && remark->value_size() )
+            const string yield_str( yield_att->value(), yield_att->value_size() );
+            // (double division, then narrowed, as the pre-2026 format reading has always done)
+            val.abundance = static_cast<float>( parse_data_float( yield_str, where.c_str() ) / 100.0 );
+            
+            // (a line whose yield is not known has no yield attribute, rather than a zero)
+            if( !(val.abundance > 0.0f) )
+              throw runtime_error( "ReactionGamma::populate_reaction(...) a line of the " + where
+                                   + " has a yield that is not positive" );
+            
+            if( yield_type.empty() || (yield_type == "measured") )
+              val.yield_type = Reaction::YieldType::Measured;
+            else if( yield_type == "calculated" )
+              val.yield_type = Reaction::YieldType::Calculated;
+            else if( yield_type == "estimated" )
+              val.yield_type = Reaction::YieldType::Estimated;
+            else
+              throw runtime_error( "ReactionGamma::populate_reaction(...) invalid yield_type '"
+                                   + yield_type + "' for a line of the " + where );
+            
+            const string uncert_str = attrib_value( line, "yield_uncert" );
+            if( !uncert_str.empty() )
+            {
+              val.abundance_uncert = static_cast<float>( parse_data_float( uncert_str, where.c_str() ) / 100.0 );
+              if( val.abundance_uncert < 0.0f )
+                throw runtime_error( "ReactionGamma::populate_reaction(...) a line of the " + where
+                                     + " has a negative yield uncertainty" );
+            }//if( !uncert_str.empty() )
+          }else
+          {
+            if( !yield_type.empty() && (yield_type != "unknown") )
+              throw runtime_error( "ReactionGamma::populate_reaction(...) a line of the " + where
+                                   + " has a yield_type, but no yield" );
+            
+            val.abundance = 0.0f;
+            val.yield_type = Reaction::YieldType::Unknown;
+          }//if( yield_att ) / else
           
-          ++yeild_num;
-        }//if( ynode->value() )
-      }//for( loop over yeild nodes )
+          val.remark = attrib_value( line, "remark" );
+          val.doppler_broadened = attrib_is_true( line, "doppler" );
+          val.delayed = attrib_is_true( line, "delayed" );
+          val.xray = attrib_is_true( line, "xray" );
+          val.sources = parse_source_ids( attrib_value( line, "src" ) );
+          
+          const string iso_str = attrib_value( line, "iso" );
+          if( !iso_str.empty() )
+          {
+            val.isotope = db->nuclide( iso_str );
+            if( !val.isotope )
+              throw runtime_error( "ReactionGamma::populate_reaction(...) invalid isotope '" + iso_str
+                                   + "' for a line of the " + where );
+            
+            if( rctn->targetElement && (val.isotope->atomicNumber != rctn->targetElement->atomicNumber) )
+              throw runtime_error( "ReactionGamma::populate_reaction(...) isotope '" + iso_str
+                                   + "' is not of the element of the " + where );
+            
+            if( val.isotope == rctn->targetNuclide )  //nothing to add to the target
+              val.isotope = nullptr;
+          }//if( !iso_str.empty() )
+          
+          rctn->gammas.push_back( std::move(val) );
+        }//for( loop over <line> nodes )
+      }else
+      {
+        // Pre-2026 format: <energies><energy>..</energy>...</energies> and
+        //  <yields><yield>...</yield>...</yields>, where every line has a yield.
+        const rapidxml::xml_node<char> *energies_node = node->first_node( "energies", 8 );
+        const rapidxml::xml_node<char> *yeilds_node   = node->first_node( "yields", 6 );
+        
+        if( !energies_node )
+          throw runtime_error( "ReactionGamma::populate_reaction(...) Could not "
+                              "find lines or energies node for a target" );
+        if( !yeilds_node )
+          throw runtime_error( "ReactionGamma::populate_reaction(...) Could not "
+                              "find yields node for a target" );
+        
+        for( const rapidxml::xml_node<char> *enode = energies_node->first_node( "energy", 6 );
+            enode;
+            enode = enode->next_sibling( "energy", 6 ) )
+        {
+          if( enode->value() )
+          {
+            const string str( enode->value(), enode->value_size() );
+            Reaction::EnergyYield val;
+            val.energy = parse_data_float( str, "energy" );
+            val.energy *= static_cast<float>(PhysicalUnits::keV);
+            
+            const rapidxml::xml_attribute<char> *remark = enode->first_attribute( "remark", 6 );
+            if( remark && remark->value_size() )
+              val.remark.append( remark->value(), remark->value_size() );
+            
+            rctn->gammas.push_back( val );
+          }//if( enode->value() )
+        }//for( loop over energy nodes )
+        
+        size_t yeild_num = 0;
+        for( const rapidxml::xml_node<char> *ynode = yeilds_node->first_node( "yield", 5 );
+            ynode;
+            ynode = ynode->next_sibling( "yield", 5 ) )
+        {
+          if( ynode->value() )
+          {
+            if( yeild_num >= rctn->gammas.size() )
+              throw runtime_error( "ReactionGamma::populate_reaction(...) Less "
+                                  "energies than yields" );
+            
+            const string str( ynode->value(), ynode->value_size() );
+            rctn->gammas[yeild_num].abundance = parse_data_float( str, "yield" );
+            rctn->gammas[yeild_num].abundance /= 100.0;
+            
+            const rapidxml::xml_attribute<char> *remark = ynode->first_attribute( "remark", 6 );
+            if( remark && remark->value_size() )
+            {
+              if( !rctn->gammas[yeild_num].remark.empty() )
+                rctn->gammas[yeild_num].remark += ". ";
+              rctn->gammas[yeild_num].remark.append( remark->value(), remark->value_size() );
+            }//if( remark && remark->value_size() )
+            
+            ++yeild_num;
+          }//if( ynode->value() )
+        }//for( loop over yeild nodes )
+        
+        if( yeild_num != rctn->gammas.size() )
+          throw runtime_error( "ReactionGamma::populate_reaction(...) Less yields"
+                              " than energies" );
+      }//if( first_line_node ) / else
 
-      if( yeild_num != rctn.gammas.size() )
-        throw runtime_error( "ReactionGamma::populate_reaction(...) Less yields"
-                             " than energies" );
-
-      Reaction *ea = new Reaction();
-      (*ea) = rctn;
-      results.push_back( ea );
+      results.push_back( rctn.release() );
     }//for( loop over targets )
   }catch( exception &e )
   {
@@ -697,9 +947,29 @@ void ReactionGamma::init( const string &input )
 
   if( !doc_node )
     throw runtime_error( "No document node in " + input );
+  
+  // The bibliography; targets and lines refer to its entries by id
+  const rapidxml::xml_node<char> * const sources_node = doc_node->first_node( "sources", 7 );
+  for( const rapidxml::xml_node<char> *src_node = sources_node ? sources_node->first_node( "source", 6 ) : nullptr;
+      src_node;
+      src_node = src_node->next_sibling( "source", 6 ) )
+  {
+    unique_ptr<DataSource> src = make_unique<DataSource>();
+    src->id = attrib_value( src_node, "id" );
+    src->citation = attrib_value( src_node, "citation" );
+    src->url = attrib_value( src_node, "url" );
+    
+    if( src->id.empty() || (src->id.find_first_of(", \t\n\r") != string::npos) )
+      throw runtime_error( "ReactionGamma: a <source> has a missing or invalid id ('" + src->id + "')" );
+    if( data_source( src->id ) )
+      throw runtime_error( "ReactionGamma: <source> id '" + src->id + "' is used more than once" );
+    
+    m_data_sources.push_back( std::move(src) );
+  }//for( loop over <source> nodes )
 
   const rapidxml::xml_node<char> *alphaneutron_node = doc_node->first_node( "alphaneutron", 12 );
   const rapidxml::xml_node<char> *neutronalpha_node = doc_node->first_node( "neutronalpha", 12 );
+  const rapidxml::xml_node<char> *neutronproton_node = doc_node->first_node( "neutronproton", 13 );
   const rapidxml::xml_node<char> *alphaproton_node = doc_node->first_node( "alphaproton", 11 );
   const rapidxml::xml_node<char> *capture_node = doc_node->first_node( "neutroncapture", 14 );
   const rapidxml::xml_node<char> *scatter_node = doc_node->first_node( "neutroninelasticscatter", 23 );
@@ -711,6 +981,10 @@ void ReactionGamma::init( const string &input )
   populate_reaction( capture_node, NeutronCapture, m_reactions[NeutronCapture] );
   populate_reaction( scatter_node, NeutronInelasticScatter, m_reactions[NeutronInelasticScatter] );
   populate_reaction( alpha_scatter_node, AlphaInelasticScatter, m_reactions[AlphaInelasticScatter] );
+  
+  // Files from before 2026 do not have this section
+  if( neutronproton_node )
+    populate_reaction( neutronproton_node, NeutronProton, m_reactions[NeutronProton] );
   
   Reaction *annrctn = new Reaction();
   annrctn->type = AnnihilationReaction;

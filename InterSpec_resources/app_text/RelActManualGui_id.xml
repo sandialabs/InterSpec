@@ -14,6 +14,7 @@
   <message id="mrend-spec-act">Akt. Spesifik</message>
   <message id="mrend-X(a,n)">Alfa pada {1} membuat neutron</message>
   <message id="mrend-X(n,a)">Neutron pada {1} membuat alfa</message>
+  <message id="mrend-X(n,p)">Neutron pada {1} membuat proton</message>
   <message id="mrend-X(a,p)">Alfa pada {1} membuat proton</message>
   <message id="mrend-X(n,g)">Neutron lambat pada {1} ditangkap</message>
   <message id="mrend-X(n,n)">Neutron cepat yang menyebar secara inelastis dari {1}</message>
